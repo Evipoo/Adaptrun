@@ -1,9 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+DEFAULT_UPDATE_DIR="${ADAPTRUN_UPDATE_DIR:-$HOME/Desktop/Applications/Live programs}"
 ZIP_FILE="${1:-}"
+if [[ -z "$ZIP_FILE" && -d "$DEFAULT_UPDATE_DIR" ]]; then
+  ZIP_FILE=$(find "$DEFAULT_UPDATE_DIR" -maxdepth 1 -type f -name 'adaptrun-engine-*.zip' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2-)
+  if [[ -n "$ZIP_FILE" ]]; then
+    echo "Auto-selected latest archive: $ZIP_FILE"
+  fi
+fi
+
 if [[ -z "$ZIP_FILE" || ! -f "$ZIP_FILE" ]]; then
-  echo "Usage: ./update.sh /path/to/adaptrun-engine-vX.Y.zip"
+  echo "Usage: ./update.sh [/path/to/adaptrun-engine-vX.Y.Z.zip]"
+  echo "  If omitted, picks the newest adaptrun-engine-*.zip in: $DEFAULT_UPDATE_DIR"
   exit 1
 fi
 

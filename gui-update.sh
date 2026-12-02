@@ -11,9 +11,16 @@ for cmd in zenity unzip rsync docker; do
   fi
 done
 
+DEFAULT_UPDATE_DIR="${ADAPTRUN_UPDATE_DIR:-$HOME/Desktop/Applications/Live programs}"
+if [[ -d "$DEFAULT_UPDATE_DIR" ]]; then
+  START_DIR="$DEFAULT_UPDATE_DIR/"
+else
+  START_DIR="$HOME/Downloads/"
+fi
+
 ZIP_FILE=$(zenity --file-selection \
   --title="Select AdaptRun Update ZIP" \
-  --filename="$HOME/Downloads/" \
+  --filename="$START_DIR" \
   --file-filter="ZIP archives (*.zip) | *.zip") || exit 0
 
 if [[ -z "$ZIP_FILE" || ! -f "$ZIP_FILE" ]]; then
