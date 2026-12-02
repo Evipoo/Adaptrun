@@ -1,0 +1,19 @@
+services:
+  adaptrun:
+    build: .
+    container_name: adaptrun-engine
+    # Single-worker Uvicorn guarantees a single background scheduler thread and safe SQLite access
+    command: uvicorn backend.main:app --host 0.0.0.0 --port 8000 --workers 1
+    # Bound to localhost by default. To reach it from other devices, change to "8000:8000"
+    # AND set ADAPTRUN_AUTH_TOKEN in .env (the API has no other authentication).
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - ADAPTRUN_DB_PATH=/app/data/adaptrun.db
+      - TZ=${TZ:-Africa/Johannesburg}
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped

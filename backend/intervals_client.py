@@ -1,0 +1,1038 @@
+import base64
+import csv
+import hashlib
+import http.client
+import io
+import json
+import math
+import time
+import urllib.error
+import urllib.request
+from datetime import date, timedelta
+from typing import List, Optional, Tuple
+from .models import ActivityIn, WellnessDay, RaceGoal, name_has, EASY_NAME_TOKENS, VALID_STATE_TAGS
+
+
+class IntervalsAPIError(Exception):
+    """Structured error raised for Intervals.icu HTTP, auth, or network failures."""
+    def __init__(self, message: str, status_code: Optional[int] = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _parse_zone_times(raw_zones) -> Optional[dict]:
+    """
+    Converts Intervals.icu zone-seconds array [z1_s, z2_s, z3_s, z4_s, z5a_s, z5b_s, z5c_s, ...]
+    to a 5-zone minutes dict. Aggregates 7-zone Friel sub-zones (Z5a/Z5b/Z5c, indices 4+) into Z5
+    so high-intensity time is never dropped.
+    """
+    if not raw_zones or not isinstance(raw_zones, list):
+        return None
+    out = {}
+    for idx in range(1, min(5, len(raw_zones) + 1)):
+        try:
+            out[f"Z{idx}"] = round(float(raw_zones[idx - 1] or 0.0) / 60.0, 2)
+        except (ValueError, TypeError):
+            out[f"Z{idx}"] = 0.0
+    if len(raw_zones) >= 5:
+        z5_sec = 0.0
+        for sec in raw_zones[4:]:
+            try:
+                z5_sec += float(sec or 0.0)
+            except (ValueError, TypeError):
+                pass
+        out["Z5"] = round(z5_sec / 60.0, 2)
+    return out if any(v > 0 for v in out.values()) else None
+
+
+def _convert_gap_to_sec_km(raw_gap, fallback_pace_sec_km: Optional[float]) -> Optional[float]:
+    """
+    Intervals.icu returns `gap` as speed in m/s (e.g., 3.85 m/s).
+    Converts m/s -> sec/km (1000 / gap) when in plausible speed range (0.5..15.0 m/s).
+    If already in sec/km (>= 120), keeps it as-is.
+    """
+    if raw_gap is None:
+        return fallback_pace_sec_km
+    try:
+        val = float(raw_gap)
+    except (ValueError, TypeError):
+        return fallback_pace_sec_km
+    if val <= 0:
+        return fallback_pace_sec_km
+    if 0.5 <= val <= 15.0:
+        return round(1000.0 / val, 1)
+    if 120.0 <= val <= 1200.0:
+        return round(val, 1)
+    return fallback_pace_sec_km
+
+
+def _safe_float(val) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (ValueError, TypeError):
+        return None
+
+
+
+def parse_best_efforts(a: dict) -> Optional[List[dict]]:
+    """
+    Extracts embedded sustained pace/distance best efforts (2.5m..35m) from Intervals.icu
+    activity JSON (`best_efforts`, `icu_best_efforts`, `pace_curve`, `icu_intervals`, or `laps`).
+    Enables true 2-parameter hyperbolic CS + D' fitting even when distance runners do not
+    log standalone 3-5 minute activities.
+    """
+    if not isinstance(a, dict):
+        return None
+
+    efforts: List[dict] = []
+    seen = set()
+
+    def _add_effort(dur_s: Optional[float], dist_m: Optional[float], speed_ms: Optional[float] = None):
+        if dur_s is None or dur_s < 150.0 or dur_s > 2100.0:
+            return
+        if dist_m is None or dist_m <= 0:
+            if speed_ms is not None and 1.5 <= speed_ms <= 7.5:
+                dist_m = speed_ms * dur_s
+            else:
+                return
+        if dist_m < 200.0:
+            return
+        implied_ms = dist_m / dur_s
+        if not (1.8 <= implied_ms <= 7.5):
+            return
+        key = (int(round(dur_s)), int(round(dist_m)))
+        if key in seen:
+            return
+        seen.add(key)
+        efforts.append({"duration_sec": round(float(dur_s), 1), "distance_m": round(float(dist_m), 1)})
+
+    # 1. Explicit best-effort / pace-curve arrays
+    for field_name in ("best_efforts", "icu_best_efforts", "pace_curve"):
+        raw_list = a.get(field_name)
+        if not isinstance(raw_list, list):
+            continue
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            dur_s = _safe_float(
+                item.get("duration_sec") or item.get("secs") or item.get("duration")
+                or item.get("moving_time") or item.get("elapsed_time")
+            )
+            dist_m = _safe_float(item.get("distance_m") or item.get("meters") or item.get("distance"))
+            spd_ms = _safe_float(item.get("speed") or item.get("average_speed") or item.get("gap"))
+            _add_effort(dur_s, dist_m, spd_ms)
+
+    # 2. Embedded WORK intervals / laps inside longer runs
+    for field_name in ("icu_intervals", "laps"):
+        raw_list = a.get(field_name)
+        if not isinstance(raw_list, list):
+            continue
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            itype = str(item.get("type") or "").strip().upper()
+            if itype in ("RECOVERY", "REST", "WARMUP", "COOLDOWN"):
+                continue
+            dur_s = _safe_float(item.get("moving_time") or item.get("elapsed_time") or item.get("duration"))
+            dist_m = _safe_float(item.get("distance"))
+            spd_ms = _safe_float(item.get("gap") or item.get("average_speed") or item.get("speed"))
+            _add_effort(dur_s, dist_m, spd_ms)
+
+    return efforts if efforts else None
+
+def parse_intervals_activity(a: dict) -> Optional[ActivityIn]:
+    """Safely parses one Intervals.icu JSON activity dict, skipping Strava-only stubs lacking dates."""
+    if not isinstance(a, dict):
+        return None
+    start_local = a.get("start_date_local")
+    if not start_local or not isinstance(start_local, str) or len(start_local) < 10:
+        return None
+    try:
+        d = date.fromisoformat(start_local[:10])
+    except ValueError:
+        return None
+
+    act_id = str(a.get("id") or "").strip()
+    if not act_id:
+        return None
+
+    note_l = str(a.get("_note") or "").lower()
+    if "strava" in note_l or "not available" in note_l:
+        return None
+
+    moving_s = _safe_float(a.get("moving_time")) or _safe_float(a.get("elapsed_time")) or 0.0
+    dur_min = moving_s / 60.0
+    dist_m = _safe_float(a.get("distance")) or 0.0
+    dist_km = dist_m / 1000.0
+    if moving_s <= 0 and dist_m <= 0 and _safe_float(a.get("icu_training_load")) is None:
+        return None
+
+    avg_pace = (dur_min * 60.0 / dist_km) if (dist_km > 0.1 and dur_min > 0) else None
+    gap_sec_km = _convert_gap_to_sec_km(a.get("gap"), round(avg_pace, 1) if avg_pace else None)
+
+    raw_cad = _safe_float(a.get("average_cadence"))
+    if raw_cad is not None and 0 < raw_cad < 120:
+        avg_cadence = round(raw_cad * 2.0, 1)
+    else:
+        avg_cadence = raw_cad
+
+    elev_gain = _safe_float(a.get("total_elevation_gain")) or 0.0
+    elev_loss = _safe_float(a.get("total_elevation_loss"))
+    if elev_loss is None:
+        elev_loss = elev_gain
+
+    act_name = str(a.get("name") or "Intervals Activity")
+    name_l = act_name.lower()
+    raw_ivs = a.get("icu_intervals")
+    work_iv_count = sum(
+        1 for iv in (raw_ivs if isinstance(raw_ivs, list) else [])
+        if isinstance(iv, dict) and str(iv.get("type") or "").strip().upper() == "WORK"
+    )
+    quality_keywords = (
+        "race", "interval", "threshold", "vo2", "track", "tempo",
+        "time trial", "fartlek", "hill rep", "repeats", "speedwork",
+    )
+    easy_named = name_has(name_l, *EASY_NAME_TOKENS)
+    is_quality_or_race = (
+        bool(a.get("race"))
+        or work_iv_count >= 2
+        or (not easy_named and name_has(name_l, *quality_keywords))
+    )
+
+    raw_gear = a.get("gear")
+    gear_id = None
+    gear_name = None
+    if isinstance(raw_gear, dict):
+        gid_val = str(raw_gear.get("id") or "").strip()
+        gname_val = str(raw_gear.get("name") or raw_gear.get("nickname") or "").strip()
+        gear_id = gid_val or None
+        gear_name = gname_val or None
+    elif isinstance(raw_gear, str) and raw_gear.strip():
+        gear_name = raw_gear.strip()
+    if not gear_id:
+        gid_top = str(a.get("gear_id") or "").strip()
+        if gid_top:
+            gear_id = gid_top
+    if not gear_name:
+        gname_top = str(a.get("gear_name") or "").strip()
+        if gname_top:
+            gear_name = gname_top
+
+    return ActivityIn(
+        activity_id=act_id,
+        activity_date=d,
+        sport_type=str(a.get("type") or "Run"),
+        name=act_name,
+        duration_min=round(dur_min, 1),
+        distance_km=round(dist_km, 2),
+        elevation_gain_m=elev_gain,
+        elevation_loss_m=elev_loss,
+        avg_hr=_safe_float(a.get("average_heartrate")),
+        max_hr=_safe_float(a.get("max_heartrate")),
+        avg_cadence=avg_cadence,
+        avg_pace_sec_km=round(avg_pace, 1) if avg_pace else None,
+        gap_sec_km=gap_sec_km,
+        max_speed_ms=_safe_float(a.get("max_speed")),
+        raw_tss=_safe_float(a.get("icu_training_load")),
+        hr_load=_safe_float(a.get("hr_load")),
+        pace_load=_safe_float(a.get("pace_load")),
+        power_load=_safe_float(a.get("power_load")),
+        efficiency_factor=_safe_float(a.get("icu_efficiency_factor")),
+        avg_altitude_m=_safe_float(a.get("average_altitude")),
+        pa_hr_decoupling=_safe_float(a.get("decoupling")),
+        is_interval_or_race=is_quality_or_race,
+        time_in_zones_min=_parse_zone_times(a.get("icu_hr_zone_times")) or _parse_zone_times(a.get("icu_pace_zone_times")),
+        best_efforts=parse_best_efforts(a),
+        rpe=_safe_float(a.get("icu_rpe")),
+        temp_c=(
+            round(t_raw, 1)
+            if (t_raw := _safe_float(a.get("average_weather_temp") if a.get("average_weather_temp") is not None else a.get("average_temp"))) is not None
+            and -30.0 <= t_raw <= 55.0
+            else 16.0
+        ),
+        dew_point_c=(
+            round(dp_raw, 1)
+            if (dp_raw := _safe_float(a.get("dew_point") if a.get("dew_point") is not None else a.get("average_weather_dew_point"))) is not None
+            and -30.0 <= dp_raw <= 35.0
+            else 10.0
+        ),
+        gear_id=gear_id,
+        gear_name=gear_name,
+    )
+
+
+def parse_athlete_hr_profile(athlete_json: dict) -> dict:
+    """
+    Extracts Run LTHR, Max HR, and Resting HR from Intervals.icu GET /athlete/{id}.
+    Inspects sportSettings entries matching 'Run' first, falling back to generic/top-level values.
+    """
+    if not isinstance(athlete_json, dict):
+        return {"lthr": None, "max_hr": None, "resting_hr": None, "weight_kg": None}
+
+    rhr = _safe_float(athlete_json.get("icu_resting_hr") or athlete_json.get("resting_hr"))
+    wt_kg = _safe_float(athlete_json.get("icu_weight") or athlete_json.get("weight"))
+    top_max = _safe_float(athlete_json.get("max_hr"))
+    lthr = None
+    max_hr = None
+
+    settings_list = athlete_json.get("sportSettings") or athlete_json.get("sport_settings") or []
+    if isinstance(settings_list, list):
+        run_entry = None
+        fallback_entry = None
+        for entry in settings_list:
+            if not isinstance(entry, dict):
+                continue
+            types = [str(t).lower() for t in (entry.get("types") or [])]
+            if any(t in ("run", "trailrun", "virtualrun") for t in types):
+                run_entry = entry
+                break
+            if fallback_entry is None and entry.get("lthr"):
+                fallback_entry = entry
+
+        chosen = run_entry or fallback_entry
+        if chosen:
+            lthr = _safe_float(chosen.get("lthr"))
+            max_hr = _safe_float(chosen.get("max_hr"))
+
+    if max_hr is None:
+        max_hr = top_max
+
+    return {
+        "lthr": int(round(lthr)) if (lthr and 110 <= lthr <= 215) else None,
+        "max_hr": int(round(max_hr)) if (max_hr and 130 <= max_hr <= 225) else None,
+        "resting_hr": int(round(rhr)) if (rhr and 30 <= rhr <= 100) else None,
+        "weight_kg": round(wt_kg, 1) if (wt_kg and 40.0 <= wt_kg <= 130.0) else None,
+    }
+
+
+
+def _is_wellness_flag_active(val) -> bool:
+    """Returns True if an Intervals.icu sickness/injury field indicates an active condition."""
+    if val is None or val is False:
+        return False
+    if isinstance(val, (int, float)):
+        return val > 0
+    s = str(val).strip().lower()
+    return s not in ("", "0", "0.0", "false", "none", "null", "no", "normal")
+
+
+def parse_intervals_wellness_row(w: dict) -> Optional[WellnessDay]:
+    """
+    Parses one Intervals.icu wellness JSON dict into a WellnessDay.
+    Automatically maps Intervals.icu `injury` / `sickness` fields to `INJURY` / `ILLNESS` state tags.
+    """
+    if not isinstance(w, dict) or not w.get("id"):
+        return None
+    try:
+        w_day = date.fromisoformat(str(w["id"])[:10])
+    except ValueError:
+        return None
+
+    sleep_s = _safe_float(w.get("sleepSecs"))
+    state_tag = "NORMAL"
+    notes_parts = []
+    if _is_wellness_flag_active(w.get("injury")):
+        state_tag = "INJURY"
+        notes_parts.append(f"Intervals.icu injury={w.get('injury')}")
+    elif _is_wellness_flag_active(w.get("sickness")):
+        state_tag = "ILLNESS"
+        notes_parts.append(f"Intervals.icu sickness={w.get('sickness')}")
+
+    raw_comment = str(w.get("comments") or w.get("notes") or "").strip()
+    if raw_comment:
+        notes_parts.append(raw_comment)
+
+    def _safe_scale(val, hi: int = 4) -> Optional[int]:
+        f = _safe_float(val)
+        if f is None:
+            return None
+        iv = int(round(f))
+        return iv if 1 <= iv <= hi else None
+
+    raw_hrv = _safe_float(w.get("hrv"))
+    raw_rhr = _safe_float(w.get("restingHR"))
+    return WellnessDay(
+        day=w_day,
+        hrv_rmssd=raw_hrv if (raw_hrv is not None and raw_hrv > 0) else None,
+        rhr=raw_rhr if (raw_rhr is not None and raw_rhr > 0) else None,
+        sleep_hours=round(sleep_s / 3600.0, 2) if sleep_s else None,
+        feel=_safe_scale(w.get("feel"), hi=5),
+        soreness=_safe_scale(w.get("soreness"), hi=4),
+        fatigue=_safe_scale(w.get("fatigue"), hi=4),
+        mood=_safe_scale(w.get("mood"), hi=4),
+        sleep_quality=_safe_scale(w.get("sleepQuality") if w.get("sleepQuality") is not None else w.get("sleep_quality"), hi=4),
+        state_tag=state_tag,
+        notes=" | ".join(notes_parts),
+    )
+
+
+def parse_pace_curve_response(payload, fetched_date: Optional[str] = None) -> List[dict]:
+    """
+    Parses Intervals.icu GET /athlete/{id}/pace-curves JSON into normalized CS anchor points:
+      [{"window_days": 90|365, "duration_sec": ..., "distance_m": ..., "fetched_date": ...}]
+    Supports both Intervals.icu `{list: [{id, secs: [...], values: [...], distance: [...]}]}`
+    and `{curves: [...]}` schemas across 180s-1800s.
+    """
+    f_date = fetched_date or date.today().isoformat()
+    raw_curves = []
+    if isinstance(payload, dict):
+        raw_curves = payload.get("list") or payload.get("curves") or []
+    elif isinstance(payload, list):
+        raw_curves = payload
+
+    target_secs = (180, 240, 300, 480, 600, 900, 1200, 1500, 1800)
+    points: List[dict] = []
+    seen = set()
+
+    for curve in raw_curves:
+        if not isinstance(curve, dict):
+            continue
+        cid = str(curve.get("id") or curve.get("label") or "90d").lower()
+        win_days = 365 if ("365" in cid or "1y" in cid or "year" in cid or "all" in cid) else 90
+
+        secs = curve.get("secs") or curve.get("times") or []
+        raw_dists = curve.get("distance") or curve.get("distances")
+        dists = raw_dists if isinstance(raw_dists, list) else []
+        raw_vals = curve.get("values") or curve.get("speeds")
+        vals = raw_vals if isinstance(raw_vals, list) else []
+
+        # Schema A: secs + values (either meters or m/s) or dists + times
+        if isinstance(secs, list) and secs:
+            n = len(secs)
+            for idx in range(n):
+                dur_s = _safe_float(secs[idx])
+                if dur_s is None or dur_s < 150.0 or dur_s > 2100.0:
+                    continue
+                dist_m = _safe_float(dists[idx]) if idx < len(dists) else None
+                if dist_m is None and idx < len(vals):
+                    v = _safe_float(vals[idx])
+                    if v is not None and v > 0:
+                        # Values in m/s (1.5..8.0) vs meters (>= 200)
+                        dist_m = (v * dur_s) if (1.5 <= v <= 8.0) else v
+                if dist_m is None or dist_m < 200.0:
+                    continue
+                spd = dist_m / dur_s
+                if not (1.8 <= spd <= 7.5):
+                    continue
+                # Keep representative anchor durations or closest match
+                key = (win_days, int(round(dur_s)))
+                if key in seen:
+                    continue
+                if n > 25 and not any(abs(dur_s - ts) <= 15.0 for ts in target_secs):
+                    continue
+                seen.add(key)
+                points.append({
+                    "window_days": win_days,
+                    "duration_sec": round(dur_s, 1),
+                    "distance_m": round(dist_m, 1),
+                    "fetched_date": f_date,
+                })
+        elif isinstance(dists, list) and isinstance(vals, list) and dists and vals:
+            # Intervals.icu sometimes returns distance[] (m) and values[] (seconds to cover distance)
+            for d_raw, t_raw in zip(dists, vals):
+                dist_m = _safe_float(d_raw)
+                dur_s = _safe_float(t_raw)
+                if dist_m is None or dur_s is None or dur_s < 150.0 or dur_s > 2100.0 or dist_m < 200.0:
+                    continue
+                spd = dist_m / dur_s
+                if not (1.8 <= spd <= 7.5):
+                    continue
+                key = (win_days, int(round(dur_s)))
+                if key in seen:
+                    continue
+                seen.add(key)
+                points.append({
+                    "window_days": win_days,
+                    "duration_sec": round(dur_s, 1),
+                    "distance_m": round(dist_m, 1),
+                    "fetched_date": f_date,
+                })
+    return points
+
+class IntervalsClient:
+    """
+    Chunked multi-year Intervals.icu API v1 client (GET activities & wellness)
+    plus idempotent GET/PUT/POST /events structured workout pusher for Garmin/Coros/Suunto sync.
+    """
+    BASE_URL = "https://intervals.icu/api/v1"
+
+    def __init__(self, athlete_id: str, api_key: str):
+        self.athlete_id = (athlete_id or "0").strip() or "0"
+        self.api_key = (api_key or "").strip()
+
+    def _headers(self, has_body: bool = False) -> dict:
+        token = base64.b64encode(f"API_KEY:{self.api_key}".encode()).decode()
+        hdrs = {
+            "Authorization": f"Basic {token}",
+            "Accept": "application/json",
+            "User-Agent": "AdaptRun/5.9.2",
+        }
+        if has_body:
+            hdrs["Content-Type"] = "application/json"
+        return hdrs
+
+    def _request(self, method: str, path: str, body: dict = None, max_retries: int = 2):
+        url = f"{self.BASE_URL}{path}"
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        # Non-idempotent POST requests must not be automatically retried on ambiguous failures
+        effective_retries = 0 if str(method).upper() == "POST" else max(0, int(max_retries))
+        for attempt in range(effective_retries + 1):
+            req = urllib.request.Request(url, data=data, headers=self._headers(has_body=(body is not None)), method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    raw = resp.read().decode("utf-8")
+                    return json.loads(raw) if raw.strip() else {}
+            except urllib.error.HTTPError as exc:
+                if exc.code in (429, 502, 503, 504) and attempt < effective_retries:
+                    delay = min(4.0, 1.0 * (2 ** attempt))
+                    if exc.code == 429 and exc.headers:
+                        ra = _safe_float(exc.headers.get("Retry-After"))
+                        if ra is not None:
+                            delay = max(1.0, min(15.0, ra))
+                    time.sleep(delay)
+                    continue
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="ignore")[:240]
+                except Exception:
+                    pass
+                if exc.code in (401, 403):
+                    hint = "Check your API Key (Settings -> Developer Settings) and Athlete ID (or use '0')."
+                elif exc.code == 404:
+                    hint = f"Athlete ID '{self.athlete_id}' not found. Try '0' or your exact ID (e.g., i12345)."
+                elif exc.code == 429:
+                    hint = "Intervals.icu rate limit reached. Wait 60 seconds and retry."
+                else:
+                    hint = err_body or exc.reason
+                raise IntervalsAPIError(f"Intervals.icu HTTP {exc.code}: {hint}", status_code=exc.code) from exc
+            except urllib.error.URLError as exc:
+                if attempt < effective_retries:
+                    time.sleep(min(4.0, 1.0 * (2 ** attempt)))
+                    continue
+                raise IntervalsAPIError(f"Network error contacting intervals.icu: {exc.reason}") from exc
+            except TimeoutError as exc:
+                if attempt < effective_retries:
+                    time.sleep(min(4.0, 1.0 * (2 ** attempt)))
+                    continue
+                raise IntervalsAPIError("Timed out waiting for intervals.icu response (25s).") from exc
+            except (http.client.HTTPException, OSError, UnicodeDecodeError) as exc:
+                if attempt < effective_retries:
+                    time.sleep(min(4.0, 1.0 * (2 ** attempt)))
+                    continue
+                raise IntervalsAPIError(f"Stream/transport error contacting intervals.icu: {exc}") from exc
+            except json.JSONDecodeError as exc:
+                raise IntervalsAPIError(f"Invalid JSON returned by intervals.icu: {exc}") from exc
+
+    def test_connection(self) -> dict:
+        info = self._request("GET", f"/athlete/{self.athlete_id}")
+        hr_prof = parse_athlete_hr_profile(info)
+        return {
+            "ok": True,
+            "athlete_id": str(info.get("id") or self.athlete_id),
+            "name": info.get("name") or info.get("firstname") or "Connected Athlete",
+            "lthr": hr_prof["lthr"],
+            "max_hr": hr_prof["max_hr"],
+            "resting_hr": hr_prof["resting_hr"],
+        }
+
+    def fetch_athlete_hr_profile(self) -> dict:
+        info = self._request("GET", f"/athlete/{self.athlete_id}")
+        return parse_athlete_hr_profile(info)
+
+    def fetch_run_pace_curves(self) -> List[dict]:
+        """Fetches 90-day and 365-day running pace curves from Intervals.icu; fails gracefully if unavailable."""
+        try:
+            payload = self._request("GET", f"/athlete/{self.athlete_id}/pace-curves?type=Run&curves=90d,365d")
+            return parse_pace_curve_response(payload)
+        except Exception:
+            return []
+
+    def fetch_multi_year(self, oldest: date, newest: date) -> Tuple[List[ActivityIn], List[WellnessDay]]:
+        activities: List[ActivityIn] = []
+        wellness: List[WellnessDay] = []
+
+        cursor = oldest
+        while cursor <= newest:
+            batch_end = min(newest, cursor + timedelta(days=364))
+            o_str, n_str = cursor.isoformat(), batch_end.isoformat()
+
+            raw_acts = self._request("GET", f"/athlete/{self.athlete_id}/activities?oldest={o_str}&newest={n_str}")
+            if isinstance(raw_acts, list):
+                for a in raw_acts:
+                    parsed = parse_intervals_activity(a)
+                    if parsed is not None:
+                        activities.append(parsed)
+
+            raw_well = self._request("GET", f"/athlete/{self.athlete_id}/wellness?oldest={o_str}&newest={n_str}")
+            if isinstance(raw_well, list):
+                for w in raw_well:
+                    parsed_w = parse_intervals_wellness_row(w)
+                    if parsed_w is not None:
+                        wellness.append(parsed_w)
+
+            cursor = batch_end + timedelta(days=1)
+
+        return activities, wellness
+
+    def push_daily_workout(
+        self,
+        target_date: date,
+        title: str,
+        description_syntax: str,
+        workout_type: Optional[str] = None,
+        run_hour: int = 6,
+    ) -> dict:
+        """
+        Idempotent two-way sync: queries GET /events for target_date first and updates (PUT)
+        any existing [AdaptRun] event instead of creating duplicates on repeated pushes.
+        When workout_type == 'REST', deletes any stale [AdaptRun] event instead of pushing a Run workout.
+        """
+        day_iso = target_date.isoformat()
+        hr = max(0, min(23, int(run_hour)))
+        wt_upper = (workout_type or "").strip().upper()
+        existing_ids: List[str] = []
+        events = self._request("GET", f"/athlete/{self.athlete_id}/events?oldest={day_iso}&newest={day_iso}")
+        if isinstance(events, list):
+            for ev in events:
+                if isinstance(ev, dict) and str(ev.get("name") or "").startswith("[AdaptRun]"):
+                    if ev.get("id") is not None:
+                        existing_ids.append(str(ev["id"]))
+
+        if wt_upper == "REST":
+            for eid in existing_ids:
+                self._request("DELETE", f"/athlete/{self.athlete_id}/events/{eid}")
+            return {
+                "action": "DELETED" if existing_ids else "SKIPPED_REST",
+                "deleted_ids": existing_ids,
+            }
+
+        payload = {
+            "category": "WORKOUT",
+            "start_date_local": f"{day_iso}T{hr:02d}:00:00",
+            "type": "Run",
+            "name": f"[AdaptRun] {title}",
+            "description": description_syntax,
+        }
+
+        if existing_ids:
+            primary_id = existing_ids[0]
+            resp = self._request("PUT", f"/athlete/{self.athlete_id}/events/{primary_id}", body=payload)
+            for extra_id in existing_ids[1:]:
+                self._request("DELETE", f"/athlete/{self.athlete_id}/events/{extra_id}")
+            if isinstance(resp, dict):
+                resp.setdefault("id", primary_id)
+                resp["action"] = "UPDATED"
+            return resp
+
+        resp = self._request("POST", f"/athlete/{self.athlete_id}/events", body=payload)
+        if isinstance(resp, dict):
+            resp["action"] = "CREATED"
+        return resp
+
+    def push_schedule_horizon(self, schedule_days: List[dict], run_hour: int = 6) -> dict:
+        """
+        Idempotent multi-day Intervals.icu calendar push (v5.0):
+        - Queries GET /events once over the target date window.
+        - Updates existing `[AdaptRun]` events via PUT, creates missing run workouts via POST,
+          and DELETEs stale `[AdaptRun]` events on days that shifted to REST.
+        """
+        if not schedule_days:
+            return {"created": 0, "updated": 0, "deleted": 0, "skipped": 0, "events": []}
+
+        dates = sorted(str(d["date"])[:10] for d in schedule_days if d.get("date"))
+        if not dates:
+            return {"created": 0, "updated": 0, "deleted": 0, "skipped": 0, "events": []}
+        oldest_iso, newest_iso = dates[0], dates[-1]
+        hr = max(0, min(23, int(run_hour)))
+
+        existing_by_day: dict = {}
+        events = self._request("GET", f"/athlete/{self.athlete_id}/events?oldest={oldest_iso}&newest={newest_iso}")
+        if isinstance(events, list):
+            for ev in events:
+                if not isinstance(ev, dict):
+                    continue
+                if not str(ev.get("name") or "").startswith("[AdaptRun]"):
+                    continue
+                ev_day = str(ev.get("start_date_local") or "")[:10]
+                if ev_day and ev.get("id") is not None:
+                    existing_by_day.setdefault(ev_day, []).append(str(ev["id"]))
+
+        created = updated = deleted = skipped = 0
+        results = []
+
+        for item in schedule_days:
+            day_iso = str(item.get("date") or "")[:10]
+            if not day_iso:
+                continue
+            wtype = str(item.get("workout_type") or "REST").upper()
+            existing_ids = existing_by_day.get(day_iso, [])
+
+            if wtype == "REST":
+                if existing_ids:
+                    for eid in existing_ids:
+                        self._request("DELETE", f"/athlete/{self.athlete_id}/events/{eid}")
+                        deleted += 1
+                        results.append({"date": day_iso, "id": eid, "action": "DELETED"})
+                else:
+                    skipped += 1
+                continue
+
+            title = str(item.get("title") or wtype)
+            syntax = str(item.get("intervals_icu_syntax") or "")
+            payload = {
+                "category": "WORKOUT",
+                "start_date_local": f"{day_iso}T{hr:02d}:00:00",
+                "type": "Run",
+                "name": f"[AdaptRun] {title}",
+                "description": syntax,
+            }
+            if existing_ids:
+                primary_id = existing_ids[0]
+                resp = self._request("PUT", f"/athlete/{self.athlete_id}/events/{primary_id}", body=payload)
+                updated += 1
+                results.append({"date": day_iso, "id": primary_id, "action": "UPDATED", "name": payload["name"]})
+                # Clean up any duplicate [AdaptRun] events on the same day
+                for extra_id in existing_ids[1:]:
+                    self._request("DELETE", f"/athlete/{self.athlete_id}/events/{extra_id}")
+                    deleted += 1
+                    results.append({"date": day_iso, "id": extra_id, "action": "DELETED"})
+            else:
+                resp = self._request("POST", f"/athlete/{self.athlete_id}/events", body=payload)
+                created += 1
+                new_id = str(resp.get("id")) if isinstance(resp, dict) and resp.get("id") is not None else None
+                results.append({"date": day_iso, "id": new_id, "action": "CREATED", "name": payload["name"]})
+
+        return {
+            "created": created,
+            "updated": updated,
+            "deleted": deleted,
+            "skipped": skipped,
+            "events": results,
+        }
+
+    def fetch_race_events(self, oldest: date, newest: date) -> List[RaceGoal]:
+        """
+        Fetches scheduled A/B/C races (`category` in RACE_A, RACE_B, RACE_C) from Intervals.icu
+        and converts them into RaceGoal objects prefixed with `icu_race_<id>`.
+        """
+        raw = self._request(
+            "GET",
+            f"/athlete/{self.athlete_id}/events?oldest={oldest.isoformat()}&newest={newest.isoformat()}",
+        )
+        races: List[RaceGoal] = []
+        if not isinstance(raw, list):
+            return races
+
+        cat_map = {"RACE_A": "A", "RACE_B": "B", "RACE_C": "C"}
+        for ev in raw:
+            if not isinstance(ev, dict):
+                continue
+            cat = str(ev.get("category") or "").strip().upper()
+            if cat not in cat_map:
+                continue
+            ev_type_raw = str(ev.get("type") or "").strip().lower()
+            if ev_type_raw and ("run" not in ev_type_raw) and ev_type_raw not in ("trail", "treadmill", "race"):
+                continue
+            ev_id = str(ev.get("id") or "").strip()
+            start_local = str(ev.get("start_date_local") or "")[:10]
+            if not ev_id or len(start_local) < 10:
+                continue
+            try:
+                r_date = date.fromisoformat(start_local)
+            except ValueError:
+                continue
+
+            name = str(ev.get("name") or f"{cat_map[cat]}-Race").strip()
+            dist_raw = _safe_float(ev.get("distance"))
+            if dist_raw is not None and dist_raw > 0:
+                dist_km = round(dist_raw / 1000.0, 2) if dist_raw > 250.0 else round(dist_raw, 2)
+            else:
+                name_l = name.lower()
+                if "ultra" in name_l or "50k" in name_l or "50 km" in name_l:
+                    dist_km = 50.0
+                elif "half" in name_l or "21" in name_l:
+                    dist_km = 21.1
+                elif "marathon" in name_l or "42" in name_l:
+                    dist_km = 42.2
+                elif "5k" in name_l or "5 km" in name_l:
+                    dist_km = 5.0
+                else:
+                    dist_km = 10.0
+
+            elev_m = _safe_float(ev.get("total_elevation_gain") or ev.get("elevation_gain") or ev.get("elevation")) or 0.0
+            elev_loss_raw = _safe_float(ev.get("total_elevation_loss") or ev.get("elevation_loss"))
+            elev_loss_m = max(0.0, round(elev_loss_raw, 1)) if elev_loss_raw is not None else max(0.0, round(elev_m, 1))
+            ev_type = str(ev.get("type") or "").lower()
+            name_l_terr = name.lower()
+            is_trail = (
+                ("trail" in ev_type)
+                or any(tok in name_l_terr for tok in ("trail", "skyrun", "mountain"))
+            )
+
+            races.append(RaceGoal(
+                race_id=f"icu_race_{ev_id}",
+                name=name,
+                race_date=r_date,
+                distance_km=max(1.0, min(500.0, dist_km)),
+                priority=cat_map[cat],
+                elevation_gain_m=max(0.0, round(elev_m, 1)),
+                elevation_loss_m=elev_loss_m,
+                terrain="TRAIL" if is_trail else "ROAD",
+            ))
+        return races
+
+
+def parse_gap_patch_csv(csv_text: str) -> List[WellnessDay]:
+    reader = csv.DictReader(io.StringIO(csv_text.strip()))
+    patched: List[WellnessDay] = []
+    null_tokens = {"", "--", "null", "none", "n/a", "na"}
+
+    def _opt_num(raw_val: str) -> Optional[float]:
+        s = (raw_val or "").strip()
+        if s.lower() in null_tokens:
+            return None
+        v = _safe_float(s)
+        if v is None:
+            raise ValueError(f"Invalid numeric value '{s}' in gap-patch CSV.")
+        return v
+
+    for raw_row in reader:
+        row = {str(k).strip().lower(): (v or "").strip() for k, v in raw_row.items() if k is not None}
+        d_str = (row.get("date") or row.get("day") or "").strip()[:10]
+        if not d_str:
+            continue
+        tag = (row.get("state_tag") or "NORMAL").strip().upper()
+        if tag not in VALID_STATE_TAGS:
+            raise ValueError(f"Invalid state_tag '{tag}' for {d_str}. Allowed: {sorted(VALID_STATE_TAGS)}")
+        hrv_val = _opt_num(row.get("hrv_rmssd") or row.get("hrv") or "")
+        rhr_val = _opt_num(row.get("rhr") or row.get("resting_hr") or "")
+        sleep_val = _opt_num(row.get("sleep_hours") or row.get("sleep") or "")
+        patched.append(WellnessDay(
+            day=date.fromisoformat(d_str),
+            hrv_rmssd=hrv_val if (hrv_val is not None and hrv_val > 0) else None,
+            rhr=rhr_val if (rhr_val is not None and rhr_val > 0) else None,
+            sleep_hours=sleep_val if (sleep_val is not None and sleep_val > 0) else None,
+            state_tag=tag,
+        ))
+    return patched
+
+
+SPORT_TYPE_MAP = {
+    "running": "Run",
+    "run": "Run",
+    "street running": "Run",
+    "track running": "Run",
+    "trail running": "TrailRun",
+    "trailrun": "TrailRun",
+    "treadmill running": "VirtualRun",
+    "virtual running": "VirtualRun",
+    "virtualrun": "VirtualRun",
+    "strength training": "WeightTraining",
+    "weighttraining": "WeightTraining",
+    "strength": "WeightTraining",
+    "crossfit": "Crossfit",
+    "cycling": "Ride",
+    "road cycling": "Ride",
+    "indoor cycling": "Ride",
+    "mountain biking": "Ride",
+    "virtual cycling": "Ride",
+    "ride": "Ride",
+    "pool swim": "Swim",
+    "open water swimming": "Swim",
+    "lap swimming": "Swim",
+    "swimming": "Swim",
+    "swim": "Swim",
+    "hiking": "Hike",
+    "hike": "Hike",
+    "walking": "Walk",
+    "walk": "Walk",
+}
+
+def _normalize_sport_type(raw: str) -> str:
+    cleaned = (raw or "Run").strip()
+    return SPORT_TYPE_MAP.get(cleaned.lower(), cleaned or "Run")
+
+def _parse_duration_min(val) -> Optional[float]:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s in ("--", "-", "N/A", "nan"):
+        return None
+    if ":" in s:
+        parts = s.split(":")
+        try:
+            nums = [float(p) for p in parts]
+        except ValueError:
+            return None
+        if len(nums) == 3:
+            total_min = nums[0] * 60.0 + nums[1] + nums[2] / 60.0
+            return round(total_min, 2) if total_min > 0 else 0.0
+        if len(nums) == 2:
+            total_min = nums[0] + nums[1] / 60.0
+            return round(total_min, 2) if total_min > 0 else 0.0
+        return None
+    try:
+        return float(s.replace(",", ""))
+    except ValueError:
+        return None
+
+def _parse_pace_sec_km(val) -> Optional[float]:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s in ("--", "-", "N/A", "nan"):
+        return None
+    if ":" in s:
+        parts = s.split(":")
+        try:
+            if len(parts) == 2:
+                sec = float(parts[0]) * 60.0 + float(parts[1])
+                return round(sec, 1) if 120.0 <= sec <= 1800.0 else None
+            if len(parts) == 3:
+                sec = float(parts[0]) * 3600.0 + float(parts[1]) * 60.0 + float(parts[2])
+                return round(sec, 1) if 120.0 <= sec <= 1800.0 else None
+        except ValueError:
+            return None
+        return None
+    try:
+        v = float(s.replace(",", ""))
+        return round(v, 1) if v > 0 else None
+    except ValueError:
+        return None
+
+def parse_activities_csv(csv_text: str) -> List[ActivityIn]:
+    """
+    Parses offline Activities CSV exports from Garmin Connect, Intervals.icu, or AdaptRun.
+    Uses a deterministic content hash (SHA-1) when activity_id is omitted so re-importing
+    newest-first exports never duplicates rows or inflates CTL/ATL/volume.
+    """
+    reader = csv.DictReader(io.StringIO(csv_text.strip()))
+    out: List[ActivityIn] = []
+    seen_fp_counts = {}
+    for raw_row in reader:
+        row = {str(k).strip().lower(): (v.strip() if isinstance(v, str) else v) for k, v in raw_row.items() if k is not None}
+
+        d_raw = (row.get("start_date_local") or row.get("date") or row.get("activity_date") or "").strip()
+        if not d_raw or len(d_raw) < 10:
+            continue
+        try:
+            d = date.fromisoformat(d_raw[:10])
+        except ValueError:
+            continue
+
+        raw_sport = row.get("activity type") or row.get("type") or row.get("sport_type") or "Run"
+        sport = _normalize_sport_type(raw_sport)
+        name = (row.get("title") or row.get("name") or f"{sport} Session").strip()
+
+        def fnum(keys, default=None):
+            for k in keys:
+                val = row.get(k)
+                if val is not None:
+                    s = str(val).strip().replace(",", "")
+                    if s and s not in ("--", "-", "N/A", "nan"):
+                        try:
+                            return float(s)
+                        except ValueError:
+                            pass
+            return default
+
+        dur_min = fnum(["duration_min"])
+        if dur_min is None:
+            for tk in ("moving time", "time", "elapsed time", "moving_time", "elapsed_time"):
+                raw_t = row.get(tk)
+                if not raw_t or str(raw_t).strip() in ("--", "-", ""):
+                    continue
+                if ":" in str(raw_t):
+                    parsed_m = _parse_duration_min(raw_t)
+                    if parsed_m is not None and parsed_m > 0:
+                        dur_min = round(parsed_m, 1)
+                        break
+                else:
+                    sec_val = fnum([tk])
+                    if sec_val and sec_val > 0:
+                        dur_min = round(sec_val / 60.0, 1)
+                        break
+        if dur_min is None:
+            dur_min = 0.0
+
+        dist_km = fnum(["distance_km"])
+        if dist_km is None:
+            raw_d = fnum(["distance"], 0.0)
+            raw_d = 0.0 if raw_d is None else raw_d
+            implied_kmh = (raw_d / (dur_min / 60.0)) if (dur_min > 0 and raw_d > 0) else 0.0
+            if sport == "Swim" and raw_d > 50:
+                dist_km = round(raw_d / 1000.0, 3)
+            elif raw_d > 200 or (sport in ("Run", "TrailRun", "VirtualRun", "Walk", "Hike") and raw_d >= 50 and implied_kmh > 30.0):
+                dist_km = round(raw_d / 1000.0, 3 if raw_d < 1000 else 2)
+            else:
+                dist_km = round(raw_d, 2)
+
+        avg_pace = _parse_pace_sec_km(row.get("avg_pace_sec_km"))
+        if avg_pace is None and sport != "Swim":
+            avg_pace = _parse_pace_sec_km(row.get("avg pace"))
+        if avg_pace is None and sport != "Swim" and dist_km > 0.1 and dur_min > 0:
+            avg_pace = round((dur_min * 60.0) / dist_km, 1)
+
+        gap_val = _parse_pace_sec_km(row.get("gap_sec_km") or row.get("gap"))
+        gap_sec_km = _convert_gap_to_sec_km(gap_val, avg_pace)
+
+        elev_gain_val = fnum(["elevation_gain_m", "total_elevation_gain", "total ascent"])
+        elev_gain = 0.0 if elev_gain_val is None else elev_gain_val
+        elev_loss_val = fnum(["elevation_loss_m", "total_elevation_loss", "total descent"])
+        elev_loss = elev_gain if elev_loss_val is None else elev_loss_val
+
+        raw_cad = fnum(["avg_cadence", "average_cadence", "avg run cadence"])
+        if raw_cad is not None and 0 < raw_cad < 120:
+            raw_cad = round(raw_cad * 2.0, 1)
+
+        raw_tss = fnum(["raw_tss", "icu_training_load", "load", "training stress score®", "training stress score"])
+        if raw_tss is not None and raw_tss <= 0.0 and dur_min > 0:
+            raw_tss = None
+
+        temp_val = fnum(["temp_c", "avg temp", "min temp"])
+        temp_c = 16.0 if temp_val is None else temp_val
+
+        explicit_id = (row.get("id") or row.get("activity_id") or "").strip()
+        if explicit_id:
+            act_id = explicit_id
+        else:
+            start_time_part = (row.get("start_time") or "").strip()
+            if not start_time_part and len(d_raw) > 10:
+                start_time_part = d_raw[10:].lstrip(" Tt").strip()
+            base_fp = f"{d.isoformat()}|{sport}|{round(dur_min, 1)}|{round(dist_km, 2)}"
+            if start_time_part:
+                base_fp = f"{base_fp}|{start_time_part}"
+            occ_idx = seen_fp_counts.get(base_fp, 0)
+            seen_fp_counts[base_fp] = occ_idx + 1
+            fp = base_fp if occ_idx == 0 else f"{base_fp}|#{occ_idx}"
+            act_id = "csv_" + hashlib.sha1(fp.encode("utf-8")).hexdigest()[:12]
+
+        out.append(ActivityIn(
+            activity_id=act_id,
+            activity_date=d,
+            sport_type=sport,
+            name=name,
+            duration_min=dur_min,
+            distance_km=dist_km,
+            elevation_gain_m=elev_gain,
+            elevation_loss_m=elev_loss,
+            avg_hr=fnum(["avg_hr", "average_heartrate", "avg hr"]),
+            max_hr=fnum(["max_hr", "max_heartrate", "max hr"]),
+            avg_cadence=raw_cad,
+            avg_pace_sec_km=avg_pace,
+            gap_sec_km=gap_sec_km,
+            max_speed_ms=fnum(["max_speed_ms", "max_speed"]),
+            raw_tss=raw_tss,
+            pa_hr_decoupling=fnum(["pa_hr_decoupling", "decoupling"]),
+            rpe=fnum(["rpe", "icu_rpe"]),
+            expected_rpe=fnum(["expected_rpe"]),
+            failed_workout=str(row.get("failed_workout", "")).strip().lower() in ("true", "1", "yes"),
+            injury_flag=str(row.get("injury_flag", "")).strip().lower() in ("true", "1", "yes"),
+            temp_c=temp_c,
+            gear_id=(row.get("gear_id") or "").strip() or None,
+            gear_name=(row.get("gear_name") or row.get("gear") or row.get("shoe") or row.get("shoes") or "").strip() or None,
+        ))
+    return out

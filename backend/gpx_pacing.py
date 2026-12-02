@@ -1,0 +1,406 @@
+"""
+GPX Course Profile Parser & Elevation-Adjusted Race Split Band Generator (v5.8.0).
+
+Pure Python stdlib (xml.etree.ElementTree + math) — zero external dependencies.
+- Parses standard GPX 1.0 / 1.1 `<trkpt>` or `<rtept>` tracks with Haversine distance
+  and 5-point moving-average elevation smoothing to suppress barometric/GPS noise.
+- Computes 1 km elevation segments and identifies top climbs/descents.
+- Builds printable 5 km (or 2 km for Half Marathon) elevation-adjusted GAP split tables
+  with cumulative race time, target segment pace, HR ceiling, and mapped gel/fueling checkpoints.
+"""
+import math
+import xml.etree.ElementTree as ET
+from typing import List, Optional, Tuple
+
+
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371000.0
+    p1 = math.radians(lat1)
+    p2 = math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+    return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def _fmt_time(sec: float) -> str:
+    s_int = max(0, int(round(sec)))
+    h = s_int // 3600
+    m = (s_int % 3600) // 60
+    s = s_int % 60
+    if h > 0:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+def _grade_pace_multiplier(grade_frac: float) -> float:
+    """
+    Simplified Minetti/GAP metabolic cost curve for distance road/trail running:
+    - Uphills slow pace progressively (~+6% per +1% grade, steeper above +6%)
+    - Gentle downhills (-1% to -6%) speed up slightly (~-2.5% per -1% grade, capped at -8% to protect quads)
+    - Steep descents (< -9%) lose net speed due to eccentric braking.
+    """
+    g = max(-0.20, min(0.25, float(grade_frac)))
+    if g >= 0:
+        return 1.0 + g * 5.8 + (g * g) * 28.0
+    if g >= -0.08:
+        return max(0.92, 1.0 + g * 2.4)
+    # Steep braking penalty below -8%
+    return min(1.08, 0.92 + (-0.08 - g) * 1.4)
+
+
+def parse_gpx_course(gpx_xml: str, filename: str = "course.gpx") -> dict:
+    """Parses a GPX string into smoothed distance, vert gain/loss, and 1 km elevation segments."""
+    if not gpx_xml or not gpx_xml.strip():
+        raise ValueError("Empty GPX file.")
+    try:
+        root = ET.fromstring(gpx_xml.strip())
+    except ET.ParseError as exc:
+        raise ValueError(f"Invalid GPX XML: {exc}")
+
+    # Namespace-agnostic lookup for trkpt or rtept
+    pts: List[Tuple[float, float, Optional[float]]] = []
+    for elem in root.iter():
+        tag = elem.tag.split("}")[-1].lower()
+        if tag in ("trkpt", "rtept"):
+            try:
+                lat = float(elem.attrib["lat"])
+                lon = float(elem.attrib["lon"])
+            except (KeyError, ValueError, TypeError):
+                continue
+            ele_val = None
+            for child in elem:
+                if child.tag.split("}")[-1].lower() == "ele" and child.text:
+                    try:
+                        ele_val = float(child.text.strip())
+                    except ValueError:
+                        pass
+                    break
+            pts.append((lat, lon, ele_val))
+
+    if len(pts) < 2:
+        raise ValueError("GPX contains fewer than 2 valid track/route points.")
+
+    # Fill missing elevations by nearest valid value or 0.0
+    raw_eles = [p[2] for p in pts]
+    last_e = next((e for e in raw_eles if e is not None), 0.0)
+    filled_eles: List[float] = []
+    for e in raw_eles:
+        if e is not None:
+            last_e = e
+        filled_eles.append(float(last_e))
+
+    # 5-point moving average smoothing to remove GPS elevation jitter (skip on tiny <5pt tracks)
+    n = len(filled_eles)
+    if n < 5:
+        smooth_eles = list(filled_eles)
+    else:
+        smooth_eles = []
+        for i in range(n):
+            lo = max(0, i - 2)
+            hi = min(n, i + 3)
+            smooth_eles.append(sum(filled_eles[lo:hi]) / (hi - lo))
+
+    cum_dist_m = 0.0
+    total_gain = 0.0
+    total_loss = 0.0
+    km_buckets: List[dict] = []
+    cur_km = 1
+    bucket_gain = 0.0
+    bucket_loss = 0.0
+    bucket_start_dist = 0.0
+    bucket_start_ele = smooth_eles[0]
+
+    for i in range(1, n):
+        seg_d = _haversine_m(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1])
+        if seg_d <= 0.1 or seg_d > 5000.0:
+            continue
+        prev_dist_m = cum_dist_m
+        prev_ele = smooth_eles[i - 1]
+        de = smooth_eles[i] - prev_ele
+        if de > 0:
+            total_gain += de
+        else:
+            total_loss += abs(de)
+        cum_dist_m += seg_d
+
+        cursor_dist = prev_dist_m
+        cursor_ele = prev_ele
+        while cum_dist_m >= cur_km * 1000.0:
+            boundary_m = cur_km * 1000.0
+            frac = max(0.0, min(1.0, (boundary_m - cursor_dist) / max(1e-6, cum_dist_m - cursor_dist)))
+            boundary_ele = cursor_ele + (smooth_eles[i] - cursor_ele) * frac
+            part_de = boundary_ele - cursor_ele
+            if part_de > 0:
+                bucket_gain += part_de
+            else:
+                bucket_loss += abs(part_de)
+
+            seg_len_m = max(100.0, boundary_m - bucket_start_dist)
+            net_e = boundary_ele - bucket_start_ele
+            km_buckets.append({
+                "km": cur_km,
+                "dist_km": round(seg_len_m / 1000.0, 2),
+                "gain_m": round(bucket_gain, 1),
+                "loss_m": round(bucket_loss, 1),
+                "net_m": round(net_e, 1),
+                "avg_grade_pct": round((net_e / seg_len_m) * 100.0, 2),
+                "end_ele_m": round(boundary_ele, 1),
+            })
+            cur_km += 1
+            bucket_start_dist = boundary_m
+            bucket_start_ele = boundary_ele
+            bucket_gain = 0.0
+            bucket_loss = 0.0
+            cursor_dist = boundary_m
+            cursor_ele = boundary_ele
+
+        rem_de = smooth_eles[i] - cursor_ele
+        if rem_de > 0:
+            bucket_gain += rem_de
+        else:
+            bucket_loss += abs(rem_de)
+
+    rem_m = cum_dist_m - bucket_start_dist
+    if rem_m >= 100.0:
+        net_e = smooth_eles[-1] - bucket_start_ele
+        km_buckets.append({
+            "km": cur_km,
+            "dist_km": round(rem_m / 1000.0, 2),
+            "gain_m": round(bucket_gain, 1),
+            "loss_m": round(bucket_loss, 1),
+            "net_m": round(net_e, 1),
+            "avg_grade_pct": round((net_e / rem_m) * 100.0, 2),
+            "end_ele_m": round(smooth_eles[-1], 1),
+        })
+
+    total_km = round(cum_dist_m / 1000.0, 2)
+    if total_km < 0.5:
+        raise ValueError("GPX track distance is under 0.5 km.")
+
+    top_climbs = sorted([k for k in km_buckets if k["gain_m"] >= 20.0], key=lambda x: -x["gain_m"])[:3]
+    top_descents = sorted([k for k in km_buckets if k["loss_m"] >= 20.0], key=lambda x: -x["loss_m"])[:3]
+
+    return {
+        "filename": str(filename or "course.gpx"),
+        "point_count": len(pts),
+        "distance_km": total_km,
+        "elevation_gain_m": int(round(total_gain)),
+        "elevation_loss_m": int(round(total_loss)),
+        "min_ele_m": int(round(min(smooth_eles))),
+        "max_ele_m": int(round(max(smooth_eles))),
+        "km_segments": km_buckets,
+        "top_climbs": [{"km": c["km"], "gain_m": int(round(c["gain_m"])), "grade_pct": c["avg_grade_pct"]} for c in top_climbs],
+        "top_descents": [{"km": d["km"], "loss_m": int(round(d["loss_m"])), "grade_pct": d["avg_grade_pct"]} for d in top_descents],
+    }
+
+
+def compute_gpx_course_difficulty(gpx_course: Optional[dict]) -> dict:
+    """
+    Analyzes per-km GPX segments to quantify:
+    - `steep_climb_extra_km`: nonlinear metabolic/muscular penalty for concentrated climbs (>=6% grade)
+      beyond the flat linear 0.8 km / 100 m gain rule.
+    - `h1_gain_share` / `h1_loss_share`: first-half vs second-half climb/descent asymmetry (0.0..1.0).
+    """
+    if not isinstance(gpx_course, dict):
+        return {"steep_climb_extra_km": 0.0, "h1_gain_share": 0.5, "h1_loss_share": 0.5, "steep_km_count": 0}
+    segs = gpx_course.get("km_segments") or []
+    if not isinstance(segs, list) or not segs:
+        return {"steep_climb_extra_km": 0.0, "h1_gain_share": 0.5, "h1_loss_share": 0.5, "steep_km_count": 0}
+
+    total_dist = sum(max(0.05, float(s.get("dist_km") or 1.0)) for s in segs)
+    mid_dist = total_dist / 2.0
+    cum_d = 0.0
+    h1_gain = h2_gain = 0.0
+    h1_loss = h2_loss = 0.0
+    steep_gain_m = 0.0
+    steep_km_count = 0
+
+    for s in segs:
+        d_seg = max(0.05, float(s.get("dist_km") or 1.0))
+        g_m = max(0.0, float(s.get("gain_m") or 0.0))
+        l_m = max(0.0, float(s.get("loss_m") or 0.0))
+        grade = float(s.get("avg_grade_pct") or 0.0)
+        if grade >= 6.0 or (g_m / d_seg) >= 60.0:
+            steep_gain_m += g_m
+            steep_km_count += 1
+        seg_mid = cum_d + d_seg * 0.5
+        if seg_mid <= mid_dist:
+            h1_gain += g_m
+            h1_loss += l_m
+        else:
+            h2_gain += g_m
+            h2_loss += l_m
+        cum_d += d_seg
+
+    tot_g = h1_gain + h2_gain
+    tot_l = h1_loss + h2_loss
+    extra_km = min(total_dist * 0.15, (steep_gain_m / 100.0) * 0.35)
+    return {
+        "steep_climb_extra_km": round(extra_km, 2),
+        "h1_gain_share": round(h1_gain / tot_g, 3) if tot_g > 20.0 else 0.5,
+        "h1_loss_share": round(h1_loss / tot_l, 3) if tot_l > 20.0 else 0.5,
+        "steep_km_count": steep_km_count,
+    }
+
+
+def build_race_split_band(
+    pacing_plan: Optional[dict],
+    gpx_course: Optional[dict] = None,
+) -> Optional[dict]:
+    """
+    Builds a 5 km (or 2 km for Half Marathon) pace & fueling split table from `pacing_plan`,
+    optionally refined kilometer-by-kilometer by an uploaded GPX course profile.
+    """
+    if not pacing_plan:
+        return None
+    d_km = float(pacing_plan.get("distance_km") or 0.0)
+    avg_pace_s = float(pacing_plan.get("avg_pace_sec_km") or 0.0)
+    if d_km < 10.0 or avg_pace_s <= 0.0:
+        return None
+
+    total_target_sec = d_km * avg_pace_s
+    step_km = 2.0 if d_km <= 22.0 else (5.0 if d_km <= 65.0 else 10.0)
+    h1_hr = int(pacing_plan.get("first_half", {}).get("hr_ceiling_bpm") or 155)
+    h2_hr = int(pacing_plan.get("second_half", {}).get("hr_ceiling_bpm") or 162)
+    h1_p = float(pacing_plan.get("first_half", {}).get("target_pace_sec_km") or avg_pace_s)
+    h2_p = float(pacing_plan.get("second_half", {}).get("target_pace_sec_km") or avg_pace_s)
+
+    # Fueling gel interval in minutes
+    fp = pacing_plan.get("fueling_plan") or {}
+    est_gels = int(fp.get("est_gels_25g") or 0)
+    gel_interval_sec = (total_target_sec / max(1, est_gels + 1)) if est_gels > 0 else 1800.0
+    gel_interval_sec = max(1200.0, min(2400.0, gel_interval_sec))
+
+    # Build raw split chunks with relative pace weights
+    chunks: List[dict] = []
+    if gpx_course and gpx_course.get("km_segments"):
+        km_segs = gpx_course["km_segments"]
+        gpx_dist = float(gpx_course.get("distance_km") or d_km)
+        scale_d = d_km / max(1.0, gpx_dist)
+        acc_dist = 0.0
+        cur_start = 0.0
+        cur_gain = 0.0
+        cur_loss = 0.0
+        cur_weight_time = 0.0
+        for seg in km_segs:
+            sd = float(seg["dist_km"]) * scale_d
+            grade = float(seg.get("avg_grade_pct", 0.0)) / 100.0
+            cur_gain += float(seg.get("gain_m", 0.0))
+            cur_loss += float(seg.get("loss_m", 0.0))
+            cur_weight_time += sd * _grade_pace_multiplier(grade)
+            acc_dist += sd
+            if (acc_dist - cur_start) >= (step_km - 0.15):
+                seg_d = acc_dist - cur_start
+                chunks.append({
+                    "start_km": round(cur_start, 1),
+                    "end_km": round(acc_dist, 1),
+                    "seg_km": seg_d,
+                    "gain_m": int(round(cur_gain)),
+                    "loss_m": int(round(cur_loss)),
+                    "raw_w": cur_weight_time,
+                })
+                cur_start = acc_dist
+                cur_gain = cur_loss = cur_weight_time = 0.0
+        if (acc_dist - cur_start) >= 0.3:
+            chunks.append({
+                "start_km": round(cur_start, 1),
+                "end_km": round(d_km, 1),
+                "seg_km": acc_dist - cur_start,
+                "gain_m": int(round(cur_gain)),
+                "loss_m": int(round(cur_loss)),
+                "raw_w": cur_weight_time,
+            })
+        elif (acc_dist - cur_start) > 0.0 and chunks:
+            chunks[-1]["seg_km"] = chunks[-1]["seg_km"] + (acc_dist - cur_start)
+            chunks[-1]["gain_m"] = int(chunks[-1]["gain_m"] + round(cur_gain))
+            chunks[-1]["loss_m"] = int(chunks[-1]["loss_m"] + round(cur_loss))
+            chunks[-1]["raw_w"] = chunks[-1]["raw_w"] + cur_weight_time
+        if chunks:
+            chunks[-1]["end_km"] = round(d_km, 1)
+    else:
+        pos = 0.0
+        half_km = d_km / 2.0
+        tot_gain = float(pacing_plan.get("elevation_gain_m") or 0.0)
+        tot_loss = float(pacing_plan.get("elevation_loss_m") or 0.0)
+        while pos < d_km - 0.05:
+            nxt = min(d_km, pos + step_km)
+            seg_d = nxt - pos
+            mid = (pos + nxt) / 2.0
+            frac = mid / d_km
+            base_p = h1_p + (h2_p - h1_p) * frac
+            chunks.append({
+                "start_km": round(pos, 1),
+                "end_km": round(nxt, 1),
+                "seg_km": seg_d,
+                "gain_m": int(round(tot_gain * (seg_d / d_km))),
+                "loss_m": int(round(tot_loss * (seg_d / d_km))),
+                "raw_w": seg_d * (base_p / max(1.0, avg_pace_s)),
+            })
+            pos = nxt
+
+    if not chunks:
+        return None
+
+    sum_w = sum(c["raw_w"] for c in chunks)
+    scale_t = total_target_sec / max(1e-6, sum_w)
+    cum_sec = 0.0
+    next_gel_sec = max(1500.0, gel_interval_sec)
+    gel_num = 0
+    splits = []
+    for c in chunks:
+        seg_sec = c["raw_w"] * scale_t
+        seg_pace = seg_sec / max(0.1, c["seg_km"])
+        cum_sec += seg_sec
+        is_h2 = c["end_km"] > (d_km * 0.52)
+        hr_cap = h2_hr if is_h2 else h1_hr
+        net_m = c["gain_m"] - c["loss_m"]
+        if c["gain_m"] >= c["seg_km"] * 18:
+            terrain_tag = f"Climb +{c['gain_m']}m"
+        elif c["loss_m"] >= c["seg_km"] * 18:
+            terrain_tag = f"Descent -{c['loss_m']}m"
+        elif c["gain_m"] > 0 or c["loss_m"] > 0:
+            terrain_tag = f"+{c['gain_m']}m / -{c['loss_m']}m"
+        else:
+            terrain_tag = "Flat"
+
+        fuel_cues = []
+        while cum_sec >= next_gel_sec and c["end_km"] < (d_km - 1.5):
+            gel_num += 1
+            fuel_cues.append(f"Gel #{gel_num} + fluids")
+            next_gel_sec += gel_interval_sec
+
+        splits.append({
+            "label": f"{c['start_km']:g}–{c['end_km']:g} km",
+            "end_km": c["end_km"],
+            "seg_km": round(c["seg_km"], 2),
+            "target_pace_sec_km": round(seg_pace, 1),
+            "target_pace_fmt": f"{_fmt_time(seg_pace)}/km",
+            "split_time_fmt": _fmt_time(seg_sec),
+            "cumulative_time_fmt": _fmt_time(cum_sec),
+            "hr_ceiling_bpm": hr_cap,
+            "gain_m": c["gain_m"],
+            "loss_m": c["loss_m"],
+            "net_m": net_m,
+            "terrain_tag": terrain_tag,
+            "fuel_cue": ", ".join(fuel_cues) if fuel_cues else ("Finish strong!" if c["end_km"] >= d_km - 0.1 else "Sip fluids"),
+        })
+
+    return {
+        "race_id": pacing_plan.get("race_id"),
+        "race_name": pacing_plan.get("race_name"),
+        "race_date": pacing_plan.get("race_date"),
+        "distance_km": d_km,
+        "predicted_time": pacing_plan.get("predicted_time"),
+        "source": "GPX_COURSE" if (gpx_course and gpx_course.get("km_segments")) else "COURSE_PROFILE",
+        "gpx_filename": gpx_course.get("filename") if gpx_course else None,
+        "gpx_summary": {
+            "distance_km": gpx_course.get("distance_km"),
+            "elevation_gain_m": gpx_course.get("elevation_gain_m"),
+            "elevation_loss_m": gpx_course.get("elevation_loss_m"),
+            "top_climbs": gpx_course.get("top_climbs", []),
+            "top_descents": gpx_course.get("top_descents", []),
+        } if gpx_course else None,
+        "step_km": step_km,
+        "splits": splits,
+    }

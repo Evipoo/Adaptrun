@@ -1,0 +1,2810 @@
+import math
+import statistics
+from datetime import date, timedelta
+from typing import Dict, List, Optional, Tuple
+from .config import EngineConfig, normalize_day_constraints, resolve_day_constraint
+from .models import RaceGoal, SanitizedActivity, VALID_RUN_SPORTS, name_has
+from .planner import normalize_phase
+from .selector import (
+    compute_athlete_state_vector,
+    compute_week_progress,
+    select_optimal_workout,
+    estimate_workout_load_and_tid,
+    _classify_activity_zones_min,
+    _is_high_intensity_activity,
+    _is_long_run_activity,
+    LONG_TYPES,
+    HIGH_INTENSITY_TYPES,
+)
+
+DEFAULT_WEEKLY_SCHEDULE = {
+    0: "EASY_STRIDES",
+    1: "THRESHOLD",
+    2: "EASY_AEROBIC",
+    3: "HILL_REPS",
+    4: "REST",
+    5: "LONG_RUN",
+    6: "EASY_AEROBIC",
+}
+
+def get_primary_upcoming_race(races: List[RaceGoal], today: Optional[date] = None) -> Optional[RaceGoal]:
+    ref_day = today or date.today()
+    future = sorted([r for r in races if r.race_date >= ref_day], key=lambda r: r.race_date)
+    for prio in ("A", "B", "C"):
+        matches = [r for r in future if r.priority.upper() == prio]
+        if matches:
+            return matches[0]
+    return None
+
+def get_target_race_distance_km(races: List[RaceGoal], default_km: float = 21.1, today: Optional[date] = None) -> float:
+    primary = get_primary_upcoming_race(races, today=today)
+    return float(primary.distance_km) if primary is not None else float(default_km)
+
+def compute_weekly_time_budget_km(engine_cfg: EngineConfig, zones_info: Optional[dict]) -> Optional[float]:
+    """Computes weekly distance budget ceiling (km) from configured runnable day duration caps."""
+    constraints = normalize_day_constraints(engine_cfg.day_constraints)
+    total_min = sum(
+        int(dc.get("max_duration_min", 0) or 0)
+        for dc in constraints.values()
+        if dc.get("role") != "UNAVAILABLE"
+    )
+    if total_min <= 0:
+        return None
+    z_map = {z["zone"]: z for z in (zones_info or {}).get("zones", [])}
+    z2_s = (
+        (float(z_map["Z2"]["pace_fast_sec"]) + float(z_map["Z2"]["pace_slow_sec"])) / 2.0
+        if "Z2" in z_map
+        else 330.0
+    )
+    # Allow 10% headroom above pure Z2 pace since tempo/threshold/race-pace sessions run faster than Z2
+    return round(((total_min * 60.0) / max(180.0, z2_s)) * 1.10, 1)
+
+def _build_completed_today_adaptation(
+    today: date,
+    today_runs: List[SanitizedActivity],
+    today_metrics: dict,
+    state_vec: dict,
+    cfg_snap: EngineConfig,
+    req_mod: str,
+    target_dist: float,
+    active_phase: str,
+    prescriptions: Optional[list] = None,
+) -> dict:
+    """Builds a COMPLETED_TODAY adaptation payload when the athlete has already logged a run today."""
+    constraints = normalize_day_constraints(cfg_snap.day_constraints)
+    day_cfg = constraints[str(today.weekday())]
+    total_km = round(sum(float(a.distance_km or 0.0) for a in today_runs), 1)
+    total_min = int(round(sum(float(a.duration_min or 0.0) for a in today_runs)))
+    total_tss = round(sum(float(a.sanitized_tss or 0.0) for a in today_runs), 1)
+    total_gain = int(round(sum(float(a.elevation_gain_m or 0.0) for a in today_runs)))
+    total_loss = int(round(sum(float(a.elevation_loss_m or 0.0) for a in today_runs)))
+    primary_run = max(today_runs, key=lambda a: a.duration_min)
+    run_label = primary_run.name if len(today_runs) == 1 else f"{primary_run.name} (+{len(today_runs) - 1} more)"
+
+    today_rx = next((p for p in (prescriptions or []) if p.day == today), None)
+    comp_score = today_metrics.get("compliance_score")
+    comp_status = today_metrics.get("compliance_status")
+    comp_reasons = today_metrics.get("compliance_reasons") or []
+
+    # Build inclusive weekly progress for display (keeping state_vec["week_progress"] strictly prior for simulation)
+    base_wp = dict(state_vec.get("week_progress") or {})
+    if base_wp:
+        inc_km = round(float(base_wp.get("completed_km", 0.0)) + total_km, 1)
+        inc_vert = int(base_wp.get("completed_vert_m", 0)) + total_gain
+        inc_loss = int(base_wp.get("completed_loss_m", 0)) + total_loss
+        tgt_km = base_wp.get("target_km")
+        rem_km = round(max(0.0, float(tgt_km) - inc_km), 1) if tgt_km else None
+        pct = round(min(200.0, (inc_km / float(tgt_km)) * 100.0), 1) if (tgt_km and float(tgt_km) > 0) else 0.0
+        rem_days = max(0, int(base_wp.get("remaining_run_days", 1)) - 1)
+        display_wp = {
+            **base_wp,
+            "completed_km": inc_km,
+            "remaining_km": rem_km,
+            "completed_vert_m": inc_vert,
+            "completed_loss_m": inc_loss,
+            "remaining_run_days": rem_days,
+            "pct_complete": pct,
+        }
+    else:
+        display_wp = None
+
+    triggers = [
+        f"Completed {len(today_runs)} run{'' if len(today_runs) == 1 else 's'} today: {total_km:.1f} km in {_fmt_hours_min(total_min)} ({int(round(total_tss))} rTSS)."
+    ]
+    if today_rx is not None:
+        rx_note = f"Morning prescription: {today_rx.title} ({int(round(today_rx.target_duration_min))}m)."
+        if comp_score is not None:
+            rx_note += f" Compliance: {comp_score}% ({comp_status})."
+        triggers.append(rx_note)
+    triggers.append("Tomorrow's workout will adapt automatically from today's completed load and overnight biometrics.")
+
+    elev_str = f" • +{total_gain}m / -{total_loss}m" if (total_gain or total_loss) else ""
+    phase_bucket, is_deload = normalize_phase(active_phase)
+    return {
+        "date": today.isoformat(),
+        "planned_type": today_rx.workout_type if today_rx else "COMPLETED_RUN",
+        "adapted_type": "COMPLETED_RUN",
+        "status": "COMPLETED_TODAY",
+        "severity": 0,
+        "strain_points": 0,
+        "completed_today": True,
+        "logged_activities": [
+            {
+                "activity_id": a.activity_id,
+                "name": a.name,
+                "sport_type": a.sport_type,
+                "distance_km": round(float(a.distance_km or 0.0), 2),
+                "duration_min": round(float(a.duration_min or 0.0), 1),
+                "sanitized_tss": round(float(a.sanitized_tss or 0.0), 1),
+                "elevation_gain_m": int(round(float(a.elevation_gain_m or 0.0))),
+                "elevation_loss_m": int(round(float(a.elevation_loss_m or 0.0))),
+                "avg_hr": a.avg_hr,
+            }
+            for a in today_runs
+        ],
+        "locked_prescription": today_rx.model_dump() if today_rx is not None else None,
+        "compliance": {
+            "score": comp_score,
+            "status": comp_status,
+            "reasons": comp_reasons,
+        } if comp_score is not None else None,
+        "heavy_strength_yesterday": bool(today_metrics.get("heavy_strength_yesterday", False)),
+        "rtr_gate": {
+            "active": bool(today_metrics.get("rtr_gate_active", False)),
+            "day": int(today_metrics.get("rtr_day", 0)),
+            "total_days": int(today_metrics.get("rtr_total_days", 0)),
+            "volume_cap_pct": float(today_metrics.get("rtr_volume_cap_pct", 1.0)),
+            "break_type": today_metrics.get("rtr_break_type"),
+        },
+        "post_race_gate": {
+            "active": bool(today_metrics.get("post_race_recovery_active", False)),
+            "day": int(today_metrics.get("post_race_day", 0)),
+            "total_days": int(today_metrics.get("post_race_total_days", 0)),
+            "volume_cap_pct": float(today_metrics.get("post_race_volume_cap_pct", 1.0)),
+        },
+        "weather_adjustment": None,
+        "triggers": triggers,
+        "modality": req_mod,
+        "requested_modality": req_mod,
+        "tid_7d": state_vec.get("tid_7d"),
+        "week_progress": display_wp,
+        "workout": {
+            "title": f"Completed: {run_label}",
+            "duration_min": total_min,
+            "summary": f"{total_km:.1f} km • {_fmt_hours_min(total_min)} • {int(round(total_tss))} TSS{elev_str}",
+            "intervals_icu_syntax": "",
+            "scaling": {
+                "current_ctl": round(float(today_metrics.get("ctl", 50.0)), 1),
+                "target_race_distance_km": round(target_dist, 1),
+                "macrocycle_phase": active_phase,
+                "phase_bucket": phase_bucket,
+                "is_deload": is_deload,
+                "day_target_km": total_km,
+            },
+        },
+        "selection_rationale": {
+            "selected_type": "COMPLETED_RUN",
+            "day_role": day_cfg["role"],
+            "max_duration_min": int(day_cfg["max_duration_min"]),
+            "pin_honored": True,
+            "pin_override_reason": None,
+            "tid_guard_active": False,
+            "summary": f"Already ran today ({total_km:.1f} km, {_fmt_hours_min(total_min)}). Use Session Options override only if planning an extra double.",
+            "score_breakdown": [],
+            "top_alternative": None,
+            "tid_7d": state_vec.get("tid_7d"),
+            "stimulus_recency": state_vec.get("stimulus_recency"),
+        },
+    }
+
+def assemble_adaptation_bundle(
+    today: date,
+    sanitized: List[SanitizedActivity],
+    metrics: List[dict],
+    zones: dict,
+    deload: dict,
+    races: List[RaceGoal],
+    adherence: dict,
+    cfg_snap: EngineConfig,
+    weather_info: Optional[dict] = None,
+    planned_type: str = "AUTO",
+    modality: Optional[str] = None,
+    horizon_weeks: int = 52,
+    prescriptions: Optional[list] = None,
+    indoor_treadmill: bool = False,
+) -> dict:
+    """Single-source periodization + state-vector + daily adaptation assembly shared by API & scheduler."""
+    req_mod = (modality or cfg_snap.training_modality or "HYBRID").upper()
+    periodization = build_periodization_plan(
+        races,
+        horizon_weeks=horizon_weeks,
+        daily_metrics=metrics,
+        max_volume_ramp_pct=min(0.08, cfg_snap.max_volume_ramp_pct),
+        compliance_throttle=adherence["compliance_throttle"],
+        max_ctl_ramp_per_week=cfg_snap.max_ctl_ramp_per_week,
+        weekly_time_budget_km=compute_weekly_time_budget_km(cfg_snap, zones),
+        starting_weekly_km_override=cfg_snap.starting_weekly_km_override,
+        today=today,
+    )
+    primary_race = get_primary_upcoming_race(races, today=today)
+    target_dist = float(primary_race.distance_km) if primary_race is not None else 21.1
+    active_phase = periodization["active_phase"]
+    active_week_km = periodization.get("active_week_target_km")
+    active_week_vert = periodization.get("active_week_target_vert_m")
+    active_week_loss = periodization.get("active_week_target_loss_m")
+    active_terrain = periodization.get("target_race_terrain", "ROAD")
+    state_vec = compute_athlete_state_vector(
+        today,
+        metrics,
+        sanitized,
+        zones,
+        cfg_snap,
+        adaptive_deload=deload,
+        week_target_km=active_week_km,
+        week_target_vert_m=active_week_vert,
+        week_target_loss_m=active_week_loss,
+    )
+    is_auto_mode = (not planned_type) or (str(planned_type).strip().upper() in ("", "AUTO"))
+    today_runs = [
+        a for a in sanitized
+        if a.activity_date == today
+        and a.sport_type in VALID_RUN_SPORTS
+        and float(a.duration_min or 0.0) > 0
+        and not str(a.activity_id or "").startswith("rpe_")
+    ]
+    metrics_upto = [m for m in (metrics or []) if str(m.get("date") or "")[:10] <= today.isoformat()]
+    eff_metrics = metrics_upto if metrics_upto else (metrics or [])
+    today_m_row = eff_metrics[-1] if eff_metrics else {}
+    if is_auto_mode and today_runs:
+        adaptation = _build_completed_today_adaptation(
+            today=today,
+            today_runs=today_runs,
+            today_metrics=today_m_row,
+            state_vec=state_vec,
+            cfg_snap=cfg_snap,
+            req_mod=req_mod,
+            target_dist=target_dist,
+            active_phase=active_phase,
+            prescriptions=prescriptions,
+        )
+    else:
+        adaptation = select_optimal_workout(
+            target_day=today,
+            state_vector=state_vec,
+            today_metrics=today_m_row,
+            recent_metrics=eff_metrics[-7:],
+            zones_info=zones,
+            cfg=cfg_snap,
+            target_race_distance_km=target_dist,
+            macrocycle_phase=active_phase,
+            weather_info=weather_info,
+            modality_override=req_mod,
+            planned_override=planned_type,
+            week_target_km=active_week_km,
+            races=races,
+            target_vert_m=active_week_vert,
+            target_race_terrain=active_terrain,
+            adherence_profile=adherence,
+            course_profile=periodization.get("target_race_course_profile", "FLAT"),
+            indoor_treadmill=indoor_treadmill,
+        )
+    return {
+        "req_mod": req_mod,
+        "periodization": periodization,
+        "primary_race": primary_race,
+        "target_dist": target_dist,
+        "active_phase": active_phase,
+        "active_week_km": active_week_km,
+        "active_week_vert": active_week_vert,
+        "active_week_loss": active_week_loss,
+        "active_terrain": active_terrain,
+        "state_vec": state_vec,
+        "adaptation": adaptation,
+    }
+
+def resolve_planned_workout_for_day(
+    target_day: date,
+    macrocycle_phase: str = "Build",
+    weekly_schedule: Optional[dict] = None,
+    planned_override: Optional[str] = None,
+) -> str:
+    """Legacy v3.0 helper retained for backward compatibility with existing tests."""
+    if planned_override and planned_override.strip().upper() not in ("", "AUTO"):
+        return planned_override.strip().upper()
+
+    sched_map: Dict[int, str] = dict(DEFAULT_WEEKLY_SCHEDULE)
+    if isinstance(weekly_schedule, dict):
+        for k, v in weekly_schedule.items():
+            try:
+                dow_i = int(k)
+                if 0 <= dow_i <= 6 and v:
+                    sched_map[dow_i] = str(v).strip().upper()
+            except (ValueError, TypeError):
+                pass
+
+    dow = target_day.weekday()
+    base_type = sched_map.get(dow, "EASY_AEROBIC")
+    phase_bucket, is_deload = normalize_phase(macrocycle_phase)
+
+    if base_type == "REST":
+        return "REST"
+    if is_deload and base_type in ("THRESHOLD", "VO2MAX", "HILL_REPS", "TEMPO_Z3", "RACE_PACE_LONG"):
+        return "EASY_STRIDES" if dow in (0, 2, 6) else "EASY_AEROBIC"
+    if phase_bucket == "TAPER" and base_type in ("VO2MAX", "HILL_REPS", "RACE_PACE_LONG"):
+        return "THRESHOLD" if base_type == "RACE_PACE_LONG" else "EASY_STRIDES"
+    if phase_bucket in ("PEAK", "BUILD") and base_type == "LONG_RUN":
+        return "RACE_PACE_LONG" if phase_bucket == "PEAK" else "LONG_RUN"
+    if phase_bucket == "BASE" and base_type == "THRESHOLD":
+        return "TEMPO_Z3"
+    return base_type
+
+def _fmt_duration(sec: float) -> str:
+    s_int = max(1, int(round(sec)))
+    h = s_int // 3600
+    m = (s_int % 3600) // 60
+    s = s_int % 60
+    if h > 0:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+def compute_durability_profile(daily_metrics: Optional[List[dict]]) -> dict:
+    """
+    Extracts 90-day median valid steady-state Pa:Hr decoupling (%) and 28-day weekly running volume (km/wk)
+    to individualize Half Marathon and Marathon fatigue exponents.
+    """
+    if not daily_metrics:
+        return {"median_pahr_90d": None, "weekly_km_28d": None}
+    valid_pahr = [
+        float(m["pa_hr_valid_pct"])
+        for m in daily_metrics[-90:]
+        if m.get("pa_hr_valid_pct") is not None
+    ]
+    med_pahr = round(statistics.median(valid_pahr), 2) if valid_pahr else None
+    recent_28 = daily_metrics[-28:]
+    span_wks = max(1.0, len(recent_28) / 7.0)
+    wk_km_28d = round(sum(float(m.get("run_km", 0.0) or 0.0) for m in recent_28) / span_wks, 1)
+    return {
+        "median_pahr_90d": med_pahr,
+        "weekly_km_28d": wk_km_28d if wk_km_28d > 0 else None,
+    }
+
+
+def predict_race_times(
+    cs_pace_sec_km: float,
+    d_prime_m: float = 180.0,
+    ctl: float = 50.0,
+    median_pahr_90d: Optional[float] = None,
+    weekly_km_28d: Optional[float] = None,
+    upcoming_a_race: Optional[RaceGoal] = None,
+    gpx_course: Optional[dict] = None,
+) -> List[dict]:
+    """
+    Durability- & Trail/GAP-Adjusted Race-Time Predictor (v5.0):
+    - Predicts 5 km, 10 km, 21.1 km (Half), and 42.2 km (Marathon) using CS, D', CTL,
+      90-day median Pa:Hr decoupling, and 28-day weekly volume.
+    - When an upcoming A-race is provided (e.g., 50 km/56 km/80 km Ultra or hilly Trail race),
+      appends a tailored projection using GAP-equivalent distance:
+        $$d_{\\text{eff}} = d_{\\text{km}} + (\\text{elevation\\_gain\\_m} / 100.0) \\times 0.8$$
+      and ultra durability scaling.
+    """
+    cs_s = max(180.0, min(480.0, float(cs_pace_sec_km or 255.0)))
+    cs_ms = 1000.0 / cs_s
+    d_prime = max(30.0, min(500.0, float(d_prime_m or 180.0)))
+    ctl_adj = max(-0.03, min(0.03, (float(ctl) - 50.0) * 0.0005))
+
+    pahr_delta = 0.0
+    if median_pahr_90d is not None:
+        pahr_delta = max(-0.025, min(0.045, (float(median_pahr_90d) - 4.0) * 0.009))
+
+    vol_delta = 0.0
+    if weekly_km_28d is not None and float(weekly_km_28d) > 0:
+        vol_delta = max(-0.025, min(0.035, (55.0 - float(weekly_km_28d)) * 0.0008))
+
+    durability_delta = pahr_delta + vol_delta
+
+    # 2-parameter hyperbolic anchor for <= 10 km: t(D) = (D - D') / CS with mild CTL scaling
+    def _hyperbolic_pace_s(dist_km_val: float) -> float:
+        d_m = max(1000.0, float(dist_km_val) * 1000.0)
+        t_hyp = max(1.0, (d_m - d_prime) / cs_ms)
+        raw_pace = t_hyp / (d_m / 1000.0)
+        # Mild aerobic CTL adjustment keeping 5 km strictly faster than CS
+        ctl_scale = 1.0 - (ctl_adj * 0.20)
+        pace_out = raw_pace * ctl_scale
+        if dist_km_val <= 5.5:
+            pace_out = min(pace_out, cs_s * 0.992)
+        return pace_out
+
+    anchor_10k_pace_s = _hyperbolic_pace_s(10.0)
+
+    def _endurance_pace_s(d_eff_km: float, base_exp: float, dur_w: float, terrain_pen: float = 1.0) -> float:
+        if d_eff_km <= 10.0:
+            return _hyperbolic_pace_s(d_eff_km) * terrain_pen
+        eff_exp = max(1.02, min(1.30, base_exp + dur_w * durability_delta))
+        return anchor_10k_pace_s * ((d_eff_km / 10.0) ** (eff_exp - 1.0)) * terrain_pen
+
+    std_specs = [
+        ("5 km", 5.0, 0.0, 0.0, 0.0),
+        ("10 km", 10.0, 0.0, 0.0, 0.0),
+        ("21.1 km (Half)", 21.0975, 1.07 - ctl_adj, 0.5, 0.0),
+        ("42.2 km (Marathon)", 42.195, 1.11 - ctl_adj * 1.4, 1.0, 0.0),
+    ]
+
+    preds = []
+    prev_pace = 0.0
+    for label, dist_km, base_exp, dur_w, elev_m in std_specs:
+        pace_s = _endurance_pace_s(dist_km, base_exp, dur_w)
+        if prev_pace > 0 and pace_s <= prev_pace:
+            pace_s = prev_pace + 0.5
+        prev_pace = pace_s
+        total_sec = pace_s * dist_km
+        preds.append({
+            "event": label,
+            "distance_km": round(dist_km, 2),
+            "elevation_gain_m": round(elev_m, 0),
+            "predicted_time": _fmt_duration(total_sec),
+            "predicted_pace": f"{_fmt_duration(pace_s)}/km",
+            "pace_sec_km": round(pace_s, 1),
+            "durability_adj_exp": round(dur_w * durability_delta, 4),
+            "is_target_race": False,
+        })
+
+    if upcoming_a_race is not None and float(upcoming_a_race.distance_km) > 0:
+        d_km = float(upcoming_a_race.distance_km)
+        elev_m = max(0.0, float(getattr(upcoming_a_race, "elevation_gain_m", 0.0) or 0.0))
+        raw_loss = getattr(upcoming_a_race, "elevation_loss_m", None)
+        loss_m = max(0.0, float(raw_loss)) if raw_loss is not None else elev_m
+        terrain = str(getattr(upcoming_a_race, "terrain", "ROAD") or "ROAD").upper()
+        course_prof = classify_course_profile(d_km, elev_m, loss_m, terrain)
+        is_nonstandard = (
+            elev_m >= 100.0
+            or loss_m >= 100.0
+            or terrain == "TRAIL"
+            or all(abs(d_km - std) > 1.5 for std in (5.0, 10.0, 21.1, 42.2))
+        )
+        if is_nonstandard:
+            if terrain == "ROAD" and (abs(loss_m - elev_m) >= 50.0 or (d_km >= 45.0 and loss_m >= 800.0)):
+                # Asymmetric road elevation model: uphill cost + modest net-downhill metabolic credit + eccentric quad-fade penalty
+                net_excess_down = max(0.0, loss_m - elev_m)
+                down_credit_km = (net_excess_down / 100.0) * 0.25
+                eccentric_km = ((loss_m - 600.0) / 100.0) * 0.35 if (d_km >= 45.0 and loss_m >= 800.0) else 0.0
+                d_eff = max(d_km * 0.96, d_km + (elev_m / 100.0) * 0.8 - down_credit_km + eccentric_km)
+            else:
+                d_eff = d_km + (elev_m / 100.0) * 0.8
+            if gpx_course is not None:
+                from .gpx_pacing import compute_gpx_course_difficulty
+                gpx_diff = compute_gpx_course_difficulty(gpx_course)
+                d_eff += float(gpx_diff.get("steep_climb_extra_km") or 0.0)
+            if d_eff <= 10.0:
+                base_exp = 1.0
+                dur_w = 0.0
+            elif d_eff <= 25.0:
+                base_exp = 1.07 - ctl_adj
+                dur_w = 0.50
+            elif d_eff <= 45.0:
+                base_exp = 1.11 - ctl_adj * 1.4
+                dur_w = 1.00
+            else:
+                # Ultra durability scaling beyond marathon distance
+                ultra_extra = min(0.075, ((d_eff - 42.2) / 50.0) * 0.045)
+                base_exp = 1.12 + ultra_extra - ctl_adj * 1.5
+                dur_w = 1.25
+            terrain_pen = 1.04 if terrain == "TRAIL" else 1.0
+            eq_pace_s = _endurance_pace_s(d_eff, base_exp, dur_w, terrain_pen=terrain_pen)
+            total_sec = eq_pace_s * d_eff
+            actual_pace_s = total_sec / d_km
+            vert_lbl = f", +{int(round(elev_m))}m/-{int(round(loss_m))}m" if (abs(loss_m - elev_m) >= 50.0 and (elev_m > 0 or loss_m > 0)) else (f", +{int(round(elev_m))}m" if elev_m > 0 else "")
+            preds.append({
+                "event": f"A-Race: {upcoming_a_race.name} ({d_km:g} km{vert_lbl})",
+                "distance_km": round(d_km, 2),
+                "effective_gap_km": round(d_eff, 2),
+                "elevation_gain_m": round(elev_m, 0),
+                "elevation_loss_m": round(loss_m, 0),
+                "course_profile": course_prof,
+                "terrain": terrain,
+                "predicted_time": _fmt_duration(total_sec),
+                "predicted_pace": f"{_fmt_duration(actual_pace_s)}/km",
+                "pace_sec_km": round(actual_pace_s, 1),
+                "durability_adj_exp": round(dur_w * durability_delta, 4),
+                "is_target_race": True,
+            })
+
+    return preds
+
+def build_race_pacing_plan(
+    race: Optional[RaceGoal],
+    prediction: Optional[dict],
+    zones_info: Optional[dict],
+    durability_profile: Optional[dict] = None,
+    weather_info: Optional[dict] = None,
+    gpx_course: Optional[dict] = None,
+) -> Optional[dict]:
+    """
+    Asymmetric Road-Ultra Race-Day Pacing & Medal-Band Planner (v5.6.0).
+    Produces course-profile-specific first/second-half pace & HR ceiling guidance,
+    metric climb/descent execution cues, and Marathon/Two Oceans/Comrades medal & seeding bands.
+    """
+    if race is None or float(race.distance_km or 0.0) < 21.0:
+        return None
+
+    d_km = float(race.distance_km)
+    elev_gain = max(0.0, float(getattr(race, "elevation_gain_m", 0.0) or 0.0))
+    elev_loss = float(race.effective_elevation_loss_m()) if hasattr(race, "effective_elevation_loss_m") else elev_gain
+    terrain = str(getattr(race, "terrain", "ROAD") or "ROAD").upper()
+    course_profile = classify_course_profile(d_km, elev_gain, elev_loss, terrain)
+
+    z_map = {z["zone"]: z for z in (zones_info or {}).get("zones", [])}
+    lthr = int(round(float((zones_info or {}).get("lthr_bpm") or 170)))
+    z2_max = int(round(float(z_map["Z2"]["hr_max"]))) if "Z2" in z_map else int(round(lthr * 0.89))
+    z3_min = int(round(float(z_map["Z3"]["hr_min"]))) if "Z3" in z_map else (z2_max + 1)
+    z3_max = int(round(float(z_map["Z3"]["hr_max"]))) if "Z3" in z_map else int(round(lthr * 0.94))
+    z4_min = int(round(float(z_map["Z4"]["hr_min"]))) if "Z4" in z_map else (z3_max + 1)
+
+    cs_s = float((zones_info or {}).get("cs_pace_sec_km") or 255.0)
+    if prediction and prediction.get("pace_sec_km"):
+        avg_pace_s = float(prediction["pace_sec_km"])
+    else:
+        mult = 1.07 if d_km < 30.0 else (1.14 if d_km <= 45.0 else (1.24 if d_km <= 65.0 else 1.34))
+        avg_pace_s = cs_s * mult
+    total_sec = avg_pace_s * d_km
+
+    # Base HR ceiling by race distance
+    if d_km >= 66.0:
+        base_hr = z2_max
+    elif d_km >= 48.0:
+        base_hr = min(z3_min + 2, z3_max - 2)
+    elif d_km >= 35.0:
+        base_hr = z3_max
+    else:
+        base_hr = z4_min
+
+    gain_per_km = round(elev_gain / d_km, 1)
+    loss_per_km = round(elev_loss / d_km, 1)
+    med_pahr = (durability_profile or {}).get("median_pahr_90d")
+    drift_guard = " (tighten early HR cap by 2–3 bpm due to >5% Pa:Hr drift)" if (med_pahr is not None and float(med_pahr) > 5.0) else ""
+
+    if course_profile == "UPHILL":
+        h1_pace_s = round(avg_pace_s * 1.022, 1)
+        h2_pace_s = round(avg_pace_s * 0.978, 1)
+        h1_hr_cap = max(120, base_hr - 2)
+        h2_hr_cap = min(lthr, base_hr + 4)
+        strategy_label = "Conservative Climb Cap -> Strong Upper-Hills Finish"
+        cues = [
+            f"First half: hold climbing HR <= {h1_hr_cap} bpm and stay ~2% conservative to protect glycogen for the upper climbs (+{int(round(elev_gain))}m total, {gain_per_km} m/km){drift_guard}.",
+            "Power-walk steep grades > 7–8% early rather than redlining HR; shorten stride and maintain quick turnover on sustained 4–6% road climbs.",
+            f"Second half: release gradually toward {_fmt_duration(h2_pace_s)}/km once the major ascent passes while keeping HR <= {h2_hr_cap} bpm.",
+        ]
+    elif course_profile == "DOWNHILL":
+        h1_pace_s = round(avg_pace_s * 0.975, 1)
+        h2_pace_s = round(avg_pace_s * 1.025, 1)
+        h1_hr_cap = max(120, min(z2_max, base_hr - 3))
+        h2_hr_cap = min(lthr, base_hr + 3)
+        strategy_label = "Quad-Protective Early Cap + Planned Late Eccentric Fade"
+        cues = [
+            f"First half: do NOT bank reckless time on early descents (-{int(round(elev_loss))}m total, {loss_per_km} m/km); cap early pace near {_fmt_duration(h1_pace_s)}/km and HR <= {h1_hr_cap} bpm{drift_guard}.",
+            "On -3% to -6% paved descents, raise cadence (+5–8 spm), lean slightly from the ankles, and avoid heel-striking braking forces that destroy quads.",
+            f"Second half: budget a controlled ~5% eccentric fade toward {_fmt_duration(h2_pace_s)}/km (HR <= {h2_hr_cap} bpm) so late downhills stay runnable.",
+        ]
+    elif course_profile == "UNDULATING":
+        h1_pace_s = round(avg_pace_s * 0.995, 1)
+        h2_pace_s = round(avg_pace_s * 1.005, 1)
+        h1_hr_cap = max(120, base_hr - 1)
+        h2_hr_cap = min(lthr, base_hr + 4)
+        strategy_label = "Even GAP Effort Across Rollers + Late HR Cap"
+        cues = [
+            f"Pace by Grade-Adjusted Effort (~{_fmt_duration(avg_pace_s)}/km avg) across +{int(round(elev_gain))}m / -{int(round(elev_loss))}m rather than forcing flat splits on climbs{drift_guard}.",
+            f"Keep first-half HR <= {h1_hr_cap} bpm on major mid-course climbs; relax shoulders and spin light feet on descents without overstriding.",
+            f"Final third: cap cardiac drift at <= {h2_hr_cap} bpm and hold steady rhythm through the final rollers.",
+        ]
+    else:  # FLAT
+        h1_pace_s = round(avg_pace_s * 1.01, 1)
+        h2_pace_s = round(avg_pace_s * 0.99, 1)
+        h1_hr_cap = max(120, base_hr - 2)
+        h2_hr_cap = min(lthr, base_hr + 3)
+        strategy_label = "Controlled Even / Slight Negative Split"
+        cues = [
+            f"First half: settle ~1% below goal effort ({_fmt_duration(h1_pace_s)}/km, HR <= {h1_hr_cap} bpm) through halfway{drift_guard}.",
+            "Keep cadence smooth and avoid surging in the opening 5 km; lock into rhythm on flat stretches.",
+            f"Second half: build smoothly toward {_fmt_duration(h2_pace_s)}/km after 65% distance while respecting HR ceiling <= {h2_hr_cap} bpm.",
+        ]
+
+    # GPX half-by-half climb asymmetry adjustment (when uploaded GPX course is heavily front- or back-loaded)
+    if gpx_course is not None:
+        from .gpx_pacing import compute_gpx_course_difficulty
+        gpx_diff = compute_gpx_course_difficulty(gpx_course)
+        h1_share = float(gpx_diff.get("h1_gain_share", 0.5))
+        if h1_share >= 0.65:
+            h1_pace_s = round(h1_pace_s * 1.015, 1)
+            h2_pace_s = round(h2_pace_s * 0.985, 1)
+            cues.append(f"GPX profile note: {int(round(h1_share * 100))}% of climbing is in the first half — expect a slower H1 split and faster H2 return.")
+        elif h1_share <= 0.35:
+            h1_pace_s = round(h1_pace_s * 0.985, 1)
+            h2_pace_s = round(h2_pace_s * 1.015, 1)
+            cues.append(f"GPX profile note: {int(round((1.0 - h1_share) * 100))}% of climbing is in the second half — bank patience early and expect slower H2 climbs.")
+
+    # Race-specific medal / seeding band classification
+    medal_context = None
+    if 80.0 <= d_km <= 95.0:
+        bands = [
+            ("Silver", 7.5 * 3600),
+            ("Bill Rowan", 9.0 * 3600),
+            ("Robert Mtshali", 10.0 * 3600),
+            ("Bronze", 11.0 * 3600),
+            ("Vic Clapham", 12.0 * 3600),
+        ]
+        proj_band = "Over 12:00 Cut-off"
+        next_band = None
+        for idx_b, (bname, bsec) in enumerate(bands):
+            if total_sec < bsec:
+                proj_band = bname
+                if idx_b > 0:
+                    nb_name, nb_sec = bands[idx_b - 1]
+                    next_band = {"name": nb_name, "cutoff": _fmt_duration(nb_sec), "gap_sec": int(round(total_sec - nb_sec))}
+                break
+        else:
+            next_band = {"name": "Vic Clapham", "cutoff": "12:00:00", "gap_sec": int(round(total_sec - 12.0 * 3600))}
+        medal_context = {
+            "category": "Comrades Medal Band",
+            "projected_band": proj_band,
+            "seeding_batch": None,
+            "next_faster_band": next_band,
+            "bands": [{"name": n, "cutoff": _fmt_duration(s)} for n, s in bands],
+        }
+    elif 50.0 <= d_km <= 60.0:
+        bands = [
+            ("Silver", 4.0 * 3600),
+            ("Sainsbury", 5.0 * 3600),
+            ("Bronze", 6.0 * 3600),
+            ("Blue", 7.0 * 3600),
+        ]
+        proj_band = "Over 7:00 Cut-off"
+        next_band = None
+        for idx_b, (bname, bsec) in enumerate(bands):
+            if total_sec < bsec:
+                proj_band = bname
+                if idx_b > 0:
+                    nb_name, nb_sec = bands[idx_b - 1]
+                    next_band = {"name": nb_name, "cutoff": _fmt_duration(nb_sec), "gap_sec": int(round(total_sec - nb_sec))}
+                break
+        else:
+            next_band = {"name": "Blue", "cutoff": "7:00:00", "gap_sec": int(round(total_sec - 7.0 * 3600))}
+        medal_context = {
+            "category": "Two Oceans Medal Band",
+            "projected_band": proj_band,
+            "seeding_batch": None,
+            "next_faster_band": next_band,
+            "bands": [{"name": n, "cutoff": _fmt_duration(s)} for n, s in bands],
+        }
+    elif 40.0 <= d_km <= 45.0:
+        time_bands = [
+            ("Sub-2:50", 170 * 60),
+            ("Sub-3:00", 180 * 60),
+            ("Sub-3:20", 200 * 60),
+            ("Sub-3:40", 220 * 60),
+            ("Sub-4:00", 240 * 60),
+            ("Sub-4:20", 260 * 60),
+            ("Sub-4:50", 290 * 60),
+        ]
+        seeding_batches = [
+            ("A", 170 * 60),
+            ("B", 180 * 60),
+            ("C", 200 * 60),
+            ("D", 220 * 60),
+            ("F", 240 * 60),
+            ("G", 260 * 60),
+            ("H", 290 * 60),
+        ]
+        proj_band = "4:50+ Finisher"
+        for bname, bsec in time_bands:
+            if total_sec < bsec:
+                proj_band = bname
+                break
+        batch = "Unseeded (>4:50)"
+        next_band = None
+        for idx_s, (bcode, bsec) in enumerate(seeding_batches):
+            if total_sec < bsec:
+                batch = f"Batch {bcode}"
+                if idx_s > 0:
+                    nb_code, nb_sec = seeding_batches[idx_s - 1]
+                    next_band = {"name": f"Batch {nb_code}", "cutoff": _fmt_duration(nb_sec), "gap_sec": int(round(total_sec - nb_sec))}
+                break
+        else:
+            next_band = {"name": "Batch H", "cutoff": "4:50:00", "gap_sec": int(round(total_sec - 290 * 60))}
+        medal_context = {
+            "category": "Marathon & Comrades Seeding",
+            "projected_band": proj_band,
+            "seeding_batch": batch,
+            "next_faster_band": next_band,
+            "bands": [{"name": f"Batch {c}", "cutoff": _fmt_duration(s)} for c, s in seeding_batches],
+        }
+    else:
+        medal_context = {
+            "category": "Distance Target",
+            "projected_band": _fmt_duration(total_sec),
+            "seeding_batch": None,
+            "next_faster_band": None,
+            "bands": [],
+        }
+
+    # Race-day fueling & hydration calculator (carbs/hr, gels, fluids/hr, sodium/hr, heat-adjusted)
+    est_hours = max(0.5, total_sec / 3600.0)
+    if d_km >= 50.0 or est_hours >= 4.5:
+        carbs_lo, carbs_hi = 70, 90
+    elif d_km >= 35.0 or est_hours >= 2.5:
+        carbs_lo, carbs_hi = 60, 80
+    else:
+        carbs_lo, carbs_hi = 45, 60
+    mid_carbs = (carbs_lo + carbs_hi) / 2.0
+    total_carbs_g = int(round(mid_carbs * est_hours))
+    est_gels = max(1, int(round(total_carbs_g / 25.0)))
+
+    # Prefer exact race-day entry from forecast_5d when race falls inside the 5-day weather window
+    race_iso = race.race_date.isoformat()
+    forecast_matched_race_day = False
+    w_temp = None
+    w_dew = None
+    if isinstance(weather_info, dict):
+        f5d = weather_info.get("forecast_5d")
+        if isinstance(f5d, list):
+            for fday in f5d:
+                if isinstance(fday, dict) and str(fday.get("date") or "")[:10] == race_iso:
+                    if fday.get("temp_c") is not None and fday.get("dew_point_c") is not None:
+                        w_temp = fday.get("temp_c")
+                        w_dew = fday.get("dew_point_c")
+                        forecast_matched_race_day = True
+                    break
+        if not forecast_matched_race_day:
+            w_temp = weather_info.get("temp_c")
+            w_dew = weather_info.get("dew_point_c")
+    heat_sum = (float(w_temp) + float(w_dew)) if (w_temp is not None and w_dew is not None) else None
+    is_warm = (w_temp is not None and float(w_temp) >= 24.0) or (heat_sum is not None and heat_sum >= 38.0)
+    is_hot = (w_temp is not None and float(w_temp) >= 29.0) or (heat_sum is not None and heat_sum >= 46.0)
+
+    if is_hot:
+        fluid_lo, fluid_hi = 750, 950
+        sodium_lo, sodium_hi = 700, 1000
+    elif is_warm:
+        fluid_lo, fluid_hi = 650, 800
+        sodium_lo, sodium_hi = 550, 800
+    else:
+        fluid_lo, fluid_hi = 500, 650
+        sodium_lo, sodium_hi = 400, 600
+    total_fluid_l = round(((fluid_lo + fluid_hi) / 2.0) * est_hours / 1000.0, 2)
+    fueling_cues = [
+        f"Start fueling at 25–30 min and hit {carbs_lo}–{carbs_hi}g carbs/hr (~1×25g gel every {max(15, int(round(60.0 / (mid_carbs / 25.0))))} min, or split gels + carb drink).",
+        f"Target {fluid_lo}–{fluid_hi} ml/hr fluids (~{total_fluid_l:.1f} L total) and {sodium_lo}–{sodium_hi} mg/hr sodium across aid stations.",
+    ]
+    if is_warm or is_hot:
+        t_str = f"{float(w_temp):.1f}°C" if w_temp is not None else "N/A"
+        d_str = f"{float(w_dew):.1f}°C" if w_dew is not None else "N/A"
+        fueling_cues.append(
+            f"Warm/humid adjustment applied ({t_str} / Dew {d_str}): pre-load 500 ml electrolyte drink 90 min pre-start and use ice/sponges early."
+        )
+    if d_km >= 50.0:
+        fueling_cues.append("Ultra gut-protection cue: mix glucose+fructose gels with a small savory/real-food bite after hour 3 to avoid palate fatigue.")
+
+    fueling_plan = {
+        "est_duration_hr": round(est_hours, 2),
+        "carbs_g_per_hr": f"{carbs_lo}–{carbs_hi}",
+        "total_carbs_g": total_carbs_g,
+        "est_gels_25g": est_gels,
+        "fluid_ml_per_hr": f"{fluid_lo}–{fluid_hi}",
+        "total_fluid_l": total_fluid_l,
+        "sodium_mg_per_hr": f"{sodium_lo}–{sodium_hi}",
+        "heat_adjusted": bool(is_warm or is_hot),
+        "forecast_matched_race_day": forecast_matched_race_day,
+        "weather_temp_c": round(float(w_temp), 1) if w_temp is not None else None,
+        "weather_dew_c": round(float(w_dew), 1) if w_dew is not None else None,
+        "cues": fueling_cues,
+    }
+
+    return {
+        "race_id": race.race_id,
+        "race_name": race.name,
+        "race_date": race.race_date.isoformat(),
+        "distance_km": round(d_km, 2),
+        "elevation_gain_m": int(round(elev_gain)),
+        "elevation_loss_m": int(round(elev_loss)),
+        "terrain": terrain,
+        "course_profile": course_profile,
+        "strategy_label": strategy_label,
+        "predicted_time": _fmt_duration(total_sec),
+        "avg_pace_sec_km": round(avg_pace_s, 1),
+        "avg_pace_fmt": f"{_fmt_duration(avg_pace_s)}/km",
+        "first_half": {
+            "target_pace_sec_km": h1_pace_s,
+            "target_pace_fmt": f"{_fmt_duration(h1_pace_s)}/km",
+            "hr_ceiling_bpm": h1_hr_cap,
+        },
+        "second_half": {
+            "target_pace_sec_km": h2_pace_s,
+            "target_pace_fmt": f"{_fmt_duration(h2_pace_s)}/km",
+            "hr_ceiling_bpm": h2_hr_cap,
+        },
+        "execution_cues": cues,
+        "medal_context": medal_context,
+        "fueling_plan": fueling_plan,
+    }
+
+
+def build_race_week_countdown(
+    upcoming_a_race: Optional[RaceGoal],
+    pacing_plan: Optional[dict] = None,
+    today: Optional[date] = None,
+    body_weight_kg: float = 70.0,
+) -> Optional[dict]:
+    """
+    Auto-activates during the final 14 days before an upcoming A-race (0 <= days_to_race <= 14).
+    Produces a day-by-day taper, 48-72h carb-load (g/day scaled to body weight), electrolyte
+    pre-load, gear lock, and race-morning breakfast timeline (v5.8.0).
+    """
+    if upcoming_a_race is None:
+        return None
+    ref_day = today or date.today()
+    days_out = (upcoming_a_race.race_date - ref_day).days
+    if days_out < 0 or days_out > 14:
+        return None
+
+    wt_kg = max(40.0, min(130.0, float(body_weight_kg or 70.0)))
+    d_km = float(upcoming_a_race.distance_km or 21.1)
+    is_long_race = d_km >= 30.0
+    carb_lo_g = int(round(wt_kg * (8.0 if is_long_race else 6.5)))
+    carb_hi_g = int(round(wt_kg * (10.0 if is_long_race else 8.0)))
+    carb_days = 3 if d_km >= 50.0 else (2 if is_long_race else 1)
+
+    milestones = [
+        {
+            "days_out": 14,
+            "label": "T-14d • Final Race-Shoe & Kit Check",
+            "detail": "Confirm race-day shoes have 50–250 km broken in; test race vest/gels/anti-chafe on your last moderate long run.",
+            "done": days_out < 14,
+            "is_today": days_out == 14,
+        },
+        {
+            "days_out": 10,
+            "label": "T-10d • Taper Discipline Begins",
+            "detail": "Cut mileage 25–35% while keeping short rhythm strides. Stop heavy lower-body strength; bank extra sleep.",
+            "done": days_out < 10,
+            "is_today": 7 < days_out <= 10,
+        },
+        {
+            "days_out": 4,
+            "label": "T-4d • Final Brief Touchpoint + Sleep Bank",
+            "detail": "Last short threshold/race-pace touchpoint (2–3 × 5m) and prioritize 8h+ sleep (sleep 2 nights before race matters most).",
+            "done": days_out < 4,
+            "is_today": days_out in (4, 5, 6, 7),
+        },
+        {
+            "days_out": carb_days,
+            "label": f"T-{carb_days}d to T-1d • Carb-Load ({carb_lo_g}–{carb_hi_g}g carbs/day)",
+            "detail": f"Target {carb_lo_g}–{carb_hi_g}g easy-to-digest carbs/day ({'8–10' if is_long_race else '6.5–8'} g/kg @ {wt_kg:g} kg): rice, oats, pasta, bananas, sports drink. Trim heavy fiber/fat.",
+            "done": days_out < 1,
+            "is_today": 1 <= days_out <= carb_days,
+        },
+        {
+            "days_out": 1,
+            "label": "T-1d • Rest, Electrolytes & Flat-Lay Kit",
+            "detail": "Complete rest or 15m walk. Drink 500–750 ml electrolyte mix across the afternoon. Charge watch, pin bib, pack gels & pace band.",
+            "done": days_out == 0,
+            "is_today": days_out == 1,
+        },
+        {
+            "days_out": 0,
+            "label": "Race Morning • Breakfast & Controlled Start",
+            "detail": f"Eat {int(round(wt_kg * 1.5))}–{int(round(wt_kg * 2.0))}g familiar carbs 2.5–3h pre-start + 500 ml fluids. Honor your 1st-half HR ceiling and start fueling at 25–30 min.",
+            "done": False,
+            "is_today": days_out == 0,
+        },
+    ]
+
+    if days_out == 0:
+        today_headline = f"RACE DAY: {upcoming_a_race.name} ({d_km:g} km) — Trust your taper and execute your pacing plan!"
+    elif days_out <= carb_days:
+        today_headline = f"T-{days_out}d • Carb-Load Active: aim for {carb_lo_g}–{carb_hi_g}g carbs + steady electrolytes today."
+    else:
+        today_headline = f"T-{days_out}d to {upcoming_a_race.name}: stay fresh, protect sleep, and avoid extra junk miles."
+
+    return {
+        "active": True,
+        "race_id": upcoming_a_race.race_id,
+        "race_name": upcoming_a_race.name,
+        "race_date": upcoming_a_race.race_date.isoformat(),
+        "distance_km": round(d_km, 1),
+        "days_to_race": days_out,
+        "body_weight_kg": round(wt_kg, 1),
+        "carb_load_days": carb_days,
+        "carb_load_g_per_day": f"{carb_lo_g}–{carb_hi_g}",
+        "today_headline": today_headline,
+        "milestones": milestones,
+    }
+
+def _fmt_signed_delta(delta_sec: float) -> str:
+    s_int = int(round(delta_sec))
+    if s_int == 0:
+        return "0:00"
+    sign = "-" if s_int < 0 else "+"
+    a = abs(s_int)
+    h = a // 3600
+    m = (a % 3600) // 60
+    s = a % 60
+    if h > 0:
+        return f"{sign}{h}:{m:02d}:{s:02d}"
+    return f"{sign}{m}:{s:02d}"
+
+def project_race_day_fitness_and_times(
+    upcoming_a_race: Optional[RaceGoal],
+    periodization: Optional[dict],
+    daily_metrics: List[dict],
+    zones_info: dict,
+    cfg: EngineConfig,
+    durability_profile: Optional[dict] = None,
+    current_predictions: Optional[List[dict]] = None,
+    today: Optional[date] = None,
+) -> Optional[dict]:
+    """
+    Forward-simulates daily Banister EWMA (CTL/ATL/TSB) to the morning of the primary upcoming A-race
+    and projects Race-Day finish times under both 100% Compliance (Upper-Bound Ceiling) and
+    85% Realistic Compliance scenarios (v5.6.2).
+    - Carries forward 28-day average daily cross-training TSS (scaled 50% in Taper, 25% in Race Week).
+    - Uses pre-taper Peak CTL and Peak 4-week rolling running volume so tapering sheds fatigue without
+      falsely penalizing endurance durability.
+    - Applies a strictly capped Critical Speed gain (<= 1.5%) scaled conservatively by positive Peak CTL growth.
+    """
+    if upcoming_a_race is None or not daily_metrics or not periodization or not periodization.get("weeks"):
+        return None
+
+    ref_day = today or date.today()
+    days_to_race = (upcoming_a_race.race_date - ref_day).days
+    if days_to_race < 0:
+        return None
+
+    latest = daily_metrics[-1]
+    cur_ctl = float(latest.get("ctl", 0.0) or 0.0)
+    cur_atl = float(latest.get("atl", cur_ctl) or 0.0)
+    cur_tsb = round(cur_ctl - cur_atl, 1)
+
+    # Carry forward 28-day average daily cross-training TSS
+    recent_28 = daily_metrics[-28:]
+    avg_xt_tss = (
+        sum(float(m.get("cross_train_tss", 0.0) or 0.0) for m in recent_28) / max(1, len(recent_28))
+    )
+
+    cs_s = float((zones_info or {}).get("cs_pace_sec_km") or 255.0)
+    d_prime = float((zones_info or {}).get("d_prime_m") or 180.0)
+    dur_prof = durability_profile or compute_durability_profile(daily_metrics)
+    cur_pahr = dur_prof.get("median_pahr_90d")
+    cur_wk_km = float(dur_prof.get("weekly_km_28d") or periodization.get("starting_weekly_km") or 30.0)
+
+    base_preds = current_predictions or predict_race_times(
+        cs_pace_sec_km=cs_s,
+        d_prime_m=d_prime,
+        ctl=cur_ctl,
+        median_pahr_90d=cur_pahr,
+        weekly_km_28d=cur_wk_km,
+        upcoming_a_race=upcoming_a_race,
+    )
+
+    # Index periodization weeks by date span
+    parsed_weeks = []
+    for wk in periodization.get("weeks", []):
+        try:
+            ws = date.fromisoformat(str(wk["start_date"])[:10])
+        except (KeyError, ValueError, TypeError):
+            continue
+        parsed_weeks.append((ws, ws + timedelta(days=7), wk))
+    if not parsed_weeks:
+        return None
+
+    def _week_for_day(d: date) -> dict:
+        for ws, we, wk in parsed_weeks:
+            if ws <= d < we:
+                return wk
+        return parsed_weeks[-1][2]
+
+    alpha_ctl = 1.0 - math.exp(-1.0 / max(10.0, float(cfg.tau1_fitness)))
+    alpha_atl = 1.0 - math.exp(-1.0 / max(2.0, float(cfg.tau2_fatigue)))
+
+    def _simulate_scenario(compliance_ratio: float, label: str) -> dict:
+        sim_ctl = cur_ctl
+        sim_atl = cur_atl
+        peak_ctl = cur_ctl
+        pre_taper_week_kms: List[float] = []
+        seen_pre_taper_wks = set()
+
+        for step in range(1, days_to_race + 1):
+            d = ref_day + timedelta(days=step)
+            if d >= upcoming_a_race.race_date:
+                break
+            wk = _week_for_day(d)
+            phase = str(wk.get("phase") or "Build")
+            wk_tss = float(wk.get("target_tss", 0.0) or 0.0)
+            wk_km = float(wk.get("target_km", 0.0) or 0.0)
+            wk_num = int(wk.get("week_num", 0))
+            is_taper = "taper" in phase.lower()
+            is_race_wk = "race week" in phase.lower()
+
+            if is_race_wk:
+                # Pre-race shakeout days carry reduced load (exclude race-day TSS itself); day before race = rest
+                if d == (upcoming_a_race.race_date - timedelta(days=1)):
+                    daily_run_tss = 0.0
+                    daily_xt = 0.0
+                else:
+                    daily_run_tss = (wk_tss * 0.45 / 5.0) * compliance_ratio
+                    daily_xt = avg_xt_tss * 0.25 * compliance_ratio
+            elif is_taper:
+                daily_run_tss = (wk_tss / 7.0) * compliance_ratio
+                daily_xt = avg_xt_tss * 0.50 * compliance_ratio
+            else:
+                daily_run_tss = (wk_tss / 7.0) * compliance_ratio
+                daily_xt = avg_xt_tss * compliance_ratio
+                if wk_num not in seen_pre_taper_wks:
+                    seen_pre_taper_wks.add(wk_num)
+                    pre_taper_week_kms.append(wk_km * compliance_ratio)
+
+            day_tss = daily_run_tss + daily_xt
+            sim_ctl = sim_ctl + alpha_ctl * (day_tss - sim_ctl)
+            sim_atl = sim_atl + alpha_atl * (day_tss - sim_atl)
+            if not is_taper and not is_race_wk:
+                peak_ctl = max(peak_ctl, sim_ctl)
+
+        race_ctl = round(sim_ctl, 1)
+        race_atl = round(sim_atl, 1)
+        race_tsb = round(sim_ctl - sim_atl, 1)
+        peak_ctl_r = round(max(peak_ctl, race_ctl), 1)
+        ctl_delta = round(peak_ctl_r - cur_ctl, 1)
+
+        # Peak 4-week rolling running volume before Taper (falls back to current 28d volume if already tapering)
+        if pre_taper_week_kms:
+            if len(pre_taper_week_kms) >= 4:
+                peak_4wk_km = max(
+                    sum(pre_taper_week_kms[j:j + 4]) / 4.0
+                    for j in range(len(pre_taper_week_kms) - 3)
+                )
+            else:
+                peak_4wk_km = sum(pre_taper_week_kms) / len(pre_taper_week_kms)
+            eff_peak_wk_km = round(max(cur_wk_km, peak_4wk_km), 1)
+        else:
+            eff_peak_wk_km = round(cur_wk_km, 1)
+
+        # Strictly capped Critical Speed gain (<= 1.5%) scaled conservatively from positive Peak CTL build
+        pos_ctl_gain = max(0.0, peak_ctl_r - cur_ctl)
+        cs_gain_pct = round(min(1.5, pos_ctl_gain * 0.075 * compliance_ratio), 2)
+        proj_cs_s = round(cs_s * (1.0 - cs_gain_pct / 100.0), 2)
+
+        # Modest aerobic durability (Pa:Hr) improvement when building CTL (capped at -0.8% drift, floor 2.0%)
+        if cur_pahr is not None:
+            pahr_imp = min(0.8, pos_ctl_gain * 0.03 * compliance_ratio)
+            proj_pahr = round(max(2.0, float(cur_pahr) - pahr_imp), 2)
+        else:
+            proj_pahr = None
+
+        if 10.0 <= race_tsb <= 25.0:
+            taper_status = "OPTIMAL_FRESH"
+        elif race_tsb > 25.0:
+            taper_status = "VERY_FRESH"
+        elif race_tsb >= 0.0:
+            taper_status = "MILDLY_FRESH"
+        else:
+            taper_status = "FATIGUED"
+
+        preds = predict_race_times(
+            cs_pace_sec_km=proj_cs_s,
+            d_prime_m=d_prime,
+            ctl=peak_ctl_r,
+            median_pahr_90d=proj_pahr,
+            weekly_km_28d=eff_peak_wk_km,
+            upcoming_a_race=upcoming_a_race,
+        )
+        return {
+            "label": label,
+            "compliance_pct": int(round(compliance_ratio * 100)),
+            "peak_ctl": peak_ctl_r,
+            "ctl_build_delta": ctl_delta,
+            "race_day_ctl": race_ctl,
+            "race_day_atl": race_atl,
+            "race_day_tsb": race_tsb,
+            "taper_status": taper_status,
+            "peak_4wk_km": eff_peak_wk_km,
+            "projected_cs_pace_sec_km": round(proj_cs_s, 1),
+            "projected_cs_pace_fmt": f"{_fmt_duration(proj_cs_s)}/km",
+            "cs_gain_pct": cs_gain_pct,
+            "projected_pahr_pct": proj_pahr,
+            "predictions": preds,
+        }
+
+    scen_100 = _simulate_scenario(1.00, "100% Compliance (Upper-Bound Ceiling)")
+    scen_85 = _simulate_scenario(0.85, "85% Compliance (Realistic Target)")
+
+    # Align Current vs 85% Realistic vs 100% Ceiling rows
+    comparison_rows = []
+    for idx_r, cur_p in enumerate(base_preds):
+        p85 = scen_85["predictions"][idx_r] if idx_r < len(scen_85["predictions"]) else cur_p
+        p100 = scen_100["predictions"][idx_r] if idx_r < len(scen_100["predictions"]) else cur_p
+        d_km = float(cur_p["distance_km"])
+        cur_tot = float(cur_p["pace_sec_km"]) * d_km
+        tot_85 = float(p85["pace_sec_km"]) * d_km
+        tot_100 = float(p100["pace_sec_km"]) * d_km
+        d85 = round(tot_85 - cur_tot)
+        d100 = round(tot_100 - cur_tot)
+        comparison_rows.append({
+            "event": cur_p["event"],
+            "distance_km": cur_p["distance_km"],
+            "is_target_race": bool(cur_p.get("is_target_race", False)),
+            "current_time": cur_p["predicted_time"],
+            "current_pace": cur_p["predicted_pace"],
+            "realistic_85_time": p85["predicted_time"],
+            "realistic_85_pace": p85["predicted_pace"],
+            "realistic_85_pace_sec_km": p85["pace_sec_km"],
+            "realistic_85_delta_sec": d85,
+            "realistic_85_delta_fmt": _fmt_signed_delta(d85),
+            "ceiling_100_time": p100["predicted_time"],
+            "ceiling_100_pace": p100["predicted_pace"],
+            "ceiling_100_pace_sec_km": p100["pace_sec_km"],
+            "ceiling_100_delta_sec": d100,
+            "ceiling_100_delta_fmt": _fmt_signed_delta(d100),
+        })
+
+    return {
+        "race_id": upcoming_a_race.race_id,
+        "race_name": upcoming_a_race.name,
+        "race_date": upcoming_a_race.race_date.isoformat(),
+        "distance_km": round(float(upcoming_a_race.distance_km), 2),
+        "days_to_race": days_to_race,
+        "weeks_to_race": round(days_to_race / 7.0, 1),
+        "current_ctl": round(cur_ctl, 1),
+        "current_atl": round(cur_atl, 1),
+        "current_tsb": cur_tsb,
+        "carried_daily_cross_train_tss": round(avg_xt_tss, 1),
+        "cs_gain_cap_pct": 1.5,
+        "realistic_85": scen_85,
+        "ceiling_100": scen_100,
+        "comparison_rows": comparison_rows,
+    }
+
+def estimate_current_weekly_km(daily_metrics: Optional[List[dict]], fallback_km: float = 25.0) -> float:
+    """
+    Computes recency-weighted & disruption-resilient Week 1 starting volume (km/wk) (v5.6.1):
+    - True layoff / detraining (>= 28 days of history and avg_28d < 5.0 km/wk) -> 15.0 km safe ramp-in.
+    - Recency boost: when the athlete is actively building (last 14d avg > 28d avg), lifts anchor
+      toward last 14d average, capped at max(1.20 * avg_28d, 0.75 * proven_365d_peak) so recent ramp-ups
+      are not dragged down by older low-mileage weeks.
+    - Disruption resilience: when recent 28d contains INJURY/ILLNESS/TRAVEL/RTR/Post-Race recovery days,
+      blends toward prior 90d healthy volume (capped at max(1.25 * avg_wk, 0.75 * proven_365d_peak)).
+    - Active low-volume runners (< 20.0 km/wk) -> floored at 20.0 km/wk.
+    """
+    floor_km = 20.0
+    if not daily_metrics:
+        return round(max(floor_km, float(fallback_km)), 1)
+    recent = daily_metrics[-28:]
+    span_weeks = max(1.0, len(recent) / 7.0)
+    total_km = sum(float(m.get("run_km", 0.0) or 0.0) for m in recent)
+    avg_28d = total_km / span_weeks
+    if avg_28d < 5.0:
+        if len(daily_metrics) >= 28:
+            return 15.0
+        return round(max(floor_km, float(fallback_km)), 1)
+
+    hist_peak_km = estimate_historical_peak_weekly_km(daily_metrics)
+    avg_wk = avg_28d
+
+    # Recency-weighted anchor when athlete is actively ramping up over the last 14 days
+    if len(recent) >= 14:
+        recent_14 = recent[-14:]
+        avg_14d = sum(float(m.get("run_km", 0.0) or 0.0) for m in recent_14) / 2.0
+        if avg_14d > avg_28d:
+            recency_cap = max(avg_28d * 1.20, hist_peak_km * 0.75) if hist_peak_km > 0 else (avg_28d * 1.20)
+            avg_wk = min(avg_14d, recency_cap)
+
+    # Disruption resilience for illness, injury, travel, RTR gate, or post-race recovery down weeks
+    has_recent_disruption = any(
+        (m.get("state_tag") in ("INJURY", "ILLNESS", "TRAVEL"))
+        or bool(m.get("rtr_gate_active"))
+        or bool(m.get("post_race_recovery_active"))
+        for m in recent
+    )
+    if has_recent_disruption:
+        healthy_90 = [
+            float(m.get("run_km", 0.0) or 0.0)
+            for m in daily_metrics[-90:]
+            if m.get("state_tag") not in ("INJURY", "ILLNESS", "TRAVEL", "SYNC_GAP", "OFF_SEASON")
+            and not bool(m.get("rtr_gate_active"))
+            and not bool(m.get("post_race_recovery_active"))
+        ]
+        if len(healthy_90) >= 14:
+            healthy_wk = (sum(healthy_90) / len(healthy_90)) * 7.0
+            if healthy_wk > avg_wk:
+                disrupt_cap = max(avg_wk * 1.25, hist_peak_km * 0.75) if hist_peak_km > 0 else (avg_wk * 1.25)
+                avg_wk = min(healthy_wk, disrupt_cap)
+
+    return round(max(floor_km, min(140.0, avg_wk)), 1)
+
+
+def estimate_historical_peak_weekly_km(daily_metrics: Optional[List[dict]]) -> float:
+    """
+    Finds the athlete's highest sustained 28-day rolling weekly running volume (km/wk)
+    over the last 365 days so peak projections reflect proven capacity rather than a temporary dip.
+    """
+    if not daily_metrics:
+        return 0.0
+    window = daily_metrics[-365:]
+    if len(window) < 14:
+        return 0.0
+    kms = [float(m.get("run_km", 0.0) or 0.0) for m in window]
+    best_wk = 0.0
+    span = min(28, len(kms))
+    cur_sum = sum(kms[:span])
+    best_wk = max(best_wk, (cur_sum / span) * 7.0)
+    for i in range(span, len(kms)):
+        cur_sum += kms[i] - kms[i - span]
+        best_wk = max(best_wk, (cur_sum / span) * 7.0)
+    return round(min(150.0, best_wk), 1)
+
+
+def estimate_tss_per_km(daily_metrics: Optional[List[dict]], fallback_ratio: float = 6.8) -> float:
+    """
+    Computes the athlete's personal 60-day median `run_tss / run_km` ratio (clamped to 4.5..11.0).
+    Falls back to `6.8` when fewer than 5 valid running days exist in the 60-day window.
+    """
+    if not daily_metrics:
+        return round(float(fallback_ratio), 2)
+    ratios: List[float] = []
+    for m in daily_metrics[-60:]:
+        r_km = float(m.get("run_km", 0.0) or 0.0)
+        r_tss = float(m.get("run_tss", 0.0) or 0.0)
+        if r_km >= 3.0 and r_tss > 0.0:
+            ratio = r_tss / r_km
+            if 3.0 <= ratio <= 15.0:
+                ratios.append(ratio)
+    if len(ratios) < 5:
+        return round(float(fallback_ratio), 2)
+    med = statistics.median(ratios)
+    return round(max(4.5, min(11.0, med)), 2)
+
+
+def _completed_weeks(daily_metrics: Optional[List[dict]], current_monday: date, lookback_weeks: int = 6):
+    """Returns (weekly_km, disrupted) for the last `lookback_weeks` completed Mon-Sun weeks (oldest first).
+    Weeks with incomplete daily history are reported as km = -1.0 and disrupted = True."""
+    by_date = {}
+    for m in (daily_metrics or []):
+        try:
+            by_date[date.fromisoformat(str(m["date"])[:10])] = m
+        except (KeyError, ValueError, TypeError):
+            continue
+    weeks_km: List[float] = []
+    disrupted: List[bool] = []
+    for k in range(lookback_weeks, 0, -1):
+        w_start = current_monday - timedelta(weeks=k)
+        days = [w_start + timedelta(days=i) for i in range(7)]
+        if not all(d in by_date for d in days):
+            weeks_km.append(-1.0)
+            disrupted.append(True)
+            continue
+        weeks_km.append(sum(float(by_date[d].get("run_km", 0.0) or 0.0) for d in days))
+        n_dis = sum(
+            1 for d in days
+            if by_date[d].get("state_tag") in ("INJURY", "ILLNESS")
+            or by_date[d].get("rtr_gate_active")
+            or by_date[d].get("post_race_recovery_active")
+        )
+        disrupted.append(n_dis >= 3)
+    return weeks_km, disrupted
+
+
+def _is_deload_week(weeks_km: List[float], i: int) -> bool:
+    """A completed week is a planned deload when it sits in 45%–85% of the mean of the two weeks before it
+    (excluding 0 km / <45% full layoff weeks so missed weeks never trigger a deload rebound)."""
+    if i < 2 or weeks_km[i] < 0 or weeks_km[i - 1] < 0 or weeks_km[i - 2] < 0:
+        return False
+    ref = (weeks_km[i - 1] + weeks_km[i - 2]) / 2.0
+    return ref >= 15.0 and (0.45 * ref) <= weeks_km[i] <= (0.85 * ref)
+
+
+def estimate_cycle_position(daily_metrics: Optional[List[dict]], current_monday: date, lookback_weeks: int = 6) -> int:
+    """
+    Returns how many consecutive completed build weeks (0..3) precede `current_monday` since the
+    athlete's last deload / disruption week, so the 3:1 cycle is anchored to logged history instead
+    of restarting at "build week 1" every time the plan is rebuilt.
+    Weeks containing >= 3 INJURY/ILLNESS/return-to-run/post-race days or a layoff (<45% prior volume) also reset the cycle.
+    Returns 0 when fewer than 3 completed weeks of history are available.
+    """
+    weeks_km, disrupted = _completed_weeks(daily_metrics, current_monday, lookback_weeks)
+    if sum(1 for v in weeks_km if v >= 0) < 3:
+        return 0
+    count = 0
+    for i in range(len(weeks_km) - 1, -1, -1):
+        ref_i = ((weeks_km[i - 1] + weeks_km[i - 2]) / 2.0) if (i >= 2 and weeks_km[i - 1] >= 0 and weeks_km[i - 2] >= 0) else 0.0
+        is_layoff_wk = (ref_i >= 15.0 and weeks_km[i] < 0.45 * ref_i)
+        if weeks_km[i] < 0 or disrupted[i] or _is_deload_week(weeks_km, i) or is_layoff_wk:
+            break
+        count += 1
+    return min(3, count)
+
+
+def pre_deload_baseline_km(daily_metrics: Optional[List[dict]], current_monday: date) -> Optional[float]:
+    """When the most recent completed week was a deload, returns the mean of the two weeks before it
+    (the volume to rebound to); otherwise None."""
+    weeks_km, disrupted = _completed_weeks(daily_metrics, current_monday)
+    i = len(weeks_km) - 1
+    if i >= 2 and not disrupted[i] and _is_deload_week(weeks_km, i):
+        return round((weeks_km[i - 1] + weeks_km[i - 2]) / 2.0, 1)
+    return None
+
+
+def robust_build_anchor_km(daily_metrics: Optional[List[dict]], current_monday: date) -> Optional[float]:
+    """
+    Returns a deload- & single-missed-week-resilient anchor (km/wk) from the last 4 completed
+    weeks so a planned deload in the 28-day window or sporadic ~82% compliance does not drag
+    down Build Week 2/3 or trigger a downward volume spiral.
+    Skips rebound when the most recent completed week was a full layoff (<15 km or <45% prior avg).
+    """
+    weeks_km, disrupted = _completed_weeks(daily_metrics, current_monday, lookback_weeks=6)
+    recent_idxs = [i for i in range(max(0, len(weeks_km) - 4), len(weeks_km)) if weeks_km[i] >= 0 and not disrupted[i]]
+    if len(recent_idxs) < 2:
+        return None
+    latest_i = len(weeks_km) - 1
+    if latest_i >= 2 and weeks_km[latest_i] >= 0:
+        ref_latest = (max(0.0, weeks_km[latest_i - 1]) + max(0.0, weeks_km[latest_i - 2])) / 2.0
+        if weeks_km[latest_i] < 15.0 or (ref_latest >= 15.0 and weeks_km[latest_i] < 0.45 * ref_latest):
+            return None
+    non_deload = [weeks_km[i] for i in recent_idxs if not _is_deload_week(weeks_km, i) and weeks_km[i] >= 15.0]
+    if not non_deload:
+        return None
+    has_recent_deload = any(_is_deload_week(weeks_km, i) for i in recent_idxs)
+    if has_recent_deload:
+        # Preserve the latest pre-/post-deload build volume instead of averaging in the 78% deload week
+        return round(max(non_deload[-2:]), 1)
+    # Without a deload, 2nd-highest of the last 3-4 completed weeks ignores a single busy/missed week
+    # while still honoring a genuine multi-week voluntary step-down.
+    recent_vals = [weeks_km[i] for i in recent_idxs]
+    if len(recent_vals) >= 3:
+        return round(sorted(recent_vals)[-2], 1)
+    return round(max(recent_vals), 1)
+
+
+def classify_course_profile(
+    distance_km: float,
+    elevation_gain_m: float = 0.0,
+    elevation_loss_m: Optional[float] = None,
+    terrain: str = "ROAD",
+) -> str:
+    """
+    Classifies a race course into FLAT | UPHILL | DOWNHILL | UNDULATING.
+    Triggers hilly road specificity at >= 10 m/km gain OR >= 12 m/km loss (covering
+    hilly marathons, Two Oceans 56 km, and Comrades Up/Down ~89 km).
+    """
+    d = max(1.0, float(distance_km or 21.1))
+    gain = max(0.0, float(elevation_gain_m or 0.0))
+    loss = max(0.0, float(elevation_loss_m)) if elevation_loss_m is not None else gain
+    gain_ratio = gain / d
+    loss_ratio = loss / d
+    is_hilly = (str(terrain or "ROAD").upper() == "TRAIL") or (gain_ratio >= 10.0) or (loss_ratio >= 12.0)
+    if not is_hilly:
+        return "FLAT"
+    if loss_ratio >= 12.0 and loss_ratio >= gain_ratio * 1.25:
+        return "DOWNHILL"
+    if gain_ratio >= 10.0 and gain_ratio >= loss_ratio * 1.25:
+        return "UPHILL"
+    return "UNDULATING"
+
+
+def _peak_km_target_for_race(
+    start_km: float,
+    distance_km: Optional[float],
+    historical_peak_km: float = 0.0,
+    target_peak_km_override: Optional[float] = None,
+    weekly_time_budget_km: Optional[float] = None,
+) -> float:
+    """
+    Physiological Envelope Peak Volume Model (v5.4.4) — replaces static start_km multipliers:
+    1. Honors explicit athlete `target_peak_km_override` when provided (clamped 20..160 km/wk).
+    2. Uses race-distance physiological envelopes (recommended peak floor -> ceiling) combined
+       with the athlete's 365-day proven historical capacity (`historical_peak_km * 1.12`),
+       letting the week-by-week progressive ramp & CTL ramp cap govern what is safely reachable.
+    3. Optionally respects the athlete's weekly available time budget from `day_constraints`.
+    """
+    if target_peak_km_override is not None and float(target_peak_km_override) > 0:
+        return round(max(20.0, min(160.0, float(target_peak_km_override))), 1)
+
+    s = max(15.0, float(start_km))
+    hist = max(0.0, float(historical_peak_km or 0.0))
+
+    if distance_km is None:
+        base_target = max(s * 1.25, hist * 1.05, 35.0)
+        peak = min(base_target, 85.0)
+    else:
+        d = float(distance_km)
+        if d <= 12.0:
+            floor_t, ceil_t, mult = 42.0, 90.0, 1.20
+        elif d <= 25.0:
+            floor_t, ceil_t, mult = 55.0, 105.0, 1.30
+        elif d <= 45.0:
+            floor_t, ceil_t, mult = 70.0, 120.0, 1.45
+        elif d <= 65.0:
+            floor_t, ceil_t, mult = 85.0, 130.0, 1.55
+        else:
+            floor_t, ceil_t, mult = 100.0, 145.0, 1.65
+
+        proven_target = hist * 1.12 if hist > 0 else 0.0
+        peak = min(ceil_t, max(floor_t, s * mult, proven_target))
+
+    if weekly_time_budget_km is not None and float(weekly_time_budget_km) >= 20.0:
+        peak = min(peak, float(weekly_time_budget_km))
+
+    return round(max(s, peak), 1)
+
+
+def get_week_context_for_date(
+    target_day: date,
+    periodization: Optional[dict],
+    fallback_phase: str = "Build",
+    fallback_km: Optional[float] = None,
+) -> Tuple[str, Optional[float], float]:
+    """Resolves `(macrocycle_phase, week_target_km, week_target_vert_m)` for `target_day`."""
+    if not periodization or not periodization.get("weeks"):
+        return fallback_phase, fallback_km, 0.0
+    for wk in periodization["weeks"]:
+        try:
+            w_start = date.fromisoformat(wk["start_date"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        if w_start <= target_day < (w_start + timedelta(days=7)):
+            return str(wk.get("phase") or fallback_phase), float(wk["target_km"]), float(wk.get("target_vert_m", 0.0))
+    last_wk = periodization["weeks"][-1]
+    return (
+        str(last_wk.get("phase") or fallback_phase),
+        float(last_wk.get("target_km", fallback_km or 50.0)),
+        float(last_wk.get("target_vert_m", 0.0)),
+    )
+
+
+def build_periodization_plan(
+    races: List[RaceGoal],
+    horizon_weeks: int = 52,
+    base_weekly_km: Optional[float] = None,
+    current_weekly_km: Optional[float] = None,
+    daily_metrics: Optional[List[dict]] = None,
+    tss_per_km: Optional[float] = None,
+    max_volume_ramp_pct: float = 0.08,
+    compliance_throttle: bool = False,
+    max_ctl_ramp_per_week: float = 6.0,
+    weekly_time_budget_km: Optional[float] = None,
+    starting_weekly_km_override: Optional[float] = None,
+    today: Optional[date] = None,
+) -> dict:
+    """
+    Individualized Progressive 104-week Multi-Goal Periodization Engine (v4.2).
+    - Anchors Week 1 to actual 28-day rolling running volume (floored at 20.0 km),
+      protected against deload-window drag and single-week dips.
+    - Uses personal 60-day median `run_tss / run_km` (fallback 6.8) for weekly `target_tss`.
+    - Ramps weekly mileage progressively (+5-8%/wk with 3:1 deload step-backs) toward
+      race-distance physiological peak envelopes.
+    """
+    today = today or date.today()
+    monday = today - timedelta(days=today.weekday())
+
+    # Retain recently completed races (past 3 weeks) so Post-Race Recovery and Post-B-Race Recovery
+    # continue to execute live after race day instead of vanishing at midnight.
+    recent_race_cutoff = monday - timedelta(weeks=3)
+    relevant_races = sorted([r for r in races if r.race_date >= recent_race_cutoff], key=lambda r: r.race_date)
+    future_races = [r for r in relevant_races if r.race_date >= today]
+    a_races = [r for r in relevant_races if r.priority.upper() == "A"]
+
+    if horizon_weeks <= 0:
+        if future_races:
+            max_w = ((future_races[-1].race_date - monday).days // 7) + 4
+            horizon_weeks = max(16, min(104, max_w))
+        else:
+            horizon_weeks = 26
+    horizon_weeks = max(16, min(104, horizon_weeks))
+
+    # Index upcoming races for display (w_idx >= 0) and recent races (w_idx >= -3) for recovery.
+    race_by_week: Dict[int, List[RaceGoal]] = {}
+    for r in future_races:
+        w_idx = (r.race_date - monday).days // 7
+        if w_idx >= 0:
+            race_by_week.setdefault(w_idx, []).append(r)
+
+    a_race_week_map: Dict[int, RaceGoal] = {}
+    for r in a_races:
+        w_idx = (r.race_date - monday).days // 7
+        if w_idx >= -3:
+            if w_idx not in a_race_week_map or r.distance_km > a_race_week_map[w_idx].distance_km:
+                a_race_week_map[w_idx] = r
+    a_race_weeks = sorted(a_race_week_map.keys())
+
+    # Track stepping-stone qualifier B-races (>= 40 km or is_qualifier=True) preceding an ultra A-race (>= 50 km)
+    qualifier_b_map: Dict[int, RaceGoal] = {}
+    long_b_race_weeks = set()
+    for r in relevant_races:
+        if r.priority.upper() == "B":
+            w_idx = (r.race_date - monday).days // 7
+            if w_idx < -2:
+                continue
+            is_qual_dist = float(r.distance_km) >= 40.0 or bool(getattr(r, "is_qualifier", False))
+            has_later_ultra_a = any(
+                aw > w_idx and float(a_race_week_map[aw].distance_km) >= 50.0
+                for aw in a_race_weeks
+            )
+            if is_qual_dist and has_later_ultra_a:
+                if w_idx not in qualifier_b_map or r.distance_km > qualifier_b_map[w_idx].distance_km:
+                    qualifier_b_map[w_idx] = r
+            elif float(r.distance_km) >= 40.0:
+                long_b_race_weeks.add(w_idx)
+
+    auto_detected_km = (
+        estimate_current_weekly_km(daily_metrics, fallback_km=base_weekly_km or 25.0)
+        if daily_metrics is not None
+        else (max(20.0, float(base_weekly_km)) if base_weekly_km is not None else 40.0)
+    )
+    starting_anchor_source = "AUTO_28D"
+    if current_weekly_km is not None:
+        initial_km = max(15.0, float(current_weekly_km))
+    elif starting_weekly_km_override is not None and float(starting_weekly_km_override) > 0:
+        initial_km = round(max(15.0, min(150.0, float(starting_weekly_km_override))), 1)
+        starting_anchor_source = "MANUAL_OVERRIDE"
+    else:
+        initial_km = auto_detected_km
+        rebound_km = pre_deload_baseline_km(daily_metrics, monday)
+        if rebound_km is not None and rebound_km > initial_km:
+            # Last week was a planned deload: rebound to the pre-deload volume instead of anchoring
+            # on a 28-day average that the deload itself dragged down.
+            initial_km = min(rebound_km, round(initial_km * 1.25, 1))
+        elif initial_km >= 20.0:
+            # Prevent a planned deload still inside the 28-day window (Build W2/W3) or a sporadic
+            # missed-run week from dragging down the active build baseline.
+            robust_km = robust_build_anchor_km(daily_metrics, monday)
+            if robust_km is not None and robust_km > initial_km:
+                initial_km = min(robust_km, round(initial_km * 1.25, 1))
+
+    personal_tss_ratio = (
+        round(max(4.5, min(11.0, float(tss_per_km))), 2)
+        if tss_per_km is not None
+        else estimate_tss_per_km(daily_metrics, fallback_ratio=6.8)
+    )
+    historical_peak_km = estimate_historical_peak_weekly_km(daily_metrics)
+    ctl_ramp_scale = max(0.65, min(1.45, float(max_ctl_ramp_per_week or 6.0) / 6.0))
+    base_ramp = max(0.05, min(0.085, float(max_volume_ramp_pct)))
+    ramp_cap = round(max(0.045, min(0.115, base_ramp * ctl_ramp_scale)), 4)
+    abs_step_cap = round(max(2.2, min(6.5, 3.8 * ctl_ramp_scale)), 2)
+
+    start_km = initial_km
+    running_base_km = start_km
+    peak_reached_km = start_km
+    build_weeks_in_cycle = estimate_cycle_position(daily_metrics, monday)
+    pre_qual_base_by_week: Dict[int, float] = {}
+    weeks = []
+
+    for w in range(horizon_weeks):
+        w_start = monday + timedelta(weeks=w)
+        w_races = race_by_week.get(w, [])
+
+        post_a_matches = [
+            (w - aw, 3 if float(a_race_week_map[aw].distance_km) > 65.0 else 2)
+            for aw in a_race_weeks
+            if 0 < (w - aw) <= (3 if float(a_race_week_map[aw].distance_km) > 65.0 else 2)
+        ]
+        post_a = bool(post_a_matches)
+        next_a_list = [aw for aw in a_race_weeks if aw >= w]
+        weeks_to_a = (next_a_list[0] - w) if next_a_list else None
+        next_a_obj = a_race_week_map[next_a_list[0]] if next_a_list else None
+        next_a_dist = next_a_obj.distance_km if next_a_obj else None
+        next_a_elev = float(getattr(next_a_obj, "elevation_gain_m", 0.0) or 0.0) if next_a_obj else 0.0
+        next_a_loss = (
+            float(next_a_obj.effective_elevation_loss_m())
+            if (next_a_obj is not None and hasattr(next_a_obj, "effective_elevation_loss_m"))
+            else next_a_elev
+        )
+        next_a_terrain = str(getattr(next_a_obj, "terrain", "ROAD") or "ROAD").upper() if next_a_obj else "ROAD"
+        next_a_vert_ratio = (next_a_elev / next_a_dist) if (next_a_dist and next_a_dist > 0) else 0.0
+        next_a_loss_ratio = (next_a_loss / next_a_dist) if (next_a_dist and next_a_dist > 0) else 0.0
+        course_profile = classify_course_profile(next_a_dist or 21.1, next_a_elev, next_a_loss, next_a_terrain)
+        is_trail_or_hilly = (course_profile != "FLAT")
+        eff_vert_ratio = max(next_a_vert_ratio, 18.0 if next_a_terrain == "TRAIL" else 10.0) if is_trail_or_hilly else 0.0
+        eff_loss_ratio = max(next_a_loss_ratio, eff_vert_ratio) if is_trail_or_hilly else 0.0
+        next_a_peak_override = getattr(next_a_obj, "target_peak_km", None) if next_a_obj is not None else None
+        cycle_peak_km = _peak_km_target_for_race(
+            start_km,
+            next_a_dist,
+            historical_peak_km=historical_peak_km,
+            target_peak_km_override=next_a_peak_override,
+            weekly_time_budget_km=weekly_time_budget_km,
+        )
+        taper_len = 3 if (next_a_dist is not None and float(next_a_dist) > 65.0) else 2
+
+        same_week_past_a = (w == 0 and 0 in a_race_week_map and a_race_week_map[0].race_date < today)
+        same_week_past_q = (w == 0 and 0 in qualifier_b_map and qualifier_b_map[0].race_date < today)
+
+        is_deload = False
+        if any(r.priority == "A" for r in w_races):
+            phase = "Race Week (A)"
+            target_km = round(peak_reached_km * 0.50, 1)
+            focus = "Race execution, neuromuscular sharpness, full glycogen loading."
+            key_sessions = "2x 20m easy + strides | A-Race Execution"
+            build_weeks_in_cycle = 0
+        elif post_a or same_week_past_a:
+            phase = "Post-Race Recovery"
+            if same_week_past_a:
+                rec_len = 3 if float(a_race_week_map[0].distance_km) > 65.0 else 2
+                off = 1
+            else:
+                off, rec_len = min(post_a_matches, key=lambda x: x[0])
+            if rec_len == 3:
+                rec_mult = 0.35 if off == 1 else (0.55 if off == 2 else 0.72)
+            else:
+                rec_mult = 0.42 if off == 1 else 0.62
+            target_km = round(peak_reached_km * rec_mult, 1)
+            focus = "Tissue repair, autonomic rebound, zero structured intensity."
+            key_sessions = "Easy Z1-Z2 jogging / cross-training only"
+            if not same_week_past_a and off == rec_len:
+                running_base_km = max(20.0, round(peak_reached_km * 0.72, 1))
+                peak_reached_km = running_base_km
+                start_km = running_base_km
+            build_weeks_in_cycle = 0
+        elif weeks_to_a is not None and weeks_to_a <= taper_len:
+            phase = "Taper"
+            if taper_len == 3:
+                taper_mult = 0.80 if weeks_to_a == 3 else (0.65 if weeks_to_a == 2 else 0.50)
+            else:
+                taper_mult = 0.74 if weeks_to_a == 2 else 0.58
+            target_km = round(peak_reached_km * taper_mult, 1)
+            focus = "Reduce volume 20-50%, maintain brief race-pace touchpoints and fresh legs."
+            key_sessions = "Short Threshold touchpoint | Easy Z2 + Strides"
+            build_weeks_in_cycle = 0
+        else:
+            if weeks_to_a is not None:
+                # Distance-aware build urgency (still strictly bounded by CTL-coupled ramp_cap)
+                dist_urgency = 0.78 if (next_a_dist is not None and next_a_dist <= 12.0) else (
+                    0.88 if (next_a_dist is not None and next_a_dist <= 25.0) else (
+                        0.96 if (next_a_dist is not None and next_a_dist <= 45.0) else 1.0
+                    )
+                )
+                if weeks_to_a <= (taper_len + 4):
+                    phase = "Peak / Specific"
+                    phase_step = ramp_cap * 0.85 * dist_urgency
+                    phase_cap = cycle_peak_km
+                    focus = "Race-pace finish long runs, threshold intervals, and race fueling."
+                    key_sessions = "Race-Pace Long Run | Threshold | VO2max"
+                elif weeks_to_a <= 14:
+                    phase = "Build"
+                    phase_step = ramp_cap * 1.00 * dist_urgency
+                    phase_cap = cycle_peak_km * 0.96
+                    focus = "Lactate threshold expansion, hill strength, and progressive aerobic volume."
+                    key_sessions = "Threshold | Hill Repeats | Progressive Long Run"
+                elif weeks_to_a <= 24:
+                    phase = "General Prep"
+                    phase_step = ramp_cap * 0.88 * dist_urgency
+                    phase_cap = cycle_peak_km * 0.88
+                    focus = "Aerobic base, hill repeats, strides, and mechanical durability."
+                    key_sessions = "Easy + Strides | Hill Repeats | Long Run"
+                else:
+                    phase = "Long-Term Foundation"
+                    phase_step = ramp_cap * 0.72 * dist_urgency
+                    phase_cap = cycle_peak_km * 0.82
+                    focus = "Consistent aerobic frequency, strides, and injury resilience."
+                    key_sessions = "Aerobic Base | Strides | Cross-Training"
+            else:
+                phase = "General Base"
+                phase_step = ramp_cap * 0.75
+                phase_cap = cycle_peak_km
+                focus = "Build aerobic durability with 3:1 progressive wave loading."
+                key_sessions = "Easy + Strides | Tempo Z3 | Long Run"
+
+            has_b_race = any(r.priority == "B" for r in w_races)
+            post_qual_match = None
+            for qw, q_race in qualifier_b_map.items():
+                q_rec_len = 2 if float(q_race.distance_km) >= 50.0 else 1
+                if 0 < (w - qw) <= q_rec_len:
+                    post_qual_match = (qw, w - qw, q_rec_len, q_race)
+                    break
+
+            if same_week_past_q:
+                q_race = qualifier_b_map[0]
+                is_deload = True
+                phase = "Post-B-Race Recovery"
+                q_rec_len = 2 if float(q_race.distance_km) >= 50.0 else 1
+                rec_mult = 0.45 if q_rec_len == 2 else 0.55
+                target_km = round(running_base_km * rec_mult, 1)
+                focus = f"Post-qualifier tissue repair ({q_race.name}, {q_race.distance_km:g} km); easy aerobic only before ultra peak."
+                key_sessions = "Easy Z1-Z2 recovery runs only"
+                build_weeks_in_cycle = 0
+            elif w in qualifier_b_map:
+                pre_qual_base_by_week[w] = running_base_km
+                phase = "Qualifier Mini-Taper"
+                target_km = round(running_base_km * 0.72, 1)
+                focus = "Fresh legs for seeding qualifier / stepping-stone B-race without losing ultra aerobic base."
+                key_sessions = "2x Easy Z2 + Strides | Qualifier B-Race Execution"
+                build_weeks_in_cycle = 0
+            elif post_qual_match is not None:
+                qw, q_off, q_rec_len, q_race = post_qual_match
+                pre_q_km = pre_qual_base_by_week.get(qw, running_base_km)
+                is_deload = True
+                phase = "Post-B-Race Recovery"
+                if q_rec_len == 2:
+                    rec_mult = 0.45 if q_off == 1 else 0.68
+                else:
+                    rec_mult = 0.55
+                target_km = round(pre_q_km * rec_mult, 1)
+                focus = f"Post-qualifier tissue repair ({q_race.name}, {q_race.distance_km:g} km); easy aerobic only before ultra peak."
+                key_sessions = "Easy Z1-Z2 recovery runs only"
+                if q_off == q_rec_len:
+                    # Preserve >= 90% of pre-qualifier base for smooth handoff into ultra Peak / Specific
+                    running_base_km = max(20.0, round(pre_q_km * 0.92, 1))
+                build_weeks_in_cycle = 0
+            elif has_b_race:
+                phase = "B-Race Mini-Taper"
+                target_km = round(running_base_km * 0.78, 1)
+                key_sessions = "Easy Z2 + Strides | B-Race Effort"
+                build_weeks_in_cycle = 0
+            elif (w - 1) in long_b_race_weeks:
+                is_deload = True
+                phase = "Post-B-Race Recovery"
+                target_km = round(running_base_km * 0.62, 1)
+                focus = "Post-stepping-stone race tissue repair (marathon/ultra B-race); easy aerobic only."
+                key_sessions = "Easy Z1-Z2 recovery runs only"
+                build_weeks_in_cycle = 0
+            elif build_weeks_in_cycle >= 3:
+                is_deload = True
+                phase = f"{phase} (Deload)"
+                target_km = round(running_base_km * 0.78, 1)
+                # Resume next block at 100% of pre-deload running_base_km (no artificial 6% detraining decay)
+                build_weeks_in_cycle = 0
+            else:
+                if not compliance_throttle and (w > 0 or build_weeks_in_cycle > 0):
+                    step_km = max(running_base_km * phase_step, 1.5 * ctl_ramp_scale)
+                    max_allowed_step = max(running_base_km * ramp_cap, abs_step_cap)
+                    next_km = running_base_km + min(step_km, max_allowed_step)
+                    running_base_km = round(max(running_base_km, min(phase_cap, next_km)), 1)
+                target_km = round(running_base_km, 1)
+                peak_reached_km = max(peak_reached_km, target_km)
+                build_weeks_in_cycle += 1
+
+        target_tss = int(round(target_km * personal_tss_ratio))
+
+        # Weekly vertical gain target (m) for Trail/hilly A-races, tapering cleanly before race week
+        if is_trail_or_hilly and eff_vert_ratio > 0:
+            if phase == "Race Week (A)":
+                vert_phase_scale = 0.25
+            elif phase == "Post-Race Recovery":
+                vert_phase_scale = 0.20
+            elif phase == "Taper":
+                vert_phase_scale = 0.55 if weeks_to_a == 2 else 0.35
+            elif is_deload or phase == "B-Race Mini-Taper":
+                vert_phase_scale = 0.65
+            elif phase == "Peak / Specific":
+                vert_phase_scale = 1.00
+            elif phase == "Build":
+                vert_phase_scale = 0.85
+            else:
+                vert_phase_scale = 0.65
+            target_vert_m = int(round((target_km * eff_vert_ratio * vert_phase_scale) / 25.0) * 25)
+            target_loss_m = int(round((target_km * eff_loss_ratio * vert_phase_scale) / 25.0) * 25)
+        else:
+            target_vert_m = 0
+            target_loss_m = 0
+
+        weeks.append({
+            "week_num": w + 1,
+            "start_date": w_start.isoformat(),
+            "phase": phase,
+            "is_deload": is_deload,
+            "target_km": target_km,
+            "target_tss": target_tss,
+            "target_vert_m": target_vert_m,
+            "target_loss_m": target_loss_m,
+            "course_profile": course_profile,
+            "focus": focus,
+            "key_sessions": key_sessions,
+            "races": [{
+                "race_id": r.race_id, "name": r.name, "priority": r.priority,
+                "distance_km": r.distance_km, "elevation_gain_m": r.elevation_gain_m,
+                "elevation_loss_m": r.effective_elevation_loss_m(),
+                "terrain": r.terrain, "is_qualifier": bool(getattr(r, "is_qualifier", False)),
+                "date": r.race_date.isoformat()
+            } for r in w_races],
+        })
+
+    primary_race = get_primary_upcoming_race(races, today=today)
+    primary_terrain = str(getattr(primary_race, "terrain", "ROAD") or "ROAD").upper() if primary_race else "ROAD"
+    primary_elev = float(getattr(primary_race, "elevation_gain_m", 0.0) or 0.0) if primary_race else 0.0
+    primary_loss = float(primary_race.effective_elevation_loss_m()) if primary_race else 0.0
+    primary_dist = float(primary_race.distance_km) if primary_race else 21.1
+    primary_profile = classify_course_profile(primary_dist, primary_elev, primary_loss, primary_terrain)
+    peak_proj_km = round(max((wk["target_km"] for wk in weeks), default=initial_km), 1)
+
+    # Peak feasibility check against next upcoming A-race target peak
+    upcoming_a_weeks = [aw for aw in a_race_weeks if aw >= 0]
+    first_a_idx = upcoming_a_weeks[0] if upcoming_a_weeks else None
+    first_a_race = a_race_week_map[first_a_idx] if first_a_idx is not None else None
+    goal_peak_km = None
+    peak_feasible = True
+    shortfall_km = 0.0
+    feasibility_warning = None
+    if first_a_race is not None:
+        goal_peak_km = _peak_km_target_for_race(
+            initial_km,
+            float(first_a_race.distance_km),
+            historical_peak_km=historical_peak_km,
+            target_peak_km_override=getattr(first_a_race, "target_peak_km", None),
+            weekly_time_budget_km=weekly_time_budget_km,
+        )
+        pre_race_end = min(len(weeks), first_a_idx + 1)
+        pre_race_peak = round(max((wk["target_km"] for wk in weeks[:pre_race_end]), default=initial_km), 1)
+        if pre_race_end > 0 and first_a_idx < horizon_weeks and pre_race_peak < (goal_peak_km - 1.5):
+            peak_feasible = False
+            shortfall_km = round(goal_peak_km - pre_race_peak, 1)
+            feasibility_warning = (
+                f"Projected peak ({pre_race_peak:.1f} km/wk) falls {shortfall_km:.1f} km/wk short of your "
+                f"{goal_peak_km:.1f} km/wk target before {first_a_race.name} ({first_a_idx}w out). "
+                "Increase Starting Volume Override, raise Max Weekly CTL Ramp, or lower Peak km/wk on the race."
+            )
+
+    override_guardrail_note = None
+    if starting_anchor_source == "MANUAL_OVERRIDE" and daily_metrics is not None:
+        jump_km = round(initial_km - auto_detected_km, 1)
+        if jump_km > max(auto_detected_km * 0.15, 6.0):
+            override_guardrail_note = (
+                f"Manual Starting Volume ({initial_km:.1f} km/wk) is +{jump_km:.1f} km/wk above recent logged "
+                f"volume ({auto_detected_km:.1f} km/wk); bridging rapidly may trigger daily volume-ramp or ACWR cautions."
+            )
+
+    return {
+        "horizon_weeks": horizon_weeks,
+        "starting_weekly_km": round(initial_km, 1),
+        "auto_detected_weekly_km": round(auto_detected_km, 1),
+        "starting_anchor_source": starting_anchor_source,
+        "historical_peak_km": historical_peak_km,
+        "effective_ramp_cap_pct": round(ramp_cap * 100.0, 1),
+        "max_ctl_ramp_per_week": round(float(max_ctl_ramp_per_week or 6.0), 1),
+        "tss_per_km": personal_tss_ratio,
+        "compliance_throttle": bool(compliance_throttle),
+        "peak_projected_km": peak_proj_km,
+        "peak_feasibility": {
+            "feasible": peak_feasible,
+            "goal_peak_km": goal_peak_km,
+            "projected_peak_km": peak_proj_km,
+            "shortfall_km": shortfall_km,
+            "warning": feasibility_warning,
+            "override_guardrail_note": override_guardrail_note,
+        },
+        "peak_projected_vert_m": max((wk.get("target_vert_m", 0) for wk in weeks), default=0),
+        "peak_projected_loss_m": max((wk.get("target_loss_m", 0) for wk in weeks), default=0),
+        "active_phase": weeks[0]["phase"] if weeks else "General Base",
+        "active_week_target_km": weeks[0]["target_km"] if weeks else round(initial_km, 1),
+        "active_week_target_vert_m": weeks[0].get("target_vert_m", 0) if weeks else 0,
+        "active_week_target_loss_m": weeks[0].get("target_loss_m", 0) if weeks else 0,
+        "target_race_distance_km": primary_dist,
+        "target_race_terrain": primary_terrain,
+        "target_race_elevation_gain_m": round(primary_elev, 0),
+        "target_race_elevation_loss_m": round(primary_loss, 0),
+        "target_race_course_profile": primary_profile,
+        "weeks": weeks,
+    }
+
+
+def _advance_recency(rec: dict, executed_type: str) -> dict:
+    """Updates stimulus recency counters by +1 day, resetting counters satisfied by executed_type."""
+    nxt = {k: min(30, int(v) + 1) for k, v in rec.items()}
+    wt = (executed_type or "REST").upper()
+    if wt == "REST":
+        nxt["days_since_rest"] = 1
+    if wt in LONG_TYPES or wt in ("RACE_EXECUTION", "B2B_FATIGUE_RUN"):
+        nxt["days_since_long_run"] = 1
+    if wt in HIGH_INTENSITY_TYPES or wt in ("TEMPO_Z3", "RACE_EXECUTION", "DOWNHILL_CONDITIONING"):
+        nxt["days_since_high_intensity"] = 1
+    if wt == "THRESHOLD":
+        nxt["days_since_threshold"] = 1
+    elif wt == "VO2MAX":
+        nxt["days_since_vo2max"] = 1
+    elif wt in ("HILL_REPS", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING"):
+        nxt["days_since_hills"] = 1
+    elif wt == "TEMPO_Z3":
+        nxt["days_since_tempo"] = 1
+    elif wt == "EASY_STRIDES":
+        nxt["days_since_strides"] = 1
+    nxt["days_since_hard_or_long"] = min(nxt["days_since_long_run"], nxt["days_since_high_intensity"])
+    return nxt
+
+
+def _advance_recency_from_activities(
+    rec: dict,
+    day_runs: List[SanitizedActivity],
+    zones_info: Optional[dict] = None,
+) -> dict:
+    """Advances stimulus recency by +1 day using the actual running activities logged on that day."""
+    nxt = {k: min(30, int(v) + 1) for k, v in rec.items()}
+    if "long_run_threshold_min" in rec:
+        nxt["long_run_threshold_min"] = rec["long_run_threshold_min"]
+    lr_thresh = float(rec.get("long_run_threshold_min", 75.0) or 75.0)
+    for a in day_runs:
+        name_l = (a.name or "").lower()
+        if _is_long_run_activity(a, min_duration_min=lr_thresh):
+            nxt["days_since_long_run"] = 1
+        if _is_high_intensity_activity(a, zones_info):
+            nxt["days_since_high_intensity"] = 1
+        if name_has(name_l, "threshold") or (a.is_interval_or_race and not name_has(name_l, "vo2", "vo2max", "vo2 max", "hill")):
+            nxt["days_since_threshold"] = 1
+        if name_has(name_l, "vo2", "vo2max", "vo2 max") or ((a.time_in_zones_min or {}).get("Z5", 0.0) >= 6.0):
+            nxt["days_since_vo2max"] = 1
+        if name_has(name_l, "hill", "climb", "climbing", "descent", "downhill"):
+            nxt["days_since_hills"] = 1
+        if name_has(name_l, "tempo") or ((a.time_in_zones_min or {}).get("Z3", 0.0) >= 15.0):
+            nxt["days_since_tempo"] = 1
+            nxt["days_since_high_intensity"] = 1
+        if name_has(name_l, "stride"):
+            nxt["days_since_strides"] = 1
+    nxt["days_since_hard_or_long"] = min(nxt["days_since_long_run"], nxt["days_since_high_intensity"])
+    return nxt
+
+def _tid_from_daily_deque(daily_tid_list: List[tuple]) -> dict:
+    last7 = daily_tid_list[-7:]
+    low_m = sum(x[0] for x in last7)
+    mod_m = sum(x[1] for x in last7)
+    high_m = sum(x[2] for x in last7)
+    total = low_m + mod_m + high_m
+    if total <= 0:
+        return {"low_pct": 100.0, "mod_pct": 0.0, "high_pct": 0.0, "total_run_min": 0.0}
+    return {
+        "low_pct": round((low_m / total) * 100.0, 1),
+        "mod_pct": round((mod_m / total) * 100.0, 1),
+        "high_pct": round((high_m / total) * 100.0, 1),
+        "total_run_min": round(total, 1),
+    }
+
+
+def _weather_for_sim_day(weather_info: Optional[dict], sim_day: date) -> Optional[dict]:
+    """Extracts a day-specific forecast dict from Open-Meteo `forecast_5d` for Days 1..4 simulation."""
+    if not isinstance(weather_info, dict):
+        return None
+    f5d = weather_info.get("forecast_5d")
+    if not isinstance(f5d, list) or not f5d:
+        return None
+    by_day = {
+        str(d.get("date") or "")[:10]: d
+        for d in f5d
+        if isinstance(d, dict) and d.get("date")
+    }
+    cur = by_day.get(sim_day.isoformat())
+    if not cur or cur.get("temp_c") is None or cur.get("dew_point_c") is None:
+        return None
+    cur_sum = float(cur.get("heat_sum_c") or (float(cur["temp_c"]) + float(cur["dew_point_c"])))
+    nxt = by_day.get((sim_day + timedelta(days=1)).isoformat())
+    cooler_ahead = False
+    if nxt and nxt.get("temp_c") is not None and nxt.get("dew_point_c") is not None:
+        nxt_sum = float(nxt.get("heat_sum_c") or (float(nxt["temp_c"]) + float(nxt["dew_point_c"])))
+        cur_lvl = str(cur.get("level") or "").upper()
+        nxt_lvl = str(nxt.get("level") or "").upper()
+        if (cur_sum - nxt_sum) >= 4.0 or (cur_lvl in ("HOT", "EXTREME") and nxt_lvl in ("COOL", "WARM")):
+            cooler_ahead = True
+    return {
+        "temp_c": float(cur["temp_c"]),
+        "dew_point_c": float(cur["dew_point_c"]),
+        "heat_sum_c": cur_sum,
+        "level": str(cur.get("level") or "COOL").upper(),
+        "cooler_day_ahead": cooler_ahead,
+    }
+
+
+def build_14day_schedule(
+    today_adaptation: dict,
+    zones_info: dict,
+    modality: str = "HYBRID",
+    current_ctl: float = 50.0,
+    target_race_distance_km: float = 21.1,
+    macrocycle_phase: str = "Build",
+    weekly_schedule: Optional[dict] = None,
+    max_weekday_run_min: int = 75,
+    cfg: Optional[EngineConfig] = None,
+    daily_metrics: Optional[List[dict]] = None,
+    sanitized_activities: Optional[List[SanitizedActivity]] = None,
+    state_vector: Optional[dict] = None,
+    start_day: Optional[date] = None,
+    periodization: Optional[dict] = None,
+    races: Optional[List[RaceGoal]] = None,
+    weather_info: Optional[dict] = None,
+    indoor_treadmill: bool = False,
+) -> List[dict]:
+    """
+    v4.2 Phase- & Race-Aware Rolling 14-Day Forward Simulator.
+    - Resolves each projected day's `macrocycle_phase` and `week_target_km` from
+      `periodization['weeks']` by date instead of freezing today's phase across all 14 days.
+    - Locks scheduled A/B race dates as `RACE_EXECUTION` with a 48h pre-race shakeout (`EASY_STRIDES`/`REST`).
+    - Updates simulated CTL, ATL, mechanical load, stimulus recency, and 7-day TID day-by-day.
+    """
+    sim_cfg = cfg or EngineConfig()
+    today = start_day or (date.fromisoformat(today_adaptation["date"]) if today_adaptation.get("date") else date.today())
+    constraints = normalize_day_constraints(sim_cfg.day_constraints)
+
+    if state_vector is None:
+        state_vector = compute_athlete_state_vector(
+            today,
+            daily_metrics or [],
+            sanitized_activities or [],
+            zones_info,
+            sim_cfg,
+        )
+
+    upto_dm = [m for m in (daily_metrics or []) if str(m.get("date") or "")[:10] <= today.isoformat()]
+    eff_dm = upto_dm if upto_dm else (daily_metrics or [])
+    latest_m = (eff_dm[-1] if eff_dm else {})
+    sim_ctl = float(latest_m.get("ctl", current_ctl))
+    sim_atl = float(latest_m.get("atl", current_ctl))
+    alpha_ctl = 1.0 - math.exp(-1.0 / sim_cfg.tau1_fitness)
+    alpha_atl = 1.0 - math.exp(-1.0 / sim_cfg.tau2_fatigue)
+
+    mech_hist = [float(m.get("mechanical_load", 0.0)) for m in eff_dm[-28:]]
+    while len(mech_hist) < 28:
+        mech_hist.insert(0, 0.0)
+    vert_hist = [float(m.get("elevation_gain_m", 0.0)) for m in eff_dm[-28:]]
+    while len(vert_hist) < 28:
+        vert_hist.insert(0, 0.0)
+    loss_hist = [float(m.get("elevation_loss_m", 0.0)) for m in eff_dm[-28:]]
+    while len(loss_hist) < 28:
+        loss_hist.insert(0, 0.0)
+
+    # Propagate active RTR / Post-Race Recovery gates across simulated days i >= 1
+    sim_rtr_active = bool(latest_m.get("rtr_gate_active", False))
+    sim_rtr_day = int(latest_m.get("rtr_day", 0) or 0)
+    sim_rtr_total = int(latest_m.get("rtr_total_days", 0) or 0)
+    sim_rtr_break_type = latest_m.get("rtr_break_type")
+    sim_pr_active = bool(latest_m.get("post_race_recovery_active", False))
+    sim_pr_day = int(latest_m.get("post_race_day", 0) or 0)
+    sim_pr_total = int(latest_m.get("post_race_total_days", 0) or 0)
+
+    def _sim_rtr_cap(day_n: int, tot_n: int) -> float:
+        return 0.50 if day_n <= max(1, tot_n // 2) else 0.75
+
+    def _sim_pr_cap(day_n: int, tot_n: int) -> float:
+        rest_d = 3 if tot_n >= 14 else (2 if tot_n >= 10 else 1)
+        if day_n <= rest_d:
+            return 0.0
+        half_pt = rest_d + max(1, (tot_n - rest_d) // 2)
+        return 0.45 if day_n <= half_pt else 0.70
+
+    daily_tid_hist: List[tuple] = []
+    acts_by_day: Dict[date, List[SanitizedActivity]] = {}
+    for a in (sanitized_activities or []):
+        acts_by_day.setdefault(a.activity_date, []).append(a)
+    for back in range(7, 0, -1):
+        d_prev = today - timedelta(days=back)
+        l_m = m_m = h_m = 0.0
+        for a in acts_by_day.get(d_prev, []):
+            al, am, ah = _classify_activity_zones_min(a, zones_info)
+            l_m += al
+            m_m += am
+            h_m += ah
+        daily_tid_hist.append((l_m, m_m, h_m))
+
+    sim_rec = dict(state_vector["stimulus_recency"])
+    sim_fatigue = dict(state_vector["fatigue_context"])
+    sim_fatigue["last_quality_failed"] = False
+
+    init_wp = state_vector.get("week_progress") or compute_week_progress(today, sanitized_activities or [], sim_cfg)
+    sim_week_completed_km = float(init_wp.get("completed_km", 0.0))
+    sim_week_monday = today - timedelta(days=today.weekday())
+    z_map_sim = {z["zone"]: z for z in (zones_info or {}).get("zones", [])}
+    sim_z2_sec_km = (float(z_map_sim["Z2"]["pace_fast_sec"]) + float(z_map_sim["Z2"]["pace_slow_sec"])) / 2.0 if "Z2" in z_map_sim else 330.0
+
+    schedule: List[dict] = []
+
+    for i in range(14):
+        d = today + timedelta(days=i)
+        d_monday = d - timedelta(days=d.weekday())
+        if d_monday != sim_week_monday:
+            sim_week_monday = d_monday
+            sim_week_completed_km = 0.0
+        day_dc = resolve_day_constraint(sim_cfg, d)
+        day_role = day_dc["role"]
+        day_is_override = bool(day_dc.get("is_override", False))
+        day_phase, day_week_km, day_week_vert = get_week_context_for_date(
+            d, periodization, fallback_phase=macrocycle_phase, fallback_km=None
+        )
+        day_wp = compute_week_progress(
+            d, sanitized_activities or [], sim_cfg,
+            week_target_km=day_week_km,
+            completed_km_override=sim_week_completed_km,
+        )
+
+        if i == 0:
+            ad = today_adaptation
+            wtype = ad["adapted_type"]
+            wo = ad["workout"]
+            rationale = ad.get("selection_rationale") or {}
+            note = rationale.get("summary") or "Adapted today"
+        else:
+            eff_chronic_sys = max(sim_ctl, sim_cfg.metabolic_chronic_floor)
+            sim_sys_acwr = round(sim_atl / eff_chronic_sys, 2)
+            mech_ac7 = sum(mech_hist[-7:]) / 7.0
+            mech_ch21 = sum(mech_hist[-28:-7]) / 21.0
+            sim_mech_acwr = round(mech_ac7 / max(mech_ch21, sim_cfg.mechanical_chronic_floor), 2)
+            vert_ac7 = sum(vert_hist[-7:]) / 7.0
+            vert_ch21 = sum(vert_hist[-28:-7]) / 21.0
+            sim_vert_acwr = round(vert_ac7 / max(vert_ch21, 35.7), 2)
+            loss_ac7 = sum(loss_hist[-7:]) / 7.0
+            loss_ch21 = sum(loss_hist[-28:-7]) / 21.0
+            sim_loss_acwr = round(loss_ac7 / max(loss_ch21, 35.7), 2)
+
+            sim_tid_7d = _tid_from_daily_deque(daily_tid_hist)
+            sim_state = {
+                "target_day": d.isoformat(),
+                "week_progress": day_wp,
+                "stimulus_recency": dict(sim_rec),
+                "tid_7d": sim_tid_7d,
+                "tid_14d": sim_tid_7d,
+                "fatigue_context": {
+                    **sim_fatigue,
+                    "hrv_z": 0.0,
+                    "hrv_cv": 5.5,
+                    "rhr_z": 0.0,
+                    "sleep_hours": 7.5,
+                    "sys_acwr": sim_sys_acwr,
+                    "mech_acwr": sim_mech_acwr,
+                    "ctl": round(sim_ctl, 1),
+                    "heavy_strength_yesterday": bool(i == 1 and today.isoformat() in set(getattr(sim_cfg, "strength_completed_dates", None) or [])),
+                    "pa_hr_valid_pct": None,
+                    "rtr_gate_active": sim_rtr_active,
+                    "post_race_recovery_active": sim_pr_active,
+                    "state_tag": "NORMAL",
+                    "adaptive_deload_recommended": False,
+                },
+            }
+            sim_today_m = {
+                "date": d.isoformat(),
+                "state_tag": "NORMAL",
+                "hrv_z": 0.0,
+                "hrv_cv": 5.5,
+                "rhr_z": 0.0,
+                "sleep_hours": 7.5,
+                "sys_acwr": sim_sys_acwr,
+                "mech_acwr": sim_mech_acwr,
+                "vert_acwr": sim_vert_acwr,
+                "loss_acwr": sim_loss_acwr,
+                "ctl": round(sim_ctl, 1),
+                "ctl_ramp_7d": 2.0,
+                "ctl_ramp_exceeded": False,
+                "vol_ramp_exceeded": False,
+                "heavy_strength_yesterday": bool(i == 1 and today.isoformat() in set(getattr(sim_cfg, "strength_completed_dates", None) or [])),
+                "pa_hr_valid_pct": None,
+                "rtr_gate_active": sim_rtr_active,
+                "rtr_day": sim_rtr_day if sim_rtr_active else 0,
+                "rtr_total_days": sim_rtr_total if sim_rtr_active else 0,
+                "rtr_volume_cap_pct": _sim_rtr_cap(sim_rtr_day, sim_rtr_total) if sim_rtr_active else 1.0,
+                "rtr_break_type": sim_rtr_break_type if sim_rtr_active else None,
+                "post_race_recovery_active": sim_pr_active,
+                "post_race_day": sim_pr_day if sim_pr_active else 0,
+                "post_race_total_days": sim_pr_total if sim_pr_active else 0,
+                "post_race_volume_cap_pct": _sim_pr_cap(sim_pr_day, sim_pr_total) if sim_pr_active else 1.0,
+            }
+            sim_day_weather = None if indoor_treadmill else _weather_for_sim_day(weather_info, d)
+            ad = select_optimal_workout(
+                target_day=d,
+                state_vector=sim_state,
+                today_metrics=sim_today_m,
+                recent_metrics=[sim_today_m],
+                zones_info=zones_info,
+                cfg=sim_cfg,
+                target_race_distance_km=target_race_distance_km,
+                macrocycle_phase=day_phase,
+                weather_info=sim_day_weather,
+                modality_override=modality,
+                week_target_km=day_week_km,
+                races=races,
+                target_vert_m=day_week_vert,
+                target_race_terrain=(periodization or {}).get('target_race_terrain', 'ROAD'),
+                course_profile=(periodization or {}).get('target_race_course_profile', 'FLAT'),
+                indoor_treadmill=indoor_treadmill,
+            )
+            wtype = ad["adapted_type"]
+            wo = ad["workout"]
+            rationale = ad.get("selection_rationale") or {}
+            note = rationale.get("summary") or "Auto-selected"
+
+        est_tss, est_mech, est_tid = estimate_workout_load_and_tid(wtype, wo.get("duration_min", 0))
+        est_day_km = round((float(wo.get("duration_min", 0)) * 60.0) / max(200.0, sim_z2_sec_km), 1) if wtype not in ("REST", "COMPLETED_RUN") else 0.0
+        logged_today_runs = (
+            [a for a in acts_by_day.get(d, []) if a.sport_type in VALID_RUN_SPORTS and float(a.duration_min or 0.0) > 0 and not str(a.activity_id or "").startswith("rpe_")]
+            if i == 0 else []
+        )
+        if i == 0 and logged_today_runs:
+            logged_today_km = round(sum(float(a.distance_km or 0.0) for a in logged_today_runs), 1)
+            sim_week_completed_km += logged_today_km
+            act_l = act_m = act_h = 0.0
+            for a in logged_today_runs:
+                al, am, ah = _classify_activity_zones_min(a, zones_info)
+                act_l += al; act_m += am; act_h += ah
+            daily_tid_hist.append((act_l, act_m, act_h))
+            sim_rec = _advance_recency_from_activities(sim_rec, logged_today_runs, zones_info)
+            # Only update sim_ctl/sim_atl/mech_hist if latest_m did not already include today
+            if str(latest_m.get("date") or "") != d.isoformat():
+                act_tss = sum(float(a.sanitized_tss or 0.0) for a in logged_today_runs)
+                act_mech = sum(float(a.mechanical_load or 0.0) for a in logged_today_runs)
+                act_vert = sum(float(a.elevation_gain_m or 0.0) for a in logged_today_runs)
+                act_loss = sum(float(a.elevation_loss_m or 0.0) for a in logged_today_runs)
+                sim_ctl = sim_ctl + alpha_ctl * (act_tss - sim_ctl)
+                sim_atl = sim_atl + alpha_atl * (act_tss - sim_atl)
+                mech_hist.append(act_mech)
+                vert_hist.append(act_vert)
+                loss_hist.append(act_loss)
+        else:
+            sim_week_completed_km += est_day_km
+            if i == 0 and str(latest_m.get("date") or "") == d.isoformat():
+                # latest_m already decayed today with 0 logged runs: add est_tss without double-decaying or duplicating slot
+                sim_ctl = sim_ctl + alpha_ctl * est_tss
+                sim_atl = sim_atl + alpha_atl * est_tss
+                if mech_hist:
+                    mech_hist[-1] = est_mech
+                else:
+                    mech_hist.append(est_mech)
+            else:
+                sim_ctl = sim_ctl + alpha_ctl * (est_tss - sim_ctl)
+                sim_atl = sim_atl + alpha_atl * (est_tss - sim_atl)
+                mech_hist.append(est_mech)
+                est_day_vert = float((wo.get("scaling") or {}).get("target_vert_m") or 0.0)
+                vert_hist.append(est_day_vert)
+                loss_hist.append(est_day_vert if wtype != "SUSTAINED_CLIMB" else est_day_vert * 0.5)
+            daily_tid_hist.append(est_tid)
+            sim_rec = _advance_recency(sim_rec, wtype)
+
+        # Advance RTR & Post-Race Recovery gates for next simulated day (i + 1)
+        if sim_rtr_active:
+            if sim_rtr_day < sim_rtr_total:
+                sim_rtr_day += 1
+            else:
+                sim_rtr_active = False
+        if sim_pr_active:
+            if sim_pr_day < sim_pr_total:
+                sim_pr_day += 1
+            else:
+                sim_pr_active = False
+        if wtype == "RACE_EXECUTION":
+            sim_day_races = [r for r in (races or []) if r.race_date == d]
+            max_sim_r_km = max((float(r.distance_km or 0.0) for r in sim_day_races), default=0.0)
+            if max_sim_r_km >= 40.0:
+                sim_pr_total = 14 if max_sim_r_km >= 66.0 else (10 if max_sim_r_km >= 50.0 else 7)
+                sim_pr_day = 1
+                sim_pr_active = True
+
+        schedule.append({
+            "day_offset": i,
+            "date": d.isoformat(),
+            "weekday": d.strftime("%a"),
+            "day_role": day_role,
+            "is_date_override": day_is_override,
+            "macrocycle_phase": day_phase,
+            "week_target_km": day_week_km,
+            "week_target_vert_m": int(round(day_week_vert)),
+            "week_completed_km": round(sim_week_completed_km, 1),
+            "workout_type": wtype,
+            "title": wo["title"],
+            "duration_min": wo.get("duration_min", 0),
+            "summary": wo["summary"],
+            "intervals_icu_syntax": wo["intervals_icu_syntax"],
+            "note": note,
+            "pin_honored": rationale.get("pin_honored", True),
+        })
+
+    return schedule
+
+
+def _fmt_hours_min(total_min: float) -> str:
+    mins = max(0, int(round(float(total_min or 0.0))))
+    h = mins // 60
+    m = mins % 60
+    if h > 0:
+        return f"{h}h {m:02d}m"
+    return f"{m}m"
+
+
+def _estimate_workout_distance_km(
+    workout_type: str,
+    duration_min: float,
+    zones_info: Optional[dict],
+    race_distance_km: Optional[float] = None,
+) -> float:
+    wt = (workout_type or "REST").upper()
+    dur = max(0.0, float(duration_min or 0.0))
+    if wt == "REST" or dur <= 0.0:
+        return 0.0
+    if wt == "RACE_EXECUTION" and race_distance_km is not None and float(race_distance_km) > 0:
+        return round(float(race_distance_km), 1)
+
+    z_map = {z["zone"]: z for z in (zones_info or {}).get("zones", [])}
+    z2_s = (float(z_map["Z2"]["pace_fast_sec"]) + float(z_map["Z2"]["pace_slow_sec"])) / 2.0 if "Z2" in z_map else 330.0
+    z3_s = (float(z_map["Z3"]["pace_fast_sec"]) + float(z_map["Z3"]["pace_slow_sec"])) / 2.0 if "Z3" in z_map else 290.0
+    z4_s = (float(z_map["Z4"]["pace_fast_sec"]) + float(z_map["Z4"]["pace_slow_sec"])) / 2.0 if "Z4" in z_map else 260.0
+
+    if wt in ("THRESHOLD", "VO2MAX", "HILL_REPS"):
+        eff_pace = z2_s * 0.55 + z4_s * 0.45
+    elif wt in ("TEMPO_Z3", "RACE_PACE_LONG"):
+        eff_pace = z2_s * 0.65 + z3_s * 0.35
+    else:
+        eff_pace = z2_s
+    return round((dur * 60.0) / max(180.0, eff_pace), 1)
+
+
+def build_training_calendar(
+    today_adaptation: dict,
+    zones_info: dict,
+    modality: str = "HYBRID",
+    current_ctl: float = 50.0,
+    target_race_distance_km: float = 21.1,
+    macrocycle_phase: str = "Build",
+    cfg: Optional[EngineConfig] = None,
+    daily_metrics: Optional[List[dict]] = None,
+    sanitized_activities: Optional[List[SanitizedActivity]] = None,
+    state_vector: Optional[dict] = None,
+    start_day: Optional[date] = None,
+    periodization: Optional[dict] = None,
+    races: Optional[List[RaceGoal]] = None,
+    weeks: int = 4,
+    past_weeks: int = 1,
+    weather_info: Optional[dict] = None,
+    indoor_treadmill: bool = False,
+) -> dict:
+    """
+    Builds a Monday-Sunday training calendar combining:
+    - Completed past days (actual logged duration, km, rTSS, and compliance score)
+    - Today's live adapted workout
+    - Rolling forward-simulated future days (up to 12 weeks) with estimated duration, mileage,
+      Intervals.icu syntax, and per-week totals (estimated weekly time, mileage, rTSS, and phase).
+    """
+    sim_cfg = cfg or EngineConfig()
+    today = start_day or (date.fromisoformat(today_adaptation["date"]) if today_adaptation.get("date") else date.today())
+    n_weeks = max(1, min(12, int(weeks)))
+    n_past = max(0, min(4, int(past_weeks)))
+    constraints = normalize_day_constraints(sim_cfg.day_constraints)
+
+    current_monday = today - timedelta(days=today.weekday())
+    cal_start = current_monday - timedelta(weeks=n_past)
+    cal_end = current_monday + timedelta(weeks=n_weeks) - timedelta(days=1)
+
+    if state_vector is None:
+        state_vector = compute_athlete_state_vector(
+            today,
+            daily_metrics or [],
+            sanitized_activities or [],
+            zones_info,
+            sim_cfg,
+        )
+
+    acts_by_day: Dict[date, List[SanitizedActivity]] = {}
+    for a in (sanitized_activities or []):
+        acts_by_day.setdefault(a.activity_date, []).append(a)
+
+    metrics_by_date: Dict[str, dict] = {str(m.get("date")): m for m in (daily_metrics or []) if m.get("date")}
+    races_by_date: Dict[date, List[RaceGoal]] = {}
+    for r in (races or []):
+        races_by_date.setdefault(r.race_date, []).append(r)
+
+    # Pre-simulate future days from today through cal_end
+    future_days_count = (cal_end - today).days + 1
+    upto_dm = [m for m in (daily_metrics or []) if str(m.get("date") or "")[:10] <= today.isoformat()]
+    eff_dm = upto_dm if upto_dm else (daily_metrics or [])
+    latest_m = (eff_dm[-1] if eff_dm else {})
+    sim_ctl = float(latest_m.get("ctl", current_ctl))
+    sim_atl = float(latest_m.get("atl", current_ctl))
+    alpha_ctl = 1.0 - math.exp(-1.0 / sim_cfg.tau1_fitness)
+    alpha_atl = 1.0 - math.exp(-1.0 / sim_cfg.tau2_fatigue)
+
+    mech_hist = [float(m.get("mechanical_load", 0.0)) for m in eff_dm[-28:]]
+    while len(mech_hist) < 28:
+        mech_hist.insert(0, 0.0)
+    vert_hist = [float(m.get("elevation_gain_m", 0.0)) for m in eff_dm[-28:]]
+    while len(vert_hist) < 28:
+        vert_hist.insert(0, 0.0)
+    loss_hist = [float(m.get("elevation_loss_m", 0.0)) for m in eff_dm[-28:]]
+    while len(loss_hist) < 28:
+        loss_hist.insert(0, 0.0)
+
+    # Propagate active RTR / Post-Race Recovery gates across simulated days i >= 1
+    sim_rtr_active = bool(latest_m.get("rtr_gate_active", False))
+    sim_rtr_day = int(latest_m.get("rtr_day", 0) or 0)
+    sim_rtr_total = int(latest_m.get("rtr_total_days", 0) or 0)
+    sim_rtr_break_type = latest_m.get("rtr_break_type")
+    sim_pr_active = bool(latest_m.get("post_race_recovery_active", False))
+    sim_pr_day = int(latest_m.get("post_race_day", 0) or 0)
+    sim_pr_total = int(latest_m.get("post_race_total_days", 0) or 0)
+
+    def _sim_rtr_cap(day_n: int, tot_n: int) -> float:
+        return 0.50 if day_n <= max(1, tot_n // 2) else 0.75
+
+    def _sim_pr_cap(day_n: int, tot_n: int) -> float:
+        rest_d = 3 if tot_n >= 14 else (2 if tot_n >= 10 else 1)
+        if day_n <= rest_d:
+            return 0.0
+        half_pt = rest_d + max(1, (tot_n - rest_d) // 2)
+        return 0.45 if day_n <= half_pt else 0.70
+
+    daily_tid_hist: List[tuple] = []
+    for back in range(7, 0, -1):
+        d_prev = today - timedelta(days=back)
+        l_m = m_m = h_m = 0.0
+        for a in acts_by_day.get(d_prev, []):
+            al, am, ah = _classify_activity_zones_min(a, zones_info)
+            l_m += al
+            m_m += am
+            h_m += ah
+        daily_tid_hist.append((l_m, m_m, h_m))
+
+    sim_rec = dict(state_vector["stimulus_recency"])
+    sim_fatigue = dict(state_vector["fatigue_context"])
+    sim_fatigue["last_quality_failed"] = False
+
+    init_wp = state_vector.get("week_progress") or compute_week_progress(today, sanitized_activities or [], sim_cfg)
+    sim_week_completed_km = float(init_wp.get("completed_km", 0.0))
+    sim_week_monday = current_monday
+
+    projected_by_date: Dict[date, dict] = {}
+    for i in range(max(0, future_days_count)):
+        d = today + timedelta(days=i)
+        d_monday = d - timedelta(days=d.weekday())
+        if d_monday != sim_week_monday:
+            sim_week_monday = d_monday
+            sim_week_completed_km = 0.0
+
+        day_dc = resolve_day_constraint(sim_cfg, d)
+        day_role = day_dc["role"]
+        day_is_override = bool(day_dc.get("is_override", False))
+        day_phase, day_week_km, day_week_vert = get_week_context_for_date(
+            d, periodization, fallback_phase=macrocycle_phase, fallback_km=None
+        )
+        day_wp = compute_week_progress(
+            d, sanitized_activities or [], sim_cfg,
+            week_target_km=day_week_km,
+            completed_km_override=sim_week_completed_km,
+        )
+
+        if i == 0:
+            ad = today_adaptation
+            wtype = ad["adapted_type"]
+            wo = ad["workout"]
+            rationale = ad.get("selection_rationale") or {}
+            note = rationale.get("summary") or "Adapted today"
+        else:
+            eff_chronic_sys = max(sim_ctl, sim_cfg.metabolic_chronic_floor)
+            sim_sys_acwr = round(sim_atl / eff_chronic_sys, 2)
+            mech_ac7 = sum(mech_hist[-7:]) / 7.0
+            mech_ch21 = sum(mech_hist[-28:-7]) / 21.0
+            sim_mech_acwr = round(mech_ac7 / max(mech_ch21, sim_cfg.mechanical_chronic_floor), 2)
+            vert_ac7 = sum(vert_hist[-7:]) / 7.0
+            vert_ch21 = sum(vert_hist[-28:-7]) / 21.0
+            sim_vert_acwr = round(vert_ac7 / max(vert_ch21, 35.7), 2)
+            loss_ac7 = sum(loss_hist[-7:]) / 7.0
+            loss_ch21 = sum(loss_hist[-28:-7]) / 21.0
+            sim_loss_acwr = round(loss_ac7 / max(loss_ch21, 35.7), 2)
+
+            sim_tid_7d = _tid_from_daily_deque(daily_tid_hist)
+            sim_state = {
+                "target_day": d.isoformat(),
+                "week_progress": day_wp,
+                "stimulus_recency": dict(sim_rec),
+                "tid_7d": sim_tid_7d,
+                "tid_14d": sim_tid_7d,
+                "fatigue_context": {
+                    **sim_fatigue,
+                    "hrv_z": 0.0,
+                    "hrv_cv": 5.5,
+                    "rhr_z": 0.0,
+                    "sleep_hours": 7.5,
+                    "sys_acwr": sim_sys_acwr,
+                    "mech_acwr": sim_mech_acwr,
+                    "ctl": round(sim_ctl, 1),
+                    "heavy_strength_yesterday": bool(i == 1 and today.isoformat() in set(getattr(sim_cfg, "strength_completed_dates", None) or [])),
+                    "pa_hr_valid_pct": None,
+                    "rtr_gate_active": sim_rtr_active,
+                    "post_race_recovery_active": sim_pr_active,
+                    "state_tag": "NORMAL",
+                    "adaptive_deload_recommended": False,
+                },
+            }
+            sim_today_m = {
+                "date": d.isoformat(),
+                "state_tag": "NORMAL",
+                "hrv_z": 0.0,
+                "hrv_cv": 5.5,
+                "rhr_z": 0.0,
+                "sleep_hours": 7.5,
+                "sys_acwr": sim_sys_acwr,
+                "mech_acwr": sim_mech_acwr,
+                "vert_acwr": sim_vert_acwr,
+                "loss_acwr": sim_loss_acwr,
+                "ctl": round(sim_ctl, 1),
+                "ctl_ramp_7d": 2.0,
+                "ctl_ramp_exceeded": False,
+                "vol_ramp_exceeded": False,
+                "heavy_strength_yesterday": bool(i == 1 and today.isoformat() in set(getattr(sim_cfg, "strength_completed_dates", None) or [])),
+                "pa_hr_valid_pct": None,
+                "rtr_gate_active": sim_rtr_active,
+                "rtr_day": sim_rtr_day if sim_rtr_active else 0,
+                "rtr_total_days": sim_rtr_total if sim_rtr_active else 0,
+                "rtr_volume_cap_pct": _sim_rtr_cap(sim_rtr_day, sim_rtr_total) if sim_rtr_active else 1.0,
+                "rtr_break_type": sim_rtr_break_type if sim_rtr_active else None,
+                "post_race_recovery_active": sim_pr_active,
+                "post_race_day": sim_pr_day if sim_pr_active else 0,
+                "post_race_total_days": sim_pr_total if sim_pr_active else 0,
+                "post_race_volume_cap_pct": _sim_pr_cap(sim_pr_day, sim_pr_total) if sim_pr_active else 1.0,
+            }
+            cal_day_weather = None if indoor_treadmill else _weather_for_sim_day(weather_info, d)
+            ad = select_optimal_workout(
+                target_day=d,
+                state_vector=sim_state,
+                today_metrics=sim_today_m,
+                recent_metrics=[sim_today_m],
+                zones_info=zones_info,
+                cfg=sim_cfg,
+                target_race_distance_km=target_race_distance_km,
+                macrocycle_phase=day_phase,
+                weather_info=cal_day_weather,
+                modality_override=modality,
+                week_target_km=day_week_km,
+                races=races,
+                target_vert_m=day_week_vert,
+                target_race_terrain=(periodization or {}).get("target_race_terrain", "ROAD"),
+                course_profile=(periodization or {}).get("target_race_course_profile", "FLAT"),
+                indoor_treadmill=indoor_treadmill,
+            )
+            wtype = ad["adapted_type"]
+            wo = ad["workout"]
+            rationale = ad.get("selection_rationale") or {}
+            note = rationale.get("summary") or "Auto-selected"
+
+        dur_min = int(round(float(wo.get("duration_min", 0) or 0)))
+        day_races = races_by_date.get(d, [])
+        race_dist = day_races[0].distance_km if day_races else None
+        est_km = _estimate_workout_distance_km(wtype, dur_min, zones_info, race_distance_km=race_dist)
+        est_tss, est_mech, est_tid = estimate_workout_load_and_tid(wtype, dur_min)
+
+        logged_today_runs = (
+            [a for a in acts_by_day.get(d, []) if a.sport_type in VALID_RUN_SPORTS and float(a.duration_min or 0.0) > 0 and not str(a.activity_id or "").startswith("rpe_")]
+            if i == 0 else []
+        )
+        if i == 0 and logged_today_runs:
+            logged_today_km = round(sum(float(a.distance_km or 0.0) for a in logged_today_runs), 1)
+            sim_week_completed_km += logged_today_km
+            act_l = act_m = act_h = 0.0
+            for a in logged_today_runs:
+                al, am, ah = _classify_activity_zones_min(a, zones_info)
+                act_l += al; act_m += am; act_h += ah
+            daily_tid_hist.append((act_l, act_m, act_h))
+            sim_rec = _advance_recency_from_activities(sim_rec, logged_today_runs, zones_info)
+            if str(latest_m.get("date") or "") != d.isoformat():
+                act_tss = sum(float(a.sanitized_tss or 0.0) for a in logged_today_runs)
+                act_mech = sum(float(a.mechanical_load or 0.0) for a in logged_today_runs)
+                act_vert = sum(float(a.elevation_gain_m or 0.0) for a in logged_today_runs)
+                act_loss = sum(float(a.elevation_loss_m or 0.0) for a in logged_today_runs)
+                sim_ctl = sim_ctl + alpha_ctl * (act_tss - sim_ctl)
+                sim_atl = sim_atl + alpha_atl * (act_tss - sim_atl)
+                mech_hist.append(act_mech)
+                vert_hist.append(act_vert)
+                loss_hist.append(act_loss)
+        else:
+            sim_week_completed_km += est_km
+            if i == 0 and str(latest_m.get("date") or "") == d.isoformat():
+                sim_ctl = sim_ctl + alpha_ctl * est_tss
+                sim_atl = sim_atl + alpha_atl * est_tss
+                if mech_hist:
+                    mech_hist[-1] = est_mech
+                else:
+                    mech_hist.append(est_mech)
+            else:
+                sim_ctl = sim_ctl + alpha_ctl * (est_tss - sim_ctl)
+                sim_atl = sim_atl + alpha_atl * (est_tss - sim_atl)
+                mech_hist.append(est_mech)
+                est_day_vert = float((wo.get("scaling") or {}).get("target_vert_m") or 0.0)
+                vert_hist.append(est_day_vert)
+                loss_hist.append(est_day_vert if wtype != "SUSTAINED_CLIMB" else est_day_vert * 0.5)
+            daily_tid_hist.append(est_tid)
+            sim_rec = _advance_recency(sim_rec, wtype)
+
+        if sim_rtr_active:
+            if sim_rtr_day < sim_rtr_total:
+                sim_rtr_day += 1
+            else:
+                sim_rtr_active = False
+        if sim_pr_active:
+            if sim_pr_day < sim_pr_total:
+                sim_pr_day += 1
+            else:
+                sim_pr_active = False
+        if wtype == "RACE_EXECUTION":
+            max_sim_r_km = max((float(r.distance_km or 0.0) for r in day_races), default=0.0)
+            if max_sim_r_km >= 40.0:
+                sim_pr_total = 14 if max_sim_r_km >= 66.0 else (10 if max_sim_r_km >= 50.0 else 7)
+                sim_pr_day = 1
+                sim_pr_active = True
+
+        projected_by_date[d] = {
+            "date": d.isoformat(),
+            "weekday": d.strftime("%a"),
+            "is_today": (d == today),
+            "is_past": False,
+            "is_completed": False,
+            "day_role": day_role,
+            "is_date_override": day_is_override,
+            "macrocycle_phase": day_phase,
+            "workout_type": wtype,
+            "title": wo["title"],
+            "duration_min": dur_min,
+            "duration_fmt": _fmt_hours_min(dur_min),
+            "estimated_km": est_km,
+            "estimated_tss": int(round(est_tss)),
+            "summary": wo["summary"],
+            "intervals_icu_syntax": wo["intervals_icu_syntax"],
+            "steps": wo.get("steps", []),
+            "note": note,
+            "compliance_score": None,
+            "races": [{"name": r.name, "priority": r.priority, "distance_km": r.distance_km} for r in day_races],
+        }
+
+    # Assemble Monday-Sunday week rows
+    calendar_weeks: List[dict] = []
+    total_weeks_span = n_past + n_weeks
+    for w_idx in range(total_weeks_span):
+        w_mon = cal_start + timedelta(weeks=w_idx)
+        w_sun = w_mon + timedelta(days=6)
+        is_past_week = w_sun < today
+        is_current_week = w_mon <= today <= w_sun
+
+        w_phase, w_target_km, w_target_vert = get_week_context_for_date(
+            max(w_mon, today), periodization, fallback_phase=macrocycle_phase, fallback_km=None
+        )
+        if is_past_week:
+            w_phase = "Completed"
+
+        days_list: List[dict] = []
+        wk_est_min = 0
+        wk_est_km = 0.0
+        wk_est_tss = 0
+        wk_comp_km = 0.0
+        wk_comp_min = 0
+        wk_run_days = 0
+
+        for dow in range(7):
+            d = w_mon + timedelta(days=dow)
+            d_iso = d.isoformat()
+            day_races = races_by_date.get(d, [])
+            day_dc = resolve_day_constraint(sim_cfg, d)
+            day_role = day_dc["role"]
+            day_is_override = bool(day_dc.get("is_override", False))
+
+            if d < today:
+                d_acts = [
+                    a for a in acts_by_day.get(d, [])
+                    if not str(a.activity_id or "").startswith("rpe_") and float(a.duration_min or 0.0) > 0.0
+                ]
+                m_row = metrics_by_date.get(d_iso, {})
+                comp_score = m_row.get("compliance_score")
+                if d_acts:
+                    run_acts = [a for a in d_acts if a.sport_type in ("Run", "TrailRun", "VirtualRun")]
+                    tot_min = int(round(sum(a.duration_min for a in d_acts)))
+                    tot_km = round(sum(a.distance_km for a in run_acts), 1)
+                    tot_tss = int(round(sum(a.sanitized_tss for a in d_acts)))
+                    primary_a = max(d_acts, key=lambda a: a.duration_min)
+                    wt = "COMPLETED_RUN" if run_acts else "CROSS_TRAIN"
+                    title = primary_a.name if len(d_acts) == 1 else f"{primary_a.name} (+{len(d_acts)-1})"
+                    summary = f"{tot_km:.1f} km • {_fmt_hours_min(tot_min)} • {tot_tss} TSS" if run_acts else f"{primary_a.sport_type} • {_fmt_hours_min(tot_min)} • {tot_tss} TSS"
+                    if run_acts:
+                        wk_run_days += 1
+                    wk_est_min += tot_min
+                    wk_est_km += tot_km
+                    wk_est_tss += tot_tss
+                    wk_comp_km += tot_km
+                    wk_comp_min += tot_min
+                    days_list.append({
+                        "date": d_iso,
+                        "weekday": d.strftime("%a"),
+                        "is_today": False,
+                        "is_past": True,
+                        "is_completed": True,
+                        "day_role": day_role,
+                        "macrocycle_phase": w_phase,
+                        "workout_type": wt,
+                        "title": title,
+                        "duration_min": tot_min,
+                        "duration_fmt": _fmt_hours_min(tot_min),
+                        "estimated_km": tot_km,
+                        "estimated_tss": tot_tss,
+                        "summary": summary,
+                        "intervals_icu_syntax": "",
+                        "note": f"Logged ({primary_a.sport_type})" + (f" • Compliance {comp_score}%" if comp_score is not None else ""),
+                        "compliance_score": comp_score,
+                        "races": [{"name": r.name, "priority": r.priority, "distance_km": r.distance_km} for r in day_races],
+                    })
+                else:
+                    tag = m_row.get("state_tag", "NORMAL")
+                    days_list.append({
+                        "date": d_iso,
+                        "weekday": d.strftime("%a"),
+                        "is_today": False,
+                        "is_past": True,
+                        "is_completed": True,
+                        "day_role": day_role,
+                        "macrocycle_phase": w_phase,
+                        "workout_type": "REST",
+                        "title": f"Rest ({tag})" if tag not in ("NORMAL", "SYNC_GAP") else "Rest Day",
+                        "duration_min": 0,
+                        "duration_fmt": "0m",
+                        "estimated_km": 0.0,
+                        "estimated_tss": 0,
+                        "summary": "No activity logged.",
+                        "intervals_icu_syntax": "",
+                        "note": "Completed rest",
+                        "compliance_score": comp_score,
+                        "races": [{"name": r.name, "priority": r.priority, "distance_km": r.distance_km} for r in day_races],
+                    })
+            else:
+                card = dict(projected_by_date[d])
+                # If today already has a logged run, use actuals so weekly totals are not double-counted
+                used_today_actual = False
+                if d == today and acts_by_day.get(d):
+                    run_today = [a for a in acts_by_day[d] if a.sport_type in VALID_RUN_SPORTS and float(a.duration_min or 0.0) > 0 and not str(a.activity_id or "").startswith("rpe_")]
+                    if run_today:
+                        act_km = round(sum(float(a.distance_km or 0.0) for a in run_today), 1)
+                        act_min = int(round(sum(float(a.duration_min or 0.0) for a in run_today)))
+                        act_tss = int(round(sum(float(a.sanitized_tss or 0.0) for a in run_today)))
+                        primary_today = max(run_today, key=lambda a: a.duration_min)
+                        m_today_row = metrics_by_date.get(d_iso, {})
+                        comp_today = m_today_row.get("compliance_score")
+                        card["logged_today_km"] = act_km
+                        card["logged_today_min"] = act_min
+                        if act_km > 0 or act_min > 0:
+                            used_today_actual = True
+                            card["is_completed"] = True
+                            card["estimated_km"] = act_km
+                            card["duration_min"] = act_min
+                            card["duration_fmt"] = _fmt_hours_min(act_min)
+                            card["estimated_tss"] = act_tss
+                            card["compliance_score"] = comp_today
+                            if card["workout_type"] == "COMPLETED_RUN" or today_adaptation.get("status") == "COMPLETED_TODAY":
+                                card["workout_type"] = "COMPLETED_RUN"
+                                card["title"] = primary_today.name if len(run_today) == 1 else f"{primary_today.name} (+{len(run_today) - 1})"
+                                card["summary"] = f"{act_km:.1f} km • {_fmt_hours_min(act_min)} • {act_tss} TSS"
+                                card["note"] = f"Logged today ({primary_today.sport_type})" + (f" • Compliance {comp_today}%" if comp_today is not None else "")
+                        wk_comp_km += act_km
+                        wk_comp_min += act_min
+                if card["workout_type"] != "REST" or used_today_actual:
+                    wk_run_days += 1
+                wk_est_min += int(card["duration_min"])
+                wk_est_km += float(card["estimated_km"])
+                wk_est_tss += int(card["estimated_tss"])
+                days_list.append(card)
+
+        calendar_weeks.append({
+            "week_index": w_idx - n_past,
+            "start_date": w_mon.isoformat(),
+            "end_date": w_sun.isoformat(),
+            "is_current_week": is_current_week,
+            "is_past_week": is_past_week,
+            "phase": w_phase,
+            "target_km": round(float(w_target_km), 1) if (w_target_km is not None and not is_past_week) else None,
+            "target_vert_m": int(round(w_target_vert)) if (w_target_vert and not is_past_week) else 0,
+            "estimated_total_km": round(wk_est_km, 1),
+            "estimated_total_min": wk_est_min,
+            "estimated_time_fmt": _fmt_hours_min(wk_est_min),
+            "estimated_total_tss": wk_est_tss,
+            "completed_km": round(wk_comp_km, 1),
+            "completed_min": wk_comp_min,
+            "run_days_count": wk_run_days,
+            "days": days_list,
+        })
+
+    future_weeks_only = [w for w in calendar_weeks if not w["is_past_week"]]
+    total_proj_km = round(sum(w["estimated_total_km"] for w in future_weeks_only), 1)
+    total_proj_min = sum(w["estimated_total_min"] for w in future_weeks_only)
+    avg_wk_km = round(total_proj_km / len(future_weeks_only), 1) if future_weeks_only else 0.0
+    avg_wk_min = int(round(total_proj_min / len(future_weeks_only))) if future_weeks_only else 0
+
+    return {
+        "start_date": cal_start.isoformat(),
+        "end_date": cal_end.isoformat(),
+        "weeks_requested": n_weeks,
+        "past_weeks": n_past,
+        "summary": {
+            "projected_weeks": len(future_weeks_only),
+            "total_projected_km": total_proj_km,
+            "total_projected_min": total_proj_min,
+            "total_projected_time_fmt": _fmt_hours_min(total_proj_min),
+            "avg_weekly_km": avg_wk_km,
+            "avg_weekly_min": avg_wk_min,
+            "avg_weekly_time_fmt": _fmt_hours_min(avg_wk_min),
+        },
+        "weeks": calendar_weeks,
+    }

@@ -1,0 +1,684 @@
+import json
+import logging
+import os
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from datetime import date, datetime, timedelta
+from typing import List, Optional
+from .config import EngineConfig, CFG_LOCK, snapshot_config
+from .database import (
+    DB_PATH, load_activities, load_wellness, load_races, load_prescriptions,
+    save_activities, save_wellness, save_races, prune_missing_icu_races, save_prescriptions, save_settings,
+    save_pace_curve_points, load_pace_curve_points, create_rolling_backup, inspect_sqlite_counts
+)
+from .periodization import assemble_adaptation_bundle, build_14day_schedule
+from .intervals_client import IntervalsClient
+from .sanitizer import sanitize_activity
+from .physiology import (
+    compute_daily_metrics, estimate_lthr_and_zones, estimate_threshold_pace_prefit,
+    compute_adaptive_deload_status, compute_adherence_profile, compute_weekly_review
+)
+from .planner import build_prescription_record
+from .weather import fetch_open_meteo_weather
+
+logger = logging.getLogger("adaptrun.scheduler")
+
+BIOMETRIC_RETRY_INTERVAL_MIN = 30
+BIOMETRIC_RETRY_CUTOFF_HOUR = 9
+CATCHUP_CUTOFF_HOUR = 10
+ERROR_BACKOFF_STEPS_MIN = (5, 15, 30)
+FOCUS_SYNC_COOLDOWN_SEC = 300
+
+_SCHEDULER_LOCK = threading.RLock()
+_SYNC_PUSH_LOCK = threading.Lock()
+_scheduler_thread: Optional[threading.Thread] = None
+_focus_sync_in_progress = False
+_last_focus_sync_ts: Optional[float] = None
+_system_logs: deque = deque(maxlen=50)
+_scheduler_state = {
+    "running": False,
+    "auto_sync_hour": 5,
+    "last_run_date": None,
+    "last_attempt_ts": None,
+    "last_focus_sync_ts": None,
+    "biometrics_pending": False,
+    "retry_count_today": 0,
+    "consecutive_errors": 0,
+    "next_retry_after": None,
+    "last_status": "IDLE",
+}
+
+def add_system_log(level: str, source: str, message: str) -> dict:
+    entry = {
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "level": level.upper(),
+        "source": source,
+        "message": message,
+    }
+    with _SCHEDULER_LOCK:
+        _system_logs.appendleft(entry)
+    return entry
+
+def get_system_logs() -> List[dict]:
+    with _SCHEDULER_LOCK:
+        return list(_system_logs)
+
+def update_scheduler_hour(hour: int) -> None:
+    with _SCHEDULER_LOCK:
+        _scheduler_state["auto_sync_hour"] = max(0, min(23, int(hour)))
+
+def _snapshot_cfg(cfg: EngineConfig) -> EngineConfig:
+    return snapshot_config(cfg)
+
+def _default_backup_dir(db_path: str = DB_PATH) -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(db_path)) or ".", "backups")
+
+def get_backup_status(db_path: str = DB_PATH, backup_dir: Optional[str] = None) -> dict:
+    """Inspects rolling SQLite backups directory and returns latest timestamp, count, filename, and snapshot diff list."""
+    bdir = backup_dir or _default_backup_dir(db_path)
+    cur_counts = inspect_sqlite_counts(db_path) if (db_path and os.path.isfile(db_path)) else None
+    if not bdir or not os.path.isdir(bdir):
+        return {
+            "last_backup_at": None,
+            "backup_count": 0,
+            "latest_filename": None,
+            "current_counts": cur_counts,
+            "backups": [],
+        }
+    file_entries = []
+    for f in os.listdir(bdir):
+        if f.endswith(".db"):
+            p = os.path.join(bdir, f)
+            try:
+                if os.path.isfile(p):
+                    file_entries.append((os.path.getmtime(p), f, p))
+            except OSError:
+                continue
+    if not file_entries:
+        return {
+            "last_backup_at": None,
+            "backup_count": 0,
+            "latest_filename": None,
+            "current_counts": cur_counts,
+            "backups": [],
+        }
+    file_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    latest_mtime, latest_name, latest_path = file_entries[0]
+    mtime_dt = datetime.fromtimestamp(latest_mtime)
+    backups_list = []
+    for _, _, p in file_entries[:12]:
+        try:
+            st = os.stat(p)
+            cnt = inspect_sqlite_counts(p)
+            backups_list.append({
+                "filename": os.path.basename(p),
+                "created_at": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                "size_kb": round(st.st_size / 1024.0, 1),
+                "counts": cnt,
+            })
+        except OSError:
+            continue
+    return {
+        "last_backup_at": mtime_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "backup_count": len(file_entries),
+        "latest_filename": latest_name,
+        "current_counts": cur_counts,
+        "backups": backups_list,
+    }
+
+
+def _sanitize_http_header(value: str) -> str:
+    """Strips CR/LF and converts non-latin-1 symbols (e.g. bullet '•') so urllib HTTP headers never raise UnicodeEncodeError."""
+    cleaned = (
+        str(value or "")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\u2022", "-")
+        .replace("\u2192", "->")
+        .replace("\u2014", "-")
+        .replace("\u2013", "-")
+    )
+    return cleaned.encode("latin-1", errors="replace").decode("latin-1").strip()
+
+
+def send_morning_digest_webhook(
+    webhook_url: str,
+    adaptation: dict,
+    weather_info: Optional[dict] = None,
+    push_action: str = "PUSHED",
+    timeout: int = 8,
+) -> dict:
+    """
+    Sends a concise morning digest notification to ntfy.sh, Discord, Slack, Telegram, or any generic HTTP webhook.
+    Validates http/https scheme only and never raises on callers that wrap non-fatally.
+    """
+    url = (webhook_url or "").strip()
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Webhook URL must start with http:// or https:// and include a valid host.")
+
+    wo = adaptation.get("workout") or {}
+    status = adaptation.get("status", "AS_PLANNED")
+    wtype = adaptation.get("adapted_type", "EASY_AEROBIC")
+    title = wo.get("title") or wtype
+    dur_m = int(round(float(wo.get("duration_min") or 0)))
+    summary = wo.get("summary") or ""
+    heat_line = ""
+    if isinstance(weather_info, dict) and weather_info.get("temp_c") is not None:
+        heat_line = f" | Weather: {weather_info['temp_c']}°C (Dew {weather_info.get('dew_point_c', '?')}°C)"
+        hw = weather_info.get("heat_window")
+        if isinstance(hw, dict) and isinstance(hw.get("best_morning"), dict):
+            bm = hw["best_morning"]
+            if bm.get("hour_fmt") and bm.get("temp_c") is not None:
+                heat_line += f" [Best AM: {bm['hour_fmt']} {bm['temp_c']}°C]"
+    body_text = (
+        f"AdaptRun Morning Brief ({adaptation.get('date', date.today().isoformat())})\n"
+        f"Status: {status} | {title} ({dur_m}m)\n"
+        f"{summary}\n"
+        f"Intervals.icu: {push_action}{heat_line}"
+    )
+
+    host_l = parsed.netloc.lower()
+    path_l = parsed.path.lower()
+    headers = {"User-Agent": "AdaptRun/5.9.2"}
+    if "discord.com" in host_l or "discordapp.com" in host_l:
+        payload = json.dumps({"content": body_text}).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif "hooks.slack.com" in host_l:
+        payload = json.dumps({"text": body_text}).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif "api.telegram.org" in host_l and "sendmessage" in path_l:
+        payload = json.dumps({"text": body_text}).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    else:
+        payload = body_text.encode("utf-8")
+        headers["Content-Type"] = "text/plain; charset=utf-8"
+        headers["Title"] = _sanitize_http_header(f"AdaptRun: {title}")
+        headers["Tags"] = "runner"
+
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        code = int(getattr(resp, "status", 200))
+    return {"status": "SENT", "http_status": code, "message": body_text}
+
+
+def send_weekly_digest_webhook(
+    webhook_url: str,
+    review: dict,
+    timeout: int = 8,
+) -> dict:
+    """Sends a concise Weekly Training Review scorecard to ntfy/Discord/Slack/Telegram/HTTP webhook."""
+    url = (webhook_url or "").strip()
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Webhook URL must start with http:// or https:// and include a valid host.")
+
+    tid = review.get("tid") or {}
+    comp_str = f"{review['avg_compliance_pct']}%" if review.get("avg_compliance_pct") is not None else "N/A"
+    delta_ctl = review.get("ctl_delta", 0.0)
+    ctl_sign = "+" if float(delta_ctl or 0.0) >= 0 else ""
+    body_text = (
+        f"AdaptRun Weekly Review ({review.get('week_start')} → {review.get('week_end')})\n"
+        f"Volume: {review.get('actual_km', 0)} km ({review.get('run_days', 0)} runs) | Vert: +{review.get('actual_vert_m', 0)}m / -{review.get('actual_loss_m', 0)}m\n"
+        f"80/20 Split: {tid.get('low_pct', 100)}% Easy / {tid.get('mod_pct', 0)}% Mod / {tid.get('high_pct', 0)}% Hard | Compliance: {comp_str}\n"
+        f"Fitness (CTL): {review.get('ctl_start', 0)} → {review.get('ctl_end', 0)} ({ctl_sign}{delta_ctl})\n"
+        f"Takeaway: {review.get('takeaway', '')}"
+    )
+
+    host_l = parsed.netloc.lower()
+    path_l = parsed.path.lower()
+    headers = {"User-Agent": "AdaptRun/5.9.2"}
+    if "discord.com" in host_l or "discordapp.com" in host_l:
+        payload = json.dumps({"content": body_text}).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif "hooks.slack.com" in host_l:
+        payload = json.dumps({"text": body_text}).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif "api.telegram.org" in host_l and "sendmessage" in path_l:
+        payload = json.dumps({"text": body_text}).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    else:
+        payload = body_text.encode("utf-8")
+        headers["Content-Type"] = "text/plain; charset=utf-8"
+        headers["Title"] = _sanitize_http_header(f"AdaptRun Weekly Review ({review.get('actual_km', 0)} km)")
+        headers["Tags"] = "bar_chart,runner"
+
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        code = int(getattr(resp, "status", 200))
+    return {"status": "SENT", "http_status": code, "message": body_text}
+
+def maybe_run_weekly_backup(
+    db_path: str = DB_PATH,
+    backup_dir: Optional[str] = None,
+    keep: int = 4,
+    now_ts: Optional[float] = None,
+) -> Optional[str]:
+    """
+    Creates an automated WAL-safe rolling weekly backup (`adaptrun-weekly-*.db`) whenever
+    no weekly backup exists or the latest weekly backup is >= 7 days old.
+    """
+    if not db_path or not os.path.exists(db_path):
+        return None
+    bdir = backup_dir or _default_backup_dir(db_path)
+    check_ts = time.time() if now_ts is None else float(now_ts)
+    if os.path.isdir(bdir):
+        weekly_files = [
+            os.path.join(bdir, f)
+            for f in os.listdir(bdir)
+            if f.startswith("adaptrun-weekly-") and f.endswith(".db")
+        ]
+        if weekly_files:
+            mtimes = []
+            for p in weekly_files:
+                try:
+                    mtimes.append(os.path.getmtime(p))
+                except OSError:
+                    continue
+            if mtimes and (check_ts - max(mtimes)) < (7 * 86400):
+                return None
+    created = create_rolling_backup(bdir, keep=keep, prefix="adaptrun-weekly", db_path=db_path)
+    if created:
+        add_system_log("INFO", "backup", f"Created weekly rolling SQLite backup: {os.path.basename(created)}")
+    return created
+
+def run_focus_delta_sync(
+    cfg: EngineConfig,
+    lookback_days: int = 3,
+    min_interval_sec: int = FOCUS_SYNC_COOLDOWN_SEC,
+    now: Optional[datetime] = None,
+    force: bool = False,
+    db_path: str = DB_PATH,
+) -> dict:
+    """
+    Pull-only 3-day Intervals.icu delta sync triggered automatically when the app opens or regains focus (v5.6.3).
+    - Never pushes or overwrites workouts on Intervals.icu.
+    - Enforces a server-side cooldown (default 5 min) and single-flight lock.
+    - Reports exact `changed` status so the UI refreshes only when new/updated data arrives.
+    """
+    global _focus_sync_in_progress, _last_focus_sync_ts
+    now_dt = now or datetime.now()
+    now_ts = now_dt.timestamp()
+    cfg_snap = _snapshot_cfg(cfg)
+
+    if not cfg_snap.intervals_api_key:
+        return {"status": "SKIPPED", "reason": "Intervals.icu API Key not configured.", "changed": False}
+
+    cooldown = max(0, int(min_interval_sec))
+    with _SCHEDULER_LOCK:
+        if _focus_sync_in_progress:
+            return {"status": "IN_PROGRESS", "changed": False}
+        if not force and _last_focus_sync_ts is not None:
+            elapsed = now_ts - _last_focus_sync_ts
+            if elapsed < cooldown:
+                return {
+                    "status": "THROTTLED",
+                    "changed": False,
+                    "retry_after_sec": int(round(cooldown - elapsed)),
+                    "last_sync_at": _scheduler_state.get("last_focus_sync_ts"),
+                }
+        _focus_sync_in_progress = True
+
+    try:
+        today = now_dt.date()
+        days_back = max(1, min(14, int(lookback_days)))
+        oldest = today - timedelta(days=days_back)
+
+        before_acts = {
+            a.activity_id: a.model_dump_json()
+            for a in load_activities(db_path)
+            if oldest <= a.activity_date <= today
+        }
+        before_well = {
+            w.day.isoformat(): w.model_dump_json()
+            for w in load_wellness(db_path)
+            if oldest <= w.day <= today
+        }
+
+        client = IntervalsClient(cfg_snap.intervals_athlete_id or "0", cfg_snap.intervals_api_key)
+        acts, well = client.fetch_multi_year(oldest, today)
+        if acts:
+            save_activities(acts, db_path=db_path)
+        if well:
+            save_wellness(well, db_path=db_path)
+
+        after_acts = {
+            a.activity_id: a.model_dump_json()
+            for a in load_activities(db_path)
+            if oldest <= a.activity_date <= today
+        }
+        after_well = {
+            w.day.isoformat(): w.model_dump_json()
+            for w in load_wellness(db_path)
+            if oldest <= w.day <= today
+        }
+
+        new_act_count = len(set(after_acts.keys()) - set(before_acts.keys()))
+        acts_changed = before_acts != after_acts
+        well_changed = before_well != after_well
+        changed = bool(acts_changed or well_changed)
+
+        ts_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        with _SCHEDULER_LOCK:
+            _last_focus_sync_ts = now_ts
+            _scheduler_state["last_focus_sync_ts"] = ts_str
+
+        if changed:
+            add_system_log(
+                "INFO",
+                "focus-sync",
+                f"Auto focus sync pulled {len(acts)} activities ({new_act_count} new) & {len(well)} wellness days ({days_back}d lookback, pull-only).",
+            )
+        return {
+            "status": "SYNCED",
+            "changed": changed,
+            "new_activities": new_act_count,
+            "activities_fetched": len(acts),
+            "wellness_days_fetched": len(well),
+            "last_sync_at": ts_str,
+            "cooldown_sec": cooldown,
+        }
+    finally:
+        with _SCHEDULER_LOCK:
+            _focus_sync_in_progress = False
+
+def run_morning_sync_and_push(cfg: EngineConfig, now: Optional[datetime] = None) -> dict:
+    """
+    Runs daily delta-sync + self-adapting workout selection + idempotent Intervals.icu push.
+    Tracks late-arriving biometrics (30m retry until 09:00) and exponential backoff on errors.
+    Serialized via `_SYNC_PUSH_LOCK` so concurrent morning ticks / manual pushes cannot race.
+    """
+    with _SYNC_PUSH_LOCK:
+        return _run_morning_sync_and_push_locked(cfg, now=now)
+
+def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime] = None) -> dict:
+    now_dt = now or datetime.now()
+    today = now_dt.date()
+    today_str = today.isoformat()
+    cfg_snap = _snapshot_cfg(cfg)
+
+    if not cfg_snap.intervals_api_key:
+        with _SCHEDULER_LOCK:
+            _scheduler_state["last_status"] = "SKIPPED (No API Key)"
+        add_system_log("WARN", "scheduler", "Morning sync skipped: Intervals.icu API Key not configured.")
+        return {"status": "SKIPPED", "reason": "Intervals.icu API Key not configured.", "biometrics_missing": False}
+
+    try:
+        client = IntervalsClient(cfg_snap.intervals_athlete_id or "0", cfg_snap.intervals_api_key)
+        acts, well = client.fetch_multi_year(today - timedelta(days=7), today)
+        save_activities(acts)
+        save_wellness(well)
+        try:
+            pc_pts = client.fetch_run_pace_curves()
+            if pc_pts:
+                save_pace_curve_points(pc_pts)
+        except Exception:
+            pass
+        if cfg_snap.sync_intervals_races:
+            try:
+                race_end = today + timedelta(days=365)
+                icu_races = client.fetch_race_events(today, race_end)
+                if icu_races:
+                    save_races(icu_races)
+                prune_missing_icu_races(today, race_end, {r.race_id for r in icu_races})
+            except Exception:
+                pass
+
+        raw_all = load_activities()
+        pace_curves = load_pace_curve_points()
+        prefit_pace = estimate_threshold_pace_prefit(raw_all, cfg_snap, pace_curve_points=pace_curves)
+        all_acts = [sanitize_activity(a, cfg_snap, threshold_pace_sec_km=prefit_pace) for a in raw_all]
+        all_well = load_wellness()
+
+        today_w = next((w for w in all_well if w.day == today), None)
+        biometrics_missing = (today_w is None) or (today_w.hrv_rmssd is None) or (today_w.sleep_hours is None)
+
+        races_pre = load_races()
+        zones = estimate_lthr_and_zones(all_acts, all_well, cfg_snap, pace_curve_points=pace_curves)
+        metrics = compute_daily_metrics(all_well, all_acts, cfg_snap, prescriptions=load_prescriptions(), zones_info=zones, extend_to_today=True, races=races_pre, today_ref=today)
+        if not metrics:
+            with _SCHEDULER_LOCK:
+                _scheduler_state["last_run_date"] = today_str
+                _scheduler_state["last_attempt_ts"] = now_dt.isoformat()
+                _scheduler_state["biometrics_pending"] = biometrics_missing
+                _scheduler_state["consecutive_errors"] = 0
+                _scheduler_state["next_retry_after"] = None
+                _scheduler_state["last_status"] = "SKIPPED (No Metrics)"
+            add_system_log("WARN", "scheduler", "Morning sync completed, but no wellness or activity metrics exist yet.")
+            return {"status": "SKIPPED", "reason": "No wellness or activity metrics available.", "biometrics_missing": biometrics_missing}
+
+        races = load_races()
+        prescriptions = load_prescriptions()
+        adherence = compute_adherence_profile(
+            metrics, all_acts, prescriptions, zones, ref_date=today,
+            warn_only=cfg_snap.compliance_throttle_warn_only,
+        )
+        deload = compute_adaptive_deload_status(metrics, cfg_snap)
+        weather_info = (
+            fetch_open_meteo_weather(
+                cfg_snap.weather_lat,
+                cfg_snap.weather_lon,
+                preferred_run_hour=cfg_snap.preferred_run_hour,
+                hr_fallback_threshold_c=cfg_snap.heat_hr_fallback_threshold_c,
+            )
+            if cfg_snap.weather_enabled else None
+        )
+        bundle = assemble_adaptation_bundle(
+            today=today,
+            sanitized=all_acts,
+            metrics=metrics,
+            zones=zones,
+            deload=deload,
+            races=races,
+            adherence=adherence,
+            cfg_snap=cfg_snap,
+            weather_info=weather_info,
+            modality=cfg_snap.training_modality,
+            horizon_weeks=52,
+            prescriptions=prescriptions,
+        )
+        periodization = bundle["periodization"]
+        target_dist = bundle["target_dist"]
+        state_vec = bundle["state_vec"]
+        adaptation = bundle["adaptation"]
+
+        already_done = adaptation.get("status") == "COMPLETED_TODAY"
+        if not already_done:
+            save_prescriptions([build_prescription_record(adaptation, zones)])
+        push_days = int(cfg_snap.push_horizon_days) if int(cfg_snap.push_horizon_days) in (1, 3, 7) else 1
+        today_m = next((m for m in reversed(metrics) if m["date"] <= today_str), metrics[-1])
+        if push_days > 1:
+            sched_horizon = build_14day_schedule(
+                today_adaptation=adaptation,
+                zones_info=zones,
+                modality=adaptation["modality"],
+                current_ctl=float(today_m["ctl"]),
+                target_race_distance_km=target_dist,
+                macrocycle_phase=periodization["active_phase"],
+                cfg=cfg_snap,
+                daily_metrics=metrics,
+                sanitized_activities=all_acts,
+                state_vector=state_vec,
+                start_day=today,
+                periodization=periodization,
+                races=races,
+                weather_info=weather_info,
+            )[:push_days]
+            if already_done:
+                sched_horizon = sched_horizon[1:]
+            push_resp = client.push_schedule_horizon(sched_horizon, run_hour=cfg_snap.preferred_run_hour)
+            push_resp["action"] = f"SYNCED_{len(sched_horizon)}D_UPCOMING" if already_done else f"SYNCED_{push_days}D"
+        elif already_done:
+            push_resp = {"action": "COMPLETED_TODAY"}
+        else:
+            push_resp = client.push_daily_workout(
+                today,
+                adaptation["workout"]["title"],
+                adaptation["workout"]["intervals_icu_syntax"],
+                workout_type=adaptation["adapted_type"],
+                run_hour=cfg_snap.preferred_run_hour,
+            )
+
+        with _SCHEDULER_LOCK:
+            is_retry = (_scheduler_state["last_run_date"] == today_str)
+            _scheduler_state["last_run_date"] = today_str
+            _scheduler_state["last_attempt_ts"] = now_dt.isoformat()
+            _scheduler_state["biometrics_pending"] = biometrics_missing
+            _scheduler_state["retry_count_today"] = (_scheduler_state["retry_count_today"] + 1) if is_retry else 0
+            _scheduler_state["consecutive_errors"] = 0
+            _scheduler_state["next_retry_after"] = None
+            bio_note = " (biometrics pending; retry in 30m until 09:00)" if biometrics_missing else ""
+            _scheduler_state["last_status"] = f"{push_resp.get('action', 'PUSHED')}: {adaptation['workout']['title']}{bio_note}"
+
+        try:
+            maybe_run_weekly_backup(DB_PATH)
+        except Exception as bak_exc:
+            add_system_log("WARN", "backup", f"Weekly rolling backup skipped: {bak_exc}")
+
+        if cfg_snap.notification_webhook_url:
+            try:
+                send_morning_digest_webhook(
+                    cfg_snap.notification_webhook_url,
+                    adaptation,
+                    weather_info=weather_info,
+                    push_action=str(push_resp.get("action", "PUSHED")),
+                )
+                add_system_log("INFO", "webhook", "Sent morning digest notification webhook.")
+            except Exception as wh_exc:
+                add_system_log("WARN", "webhook", f"Morning digest webhook failed: {wh_exc}")
+
+            # Optional Weekly Review digest sent once every Monday morning after Sunday's run syncs
+            if (
+                cfg_snap.enable_weekly_digest_webhook
+                and today.weekday() == 0
+                and cfg_snap.last_weekly_digest_date != today_str
+            ):
+                try:
+                    wk_rev = compute_weekly_review(metrics, all_acts, zones_info=zones, prescriptions=prescriptions, today=today)
+                    if wk_rev:
+                        send_weekly_digest_webhook(cfg_snap.notification_webhook_url, wk_rev)
+                        with CFG_LOCK:
+                            cfg.last_weekly_digest_date = today_str
+                            persisted_wd = cfg.export_persisted()
+                        save_settings(persisted_wd)
+                        add_system_log("INFO", "webhook", f"Sent weekly training review digest ({wk_rev['week_start']} to {wk_rev['week_end']}).")
+                except Exception as wd_exc:
+                    add_system_log("WARN", "webhook", f"Weekly digest webhook failed: {wd_exc}")
+
+        add_system_log(
+            "INFO",
+            "scheduler",
+            f"Synced {len(acts)} activities & {len(well)} wellness days; {push_resp.get('action', 'pushed').lower()} '{adaptation['workout']['title']}' ({adaptation['adapted_type']}) to Intervals.icu.{bio_note}",
+        )
+        logger.info("Morning sync & watch push completed: %s", adaptation["workout"]["title"])
+        return {
+            "status": "PUSHED",
+            "planned_type": adaptation["adapted_type"],
+            "biometrics_missing": biometrics_missing,
+            "adaptation": adaptation,
+            "intervals_event": push_resp,
+        }
+    except Exception as exc:
+        with _SCHEDULER_LOCK:
+            err_n = int(_scheduler_state.get("consecutive_errors", 0)) + 1
+            backoff_min = ERROR_BACKOFF_STEPS_MIN[min(err_n - 1, len(ERROR_BACKOFF_STEPS_MIN) - 1)]
+            _scheduler_state["consecutive_errors"] = err_n
+            _scheduler_state["last_attempt_ts"] = now_dt.isoformat()
+            _scheduler_state["next_retry_after"] = (now_dt + timedelta(minutes=backoff_min)).isoformat()
+            _scheduler_state["last_status"] = f"ERROR (retry in {backoff_min}m): {exc}"
+        add_system_log("ERROR", "scheduler", f"Morning sync failed (attempt #{err_n}, backoff {backoff_min}m): {exc}")
+        raise
+
+def run_scheduler_tick(cfg: EngineConfig, now: Optional[datetime] = None) -> Optional[dict]:
+    """
+    Evaluates one scheduler tick at `now`:
+    - Respects exponential error backoff (`next_retry_after`).
+    - Runs primary morning sync anywhere in the catch-up window `[auto_sync_hour, 10:00)`
+      (or exact `auto_sync_hour` if configured >= 10) when not yet run today.
+    - If today's sync ran but HRV or sleep was missing (`biometrics_pending=True`), retries
+      every 30 minutes until 09:00 local time.
+    """
+    now_dt = now or datetime.now()
+    today_str = now_dt.date().isoformat()
+
+    with _SCHEDULER_LOCK:
+        next_retry_str = _scheduler_state.get("next_retry_after")
+        if next_retry_str:
+            try:
+                if now_dt < datetime.fromisoformat(next_retry_str):
+                    return None
+            except ValueError:
+                pass
+        last_run_date = _scheduler_state["last_run_date"]
+        biometrics_pending = _scheduler_state["biometrics_pending"]
+        last_ts_str = _scheduler_state.get("last_attempt_ts")
+
+    sync_hr = cfg.auto_sync_hour
+    in_primary_window = (
+        (sync_hr <= now_dt.hour < CATCHUP_CUTOFF_HOUR)
+        if sync_hr < CATCHUP_CUTOFF_HOUR
+        else (now_dt.hour == sync_hr)
+    )
+
+    if last_run_date != today_str:
+        if in_primary_window:
+            try:
+                return run_morning_sync_and_push(cfg, now=now_dt)
+            except Exception:
+                return None
+        return None
+
+    if biometrics_pending:
+        if now_dt.hour >= BIOMETRIC_RETRY_CUTOFF_HOUR:
+            with _SCHEDULER_LOCK:
+                _scheduler_state["biometrics_pending"] = False
+            add_system_log("INFO", "scheduler", "Biometric retry window closed at 09:00 local time.")
+            return None
+        if last_ts_str:
+            last_dt = datetime.fromisoformat(last_ts_str)
+            if (now_dt - last_dt) >= timedelta(minutes=BIOMETRIC_RETRY_INTERVAL_MIN):
+                try:
+                    return run_morning_sync_and_push(cfg, now=now_dt)
+                except Exception:
+                    return None
+    return None
+
+def _scheduler_loop(cfg: EngineConfig) -> None:
+    while True:
+        with _SCHEDULER_LOCK:
+            if not _scheduler_state["running"]:
+                break
+        try:
+            run_scheduler_tick(cfg)
+        except Exception as exc:
+            logger.exception("Morning auto-sync tick failed: %s", exc)
+        # Sleep in short increments so shutdown is responsive
+        for _ in range(60):
+            with _SCHEDULER_LOCK:
+                if not _scheduler_state["running"]:
+                    return
+            time.sleep(1)
+
+def start_background_scheduler(cfg: EngineConfig) -> dict:
+    global _scheduler_thread
+    with _SCHEDULER_LOCK:
+        if _scheduler_thread is not None and _scheduler_thread.is_alive():
+            return dict(_scheduler_state)
+        _scheduler_state["running"] = True
+        _scheduler_state["auto_sync_hour"] = cfg.auto_sync_hour
+        _scheduler_thread = threading.Thread(target=_scheduler_loop, args=(cfg,), daemon=True, name="adaptrun-auto-sync")
+        _scheduler_thread.start()
+    add_system_log("INFO", "scheduler", f"Background auto-sync scheduler started (daily at {cfg.auto_sync_hour:02d}:00; catch-up until 10:00; 30m biometric retry until 09:00).")
+    return get_scheduler_status()
+
+def stop_background_scheduler() -> None:
+    with _SCHEDULER_LOCK:
+        _scheduler_state["running"] = False
+
+def get_scheduler_status() -> dict:
+    with _SCHEDULER_LOCK:
+        return dict(_scheduler_state)

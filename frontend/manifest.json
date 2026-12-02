@@ -1,0 +1,19 @@
+{
+  "name": "AdaptRun Engine",
+  "short_name": "AdaptRun",
+  "description": "Self-hosted N=1 adaptive running training engine with biometric readiness and Intervals.icu sync.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#1c2214",
+  "theme_color": "#455230",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

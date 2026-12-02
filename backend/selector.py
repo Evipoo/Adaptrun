@@ -1,0 +1,1090 @@
+import statistics
+from datetime import date, timedelta
+from typing import Dict, List, Optional, Tuple
+from .config import EngineConfig, normalize_day_constraints, resolve_day_constraint
+from .models import SanitizedActivity, VALID_RUN_SPORTS, name_has, EASY_NAME_TOKENS
+from .planner import evaluate_daily_adaptation, normalize_phase
+
+ALL_CANDIDATES = (
+    "REST",
+    "EASY_AEROBIC",
+    "EASY_STRIDES",
+    "TEMPO_Z3",
+    "HILL_REPS",
+    "SUSTAINED_CLIMB",
+    "DOWNHILL_CONDITIONING",
+    "THRESHOLD",
+    "VO2MAX",
+    "LONG_RUN",
+    "RACE_PACE_LONG",
+    "B2B_FATIGUE_RUN",
+)
+
+# Word-bounded keywords that mark a run as quality work when no time-in-zone data exists.
+QUALITY_NAME_TOKENS = ("threshold", "vo2", "vo2max", "vo2 max", "interval", "hill", "fartlek", "speed", "speedwork", "race", "time trial")
+
+SPEEDWORK_TYPES = {"THRESHOLD", "VO2MAX", "HILL_REPS", "TEMPO_Z3", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING"}
+LONG_TYPES = {"LONG_RUN", "RACE_PACE_LONG"}
+HARD_OR_LONG_TYPES = SPEEDWORK_TYPES | LONG_TYPES
+HIGH_INTENSITY_TYPES = {"THRESHOLD", "VO2MAX", "HILL_REPS", "SUSTAINED_CLIMB"}
+EASY_TYPES = {"EASY_AEROBIC", "EASY_STRIDES"}
+
+
+def _classify_activity_zones_min(act: SanitizedActivity, zones_info: Optional[dict] = None) -> Tuple[float, float, float]:
+    """
+    Returns (low_min [Z1-Z2], mod_min [Z3], high_min [Z4-Z5]) for a running activity.
+    Uses exact Intervals.icu time_in_zones_min when present; otherwise estimates from
+    activity flags, HR, GAP, and name keywords.
+    """
+    if act.sport_type not in VALID_RUN_SPORTS or act.duration_min <= 0:
+        return 0.0, 0.0, 0.0
+
+    tiz = act.time_in_zones_min or {}
+    tiz_total = sum(float(v or 0.0) for v in tiz.values()) if tiz else 0.0
+    if tiz and not act.cadence_lock_flagged and tiz_total >= max(5.0, float(act.duration_min) * 0.50):
+        low_m = float(tiz.get("Z1", 0.0) or 0.0) + float(tiz.get("Z2", 0.0) or 0.0)
+        mod_m = float(tiz.get("Z3", 0.0) or 0.0)
+        high_m = sum(
+            float(tiz.get(zk, 0.0) or 0.0)
+            for zk in ("Z4", "Z5", "Z5a", "Z5b", "Z5c", "Z6", "Z7")
+        )
+        return round(low_m, 2), round(mod_m, 2), round(high_m, 2)
+
+    dur = float(act.duration_min)
+    name_l = (act.name or "").lower()
+    cs_pace = float((zones_info or {}).get("cs_pace_sec_km") or 255.0)
+    z_map = {z["zone"]: z for z in (zones_info or {}).get("zones", [])}
+    pace = act.gap_sec_km or act.avg_pace_sec_km
+
+    easy_named = name_has(name_l, *EASY_NAME_TOKENS)
+    if act.is_interval_or_race or (not easy_named and name_has(name_l, *QUALITY_NAME_TOKENS)):
+        return round(dur * 0.55, 2), round(dur * 0.10, 2), round(dur * 0.35, 2)
+    if not easy_named and name_has(name_l, "tempo", "marathon pace", "progressive"):
+        return round(dur * 0.55, 2), round(dur * 0.35, 2), round(dur * 0.10, 2)
+    if name_has(name_l, "stride"):
+        return round(dur * 0.90, 2), round(dur * 0.05, 2), round(dur * 0.05, 2)
+
+    # Fallback to HR or GAP vs CS
+    if act.avg_hr and not act.cadence_lock_flagged and "Z4" in z_map and "Z3" in z_map:
+        if act.avg_hr >= z_map["Z4"]["hr_min"]:
+            return round(dur * 0.45, 2), round(dur * 0.15, 2), round(dur * 0.40, 2)
+        if act.avg_hr >= z_map["Z3"]["hr_min"]:
+            return round(dur * 0.55, 2), round(dur * 0.35, 2), round(dur * 0.10, 2)
+    elif pace and pace > 0:
+        if pace <= cs_pace * 1.05:
+            return round(dur * 0.45, 2), round(dur * 0.15, 2), round(dur * 0.40, 2)
+        if pace <= cs_pace * 1.14:
+            return round(dur * 0.55, 2), round(dur * 0.35, 2), round(dur * 0.10, 2)
+
+    return round(dur * 0.95, 2), round(dur * 0.05, 2), 0.0
+
+
+def _is_high_intensity_activity(act: SanitizedActivity, zones_info: Optional[dict] = None) -> bool:
+    if act.sport_type not in VALID_RUN_SPORTS or act.duration_min < 12.0:
+        return False
+    _, _, high_m = _classify_activity_zones_min(act, zones_info)
+    if high_m >= 8.0:
+        return True
+    name_l = (act.name or "").lower()
+    if act.is_interval_or_race or (not name_has(name_l, *EASY_NAME_TOKENS) and name_has(name_l, *QUALITY_NAME_TOKENS)):
+        return True
+    return False
+
+
+def compute_dynamic_long_run_threshold(
+    prior_runs: List[SanitizedActivity],
+    target_day: date,
+    fallback_min: float = 75.0,
+) -> float:
+    """
+    Computes an athlete-relative 90-day Long Run duration threshold (v4.3):
+    max(65.0, min(120.0, 1.35 * median_90d_run_duration_min)).
+    Falls back to 75.0 min when fewer than 5 runs (>= 15 min) exist in the 90-day window.
+    """
+    cutoff = target_day - timedelta(days=90)
+    durs = [
+        float(a.duration_min)
+        for a in prior_runs
+        if a.sport_type in VALID_RUN_SPORTS
+        and cutoff <= a.activity_date < target_day
+        and a.duration_min >= 15.0
+    ]
+    if len(durs) < 5:
+        return round(float(fallback_min), 1)
+    return round(max(65.0, min(120.0, 1.35 * statistics.median(durs))), 1)
+
+
+def _is_long_run_activity(act: SanitizedActivity, min_duration_min: float = 75.0) -> bool:
+    if act.sport_type not in VALID_RUN_SPORTS:
+        return False
+    is_explicit_long = name_has(act.name, "long", "b2b", "back-to-back", "marathon", "ultra")
+    is_midweek_quality = (
+        not is_explicit_long
+        and (
+            act.is_interval_or_race
+            or name_has(
+                act.name,
+                "threshold", "vo2", "vo2max", "vo2 max", "interval",
+                "hill", "climb", "climbing", "tempo", "downhill", "speedwork", "fartlek",
+            )
+        )
+    )
+    if is_midweek_quality:
+        return act.duration_min >= max(95.0, float(min_duration_min) * 1.35)
+    km_thresh = round(max(12.0, (float(min_duration_min) / 75.0) * 14.0), 1)
+    return act.duration_min >= float(min_duration_min) or act.distance_km >= km_thresh
+
+
+def _compute_tid_window(
+    activities: List[SanitizedActivity],
+    ref_day: date,
+    window_days: int,
+    zones_info: Optional[dict] = None,
+) -> dict:
+    cutoff = ref_day - timedelta(days=window_days)
+    low_m = mod_m = high_m = 0.0
+    for a in activities:
+        if cutoff <= a.activity_date < ref_day and a.sport_type in VALID_RUN_SPORTS:
+            l_m, m_m, h_m = _classify_activity_zones_min(a, zones_info)
+            low_m += l_m
+            mod_m += m_m
+            high_m += h_m
+    total = low_m + mod_m + high_m
+    if total <= 0.0:
+        return {"low_pct": 100.0, "mod_pct": 0.0, "high_pct": 0.0, "total_run_min": 0.0}
+    return {
+        "low_pct": round((low_m / total) * 100.0, 1),
+        "mod_pct": round((mod_m / total) * 100.0, 1),
+        "high_pct": round((high_m / total) * 100.0, 1),
+        "total_run_min": round(total, 1),
+    }
+
+
+def compute_week_progress(
+    target_day: date,
+    sanitized_activities: List[SanitizedActivity],
+    cfg: EngineConfig,
+    week_target_km: Optional[float] = None,
+    completed_km_override: Optional[float] = None,
+    week_target_vert_m: Optional[float] = None,
+    week_target_loss_m: Optional[float] = None,
+) -> dict:
+    """Computes Monday-Sunday intra-week running volume & vertical budget and remaining runnable days."""
+    week_monday = target_day - timedelta(days=target_day.weekday())
+    week_runs = [
+        a for a in sanitized_activities
+        if a.sport_type in VALID_RUN_SPORTS and week_monday <= a.activity_date < target_day
+    ]
+    if completed_km_override is not None:
+        completed_km = max(0.0, float(completed_km_override))
+    else:
+        completed_km = sum(float(a.distance_km or 0.0) for a in week_runs)
+    completed_vert_m = round(sum(float(a.elevation_gain_m or 0.0) for a in week_runs), 0)
+    completed_loss_m = round(sum(float(a.elevation_loss_m or 0.0) for a in week_runs), 0)
+
+    remaining_roles: List[str] = []
+    for dow_i in range(target_day.weekday(), 7):
+        day_d = week_monday + timedelta(days=dow_i)
+        dc = resolve_day_constraint(cfg, day_d)
+        if dc["role"] != "UNAVAILABLE" and int(dc["max_duration_min"]) > 0:
+            remaining_roles.append(dc["role"])
+
+    tgt = float(week_target_km) if (week_target_km is not None and float(week_target_km) > 0) else None
+    rem_km = max(0.0, tgt - completed_km) if tgt is not None else None
+    pct = round(min(200.0, (completed_km / tgt) * 100.0), 1) if (tgt is not None and tgt > 0) else 0.0
+    tgt_v = int(round(float(week_target_vert_m))) if (week_target_vert_m is not None and float(week_target_vert_m) > 0) else 0
+    tgt_l = int(round(float(week_target_loss_m))) if (week_target_loss_m is not None and float(week_target_loss_m) > 0) else 0
+    return {
+        "week_start": week_monday.isoformat(),
+        "completed_km": round(completed_km, 1),
+        "target_km": round(tgt, 1) if tgt is not None else None,
+        "remaining_km": round(rem_km, 1) if rem_km is not None else None,
+        "completed_vert_m": int(completed_vert_m),
+        "target_vert_m": tgt_v,
+        "completed_loss_m": int(completed_loss_m),
+        "target_loss_m": tgt_l,
+        "remaining_run_days": len(remaining_roles),
+        "remaining_roles": remaining_roles,
+        "pct_complete": pct,
+    }
+
+
+def allocate_day_target_km(
+    chosen_type: str,
+    week_progress: Optional[dict],
+) -> Optional[float]:
+    """
+    Allocates today's target running distance (km) from the remaining Monday-Sunday weekly budget.
+    Uses archetype weights (Long Run 0.32, Quality 0.20, Easy 0.14) normalized across remaining
+    runnable days, clamped safely (<= 38% week target for Long Run, <= 22% for non-long runs)
+    so missed mid-week runs never cram into an unsafe spike and unplanned runs trim remaining days.
+    """
+    wt = (chosen_type or "REST").upper()
+    if wt in ("REST", "RACE_EXECUTION") or not week_progress or not week_progress.get("target_km"):
+        return None
+    week_tgt = float(week_progress["target_km"])
+    rem_km = max(0.0, float(week_progress.get("remaining_km") or 0.0))
+    rem_roles = list(week_progress.get("remaining_roles") or [])
+
+    if wt in LONG_TYPES:
+        my_w = 0.32
+        max_share = 0.38
+    elif wt in SPEEDWORK_TYPES:
+        my_w = 0.20
+        max_share = 0.22
+    else:
+        my_w = 0.14
+        max_share = 0.22
+
+    role_weight_map = {
+        "PIN_LONG_RUN": 0.32,
+        "PIN_SPEEDWORK": 0.20,
+        "AUTO": 0.16,
+        "PIN_EASY": 0.14,
+    }
+    # Today uses chosen workout's weight; remaining days after today use their role weights
+    future_weights = [role_weight_map.get(r, 0.15) for r in rem_roles[1:]]
+    total_w = my_w + sum(future_weights)
+    if total_w <= 0:
+        return None
+
+    raw_km = rem_km * (my_w / total_w)
+    max_safe_km = week_tgt * max_share
+    min_floor_km = 3.5 if wt not in LONG_TYPES else 6.0
+    if rem_km <= min_floor_km:
+        alloc = max(3.0, rem_km) if rem_km > 0 else 3.0
+    else:
+        alloc = max(min_floor_km, min(max_safe_km, raw_km))
+    return round(alloc, 1)
+
+
+def compute_athlete_state_vector(
+    target_day: date,
+    daily_metrics: List[dict],
+    sanitized_activities: List[SanitizedActivity],
+    zones_info: Optional[dict],
+    cfg: EngineConfig,
+    adaptive_deload: Optional[dict] = None,
+    week_target_km: Optional[float] = None,
+    week_target_vert_m: Optional[float] = None,
+    week_target_loss_m: Optional[float] = None,
+) -> dict:
+    """
+    Computes the full stimulus-history, rolling TID (7d/14d), fatigue, and compliance
+    state vector strictly prior to `target_day` to drive autonomous workout selection.
+    """
+    prior_runs = [
+        a for a in sanitized_activities
+        if a.sport_type in VALID_RUN_SPORTS and a.activity_date < target_day and a.duration_min > 0
+    ]
+
+    def days_since(predicate) -> int:
+        dates = [a.activity_date for a in prior_runs if predicate(a)]
+        if not dates:
+            return 30
+        return min(30, max(1, (target_day - max(dates)).days))
+
+    long_run_thresh_min = compute_dynamic_long_run_threshold(prior_runs, target_day)
+    d_long = days_since(lambda a: _is_long_run_activity(a, min_duration_min=long_run_thresh_min))
+    d_high = days_since(lambda a: _is_high_intensity_activity(a, zones_info))
+    d_thr = days_since(lambda a: name_has(a.name, "threshold") or (a.is_interval_or_race and not name_has(a.name, "vo2", "vo2max", "vo2 max", "hill")))
+    d_vo2 = days_since(lambda a: name_has(a.name, "vo2", "vo2max", "vo2 max") or (not a.cadence_lock_flagged and (a.time_in_zones_min or {}).get("Z5", 0.0) >= 6.0))
+    d_hills = days_since(lambda a: name_has(a.name, "hill", "climb", "climbing", "descent", "downhill"))
+    d_tempo = days_since(lambda a: name_has(a.name, "tempo") or (not a.cadence_lock_flagged and (a.time_in_zones_min or {}).get("Z3", 0.0) >= 15.0))
+    d_strides = days_since(lambda a: name_has(a.name, "stride"))
+
+    run_dates = {a.activity_date for a in prior_runs}
+    d_rest = 30
+    for back in range(1, 31):
+        if (target_day - timedelta(days=back)) not in run_dates:
+            d_rest = back
+            break
+
+    tid_7d = _compute_tid_window(prior_runs, target_day, 7, zones_info)
+    tid_14d = _compute_tid_window(prior_runs, target_day, 14, zones_info)
+
+    # Check if the most recent quality session (within last 10 days) failed compliance or had RPE excess >= 2
+    last_quality_failed = False
+    recent_q_dates = sorted(
+        {a.activity_date for a in prior_runs if _is_high_intensity_activity(a, zones_info) and (target_day - a.activity_date).days <= 10},
+        reverse=True,
+    )
+    if recent_q_dates:
+        latest_q_date = recent_q_dates[0]
+        latest_q_acts = [a for a in prior_runs if a.activity_date == latest_q_date]
+        if any(a.failed_workout or (a.rpe is not None and a.expected_rpe is not None and (a.rpe - a.expected_rpe) >= 2.0) for a in latest_q_acts):
+            last_quality_failed = True
+        else:
+            q_iso = latest_q_date.isoformat()
+            for m in reversed(daily_metrics[-14:]):
+                if m.get("date") == q_iso and (m.get("auto_failed_workout") or m.get("negative_outcome")):
+                    last_quality_failed = True
+                    break
+
+    week_prog = compute_week_progress(
+        target_day, sanitized_activities, cfg,
+        week_target_km=week_target_km,
+        week_target_vert_m=week_target_vert_m,
+        week_target_loss_m=week_target_loss_m,
+    )
+    tgt_iso = target_day.isoformat()
+    upto_m = [m for m in (daily_metrics or []) if str(m.get("date") or "")[:10] <= tgt_iso]
+    latest_m = upto_m[-1] if upto_m else (daily_metrics[-1] if daily_metrics else {})
+    return {
+        "target_day": target_day.isoformat(),
+        "week_progress": week_prog,
+        "stimulus_recency": {
+            "days_since_long_run": d_long,
+            "long_run_threshold_min": long_run_thresh_min,
+            "days_since_high_intensity": d_high,
+            "days_since_threshold": d_thr,
+            "days_since_vo2max": d_vo2,
+            "days_since_hills": d_hills,
+            "days_since_tempo": d_tempo,
+            "days_since_strides": d_strides,
+            "days_since_hard_or_long": min(d_long, d_high),
+            "days_since_rest": d_rest,
+        },
+        "tid_7d": tid_7d,
+        "tid_14d": tid_14d,
+        "fatigue_context": {
+            "hrv_z": latest_m.get("hrv_z", 0.0),
+            "hrv_cv": latest_m.get("hrv_cv", 0.0),
+            "rhr_z": latest_m.get("rhr_z", 0.0),
+            "sleep_hours": latest_m.get("sleep_hours"),
+            "sys_acwr": latest_m.get("sys_acwr", 1.0),
+            "mech_acwr": latest_m.get("mech_acwr", 1.0),
+            "ctl": latest_m.get("ctl", 50.0),
+            "heavy_strength_yesterday": bool(latest_m.get("heavy_strength_yesterday", False)),
+            "pa_hr_valid_pct": latest_m.get("pa_hr_valid_pct"),
+            "rtr_gate_active": bool(latest_m.get("rtr_gate_active", False)),
+            "state_tag": latest_m.get("state_tag", "NORMAL"),
+            "adaptive_deload_recommended": bool((adaptive_deload or {}).get("recommended", False)),
+            "last_quality_failed": last_quality_failed,
+        },
+    }
+
+
+def _evaluate_readiness_level(today_metrics: dict, recent_metrics: List[dict], cfg: EngineConfig) -> Tuple[int, int, List[str]]:
+    """
+    Lightweight readiness pre-check mirroring planner.py (with collinear load cap at 2 pts)
+    so the candidate scorer knows whether today is Green (0), Caution (1), or Red (2).
+    """
+    strain_points = 0
+    red_override = False
+    notes: List[str] = []
+
+    tag = today_metrics.get("state_tag", "NORMAL")
+    if tag in ("INJURY", "ILLNESS"):
+        red_override = True
+        notes.append(f"state tag {tag}")
+
+    hrv_z = float(today_metrics.get("hrv_z", 0.0))
+    hrv_cv = float(today_metrics.get("hrv_cv", 0.0))
+    rhr_z = float(today_metrics.get("rhr_z", 0.0))
+    if hrv_z <= cfg.hrv_z_rest:
+        red_override = True
+        notes.append(f"critical HRV Z ({hrv_z})")
+    elif hrv_z <= cfg.hrv_z_downgrade:
+        strain_points += 1
+        notes.append(f"suppressed HRV Z ({hrv_z})")
+    if hrv_cv >= cfg.hrv_cv_alert and hrv_z < 0:
+        strain_points += 1
+        notes.append(f"HRV CV {hrv_cv}%")
+    if rhr_z >= cfg.rhr_z_alert:
+        strain_points += 1
+        notes.append(f"elevated RHR Z (+{rhr_z})")
+
+    sleep_h = today_metrics.get("sleep_hours")
+    if sleep_h is not None:
+        if sleep_h <= cfg.sleep_rest_hours:
+            red_override = True
+            notes.append(f"severe sleep deficit ({sleep_h:.1f}h)")
+        elif sleep_h < cfg.sleep_downgrade_hours:
+            strain_points += 1
+            notes.append(f"low sleep ({sleep_h:.1f}h)")
+
+    load_pts = 0
+    if float(today_metrics.get("sys_acwr", 1.0)) >= cfg.acwr_danger:
+        red_override = True
+        notes.append(f"Systemic ACWR danger ({today_metrics.get('sys_acwr')})")
+    elif float(today_metrics.get("sys_acwr", 1.0)) >= cfg.acwr_caution:
+        load_pts += 1
+        notes.append(f"Systemic ACWR caution ({today_metrics.get('sys_acwr')})")
+    if float(today_metrics.get("mech_acwr", 1.0)) >= cfg.acwr_danger:
+        load_pts += 1
+        notes.append(f"Mechanical ACWR spike ({today_metrics.get('mech_acwr')})")
+    if today_metrics.get("ctl_ramp_exceeded"):
+        load_pts += 1
+        notes.append("CTL ramp cap")
+    if today_metrics.get("vol_ramp_exceeded"):
+        load_pts += 1
+        notes.append("volume ramp cap")
+    strain_points += min(2, load_pts)
+
+    recent_pahr = [m["pa_hr_valid_pct"] for m in recent_metrics[-3:] if m.get("pa_hr_valid_pct") is not None]
+    if recent_pahr and max(recent_pahr) > cfg.pa_hr_decoupling_alert:
+        strain_points += 1
+        notes.append(f"Pa:Hr drift ({max(recent_pahr)}%)")
+    elif not recent_pahr and today_metrics.get("cardiac_cost_elevated"):
+        strain_points += 1
+        notes.append("cardiac cost drift (HR/Pace load >= 1.22x baseline)")
+
+    subj_flags = [
+        f"{k}={int(today_metrics[k])}/4"
+        for k in ("soreness", "fatigue", "feel", "mood")
+        if today_metrics.get(k) is not None and int(today_metrics[k]) >= 4
+    ]
+    sq_val = today_metrics.get("sleep_quality")
+    sleep_already_flagged = (sleep_h is not None and sleep_h < cfg.sleep_downgrade_hours)
+    if sq_val is not None and int(sq_val) >= 4 and not sleep_already_flagged:
+        subj_flags.append(f"sleep_quality={int(sq_val)}/4")
+    if subj_flags:
+        strain_points += 1
+        notes.append(f"subjective distress ({', '.join(subj_flags)})")
+
+    if red_override or strain_points >= 3:
+        return 2, strain_points, notes
+    if strain_points >= 1:
+        return 1, strain_points, notes
+    return 0, strain_points, notes
+
+
+def _has_autonomic_or_medical_strain(today_metrics: dict, recent_metrics: List[dict], cfg: EngineConfig) -> bool:
+    """
+    Returns True if any autonomic, sleep, subjective distress, Pa:Hr drift, or medical tag
+    trigger is active — distinguishing true systemic/autonomic fatigue from expected
+    post-long-run acute load spikes on Back-to-Back Day 2.
+    """
+    if today_metrics.get("state_tag", "NORMAL") in ("INJURY", "ILLNESS"):
+        return True
+    hrv_z = float(today_metrics.get("hrv_z", 0.0))
+    hrv_cv = float(today_metrics.get("hrv_cv", 0.0))
+    rhr_z = float(today_metrics.get("rhr_z", 0.0))
+    if hrv_z <= cfg.hrv_z_downgrade:
+        return True
+    if hrv_cv >= cfg.hrv_cv_alert and hrv_z < 0:
+        return True
+    if rhr_z >= cfg.rhr_z_alert:
+        return True
+    sleep_h = today_metrics.get("sleep_hours")
+    if sleep_h is not None and sleep_h < cfg.sleep_downgrade_hours:
+        return True
+    recent_pahr = [m["pa_hr_valid_pct"] for m in recent_metrics[-3:] if m.get("pa_hr_valid_pct") is not None]
+    if recent_pahr and max(recent_pahr) > cfg.pa_hr_decoupling_alert:
+        return True
+    if not recent_pahr and today_metrics.get("cardiac_cost_elevated"):
+        return True
+    for k in ("soreness", "fatigue", "feel", "mood"):
+        if today_metrics.get(k) is not None and int(today_metrics[k]) >= 4:
+            return True
+    sq_val = today_metrics.get("sleep_quality")
+    if sq_val is not None and int(sq_val) >= 4:
+        return True
+    return False
+
+
+def select_optimal_workout(
+    target_day: date,
+    state_vector: dict,
+    today_metrics: dict,
+    recent_metrics: List[dict],
+    zones_info: dict,
+    cfg: EngineConfig,
+    target_race_distance_km: float = 21.1,
+    macrocycle_phase: str = "Build",
+    weather_info: Optional[dict] = None,
+    modality_override: Optional[str] = None,
+    planned_override: Optional[str] = None,
+    week_target_km: Optional[float] = None,
+    races: Optional[list] = None,
+    target_vert_m: Optional[float] = None,
+    target_race_terrain: str = "ROAD",
+    adherence_profile: Optional[dict] = None,
+    course_profile: str = "FLAT",
+    indoor_treadmill: bool = False,
+) -> dict:
+    """
+    v4.0 Constraint-Aware Autonomous Workout Selector.
+    Scores all 9 candidate archetypes against hard safety/availability gates, soft user pins,
+    stimulus deficits, macrocycle phase/race priorities, 80/20 TID polarization guard,
+    and recent quality failure context. Returns a full adaptation dict with `selection_rationale`.
+    """
+    day_cfg = resolve_day_constraint(cfg, target_day)
+    day_role = day_cfg["role"]
+    max_dur_min = int(day_cfg["max_duration_min"])
+    is_date_override = bool(day_cfg.get("is_override", False))
+
+    rec = state_vector["stimulus_recency"]
+    tid_7d = state_vector["tid_7d"]
+    fat = state_vector["fatigue_context"]
+    phase_bucket, is_deload = normalize_phase(macrocycle_phase)
+    dist_km = float(target_race_distance_km or 21.1)
+
+    readiness_sev, _, readiness_notes = _evaluate_readiness_level(today_metrics, recent_metrics, cfg)
+    rtr_active = bool(today_metrics.get("rtr_gate_active", False))
+    deload_rec = bool(fat.get("adaptive_deload_recommended", False)) or is_deload or (phase_bucket == "RECOVERY")
+    heavy_str_yest = bool(today_metrics.get("heavy_strength_yesterday", False))
+    last_q_failed = bool(fat.get("last_quality_failed", False))
+
+    # Scheduled A/B Race Day lock & 48h pre-race shakeout (v4.2)
+    ab_races = [r for r in (races or []) if str(getattr(r, "priority", "")).upper() in ("A", "B")]
+    race_today = next((r for r in ab_races if r.race_date == target_day), None)
+    if race_today is not None and (not planned_override or planned_override.strip().upper() in ("", "AUTO")):
+        adaptation = evaluate_daily_adaptation(
+            today_metrics,
+            recent_metrics,
+            "RACE_EXECUTION",
+            zones_info,
+            cfg,
+            target_race_distance_km=float(race_today.distance_km),
+            macrocycle_phase=macrocycle_phase,
+            weather_info=weather_info,
+            modality_override=modality_override,
+            max_duration_cap_min=360,
+            week_target_km=week_target_km,
+            race_name=race_today.name,
+            race_priority=race_today.priority,
+            race_elevation_gain_m=float(getattr(race_today, "elevation_gain_m", 0.0) or 0.0),
+            course_profile=course_profile,
+        )
+        adaptation["tid_7d"] = tid_7d
+        adaptation["week_progress"] = state_vector.get("week_progress")
+        adaptation["selection_rationale"] = {
+            "selected_type": adaptation["adapted_type"],
+            "day_role": day_role,
+            "max_duration_min": max_dur_min,
+            "pin_honored": True,
+            "pin_override_reason": None,
+            "tid_guard_active": False,
+            "summary": f"Locked {race_today.priority}-Race execution: {race_today.name} ({race_today.distance_km:g} km).",
+            "score_breakdown": [{"workout_type": "RACE_EXECUTION", "score": 100.0, "reasons": [f"Scheduled {race_today.priority}-Race"]}],
+            "top_alternative": None,
+            "tid_7d": tid_7d,
+            "stimulus_recency": rec,
+        }
+        return adaptation
+
+    upcoming_ab = [
+        ((r.race_date - target_day).days, r)
+        for r in ab_races
+        if 1 <= (r.race_date - target_day).days <= 2
+    ]
+    if upcoming_ab and (not planned_override or planned_override.strip().upper() in ("", "AUTO")):
+        days_out, next_race = min(upcoming_ab, key=lambda x: x[0])
+        if day_role == "UNAVAILABLE" or max_dur_min <= 0 or readiness_sev == 2:
+            shakeout_type = "REST"
+            shakeout_cap = 0
+        elif days_out == 2:
+            shakeout_type = "EASY_STRIDES"
+            shakeout_cap = min(30, max_dur_min) if max_dur_min > 0 else 30
+        else:
+            shakeout_type = "REST"
+            shakeout_cap = 0
+        adaptation = evaluate_daily_adaptation(
+            today_metrics,
+            recent_metrics,
+            shakeout_type,
+            zones_info,
+            cfg,
+            target_race_distance_km=float(next_race.distance_km),
+            macrocycle_phase="Taper",
+            weather_info=weather_info,
+            modality_override=modality_override,
+            max_duration_cap_min=shakeout_cap if shakeout_cap > 0 else 30,
+            week_target_km=week_target_km,
+        )
+        adaptation["tid_7d"] = tid_7d
+        adaptation["week_progress"] = state_vector.get("week_progress")
+        adaptation["selection_rationale"] = {
+            "selected_type": adaptation["adapted_type"],
+            "day_role": day_role,
+            "max_duration_min": max_dur_min,
+            "pin_honored": False if day_role in ("PIN_LONG_RUN", "PIN_SPEEDWORK") else True,
+            "pin_override_reason": f"48h pre-race shakeout ({days_out}d before {next_race.priority}-Race: {next_race.name})",
+            "tid_guard_active": False,
+            "summary": f"48h pre-race shakeout ({days_out}d before {next_race.priority}-Race {next_race.name}): {adaptation['adapted_type']}.",
+            "score_breakdown": [{"workout_type": shakeout_type, "score": 95.0, "reasons": [f"Pre-race shakeout (-{days_out}d)"]}],
+            "top_alternative": None,
+            "tid_7d": tid_7d,
+            "stimulus_recency": rec,
+        }
+        return adaptation
+
+    # Manual one-off session override from topbar
+    if planned_override and planned_override.strip().upper() not in ("", "AUTO"):
+        chosen = planned_override.strip().upper()
+        adaptation = evaluate_daily_adaptation(
+            today_metrics,
+            recent_metrics,
+            chosen,
+            zones_info,
+            cfg,
+            target_race_distance_km=dist_km,
+            macrocycle_phase=macrocycle_phase,
+            weather_info=weather_info,
+            modality_override=modality_override,
+            max_duration_cap_min=max_dur_min if max_dur_min > 0 else 180,
+            week_target_km=week_target_km,
+            target_vert_m=target_vert_m,
+            target_race_terrain=target_race_terrain,
+            indoor_treadmill=indoor_treadmill,
+        )
+        adaptation["tid_7d"] = tid_7d
+        adaptation["week_progress"] = state_vector.get("week_progress")
+        adaptation["selection_rationale"] = {
+            "selected_type": adaptation["adapted_type"],
+            "day_role": day_role,
+            "max_duration_min": max_dur_min,
+            "pin_honored": True,
+            "pin_override_reason": None,
+            "summary": f"Manual override selected ({chosen}); adapted to {adaptation['adapted_type']} based on readiness.",
+            "score_breakdown": [{"workout_type": chosen, "score": 100.0, "reasons": ["Manual override"]}],
+            "top_alternative": None,
+            "tid_7d": tid_7d,
+            "stimulus_recency": rec,
+        }
+        return adaptation
+
+    # Hard gates per candidate
+    blocked: Dict[str, str] = {}
+    pin_override_reason: Optional[str] = None
+
+    if day_role == "UNAVAILABLE" or max_dur_min <= 0:
+        for wt in ALL_CANDIDATES:
+            if wt != "REST":
+                blocked[wt] = "Day marked UNAVAILABLE"
+    elif bool(today_metrics.get("post_race_recovery_active", False)) and not _has_autonomic_or_medical_strain(today_metrics, recent_metrics, cfg):
+        pr_cap = float(today_metrics.get("post_race_volume_cap_pct", 0.5))
+        allowed_pr = ("REST",) if pr_cap <= 0.0 else ("REST", "EASY_AEROBIC")
+        for wt in ALL_CANDIDATES:
+            if wt not in allowed_pr:
+                blocked[wt] = "Post-race musculoskeletal recovery gate active"
+    elif readiness_sev == 2:
+        reason_str = ", ".join(readiness_notes) or "critical readiness/load"
+        for wt in ALL_CANDIDATES:
+            if wt != "REST":
+                blocked[wt] = f"Red readiness override ({reason_str})"
+    elif rtr_active:
+        for wt in ALL_CANDIDATES:
+            if wt not in ("REST", "EASY_AEROBIC"):
+                blocked[wt] = "Return-to-Run Gate active"
+    else:
+        # Caution or Deload blocks hard/long sessions
+        if readiness_sev == 1:
+            reason_str = ", ".join(readiness_notes) or "elevated strain"
+            for wt in HARD_OR_LONG_TYPES:
+                blocked[wt] = f"Caution readiness ({reason_str})"
+        elif deload_rec:
+            for wt in HARD_OR_LONG_TYPES:
+                blocked[wt] = "Adaptive deload / recovery phase"
+
+        # 48-hour spacing gate between hard or long sessions
+        if rec["days_since_hard_or_long"] < 2:
+            for wt in HARD_OR_LONG_TYPES:
+                blocked.setdefault(wt, "48h spacing after yesterday's hard/long run")
+
+        # 1-day lookahead pin protection: if tomorrow is pinned to Long Run or Speedwork,
+        # block hard/long sessions today so 48h spacing won't break tomorrow's pinned workout
+        tomorrow_cfg = resolve_day_constraint(cfg, target_day + timedelta(days=1))
+        tomorrow_role = tomorrow_cfg["role"]
+        if tomorrow_role in ("PIN_LONG_RUN", "PIN_SPEEDWORK"):
+            for wt in HARD_OR_LONG_TYPES:
+                blocked.setdefault(wt, f"1-day lookahead protecting tomorrow's {tomorrow_role}")
+
+        # Heavy lower-body strength yesterday blocks quality running
+        if heavy_str_yest:
+            for wt in SPEEDWORK_TYPES | {"RACE_PACE_LONG"}:
+                blocked.setdefault(wt, "Heavy lower-body strength yesterday")
+
+        # Per-day duration cap gate
+        if max_dur_min < 60:
+            for wt in LONG_TYPES:
+                blocked.setdefault(wt, f"Day cap {max_dur_min}m < 60m minimum for Long Run")
+        if max_dur_min < 35:
+            for wt in SPEEDWORK_TYPES:
+                blocked.setdefault(wt, f"Day cap {max_dur_min}m < 35m minimum for speedwork")
+
+        # Post-Marathon / Post-Ultra musculoskeletal recovery gate
+        if bool(today_metrics.get("post_race_recovery_active", False)):
+            for wt in HARD_OR_LONG_TYPES | {"B2B_FATIGUE_RUN"}:
+                blocked.setdefault(wt, "Post-race musculoskeletal recovery gate active")
+
+        # PIN_EASY restricts to easy/strides/rest
+        if day_role == "PIN_EASY":
+            for wt in HARD_OR_LONG_TYPES | {"B2B_FATIGUE_RUN"}:
+                blocked.setdefault(wt, "Day pinned to Easy / Recovery")
+
+        # Reserve Long Runs exclusively for PIN_LONG_RUN day(s) whenever at least one day this week is pinned
+        wk_mon = target_day - timedelta(days=target_day.weekday())
+        has_pinned_long_run = any(
+            (dc := resolve_day_constraint(cfg, wk_mon + timedelta(days=d_i))).get("role") == "PIN_LONG_RUN"
+            and int(dc.get("max_duration_min", 0) or 0) >= 60
+            for d_i in range(7)
+        )
+        if has_pinned_long_run and day_role != "PIN_LONG_RUN":
+            for wt in LONG_TYPES:
+                blocked.setdefault(wt, "Long Run reserved for pinned Long Run day")
+
+        # Road-ultra hill/downhill specificity & safety gates
+        c_prof = str(course_profile or "FLAT").upper()
+        vert_acwr_val = float(today_metrics.get("vert_acwr", 1.0) or 1.0)
+        loss_acwr_val = float(today_metrics.get("loss_acwr", 1.0) or 1.0)
+        if vert_acwr_val >= 1.45:
+            blocked.setdefault("SUSTAINED_CLIMB", f"Vertical ACWR {vert_acwr_val} >= 1.45 (climbing load guard)")
+            blocked.setdefault("HILL_REPS", f"Vertical ACWR {vert_acwr_val} >= 1.45 (climbing load guard)")
+        if c_prof not in ("UPHILL", "UNDULATING") and not (target_vert_m and float(target_vert_m) >= 150.0):
+            blocked.setdefault("SUSTAINED_CLIMB", "Flat course target; sustained climbs not required")
+
+        days_to_next_a = min(
+            ((r.race_date - target_day).days for r in ab_races if r.priority.upper() == "A" and r.race_date > target_day),
+            default=999,
+        )
+        if c_prof not in ("DOWNHILL", "UNDULATING") or phase_bucket not in ("BUILD", "PEAK"):
+            blocked.setdefault("DOWNHILL_CONDITIONING", "Requires Build/Peak phase on downhill/undulating course")
+        elif loss_acwr_val >= 1.35:
+            blocked.setdefault("DOWNHILL_CONDITIONING", f"Downhill loss ACWR {loss_acwr_val} >= 1.35 (eccentric guard)")
+        elif float(today_metrics.get("mech_acwr", 1.0)) >= 1.25:
+            blocked.setdefault("DOWNHILL_CONDITIONING", f"Mechanical ACWR {today_metrics.get('mech_acwr')} >= 1.25 (eccentric guard)")
+        elif today_metrics.get("soreness") is not None and int(today_metrics["soreness"]) >= 3:
+            blocked.setdefault("DOWNHILL_CONDITIONING", f"Elevated soreness ({today_metrics['soreness']}/4) blocks eccentric downhill work")
+        elif days_to_next_a <= 14:
+            blocked.setdefault("DOWNHILL_CONDITIONING", "Within 14 days of A-race (protect quads from DOMS)")
+
+        # Smart Back-to-Back Fatigue Run gate: eligible for >=55 km road ultras in Build/Peak on Day 2 after Long Run
+        # Allows load-only caution (expected after yesterday's LR) while still blocking if HRV/RHR/sleep/soreness are strained.
+        autonomic_strained = _has_autonomic_or_medical_strain(today_metrics, recent_metrics, cfg)
+        b2b_eligible = (
+            dist_km >= 55.0
+            and phase_bucket in ("BUILD", "PEAK")
+            and not is_deload
+            and rec["days_since_long_run"] == 1
+            and max_dur_min >= 70
+            and day_role in ("AUTO", "PIN_LONG_RUN")
+            and tomorrow_role != "PIN_SPEEDWORK"
+            and not autonomic_strained
+            and readiness_sev <= 1
+        )
+        if not b2b_eligible:
+            blocked.setdefault("B2B_FATIGUE_RUN", "Requires >=55 km Build/Peak Day 2 after Long Run with green autonomic biometrics")
+
+    # Check if user's soft pin was overridden by a hard gate
+    if day_role == "PIN_LONG_RUN" and all(wt in blocked for wt in LONG_TYPES):
+        pin_override_reason = f"Long Run pin overridden: {blocked.get('LONG_RUN', 'safety gate')}"
+    elif day_role == "PIN_SPEEDWORK" and all(wt in blocked for wt in SPEEDWORK_TYPES):
+        pin_override_reason = f"Speedwork pin overridden: {blocked.get('THRESHOLD', 'safety gate')}"
+
+    # Score all eligible candidates transparently
+    tid_high_cap = 22.0 if (phase_bucket == "PEAK" and dist_km >= 35.0) else 20.0
+    tid_guard_active = (tid_7d["total_run_min"] >= 60.0 and tid_7d["high_pct"] >= tid_high_cap)
+
+    scored: List[dict] = []
+    for wt in ALL_CANDIDATES:
+        if wt in blocked:
+            continue
+
+        score = 40.0
+        reasons: List[str] = []
+
+        # 1. Soft user pinning preference
+        if day_role == "PIN_LONG_RUN" and wt in LONG_TYPES:
+            score += 42.0
+            reasons.append("+42 Pinned Long Run day")
+        elif day_role == "PIN_SPEEDWORK" and wt in SPEEDWORK_TYPES:
+            score += 40.0
+            reasons.append("+40 Pinned Speedwork day")
+        elif day_role == "PIN_EASY" and wt in EASY_TYPES:
+            score += 22.0
+            reasons.append("+22 Pinned Easy day")
+
+        # 2. Stimulus deficit / recency
+        if wt in LONG_TYPES:
+            if rec["days_since_long_run"] >= 7:
+                score += 34.0
+                reasons.append(f"+34 Long Run overdue ({rec['days_since_long_run']}d)")
+            elif rec["days_since_long_run"] == 6:
+                score += 24.0
+                reasons.append("+24 Long Run due (6d)")
+            elif rec["days_since_long_run"] <= 4:
+                pen = -42.0 if (day_role != "PIN_LONG_RUN" or rec["days_since_long_run"] <= 2) else -12.0
+                score += pen
+                reasons.append(f"{pen:+.0f} Recent Long Run ({rec['days_since_long_run']}d ago)")
+
+        elif wt in SPEEDWORK_TYPES:
+            if rec["days_since_high_intensity"] >= 5:
+                score += 30.0
+                reasons.append(f"+30 Quality overdue ({rec['days_since_high_intensity']}d)")
+            elif rec["days_since_high_intensity"] >= 3:
+                score += 20.0
+                reasons.append(f"+20 Quality due ({rec['days_since_high_intensity']}d)")
+            elif rec["days_since_high_intensity"] == 2:
+                score += 6.0
+                reasons.append("+6 Quality spacing clear (2d)")
+
+            # Heat-aware AUTO day nudge: if today is HOT/EXTREME and tomorrow is meaningfully cooler,
+            # softly prefer shifting hard speedwork to tomorrow without overriding PIN_SPEEDWORK.
+            if (
+                day_role == "AUTO"
+                and not indoor_treadmill
+                and isinstance(weather_info, dict)
+                and weather_info.get("cooler_day_ahead")
+                and str(weather_info.get("level") or "").upper() in ("HOT", "EXTREME")
+            ):
+                score -= 12.0
+                reasons.append("-12 Hot forecast with cooler day tomorrow")
+
+            # Subtype rotation tie-breaker
+            subtype_days = {
+                "THRESHOLD": rec["days_since_threshold"],
+                "VO2MAX": rec["days_since_vo2max"],
+                "HILL_REPS": rec["days_since_hills"],
+                "SUSTAINED_CLIMB": rec["days_since_hills"],
+                "DOWNHILL_CONDITIONING": rec["days_since_hills"],
+                "TEMPO_Z3": rec["days_since_tempo"],
+            }[wt]
+            rot_bonus = min(10.0, subtype_days * 1.0)
+            score += rot_bonus
+            if rot_bonus >= 6.0:
+                reasons.append(f"+{rot_bonus:.0f} Rotation variety ({subtype_days}d since {wt})")
+
+        elif wt == "EASY_STRIDES":
+            score += 14.0
+            if rec["days_since_strides"] < 3:
+                score -= 25.0
+                reasons.append(f"-25 Strides recency guard ({rec['days_since_strides']}d ago < 3d)")
+            elif rec["days_since_strides"] >= 4 and readiness_sev == 0:
+                score += 10.0
+                reasons.append(f"+10 Strides overdue ({rec['days_since_strides']}d)")
+            else:
+                reasons.append("+14 Aerobic base + neuromuscular touch")
+
+        elif wt == "B2B_FATIGUE_RUN":
+            score += 56.0
+            reasons.append(f"+56 Road-Ultra Back-to-Back Day 2 ({dist_km:g} km {phase_bucket}; autonomic green)")
+
+        elif wt == "EASY_AEROBIC":
+            score += 16.0
+            auton_ok = not _has_autonomic_or_medical_strain(today_metrics, recent_metrics, cfg)
+            if 50.0 <= dist_km < 55.0 and phase_bucket == "PEAK" and not is_deload and rec["days_since_long_run"] == 1 and auton_ok and readiness_sev <= 1 and max_dur_min >= 60:
+                score += 28.0
+                reasons.append("+28 Ultra Peak back-to-back aerobic follow-up (60-90m)")
+            elif readiness_sev == 1 or rtr_active or deload_rec:
+                score += 18.0
+                reasons.append("+18 Optimal recovery/aerobic load")
+            else:
+                reasons.append("+16 Aerobic base foundation")
+
+        elif wt == "REST":
+            wp_cur = state_vector.get("week_progress") or {}
+            taper_budget_met = (
+                phase_bucket == "TAPER"
+                and day_role == "AUTO"
+                and wp_cur.get("target_km") is not None
+                and wp_cur.get("remaining_km") is not None
+                and float(wp_cur["remaining_km"]) <= 2.5
+            )
+            if day_role == "UNAVAILABLE" or readiness_sev == 2:
+                score += 60.0
+                reasons.append("+60 Mandatory rest gate")
+            elif taper_budget_met:
+                score += 45.0
+                reasons.append("+45 Taper weekly mileage target reached (rest to preserve freshness)")
+            elif rec["days_since_rest"] >= 6:
+                score += 24.0
+                reasons.append(f"+24 Proactive rest ({rec['days_since_rest']}d streak)")
+            else:
+                score -= 20.0
+                reasons.append("-20 Rest not needed yet")
+
+        # 3. Macrocycle phase & race distance alignment
+        if phase_bucket == "BASE":
+            phase_adj = {
+                "EASY_STRIDES": 10.0, "HILL_REPS": 10.0, "TEMPO_Z3": 8.0, "LONG_RUN": 6.0,
+                "THRESHOLD": 2.0, "VO2MAX": -8.0, "RACE_PACE_LONG": -10.0,
+            }.get(wt, 0.0)
+        elif phase_bucket == "BUILD":
+            phase_adj = {
+                "THRESHOLD": 12.0, "VO2MAX": 8.0, "HILL_REPS": 6.0, "LONG_RUN": 8.0,
+                "TEMPO_Z3": 4.0, "RACE_PACE_LONG": 2.0 if dist_km >= 21.1 else -6.0,
+            }.get(wt, 0.0)
+        elif phase_bucket == "PEAK":
+            if dist_km >= 35.0:
+                phase_adj = {
+                    "RACE_PACE_LONG": 14.0, "THRESHOLD": 12.0, "TEMPO_Z3": 6.0,
+                    "LONG_RUN": 4.0, "VO2MAX": 0.0, "HILL_REPS": -6.0,
+                }.get(wt, 0.0)
+            else:
+                phase_adj = {
+                    "THRESHOLD": 12.0, "VO2MAX": 12.0, "RACE_PACE_LONG": 8.0,
+                    "LONG_RUN": 4.0, "HILL_REPS": -4.0,
+                }.get(wt, 0.0)
+        elif phase_bucket == "TAPER":
+            phase_adj = {
+                "EASY_STRIDES": 12.0, "EASY_AEROBIC": 10.0, "THRESHOLD": 4.0,
+                "VO2MAX": -16.0, "HILL_REPS": -18.0, "LONG_RUN": -14.0, "RACE_PACE_LONG": -18.0,
+            }.get(wt, 0.0)
+        else:  # RECOVERY
+            phase_adj = {"EASY_AEROBIC": 14.0, "REST": 10.0}.get(wt, -15.0)
+
+        c_prof_s = str(course_profile or "FLAT").upper()
+        if wt == "SUSTAINED_CLIMB" and phase_bucket in ("BUILD", "PEAK") and c_prof_s in ("UPHILL", "UNDULATING"):
+            phase_adj += 14.0
+        elif wt == "DOWNHILL_CONDITIONING" and phase_bucket in ("BUILD", "PEAK") and c_prof_s in ("DOWNHILL", "UNDULATING"):
+            phase_adj += 14.0 if c_prof_s == "DOWNHILL" else 8.0
+
+        if phase_adj != 0.0:
+            score += phase_adj
+            reasons.append(f"{phase_adj:+.0f} {phase_bucket} ({dist_km:g}km) fit")
+
+        # 4. 80/20 TID polarization guard
+        if tid_guard_active and wt in HIGH_INTENSITY_TYPES:
+            score -= 52.0
+            reasons.append(f"-52 80/20 TID guard (7d high-intensity {tid_7d['high_pct']}% >= {tid_high_cap:.0f}%)")
+            if day_role == "PIN_SPEEDWORK" and pin_override_reason is None:
+                pin_override_reason = f"80/20 TID guard active (7d high-intensity {tid_7d['high_pct']}% >= {tid_high_cap:.0f}%)"
+
+        # 5. Recent quality failure / RPE excess step-down
+        if last_q_failed:
+            if wt == "VO2MAX":
+                score -= 30.0
+                reasons.append("-30 Step-down after recent quality failure/high RPE")
+            elif wt == "THRESHOLD":
+                score -= 20.0
+                reasons.append("-20 Step-down after recent quality failure/high RPE")
+            elif wt in ("TEMPO_Z3", "EASY_STRIDES", "EASY_AEROBIC"):
+                score += 8.0
+                reasons.append("+8 Controlled step-down after recent quality struggle")
+
+        scored.append({"workout_type": wt, "score": round(score, 1), "reasons": reasons})
+
+    scored.sort(key=lambda x: (-x["score"], x["workout_type"]))
+    winner = scored[0]
+    runner_up = scored[1] if len(scored) > 1 else None
+    chosen_type = winner["workout_type"]
+
+    pin_honored = True
+    if day_role == "PIN_LONG_RUN" and chosen_type not in LONG_TYPES:
+        pin_honored = False
+    elif day_role == "PIN_SPEEDWORK" and chosen_type not in SPEEDWORK_TYPES:
+        pin_honored = False
+    elif day_role == "PIN_EASY" and chosen_type not in (EASY_TYPES | {"REST"}):
+        pin_honored = False
+
+    # Build human-readable 1-line rationale
+    top_reasons = ", ".join(winner["reasons"][:3]) if winner["reasons"] else "Optimal fit"
+    if pin_override_reason:
+        summary_line = f"{pin_override_reason}. Selected {chosen_type} ({top_reasons})."
+    else:
+        summary_line = f"Selected {chosen_type} ({day_role} day, cap {max_dur_min}m): {top_reasons}."
+
+    is_ultra_b2b = (
+        chosen_type == "EASY_AEROBIC"
+        and 50.0 <= dist_km < 55.0
+        and phase_bucket == "PEAK"
+        and not is_deload
+        and rec["days_since_long_run"] == 1
+        and not _has_autonomic_or_medical_strain(today_metrics, recent_metrics, cfg)
+        and readiness_sev <= 1
+        and max_dur_min >= 60
+    )
+
+    week_prog = state_vector.get("week_progress")
+    if week_target_km is not None and week_prog is not None and week_prog.get("target_km") != round(float(week_target_km), 1):
+        tgt_f = float(week_target_km)
+        comp_f = float(week_prog.get("completed_km", 0.0))
+        week_prog = {
+            **week_prog,
+            "target_km": round(tgt_f, 1),
+            "remaining_km": round(max(0.0, tgt_f - comp_f), 1),
+            "pct_complete": round(min(200.0, (comp_f / tgt_f) * 100.0), 1) if tgt_f > 0 else 0.0,
+        }
+    post_race_active = bool(today_metrics.get("post_race_recovery_active", False))
+    day_target_km = allocate_day_target_km(chosen_type, week_prog) if (not is_ultra_b2b and chosen_type != "B2B_FATIGUE_RUN" and not post_race_active) else None
+
+    eff_target_vert_m = target_vert_m
+    if target_vert_m is not None and isinstance(week_prog, dict) and week_prog.get("completed_vert_m") is not None:
+        comp_v = float(week_prog.get("completed_vert_m") or 0.0)
+        if comp_v > 0:
+            eff_target_vert_m = round(max(0.0, float(target_vert_m) - comp_v), 1)
+
+    # Delegate to planner for exact workout structure, heat adjustments, and compliance metadata
+    adaptation = evaluate_daily_adaptation(
+        today_metrics,
+        recent_metrics,
+        chosen_type,
+        zones_info,
+        cfg,
+        target_race_distance_km=dist_km,
+        macrocycle_phase=macrocycle_phase,
+        weather_info=weather_info,
+        modality_override=modality_override,
+        max_duration_cap_min=max_dur_min if max_dur_min > 0 else (210 if dist_km >= 50.0 else 180),
+        week_target_km=week_target_km,
+        day_target_km=day_target_km,
+        is_ultra_b2b=is_ultra_b2b,
+        target_vert_m=eff_target_vert_m,
+        target_race_terrain=target_race_terrain,
+        course_profile=course_profile,
+        indoor_treadmill=indoor_treadmill,
+    )
+    adaptation["week_progress"] = week_prog
+
+    if pin_override_reason and pin_override_reason not in adaptation["triggers"]:
+        adaptation["triggers"].insert(0, pin_override_reason)
+    if adherence_profile and (adherence_profile.get("compliance_throttle") or adherence_profile.get("compliance_warning")) and adherence_profile.get("coaching_cue"):
+        cue = adherence_profile["coaching_cue"]
+        if cue not in adaptation["triggers"]:
+            adaptation["triggers"].append(cue)
+
+    adaptation["tid_7d"] = tid_7d
+    adaptation["selection_rationale"] = {
+        "selected_type": adaptation["adapted_type"],
+        "day_role": day_role,
+        "is_date_override": is_date_override,
+        "max_duration_min": max_dur_min,
+        "pin_honored": pin_honored,
+        "pin_override_reason": pin_override_reason,
+        "tid_guard_active": tid_guard_active,
+        "summary": summary_line,
+        "score_breakdown": scored[:4],
+        "top_alternative": runner_up,
+        "tid_7d": tid_7d,
+        "stimulus_recency": rec,
+    }
+    return adaptation
+
+
+def estimate_workout_load_and_tid(workout_type: str, duration_min: float) -> Tuple[float, float, Tuple[float, float, float]]:
+    """
+    Estimates (tss, mechanical_load, (low_min, mod_min, high_min)) for a projected workout
+    during the rolling 14-day forward simulation.
+    """
+    wt = (workout_type or "REST").upper()
+    dur = max(0.0, float(duration_min or 0.0))
+    if wt == "REST" or dur <= 0:
+        return 0.0, 0.0, (0.0, 0.0, 0.0)
+    if wt == "RACE_EXECUTION":
+        return round(dur * 1.45, 1), round(dur * 1.40, 1), (round(dur * 0.25, 1), round(dur * 0.45, 1), round(dur * 0.30, 1))
+
+    if wt == "EASY_AEROBIC":
+        return round(dur * 0.85, 1), round(dur * 0.80, 1), (round(dur * 0.95, 1), round(dur * 0.05, 1), 0.0)
+    if wt == "EASY_STRIDES":
+        return round(dur * 0.92, 1), round(dur * 0.88, 1), (round(dur * 0.90, 1), round(dur * 0.05, 1), round(dur * 0.05, 1))
+    if wt == "TEMPO_Z3":
+        return round(dur * 1.15, 1), round(dur * 1.05, 1), (round(dur * 0.50, 1), round(dur * 0.42, 1), round(dur * 0.08, 1))
+    if wt == "SUSTAINED_CLIMB":
+        return round(dur * 1.22, 1), round(dur * 1.15, 1), (round(dur * 0.55, 1), round(dur * 0.35, 1), round(dur * 0.10, 1))
+    if wt == "DOWNHILL_CONDITIONING":
+        return round(dur * 0.98, 1), round(dur * 1.28, 1), (round(dur * 0.80, 1), round(dur * 0.20, 1), 0.0)
+    if wt == "B2B_FATIGUE_RUN":
+        return round(dur * 0.90, 1), round(dur * 0.95, 1), (round(dur * 0.92, 1), round(dur * 0.08, 1), 0.0)
+    if wt == "HILL_REPS":
+        return round(dur * 1.25, 1), round(dur * 1.20, 1), (round(dur * 0.65, 1), round(dur * 0.10, 1), round(dur * 0.25, 1))
+    if wt == "THRESHOLD":
+        return round(dur * 1.32, 1), round(dur * 1.22, 1), (round(dur * 0.52, 1), round(dur * 0.10, 1), round(dur * 0.38, 1))
+    if wt == "VO2MAX":
+        return round(dur * 1.38, 1), round(dur * 1.30, 1), (round(dur * 0.58, 1), round(dur * 0.08, 1), round(dur * 0.34, 1))
+    if wt == "RACE_PACE_LONG":
+        return round(dur * 1.05, 1), round(dur * 1.05, 1), (round(dur * 0.72, 1), round(dur * 0.22, 1), round(dur * 0.06, 1))
+    # LONG_RUN
+    return round(dur * 0.92, 1), round(dur * 0.95, 1), (round(dur * 0.88, 1), round(dur * 0.12, 1), 0.0)

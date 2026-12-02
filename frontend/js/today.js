@@ -1,0 +1,571 @@
+import { state, localIsoDate, escHtml, showToast, withBusyButton, updateOverridePill, isTreadmillEnabled } from "./state.js";
+import { apiFetch } from "./api.js";
+
+export function statusMeta(ad) {
+  if (ad.status === "COMPLETED_TODAY") return { label: "DONE", pill: "go", cardCls: "status-go", badgeCls: "green" };
+  if (ad.severity === 0) return { label: "GO", pill: "go", cardCls: "status-go", badgeCls: "green" };
+  if (ad.severity === 1) return { label: "CAUTION", pill: "caution", cardCls: "status-caution", badgeCls: "amber" };
+  return { label: "REST", pill: "rest", cardCls: "status-rest", badgeCls: "red" };
+}
+
+export function renderWorkoutStepBar(steps) {
+  if (!Array.isArray(steps) || !steps.length) return "";
+  const totalSec = steps.reduce((acc, s) => acc + Math.max(1, Number(s.duration_sec || 0)), 0);
+  if (totalSec <= 0) return "";
+  const zoneTotals = {};
+  const segsHtml = steps.map((s, idx) => {
+    const durS = Math.max(1, Number(s.duration_sec || 0));
+    const z = String(s.zone || "Z2").toUpperCase();
+    const zCls = /^Z[1-5]$/.test(z) ? z.toLowerCase() : "z2";
+    zoneTotals[z] = (zoneTotals[z] || 0) + durS;
+    const durLbl = durS >= 60 ? `${+(durS / 60).toFixed(1)}m` : `${durS}s`;
+    const repBit = s.rep_index ? ` (${s.rep_index}/${s.rep_total})` : "";
+    const tip = `${s.label || "Step"}${repBit}: ${durLbl} @ ${s.target || z}`;
+    return `<div class="step-seg ${zCls}" style="flex:${durS} 1 0;--seg-i:${idx};" title="${escHtml(tip)}"></div>`;
+  }).join("");
+
+  const legendOrder = ["Z1", "Z2", "Z3", "Z4", "Z5"].filter(z => zoneTotals[z] > 0);
+  const legendHtml = legendOrder.map(z => {
+    const m = Math.round(zoneTotals[z] / 60);
+    const lbl = m >= 1 ? `${m}m` : `${zoneTotals[z]}s`;
+    return `<span class="step-legend-item"><span class="step-dot ${z.toLowerCase()}"></span>${z} ${lbl}</span>`;
+  }).join("");
+
+  return `
+    <div class="step-bar-wrap" aria-label="Workout intensity step profile">
+      <div class="step-bar-header">
+        <strong>Workout Intensity Profile</strong>
+        <span class="mono">${Math.round(totalSec / 60)}m total &bull; ${steps.length} segment${steps.length === 1 ? "" : "s"}</span>
+      </div>
+      <div class="step-bar">${segsHtml}</div>
+      <div class="step-legend">${legendHtml}</div>
+    </div>
+  `;
+}
+
+export function renderRaceWeekCountdown(rw) {
+  const el = document.getElementById("raceWeekCountdownCard");
+  if (!el) return;
+  if (!rw || !rw.active) {
+    el.style.display = "none";
+    return;
+  }
+  el.style.display = "block";
+  const ms = Array.isArray(rw.milestones) ? rw.milestones : [];
+  const dOut = Number(rw.days_to_race ?? 0);
+  const bibNum = dOut === 0 ? "GO!" : `T-${String(dOut).padStart(2, "0")}`;
+  const bibSub = dOut === 0 ? "RACE DAY" : (dOut === 1 ? "DAY OUT" : "DAYS OUT");
+  el.innerHTML = `
+    <div class="countdown-card race-bib-card">
+      <div class="race-bib-stub">
+        <span class="race-bib-kicker">A-RACE BIB</span>
+        <div class="race-bib-num">${escHtml(bibNum)}</div>
+        <span class="race-bib-sub">${escHtml(bibSub)}</span>
+        <div class="race-bib-dist mono">${rw.distance_km} KM</div>
+      </div>
+      <div class="race-bib-main">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div>
+            <span class="badge purple">RACE-WEEK COUNTDOWN</span>
+            <strong class="race-bib-title">${escHtml(rw.race_name)} <span class="kpi-sub mono">(${escHtml(rw.race_date)})</span></strong>
+          </div>
+          <span class="badge green mono">Carb-Load (${rw.carb_load_days}d): ${escHtml(rw.carb_load_g_per_day)} g/day</span>
+        </div>
+        <div class="kpi-sub" style="margin-top:6px;color:var(--cream);">${escHtml(rw.today_headline)}</div>
+        <div class="milestone-list">
+          ${ms.map(m => `
+            <div class="milestone-item ${m.is_today ? "active" : (m.done ? "done" : "")}">
+              <strong>${m.done ? "✓ " : ""}${escHtml(m.label)}</strong>
+              <div class="kpi-sub" style="margin-top:3px;">${escHtml(m.detail)}</div>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+export function renderWeeklyReview(rev) {
+  const el = document.getElementById("weeklyReviewCard");
+  if (!el) return;
+  if (!rev) {
+    el.style.display = "none";
+    return;
+  }
+  const tid = rev.tid || {};
+  const deltaStr = rev.km_delta != null ? ` (${rev.km_delta >= 0 ? "+" : ""}${rev.km_delta} km vs prior wk)` : "";
+  const ctlSign = Number(rev.ctl_delta || 0) >= 0 ? "+" : "";
+  const compDisp = rev.avg_compliance_pct != null ? `${rev.avg_compliance_pct}%` : "—";
+  el.style.display = "block";
+  el.innerHTML = `
+    <details class="quick-drawer" style="margin-bottom:14px;">
+      <summary>
+        <span>Last Week in Review (${escHtml(rev.week_start)} &ndash; ${escHtml(rev.week_end)}) <span class="badge blue mono">${rev.actual_km} km &bull; ${rev.run_days} runs</span> <span class="badge ${Number(rev.ctl_delta) >= 0 ? "green" : "amber"} mono">CTL ${ctlSign}${rev.ctl_delta}</span></span>
+      </summary>
+      <div class="quick-drawer-body">
+        <div class="weekly-review-grid">
+          <div class="fuel-stat"><div class="fuel-stat-lbl">Run Volume</div><div class="fuel-stat-val mono">${rev.actual_km} km</div><div class="kpi-sub">${rev.run_days} run days${escHtml(deltaStr)}</div></div>
+          <div class="fuel-stat"><div class="fuel-stat-lbl">80/20 Intensity Split</div><div class="fuel-stat-val mono">${Math.round(tid.low_pct ?? 100)}/${Math.round(tid.mod_pct ?? 0)}/${Math.round(tid.high_pct ?? 0)}%</div><div class="kpi-sub">Easy / Mod / Hard</div></div>
+          <div class="fuel-stat"><div class="fuel-stat-lbl">Vert / Compliance</div><div class="fuel-stat-val mono">+${rev.actual_vert_m}m &bull; ${compDisp}</div><div class="kpi-sub">-${rev.actual_loss_m}m descent &bull; ${rev.actual_tss} TSS</div></div>
+          <div class="fuel-stat"><div class="fuel-stat-lbl">Fitness (CTL)</div><div class="fuel-stat-val mono">${rev.ctl_start} &rarr; ${rev.ctl_end}</div><div class="kpi-sub">Delta: ${ctlSign}${rev.ctl_delta} CTL</div></div>
+        </div>
+        <div class="kpi-sub" style="margin-top:6px;"><strong>Highlight:</strong> ${escHtml(rev.highlight)} &bull; <strong>Coach Takeaway:</strong> ${escHtml(rev.takeaway)}</div>
+      </div>
+    </details>
+  `;
+}
+
+export function renderOnboardingBanner(systemInfo, races, dayConstraints) {
+  const el = document.getElementById("onboardingBanner");
+  if (!el) return;
+  const actCnt = Number((systemInfo && systemInfo.total_activities_count) ?? 1);
+  const isColdOrSeed = actCnt === 0 || !!(systemInfo && systemInfo.has_only_seed_data);
+  if (!isColdOrSeed) {
+    el.style.display = "none";
+    return;
+  }
+  const step1Done = !!(systemInfo && systemInfo.intervals_api_key_set && actCnt > 0 && !systemInfo.has_only_seed_data);
+  const step2Done = Array.isArray(races) && races.length > 0 && !systemInfo.has_only_seed_data;
+  const step3Done = Object.values(dayConstraints || {}).some(d => d && d.role === "PIN_LONG_RUN");
+  const titleTxt = actCnt === 0 ? "Welcome to AdaptRun — Quick 3-Step Setup" : "Demo Seed Data Active — Ready to Connect Your Training";
+  el.style.display = "block";
+  el.innerHTML = `
+    <div class="onboarding-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <strong>${titleTxt}</strong>
+        <span class="badge blue">Getting Started</span>
+      </div>
+      <div class="onboarding-steps">
+        <div class="onboarding-step ${step1Done ? "done" : ""}">
+          <strong>1. Connect History</strong>
+          <div class="kpi-sub" style="margin:4px 0 8px;">Link Intervals.icu or import Activities/Wellness CSVs.</div>
+          <button type="button" class="secondary sm" onclick="switchTab('system')">Open Sync &amp; Data</button>
+        </div>
+        <div class="onboarding-step ${step2Done ? "done" : ""}">
+          <strong>2. Add Goal Race</strong>
+          <div class="kpi-sub" style="margin:4px 0 8px;">Add an A-Race to unlock macrocycle taper &amp; pacing plans.</div>
+          <button type="button" class="secondary sm" onclick="switchTab('plan')">Open Plan &amp; Races</button>
+        </div>
+        <div class="onboarding-step ${step3Done ? "done" : ""}">
+          <strong>3. Pin Your Long Run</strong>
+          <div class="kpi-sub" style="margin:4px 0 8px;">Pin your weekend Long Run &amp; weekday duration caps.</div>
+          <button type="button" class="secondary sm" onclick="switchTab('plan')">Configure Week</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+export function renderLastExecutionStrip(execInfo) {
+  const el = document.getElementById("lastExecutionStrip");
+  if (!el) return;
+  if (!execInfo || !execInfo.headline) {
+    el.style.display = "none";
+    return;
+  }
+  const sc = execInfo.compliance_score;
+  const cls = sc != null ? (sc >= 80 ? "good" : "warn") : "";
+  const dayLbl = execInfo.days_ago === 0 ? "Today's Execution" : (execInfo.days_ago === 1 ? "Yesterday's Execution" : `Recent Execution (${execInfo.date})`);
+  const paceBit = execInfo.actual_pace_fmt ? ` &bull; Pace <span class="mono">${escHtml(execInfo.actual_pace_fmt)}</span>` : "";
+  const badgeHtml = sc != null
+    ? `<span class="badge ${sc >= 80 ? "green" : "amber"}">${sc}% ${escHtml(execInfo.compliance_status || "")}</span>`
+    : `<span class="badge blue">${execInfo.actual_tss ?? 0} rTSS</span>`;
+  el.style.display = "block";
+  el.innerHTML = `
+    <div class="exec-strip ${cls}">
+      <div>
+        <strong>${escHtml(dayLbl)}:</strong> ${escHtml(execInfo.headline)}${paceBit}
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        ${badgeHtml}
+        ${!execInfo.rpe_logged ? `<button type="button" class="secondary sm" onclick="openRpeForDate('${escHtml(execInfo.date)}')">Log RPE</button>` : `<span class="badge green">RPE Logged</span>`}
+      </div>
+    </div>
+  `;
+  // Auto-expand Post-Run RPE drawer when today's run is logged without RPE
+  const rpeDrawer = document.getElementById("rpeDrawer");
+  if (rpeDrawer && execInfo.days_ago === 0 && !execInfo.rpe_logged) {
+    rpeDrawer.open = true;
+  }
+}
+
+export function openRpeForDate(dateIso) {
+  const dEl = document.getElementById("rpeDate");
+  if (dEl && dateIso) dEl.value = dateIso;
+  const drawer = document.getElementById("rpeDrawer");
+  if (drawer) {
+    drawer.open = true;
+    drawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, shoeMileage = null, recommendedShoe = null, weatherInfo = null) {
+  const sm = statusMeta(ad);
+  const cardEl = document.getElementById("heroTodayCard");
+  const bodyEl = document.getElementById("heroTodayBody") || cardEl;
+  if (cardEl) cardEl.className = `hero-card ${sm.cardCls}`;
+  updateOverridePill();
+
+  const scaling = ad.workout.scaling || {};
+  const durMin = ad.workout.duration_min ?? 0;
+  const kmPart = scaling.day_target_km ? `~${scaling.day_target_km} km &bull; ` : "";
+  const phaseLbl = scaling.macrocycle_phase || scaling.phase_bucket || "Active";
+  const keyMetricText = `${kmPart}${durMin}m &bull; ${escHtml(phaseLbl)}`;
+
+  const rtrClearBtn = (ad.rtr_gate && ad.rtr_gate.active)
+    ? `<button type="button" class="secondary sm" onclick="clearRtrGateEarly()">End RTR Gate Early</button>`
+    : "";
+  const rtrRestoreBtn = (systemInfo && systemInfo.rtr_cleared_date === localIsoDate(0))
+    ? `<button type="button" class="secondary sm" onclick="restoreRtrGate()">Restore RTR Gate</button>`
+    : "";
+
+  const metaItems = [];
+  metaItems.push(`<span class="hero-meta-item"><strong>${escHtml(ad.modality)}</strong> &bull; ${ad.strain_points ?? 0} Strain Pts</span>`);
+  if (ad.indoor_treadmill || scaling.indoor_treadmill) {
+    metaItems.push(`<span class="hero-meta-item"><strong>Indoor / Treadmill</strong> (Heat Adj Skipped)</span>`);
+  }
+  if (scaling.current_ctl != null) {
+    metaItems.push(`<span class="hero-meta-item">CTL <strong>${scaling.current_ctl}</strong> &bull; Target ${scaling.target_race_distance_km ?? "-"}km</span>`);
+  }
+  if (ad.tid_7d) {
+    metaItems.push(`<span class="hero-meta-item">7d TID <strong>${Math.round(ad.tid_7d.low_pct)}% Easy / ${Math.round(ad.tid_7d.high_pct)}% Hard</strong></span>`);
+  }
+  if (ad.weather_adjustment) {
+    const wa = ad.weather_adjustment;
+    const heatNote = wa.force_hr_fallback ? "HR Fallback" : (wa.pace_penalty_pct > 0 ? `Heat +${wa.pace_penalty_pct}%` : "Cool");
+    metaItems.push(`<span class="hero-meta-item">Weather <strong>${wa.temp_c}&deg;C / Dew ${wa.dew_point_c}&deg;C</strong> (${heatNote})</span>`);
+  }
+  if (recommendedShoe && recommendedShoe.name) {
+    metaItems.push(`<span class="hero-meta-item" title="${escHtml(recommendedShoe.reason || "")}">Shoe <strong>${escHtml(recommendedShoe.name)}</strong> (${recommendedShoe.total_km} km)</span>`);
+  }
+  if (ad.heavy_strength_yesterday) {
+    metaItems.push(`<span class="hero-meta-item"><strong>Heavy Strength Yesterday</strong></span>`);
+  }
+  if (ad.rtr_gate && ad.rtr_gate.active) {
+    metaItems.push(`<span class="hero-meta-item"><strong>RTR Gate</strong> Day ${ad.rtr_gate.day}/${ad.rtr_gate.total_days} (${Math.round(ad.rtr_gate.volume_cap_pct * 100)}% Vol)</span>`);
+  }
+  if (ad.post_race_gate && ad.post_race_gate.active) {
+    metaItems.push(`<span class="hero-meta-item"><strong>Post-Race Gate</strong> Day ${ad.post_race_gate.day}/${ad.post_race_gate.total_days} (${Math.round(ad.post_race_gate.volume_cap_pct * 100)}% Vol)</span>`);
+  }
+  if (schedulerInfo && schedulerInfo.biometrics_pending) {
+    metaItems.push(`<span class="hero-meta-item"><strong>Biometrics Pending</strong> (retrying every 30m until 09:00)</span>`);
+  }
+  if (systemInfo && systemInfo.enable_shoe_alerts && Array.isArray(shoeMileage)) {
+    const dueShoes = shoeMileage.filter(s => s && s.needs_replacement);
+    if (dueShoes.length) {
+      const topShoe = dueShoes[0];
+      const extra = dueShoes.length > 1 ? ` (+${dueShoes.length - 1})` : "";
+      metaItems.push(`<span class="hero-meta-item"><strong>Midsole Check</strong> ${escHtml(topShoe.name)}: ${topShoe.total_km}/${topShoe.alert_km} km${extra}</span>`);
+    }
+  }
+
+  const isDoneToday = ad.status === "COMPLETED_TODAY";
+  if (isDoneToday && ad.compliance && ad.compliance.score != null) {
+    metaItems.unshift(`<span class="hero-meta-item">Compliance <strong>${ad.compliance.score}%</strong> (${escHtml(ad.compliance.status || "")})</span>`);
+  }
+  const sb = (ad.selection_rationale && Array.isArray(ad.selection_rationale.score_breakdown) && ad.selection_rationale.score_breakdown.length)
+    ? `<details style="margin-top:6px;"><summary style="cursor:pointer;font-size:0.78rem;color:var(--accent);font-weight:600;">Inspect Selector Score Breakdown (${ad.selection_rationale.score_breakdown.length} candidates)</summary><ul class="score-breakdown-list">${ad.selection_rationale.score_breakdown.map(c => `<li><strong>${escHtml(c.workout_type)}</strong> (${c.score}): ${escHtml((c.reasons || []).join(", "))}</li>`).join("")}</ul></details>`
+    : "";
+  const lockedRxHtml = (isDoneToday && ad.locked_prescription)
+    ? `<details style="margin-top:6px;"><summary style="cursor:pointer;font-size:0.8rem;color:var(--accent);font-weight:600;">View Morning Prescription (${escHtml(ad.locked_prescription.title)})</summary><div class="kpi-sub" style="margin-top:6px;">Type: <strong>${escHtml(ad.locked_prescription.workout_type)}</strong> &bull; Target: ${Math.round(ad.locked_prescription.target_duration_min || 0)}m &bull; Primary Zone: ${escHtml(ad.locked_prescription.target_zone || "-")}</div></details>`
+    : "";
+  const actionsHtml = isDoneToday
+    ? `${rtrClearBtn}${rtrRestoreBtn}`
+    : `
+        <button type="button" class="hero-cta" onclick="pushTodayToIntervals()">Push to Intervals.icu</button>
+        <div class="hero-util-group">
+          <button type="button" class="secondary sm" onclick="recordTodayRx()">Lock Rx</button>
+          <button type="button" class="secondary sm" onclick="moveTodayToTomorrow()" title="Swap today's schedule role & cap with tomorrow (this week only)">Move</button>
+          <button type="button" class="secondary sm" onclick="copySyntax('heroIcuSyntaxBox')">Copy</button>
+        </div>
+        ${rtrClearBtn}
+        ${rtrRestoreBtn}
+      `;
+  const stepBarHtml = (!isDoneToday && ad.adapted_type !== "REST")
+    ? renderWorkoutStepBar(ad.workout.steps)
+    : "";
+
+  const hw = weatherInfo && (weatherInfo.heat_window || weatherInfo.morning_window)
+    ? (weatherInfo.heat_window || weatherInfo.morning_window)
+    : null;
+  let heatAsideHtml = "";
+  if (!isDoneToday && hw && Array.isArray(hw.slots) && hw.slots.length) {
+    const slots = hw.slots;
+    const prefHr = hw.preferred_hour;
+    const amHr = hw.best_morning ? hw.best_morning.hour : null;
+    const pmHr = hw.best_evening ? hw.best_evening.hour : null;
+    const keySlots = slots.filter((s, idx) => (s.hour % 2 === 1) || s.hour === prefHr || s.hour === amHr || s.hour === pmHr || idx === 0 || idx === slots.length - 1);
+    const maxSum = Math.max(48, ...keySlots.map(s => Number(s.heat_sum_c || 0)));
+    const minSum = Math.min(18, ...keySlots.map(s => Number(s.heat_sum_c || 18)));
+    const span = Math.max(12, maxSum - minSum);
+    const bestPmBadge = hw.best_evening
+      ? `<span class="heat-aside-pill pm" title="Best afternoon/evening slot (15:00–21:00)">PM ${escHtml(hw.best_evening.hour_fmt)} (${hw.best_evening.temp_c}&deg;)</span>`
+      : "";
+    const bestAmBadge = hw.best_morning
+      ? `<span class="heat-aside-pill am" title="Best morning slot (05:00–10:00)">AM ${escHtml(hw.best_morning.hour_fmt)} (${hw.best_morning.temp_c}&deg;)</span>`
+      : "";
+    const barsHtml = keySlots.map((s, idx) => {
+      const lvl = String(s.level || "COOL").toUpperCase();
+      const lvlCls = lvl === "EXTREME" ? "extreme" : (lvl === "HOT" ? "hot" : (lvl === "WARM" ? "warm" : "cool"));
+      const sumVal = Number(s.heat_sum_c || 0);
+      const pct = Math.max(16, Math.min(100, Math.round(((sumVal - minSum) / span) * 100)));
+      const isPref = s.hour === prefHr;
+      const isPm = s.hour === pmHr;
+      const isAm = s.hour === amHr;
+      const tag = isPref ? "YOU" : (isPm ? "PM" : (isAm ? "AM" : ""));
+      const tip = `${s.hour_fmt} • ${s.temp_c}°C / Dew ${s.dew_point_c}°C (Sum ${s.heat_sum_c}°C) • ${lvl}${s.pace_penalty_pct > 0 ? ` • +${s.pace_penalty_pct}% pace` : " • 0% penalty"}`;
+      return `
+        <div class="heat-bar-row${isPref ? " is-pref" : ""}" title="${escHtml(tip)}">
+          <span class="heat-bar-hr mono">${String(s.hour).padStart(2, "0")}h</span>
+          <div class="heat-bar-track">
+            <div class="heat-bar-fill ${lvlCls}" style="width:${pct}%;--bar-i:${idx};"></div>
+          </div>
+          <span class="heat-bar-val mono">${Math.round(Number(s.temp_c))}&deg;</span>
+          <span class="heat-bar-mark${tag ? " active" : ""}">${tag}</span>
+        </div>
+      `;
+    }).join("");
+    heatAsideHtml = `
+      <aside class="hero-heat-aside" aria-label="Full-day hourly heat curve">
+        <div class="heat-aside-head">
+          <span class="heat-aside-title">Heat Curve</span>
+          <span class="kpi-sub mono" style="font-size:0.68rem;">${escHtml(hw.scan_range || "05:00–21:00")}</span>
+        </div>
+        <div class="heat-aside-pills">${bestPmBadge}${bestAmBadge}</div>
+        <div class="heat-bar-chart">${barsHtml}</div>
+        ${hw.advice ? `<div class="heat-aside-foot" title="${escHtml(hw.advice)}">${escHtml(hw.advice)}</div>` : ""}
+      </aside>
+    `;
+  }
+
+  const xt = ad.cross_train_substitute;
+  const xtrainDrawerHtml = (!isDoneToday && xt && xt.recommended)
+    ? `<details class="hero-drawer">
+         <summary class="hero-drawer-pill xtrain">Low-Impact Substitute &bull; ${xt.duration_min}m (~${xt.estimated_tss} TSS)</summary>
+         <div class="xtrain-box">
+           <strong>Optional Zero-Impact Aerobic Substitute (${xt.duration_min}m &bull; ~${xt.estimated_tss} TSS &bull; 0 Leg Impact):</strong>
+           <div class="kpi-sub" style="margin:3px 0 5px;">${escHtml(xt.reason)}</div>
+           <div><strong>Target:</strong> <span class="mono">${escHtml(xt.target_hr_bpm)}</span> &bull; <strong>Modalities:</strong> ${escHtml((xt.options || []).join(" / "))}</div>
+         </div>
+       </details>`
+    : "";
+
+  const triggerCount = Array.isArray(ad.triggers) ? ad.triggers.length : 0;
+  const whyGatesLabel = isDoneToday
+    ? `Session Status &amp; Adaptation (${triggerCount})`
+    : `Why This Workout &amp; Gates (${triggerCount})`;
+  const whyGatesDrawerHtml = `
+    <details class="hero-drawer">
+      <summary class="hero-drawer-pill">${whyGatesLabel}</summary>
+      <div class="hero-drawer-body">
+        ${ad.selection_rationale ? `<div class="rationale-box" style="margin:0 0 10px;"><strong>${isDoneToday ? "Session Status:" : "Why This Workout:"}</strong> ${escHtml(ad.selection_rationale.summary)}${ad.selection_rationale.top_alternative ? ` <span class="kpi-sub">(Next best: ${escHtml(ad.selection_rationale.top_alternative.workout_type)} [${ad.selection_rationale.top_alternative.score}])</span>` : ""}${sb}</div>` : ""}
+        <div class="kpi-label" style="margin-bottom:5px;">${isDoneToday ? "Today's Summary &amp; Next-Day Adaptation" : "Trigger Reasons &amp; Physiological Gates"}</div>
+        <ul class="trigger-list" style="margin-bottom:0;">${(ad.triggers || []).map(t => `<li>${escHtml(t)}</li>`).join("")}</ul>
+      </div>
+    </details>
+  `;
+
+  const syntaxDrawerHtml = (!isDoneToday && ad.workout.intervals_icu_syntax)
+    ? `<details class="hero-drawer">
+         <summary class="hero-drawer-pill">Intervals.icu Syntax</summary>
+         <div class="hero-drawer-body"><pre id="heroIcuSyntaxBox" class="mono" style="margin:0;">${escHtml(ad.workout.intervals_icu_syntax)}</pre></div>
+       </details>`
+    : lockedRxHtml;
+
+  const strainPts = Number(ad.strain_points ?? 0);
+  const ringFrac = isDoneToday ? 1.0 : (ad.severity === 0 ? 0.96 : (ad.severity === 1 ? Math.max(0.45, 0.72 - strainPts * 0.1) : 0.22));
+  const ringCirc = 2 * Math.PI * 28;
+  const ringOffset = +(ringCirc * (1 - ringFrac)).toFixed(1);
+  const ringSub = isDoneToday ? "LOGGED" : `${strainPts}/3 STR`;
+  const readinessRingHtml = `
+    <div class="readiness-ring ${sm.pill}" title="Readiness Ring • ${sm.label} (${isDoneToday ? "Run completed today" : `${strainPts}/3 caution strain points`})">
+      <svg viewBox="0 0 68 68" aria-hidden="true">
+        <circle class="rr-track" cx="34" cy="34" r="28"></circle>
+        <circle class="rr-fill" cx="34" cy="34" r="28" stroke-dasharray="${ringCirc.toFixed(1)}" stroke-dashoffset="${ringOffset}"></circle>
+      </svg>
+      <div class="rr-center">
+        <span class="rr-label">${sm.label}</span>
+        <span class="rr-sub mono">${ringSub}</span>
+      </div>
+    </div>
+  `;
+
+  const mainColHtml = `
+    <div class="hero-main-col">
+      <div class="hero-header">
+        <div class="hero-title-group">
+          ${readinessRingHtml}
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="status-pill ${sm.pill}">${sm.label} &bull; ${escHtml(isDoneToday ? "COMPLETED TODAY" : ad.status)}</span>
+              <span class="badge blue">${keyMetricText}</span>
+            </div>
+            <h2 class="hero-title">${escHtml(ad.workout.title)}</h2>
+          </div>
+        </div>
+        <div class="hero-actions">${actionsHtml}</div>
+      </div>
+      <p class="hero-summary">${escHtml(ad.workout.summary)}</p>
+      ${stepBarHtml}
+      <div class="hero-meta-strip">${metaItems.join("")}</div>
+      <div class="hero-drawers-stack">
+        ${xtrainDrawerHtml}
+        ${whyGatesDrawerHtml}
+        ${syntaxDrawerHtml}
+      </div>
+    </div>
+  `;
+
+  bodyEl.innerHTML = heatAsideHtml
+    ? `<div class="hero-split-layout">${mainColHtml}${heatAsideHtml}</div>`
+    : mainColHtml;
+}
+
+export async function pushTodayToIntervals() {
+  return withBusyButton(async () => {
+    const planned = document.getElementById("plannedSelect").value;
+    const modality = document.getElementById("modalitySelect").value;
+    const tm = isTreadmillEnabled() ? "true" : "false";
+    try {
+      const json = await apiFetch(`/api/intervals/push-today?planned_type=${planned}&modality=${modality}&indoor_treadmill=${tm}`, { method: "POST" });
+      showToast(`${json.action || "Pushed"} to Intervals.icu: ${json.workout.title}`);
+    } catch (err) {
+      showToast(`Push skipped: ${err.message}`, true);
+    } finally {
+      state.onRefreshSystemLogs();
+    }
+  });
+}
+
+export async function recordTodayRx() {
+  return withBusyButton(async () => {
+    const planned = document.getElementById("plannedSelect").value;
+    const modality = document.getElementById("modalitySelect").value;
+    const tm = isTreadmillEnabled() ? "true" : "false";
+    try {
+      const json = await apiFetch(`/api/prescriptions/record-today?planned_type=${planned}&modality=${modality}&indoor_treadmill=${tm}`, { method: "POST" });
+      showToast(`Prescription locked: ${json.prescription.title}`);
+      await state.onRefreshDashboard();
+      state.onRefreshSystemLogs();
+    } catch (err) {
+      showToast(`Failed to lock prescription: ${err.message}`, true);
+    }
+  });
+}
+
+export async function moveTodayToTomorrow() {
+  return withBusyButton(async () => {
+    const dateA = localIsoDate(0);
+    const dateB = localIsoDate(1);
+    if (!window.confirm(`Swap today (${dateA}) with tomorrow (${dateB}) for this week only?`)) return;
+    try {
+      await apiFetch("/api/schedule/swap-days", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ date_a: dateA, date_b: dateB }),
+      });
+      showToast(`Swapped ${dateA} ↔ ${dateB} (this week only).`);
+      await state.onRefreshDashboard();
+      if (state.lastCalendarData) state.onRefreshCalendar();
+      if (state.lastSystemLogsLoaded) state.onRefreshSystemLogs();
+    } catch (err) {
+      showToast(`Swap failed: ${err.message}`, true);
+    }
+  });
+}
+
+export async function logRpeFeedback() {
+  return withBusyButton(async () => {
+    const statusEl = document.getElementById("rpeStatus");
+    const day = document.getElementById("rpeDate").value;
+    if (!day) {
+      if (statusEl) statusEl.innerText = "Select a valid date first.";
+      return showToast("Select a valid date for RPE check-in.", true);
+    }
+    const payload = {
+      day,
+      rpe: parseFloat(document.getElementById("rpeActual").value) || 6.0,
+      expected_rpe: parseFloat(document.getElementById("rpeExpected").value) || 6.0,
+      failed_workout: document.getElementById("rpeFailed").checked,
+      injury_flag: document.getElementById("rpeInjury").checked,
+      niggle_notes: document.getElementById("rpeNotes").value.trim(),
+    };
+    try {
+      const json = await apiFetch("/api/log-rpe", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      });
+      if (statusEl) statusEl.innerText = `Saved RPE feedback for ${json.date} (ID: ${json.updated_activity_id}).`;
+      showToast(`RPE check-in saved for ${json.date}.`);
+      state.onRefreshDashboard();
+      state.onRefreshSystemLogs();
+    } catch (err) {
+      if (statusEl) statusEl.innerText = `Error saving RPE: ${err.message}`;
+      showToast(`RPE error: ${err.message}`, true);
+    }
+  });
+}
+
+export async function saveStateTag() {
+  return withBusyButton(async () => {
+    const statusEl = document.getElementById("tagStatus");
+    const day = document.getElementById("tagDate").value;
+    if (!day) {
+      if (statusEl) statusEl.innerText = "Select a valid date first.";
+      return showToast("Select a valid date for state tag.", true);
+    }
+    const payload = {
+      day,
+      state_tag: document.getElementById("tagValue").value,
+      notes: document.getElementById("tagNotes").value.trim(),
+    };
+    try {
+      const json = await apiFetch("/api/state-tag", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      });
+      if (statusEl) statusEl.innerText = `Applied state tag ${json.state_tag} to ${json.day}.`;
+      showToast(`State tag ${json.state_tag} applied to ${json.day}.`);
+      state.onRefreshDashboard();
+      state.onRefreshSystemLogs();
+    } catch (err) {
+      if (statusEl) statusEl.innerText = `Error updating state tag: ${err.message}`;
+      showToast(`State tag error: ${err.message}`, true);
+    }
+  });
+}
+
+export async function clearRtrGateEarly() {
+  if (!window.confirm("End the Return-to-Run Gate early? Normal intensity and volume rules will resume today.")) return;
+  return withBusyButton(async () => {
+    try {
+      const json = await apiFetch("/api/rtr-gate/clear", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clear_date: localIsoDate(0), restore: false }),
+      });
+      showToast(`Return-to-Run Gate removed early (effective ${json.rtr_cleared_date}).`);
+      await state.onRefreshDashboard();
+      if (state.lastCalendarData) state.onRefreshCalendar();
+      if (state.lastSystemLogsLoaded) state.onRefreshSystemLogs();
+    } catch (err) {
+      showToast(`Failed to remove RTR Gate: ${err.message}`, true);
+    }
+  });
+}
+
+export async function restoreRtrGate() {
+  return withBusyButton(async () => {
+    try {
+      await apiFetch("/api/rtr-gate/clear", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ restore: true }),
+      });
+      showToast("Return-to-Run Gate restored.");
+      await state.onRefreshDashboard();
+      if (state.lastCalendarData) state.onRefreshCalendar();
+      if (state.lastSystemLogsLoaded) state.onRefreshSystemLogs();
+    } catch (err) {
+      showToast(`Failed to restore RTR Gate: ${err.message}`, true);
+    }
+  });
+}

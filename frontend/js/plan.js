@@ -1,0 +1,445 @@
+import { state, DOW_LABELS, ROLE_OPTIONS, escHtml, showToast, withBusyButton } from "./state.js";
+import { apiFetch } from "./api.js";
+import { renderSwapStatus } from "./calendar.js";
+
+export function renderWeeklyConfig(wCfg) {
+  if (!wCfg) return;
+  const raw = wCfg.day_constraints || {};
+  state.currentDayConstraints = {};
+  state.currentDateOverrides = wCfg.date_overrides || {};
+  renderSwapStatus(state.currentDateOverrides);
+  const grid = document.getElementById("weeklyScheduleGrid");
+  if (!grid) return;
+  grid.innerHTML = DOW_LABELS.map((lbl, idx) => {
+    const k = String(idx);
+    const entry = raw[k] || { role: "AUTO", max_duration_min: idx < 5 ? 75 : 150 };
+    state.currentDayConstraints[k] = { role: entry.role || "AUTO", max_duration_min: entry.max_duration_min ?? 75 };
+    const optsHtml = ROLE_OPTIONS.map(([val, text]) =>
+      `<option value="${val}" ${val === state.currentDayConstraints[k].role ? "selected" : ""}>${text}</option>`
+    ).join("");
+    const isUnavail = state.currentDayConstraints[k].role === "UNAVAILABLE";
+    return `
+      <div class="dow-box">
+        <strong>${lbl}</strong>
+        <select data-dow="${idx}" onchange="onDowRoleChange(${idx}, this.value)">${optsHtml}</select>
+        <label class="kpi-sub" style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+          <span>Max min</span>
+          <input type="number" id="dowMaxMin_${idx}" min="0" max="240" step="5" value="${isUnavail ? 0 : state.currentDayConstraints[k].max_duration_min}" ${isUnavail ? "disabled" : ""} style="width:74px;padding:4px 8px;min-height:30px;" onchange="onDowMaxChange(${idx}, this.value)" />
+        </label>
+      </div>
+    `;
+  }).join("");
+}
+
+export function onDowRoleChange(dowIdx, roleVal) {
+  const k = String(dowIdx);
+  if (!state.currentDayConstraints[k]) state.currentDayConstraints[k] = { role: "AUTO", max_duration_min: 75 };
+  state.currentDayConstraints[k].role = roleVal;
+  const inp = document.getElementById(`dowMaxMin_${dowIdx}`);
+  if (roleVal === "UNAVAILABLE") {
+    state.currentDayConstraints[k].max_duration_min = 0;
+    if (inp) { inp.value = 0; inp.disabled = true; }
+  } else {
+    if (state.currentDayConstraints[k].max_duration_min <= 0) {
+      state.currentDayConstraints[k].max_duration_min = roleVal === "PIN_LONG_RUN" ? 150 : 75;
+    }
+    if (inp) { inp.value = state.currentDayConstraints[k].max_duration_min; inp.disabled = false; }
+  }
+}
+
+export function onDowMaxChange(dowIdx, minVal) {
+  const k = String(dowIdx);
+  if (!state.currentDayConstraints[k]) state.currentDayConstraints[k] = { role: "AUTO", max_duration_min: 75 };
+  state.currentDayConstraints[k].max_duration_min = Math.max(0, Math.min(240, parseInt(minVal, 10) || 0));
+}
+
+export async function saveWeeklySchedule() {
+  return withBusyButton(async () => {
+    const statusEl = document.getElementById("weeklyScheduleStatus");
+    try {
+      await apiFetch("/api/schedule/weekly", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ day_constraints: state.currentDayConstraints }),
+      });
+      if (statusEl) statusEl.innerText = "Saved flexible day constraints & per-day time caps to SQLite.";
+      showToast("Day constraints saved & 14-day schedule re-optimized.");
+      await state.onRefreshDashboard();
+      state.onRefreshSystemLogs();
+    } catch (err) {
+      if (statusEl) statusEl.innerText = `Error: ${err.message}`;
+      showToast(`Constraint save failed: ${err.message}`, true);
+    }
+  });
+}
+
+export function renderSchedule(list) {
+  const grid = document.getElementById("scheduleGrid");
+  if (!grid) return;
+  if (!list || !list.length) {
+    grid.innerHTML = `<div class="empty-state"><strong>No 7-day preview available</strong>Sync workout history or add wellness records to generate your adaptive plan.</div>`;
+    return;
+  }
+  const preview7 = list.slice(0, 7);
+  grid.innerHTML = preview7.map(d => {
+    const cls = d.day_offset === 0 ? "today" : (d.note.includes("Rescheduled") ? "rescheduled" : "");
+    const bCls = d.workout_type === "RACE_EXECUTION" ? "purple" : ((d.workout_type === "REST" || d.workout_type === "COMPLETED_RUN") ? "green" : (d.workout_type.startsWith("EASY") ? "blue" : "amber"));
+    return `
+      <div class="day-card ${cls}">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;flex-wrap:wrap;margin-bottom:6px;">
+          <strong>${d.weekday} ${d.date.slice(5)}</strong>
+          <span class="badge ${bCls}">${d.workout_type}</span>
+          ${d.day_role && d.day_role !== "AUTO" ? `<span class="badge purple">${d.day_role.replace("PIN_", "")}</span>` : ""}
+          ${d.is_date_override ? `<span class="badge amber">SWAPPED</span>` : ""}
+        </div>
+        <div style="font-weight:700;font-size:0.9rem;margin-bottom:4px;">${escHtml(d.title)}</div>
+        <div class="kpi-sub" style="margin-bottom:6px;">${escHtml(d.summary)}</div>
+        <div style="font-size:0.74rem;color:var(--text-soft);">${escHtml(d.note)}</div>
+      </div>
+    `;
+  }).join("");
+}
+
+export function inspectWeek(idx) {
+  if (!state.lastPeriodization || !state.lastPeriodization.weeks.length) return;
+  const w = state.lastPeriodization.weeks[idx];
+  if (!w) return;
+  document.querySelectorAll(".week-tile").forEach((el, i) => el.classList.toggle("selected", i === idx));
+  document.getElementById("weekDetail").innerHTML = `
+    <strong>Week ${w.week_num} (${w.start_date}) — ${escHtml(w.phase)}</strong><br/>
+    <span class="kpi-sub">Target: <strong>${w.target_km} km</strong>${w.target_vert_m ? ` &bull; <strong>+${w.target_vert_m}m vert</strong>` : ""} | ~${w.target_tss} rTSS | Focus: ${escHtml(w.focus)}</span><br/>
+    <span style="font-size:0.82rem;color:var(--text-soft);">Key Sessions: ${escHtml(w.key_sessions)}</span>
+    ${w.races.length ? `<div style="margin-top:6px;">${w.races.map(r => `<span class="badge purple">${escHtml(r.priority)}-Race: ${escHtml(r.name)} (${r.distance_km}km)</span>`).join(" ")}</div>` : ""}
+  `;
+}
+
+export function renderRacePredictions(preds) {
+  const tbl = document.getElementById("racePredictionsTable");
+  if (!tbl) return;
+  if (!preds || !preds.length) {
+    tbl.innerHTML = `<tr><td><div class="empty-state"><strong>No race predictions available</strong></div></td></tr>`;
+    return;
+  }
+  tbl.innerHTML = `
+    <tr><th>Distance</th><th>Projected Time</th><th>Projected Pace</th><th>Durability Adj</th><th>Pace (sec/km)</th></tr>
+    ${preds.map(p => {
+      const da = Number(p.durability_adj_exp || 0);
+      const daBadge = da === 0 ? '<span class="kpi-sub">Baseline</span>' : `<span class="badge ${da < 0 ? "green" : "amber"}">${da > 0 ? "+" : ""}${da.toFixed(3)} exp</span>`;
+      return `<tr><td><strong>${escHtml(p.event)}</strong></td><td><span class="badge blue mono">${escHtml(p.predicted_time)}</span></td><td class="mono">${escHtml(p.predicted_pace)}</td><td>${daBadge}</td><td class="kpi-sub mono">${p.pace_sec_km}s</td></tr>`;
+    }).join("")}
+  `;
+}
+
+export function renderRaceDayProjection(proj) {
+  const fitEl = document.getElementById("raceDayFitnessContent");
+  const fitBadge = document.getElementById("raceDayFitnessBadge");
+  const timesTbl = document.getElementById("raceDayTimesTable");
+  const timesMeta = document.getElementById("raceDayTimesMeta");
+  const timesBadge = document.getElementById("raceDayTimesBadge");
+  if (!fitEl || !timesTbl) return;
+  if (!proj) {
+    if (fitBadge) { fitBadge.className = "badge blue"; fitBadge.innerText = "No Upcoming A-Race"; }
+    fitEl.className = "empty-state";
+    fitEl.innerHTML = "<strong>No upcoming A-Race</strong>Add an A-race below to simulate race-day CTL, ATL, and Taper Form (TSB).";
+    timesTbl.innerHTML = `<tr><td><div class="empty-state"><strong>No A-race projection yet</strong>Add an upcoming A-race to project race-day times at 85% and 100% compliance.</div></td></tr>`;
+    return;
+  }
+  const s85 = proj.realistic_85 || {};
+  const s100 = proj.ceiling_100 || {};
+  const tsbLabel = (st) => st === "OPTIMAL_FRESH" ? "Optimal Taper (+10 to +25)" : (st === "VERY_FRESH" ? "Very Fresh (>+25)" : (st === "MILDLY_FRESH" ? "Mildly Fresh (0 to +9)" : "Fatigued (<0)"));
+  const tsbCls = (st) => st === "OPTIMAL_FRESH" ? "green" : (st === "FATIGUED" ? "red" : "amber");
+  if (fitBadge) {
+    fitBadge.className = `badge ${tsbCls(s100.taper_status)}`;
+    fitBadge.innerText = `${proj.race_name} • ${proj.weeks_to_race}w out`;
+  }
+  const xtNote = proj.carried_daily_cross_train_tss > 0 ? ` • Includes ${proj.carried_daily_cross_train_tss} TSS/d avg cross-training` : "";
+  fitEl.className = "";
+  fitEl.innerHTML = `
+    <div class="kpi-sub" style="margin-bottom:10px;">Forward Banister EWMA simulation to <strong>${escHtml(proj.race_date)}</strong> (${proj.days_to_race}d)${xtNote}. Pre-taper Peak CTL &amp; Peak 4-week volume drive race-day time projections.</div>
+    <div class="grid-4" style="margin-bottom:0;">
+      <div class="card" style="margin-bottom:0;"><div class="kpi-label">Current CTL / Form</div><div class="kpi-val">${proj.current_ctl} / ${proj.current_tsb >= 0 ? "+" : ""}${proj.current_tsb}</div><div class="kpi-sub">Today's baseline fitness &amp; TSB</div></div>
+      <div class="card" style="margin-bottom:0;"><div class="kpi-label">85% Realistic Peak &rarr; Race CTL</div><div class="kpi-val">${s85.peak_ctl} &rarr; ${s85.race_day_ctl}</div><div class="kpi-sub">Build ${s85.ctl_build_delta >= 0 ? "+" : ""}${s85.ctl_build_delta} CTL &bull; Race TSB ${s85.race_day_tsb >= 0 ? "+" : ""}${s85.race_day_tsb}</div></div>
+      <div class="card" style="margin-bottom:0;"><div class="kpi-label">100% Ceiling Peak &rarr; Race CTL</div><div class="kpi-val">${s100.peak_ctl} &rarr; ${s100.race_day_ctl}</div><div class="kpi-sub">Build ${s100.ctl_build_delta >= 0 ? "+" : ""}${s100.ctl_build_delta} CTL &bull; Race ATL ${s100.race_day_atl}</div></div>
+      <div class="card" style="margin-bottom:0;"><div class="kpi-label">Race-Day Taper Form (100%)</div><div class="kpi-val">${s100.race_day_tsb >= 0 ? "+" : ""}${s100.race_day_tsb} TSB</div><div class="kpi-sub"><span class="badge ${tsbCls(s100.taper_status)}">${tsbLabel(s100.taper_status)}</span></div></div>
+    </div>
+  `;
+
+  if (timesBadge) {
+    timesBadge.innerText = `CS Gain: +${s85.cs_gain_pct}% (85%) / +${s100.cs_gain_pct}% (100%, cap ${proj.cs_gain_cap_pct}%)`;
+  }
+  if (timesMeta) {
+    timesMeta.innerHTML = `<strong>85% Realistic:</strong> Peak CTL ${s85.peak_ctl}, ${s85.peak_4wk_km} km/wk, CS <span class="mono">${escHtml(s85.projected_cs_pace_fmt)}</span> &bull; <strong>100% Ceiling:</strong> Peak CTL ${s100.peak_ctl}, ${s100.peak_4wk_km} km/wk, CS <span class="mono">${escHtml(s100.projected_cs_pace_fmt)}</span>`;
+  }
+  const rows = proj.comparison_rows || [];
+  timesTbl.innerHTML = `
+    <tr><th>Distance</th><th>85% Realistic</th><th>100% Ceiling</th><th>Pace (100%)</th></tr>
+    ${rows.map(r => {
+      const d85 = r.realistic_85_delta_sec < 0 ? `<span class="badge green">${escHtml(r.realistic_85_delta_fmt)}</span>` : `<span class="kpi-sub">${escHtml(r.realistic_85_delta_fmt)}</span>`;
+      const d100 = r.ceiling_100_delta_sec < 0 ? `<span class="badge green">${escHtml(r.ceiling_100_delta_fmt)}</span>` : `<span class="kpi-sub">${escHtml(r.ceiling_100_delta_fmt)}</span>`;
+      return `<tr><td><strong>${escHtml(r.event)}</strong></td><td><strong class="mono">${escHtml(r.realistic_85_time)}</strong> ${d85}</td><td><span class="badge blue mono">${escHtml(r.ceiling_100_time)}</span> ${d100}</td><td class="kpi-sub mono">${escHtml(r.ceiling_100_pace)}</td></tr>`;
+    }).join("")}
+  `;
+}
+
+export function renderRacePacingPlan(plan, splitBand = null) {
+  const contentEl = document.getElementById("racePacingContent");
+  const badgeEl = document.getElementById("racePacingBadge");
+  if (!contentEl) return;
+  if (!plan) {
+    state.lastSplitBand = null;
+    if (badgeEl) { badgeEl.className = "badge blue"; badgeEl.innerText = "No >= 21.1 km A-Race"; }
+    contentEl.className = "empty-state";
+    contentEl.innerHTML = "<strong>No upcoming &ge; 21.1 km A-Race</strong>Add an A-race below to generate asymmetric split pacing, HR ceilings, fueling plan, GPX splits, and medal/seeding bands.";
+    return;
+  }
+  state.lastSplitBand = splitBand;
+  if (badgeEl) {
+    badgeEl.className = "badge purple";
+    badgeEl.innerText = `${plan.course_profile} • ${plan.distance_km} km`;
+  }
+  const mc = plan.medal_context || {};
+  const seedingPart = mc.seeding_batch ? ` &bull; Comrades Seeding: <strong>${escHtml(mc.seeding_batch)}</strong>` : "";
+  const nextBandPart = mc.next_faster_band
+    ? `Next band: <strong>${escHtml(mc.next_faster_band.name)}</strong> (&lt;${escHtml(mc.next_faster_band.cutoff)})`
+    : "Top projected medal/seeding tier";
+  const elevPart = (plan.elevation_gain_m || plan.elevation_loss_m)
+    ? ` (+${plan.elevation_gain_m}m / -${plan.elevation_loss_m}m)`
+    : "";
+  const fp = plan.fueling_plan || null;
+  const fuelingHtml = fp ? `
+    <div class="fueling-box">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <strong>Race-Day Fueling &amp; Hydration Plan (${fp.est_duration_hr}h est.)</strong>
+        <span class="badge ${fp.heat_adjusted ? "amber" : "green"}">${fp.heat_adjusted ? `Heat-Adjusted (${fp.weather_temp_c}°C)` : "Standard Climate"}</span>
+      </div>
+      <div class="fueling-grid">
+        <div class="fuel-stat"><div class="fuel-stat-lbl">Carbs / hr</div><div class="fuel-stat-val mono">${escHtml(fp.carbs_g_per_hr)} g</div></div>
+        <div class="fuel-stat"><div class="fuel-stat-lbl">Total Carbs / Gels</div><div class="fuel-stat-val mono">${fp.total_carbs_g}g (~${fp.est_gels_25g}×25g)</div></div>
+        <div class="fuel-stat"><div class="fuel-stat-lbl">Fluids / hr</div><div class="fuel-stat-val mono">${escHtml(fp.fluid_ml_per_hr)} ml (~${fp.total_fluid_l}L)</div></div>
+        <div class="fuel-stat"><div class="fuel-stat-lbl">Sodium / hr</div><div class="fuel-stat-val mono">${escHtml(fp.sodium_mg_per_hr)} mg</div></div>
+      </div>
+      <ul class="trigger-list" style="margin:6px 0 0;">${(fp.cues || []).map(c => `<li>${escHtml(c)}</li>`).join("")}</ul>
+    </div>
+  ` : "";
+
+  const hasGpx = !!(splitBand && splitBand.source === "GPX_COURSE");
+  const splits = (splitBand && Array.isArray(splitBand.splits)) ? splitBand.splits : [];
+  const gpxSummaryLine = (hasGpx && splitBand.gpx_summary)
+    ? `<div class="kpi-sub" style="margin:4px 0 8px;">GPX Loaded: <strong>${escHtml(splitBand.gpx_filename || "course.gpx")}</strong> (${splitBand.gpx_summary.distance_km} km, +${splitBand.gpx_summary.elevation_gain_m}m / -${splitBand.gpx_summary.elevation_loss_m}m)${splitBand.gpx_summary.top_climbs && splitBand.gpx_summary.top_climbs.length ? ` &bull; Key Climbs: ${splitBand.gpx_summary.top_climbs.map(c => `km ${c.km} (+${c.gain_m}m)`).join(", ")}` : ""}</div>`
+    : `<div class="kpi-sub" style="margin:4px 0 8px;">Using course-profile splits (${escHtml(plan.course_profile)}). Upload the race <code>.gpx</code> file for true elevation-adjusted km-by-km GAP splits.</div>`;
+
+  const splitBandHtml = splits.length ? `
+    <div class="split-band-box">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+        <strong>Race Pace &amp; Fueling Split Band <span class="badge ${hasGpx ? "green" : "blue"}">${hasGpx ? "GPX GAP Splits" : "Course-Profile Splits"}</span></strong>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+          <input type="file" id="raceGpxInput" accept=".gpx,application/gpx+xml" style="max-width:220px;" />
+          <button type="button" class="secondary sm" data-upload-gpx="${escHtml(plan.race_id)}">Upload GPX</button>
+          ${hasGpx ? `<button type="button" class="danger sm" data-clear-gpx="${escHtml(plan.race_id)}">Clear GPX</button>` : ""}
+          <button type="button" class="sm" onclick="printRacePaceBand()">Print / Save Wristband</button>
+        </div>
+      </div>
+      ${gpxSummaryLine}
+      <div class="table-wrap">
+        <table>
+          <tr><th>Segment</th><th>Target Pace</th><th>Split</th><th>Cumulative</th><th>HR Cap</th><th>Terrain</th><th>Fueling Checkpoint</th></tr>
+          ${splits.map(s => `<tr>
+            <td class="mono"><strong>${escHtml(s.label)}</strong></td>
+            <td class="mono">${escHtml(s.target_pace_fmt)}</td>
+            <td class="mono kpi-sub">${escHtml(s.split_time_fmt)}</td>
+            <td class="mono"><strong>${escHtml(s.cumulative_time_fmt)}</strong></td>
+            <td class="mono">&le; ${s.hr_ceiling_bpm}</td>
+            <td class="kpi-sub">${escHtml(s.terrain_tag)}</td>
+            <td>${escHtml(s.fuel_cue)}</td>
+          </tr>`).join("")}
+        </table>
+      </div>
+    </div>
+  ` : "";
+
+  contentEl.className = "";
+  contentEl.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+      <div><strong>${escHtml(plan.race_name)}</strong> (${escHtml(plan.race_date)})${elevPart} &mdash; <span class="kpi-sub">${escHtml(plan.strategy_label)}</span></div>
+      <span class="badge green">${escHtml(mc.category || "Target")}: ${escHtml(mc.projected_band || plan.predicted_time)}</span>
+    </div>
+    <div class="grid-4" style="margin-bottom:12px;">
+      <div class="card" style="margin-bottom:0;"><div class="kpi-label">Projected Finish</div><div class="kpi-val mono">${escHtml(plan.predicted_time)}</div><div class="kpi-sub mono">Avg ${escHtml(plan.avg_pace_fmt)}</div></div>
+      <div class="card" style="margin-bottom:0;"><div class="kpi-label">First Half Target</div><div class="kpi-val mono">${escHtml(plan.first_half.target_pace_fmt)}</div><div class="kpi-sub">HR Ceiling &le; ${plan.first_half.hr_ceiling_bpm} bpm</div></div>
+      <div class="card" style="margin-bottom:0;"><div class="kpi-label">Second Half Target</div><div class="kpi-val mono">${escHtml(plan.second_half.target_pace_fmt)}</div><div class="kpi-sub">HR Ceiling &le; ${plan.second_half.hr_ceiling_bpm} bpm</div></div>
+      <div class="card" style="margin-bottom:0;"><div class="kpi-label">${escHtml(mc.category || "Medal / Seeding")}</div><div class="kpi-val" style="font-size:1.15rem;">${escHtml(mc.projected_band || "-")}</div><div class="kpi-sub">${nextBandPart}${seedingPart}</div></div>
+    </div>
+    <ul class="trigger-list" style="margin-bottom:0;">${(plan.execution_cues || []).map(c => `<li>${escHtml(c)}</li>`).join("")}</ul>
+    ${fuelingHtml}
+    ${splitBandHtml}
+  `;
+}
+
+export async function uploadRaceGpx(raceId) {
+  return withBusyButton(async () => {
+    const inp = document.getElementById("raceGpxInput");
+    const file = inp && inp.files ? inp.files[0] : null;
+    if (!file) return showToast("Select a .gpx file first.", true);
+    const fd = new FormData();
+    fd.append("file", file);
+    try {
+      const json = await apiFetch(`/api/races/${encodeURIComponent(raceId)}/gpx`, { method: "POST", body: fd });
+      showToast(`GPX loaded: ${json.course.distance_km} km (+${json.course.elevation_gain_m}m / -${json.course.elevation_loss_m}m).`);
+      await state.onRefreshDashboard();
+      if (state.lastSystemLogsLoaded) state.onRefreshSystemLogs();
+    } catch (err) {
+      showToast(`GPX upload failed: ${err.message}`, true);
+    }
+  });
+}
+
+export async function clearRaceGpx(raceId) {
+  if (!window.confirm("Remove the uploaded GPX course profile for this race?")) return;
+  try {
+    await apiFetch(`/api/races/${encodeURIComponent(raceId)}/gpx`, { method: "DELETE" });
+    showToast("GPX course removed.");
+    await state.onRefreshDashboard();
+  } catch (err) {
+    showToast(`Failed to remove GPX: ${err.message}`, true);
+  }
+}
+
+export function printRacePaceBand() {
+  const sb = state.lastSplitBand;
+  if (!sb || !Array.isArray(sb.splits) || !sb.splits.length) {
+    return showToast("No race split band available to print.", true);
+  }
+  const win = window.open("", "_blank", "width=540,height=780");
+  if (!win) return showToast("Pop-up blocked — allow pop-ups to print the pace wristband.", true);
+  const rows = sb.splits.map(s => `
+    <tr>
+      <td><strong>${escHtml(s.label)}</strong></td>
+      <td>${escHtml(s.target_pace_fmt)}</td>
+      <td><strong>${escHtml(s.cumulative_time_fmt)}</strong></td>
+      <td>&le;${s.hr_ceiling_bpm}</td>
+      <td>${escHtml(s.fuel_cue)}</td>
+    </tr>
+  `).join("");
+  win.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escHtml(sb.race_name)} Pace Band</title>
+    <style>
+      body{font-family:ui-monospace,Menlo,Consolas,monospace;margin:16px;color:#111;}
+      .band{max-width:360px;border:2px dashed #333;padding:10px;border-radius:6px;}
+      h2{margin:0 0 4px;font-size:14px;}
+      .sub{font-size:11px;margin-bottom:8px;color:#444;}
+      table{width:100%;border-collapse:collapse;font-size:11px;}
+      th,td{border-bottom:1px solid #ccc;padding:4px 3px;text-align:left;}
+      th{background:#eee;}
+      @media print{.no-print{display:none;}}
+    </style></head><body>
+    <div class="band">
+      <h2>${escHtml(sb.race_name)} (${sb.distance_km} km)</h2>
+      <div class="sub">Goal: ${escHtml(sb.predicted_time)} • ${escHtml(sb.race_date)} • ${sb.source === "GPX_COURSE" ? "GPX GAP Splits" : "Course Splits"}</div>
+      <table><tr><th>KM</th><th>Pace</th><th>Cumul</th><th>HR</th><th>Fuel</th></tr>${rows}</table>
+    </div>
+    <p class="no-print"><button id="printBandBtn" type="button" style="margin-top:12px;padding:6px 14px;">Print / Save as PDF</button></p>
+    </body></html>`);
+  win.document.close();
+  const printBtn = win.document.getElementById("printBandBtn");
+  if (printBtn) printBtn.addEventListener("click", () => win.print());
+}
+
+export function editRace(id) {
+  const r = state.lastRaces.find(item => item.race_id === id);
+  if (!r) return;
+  state.editingRaceId = id;
+  document.getElementById("raceName").value = r.name || "";
+  document.getElementById("raceDate").value = r.race_date || "";
+  document.getElementById("raceDist").value = r.distance_km ?? 42.2;
+  const elevEl = document.getElementById("raceElev"); if (elevEl) elevEl.value = r.elevation_gain_m ?? 0;
+  const lossEl = document.getElementById("raceElevLoss"); if (lossEl) lossEl.value = r.elevation_loss_m != null ? r.elevation_loss_m : "";
+  const peakEl = document.getElementById("racePeakKm"); if (peakEl) peakEl.value = r.target_peak_km != null ? r.target_peak_km : "";
+  const terrEl = document.getElementById("raceTerrain"); if (terrEl) terrEl.value = (r.terrain || "ROAD").toUpperCase();
+  document.getElementById("racePriority").value = (r.priority || "A").toUpperCase();
+  const qualEl = document.getElementById("raceIsQualifier"); if (qualEl) qualEl.checked = !!r.is_qualifier;
+  const subBtn = document.getElementById("raceSubmitBtn"); if (subBtn) subBtn.innerText = "Save Race Changes";
+  const canBtn = document.getElementById("raceCancelBtn"); if (canBtn) canBtn.style.display = "inline-flex";
+  const statusEl = document.getElementById("raceStatus");
+  if (statusEl) statusEl.innerText = `Editing race: ${r.name} (${r.race_date}).`;
+}
+
+export function cancelEditRace() {
+  state.editingRaceId = null;
+  document.getElementById("raceName").value = "";
+  const lossEl = document.getElementById("raceElevLoss"); if (lossEl) lossEl.value = "";
+  const peakEl = document.getElementById("racePeakKm"); if (peakEl) peakEl.value = "";
+  const qualEl = document.getElementById("raceIsQualifier"); if (qualEl) qualEl.checked = false;
+  const subBtn = document.getElementById("raceSubmitBtn"); if (subBtn) subBtn.innerText = "Add Race";
+  const canBtn = document.getElementById("raceCancelBtn"); if (canBtn) canBtn.style.display = "none";
+  const statusEl = document.getElementById("raceStatus");
+  if (statusEl) statusEl.innerText = "Add A, B, or C races to automatically generate macrocycles and tapers.";
+}
+
+export async function addRace() {
+  return withBusyButton(async () => {
+    const statusEl = document.getElementById("raceStatus");
+    const name = document.getElementById("raceName").value.trim();
+    const race_date = document.getElementById("raceDate").value;
+    const distance_km = parseFloat(document.getElementById("raceDist").value);
+    const elevation_gain_m = parseFloat((document.getElementById("raceElev") || {}).value) || 0.0;
+    const rawLossVal = (document.getElementById("raceElevLoss") || {}).value;
+    const elevation_loss_m = (rawLossVal !== undefined && String(rawLossVal).trim() !== "") ? (parseFloat(rawLossVal) || 0.0) : null;
+    const rawPeakVal = (document.getElementById("racePeakKm") || {}).value;
+    const target_peak_km = (rawPeakVal !== undefined && String(rawPeakVal).trim() !== "") ? (parseFloat(rawPeakVal) || null) : null;
+    const terrain = ((document.getElementById("raceTerrain") || {}).value || "ROAD").toUpperCase();
+    const priority = document.getElementById("racePriority").value;
+    const is_qualifier = !!((document.getElementById("raceIsQualifier") || {}).checked);
+
+    if (!name) {
+      if (statusEl) statusEl.innerText = "Enter a race name first.";
+      return showToast("Enter a race name first.", true);
+    }
+    if (!race_date) {
+      if (statusEl) statusEl.innerText = "Select a race date first.";
+      return showToast("Select a race date first.", true);
+    }
+    if (!Number.isFinite(distance_km) || distance_km <= 0) {
+      if (statusEl) statusEl.innerText = "Enter a valid positive distance (km).";
+      return showToast("Enter a valid positive distance (km).", true);
+    }
+
+    const isEditing = Boolean(state.editingRaceId);
+    const url = isEditing ? `/api/races/${encodeURIComponent(state.editingRaceId)}` : "/api/races";
+    const method = isEditing ? "PUT" : "POST";
+    try {
+      const json = await apiFetch(url, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, race_date, distance_km, priority, elevation_gain_m, elevation_loss_m, terrain, target_peak_km, is_qualifier }),
+      });
+      cancelEditRace();
+      const verb = isEditing ? "Updated" : "Added";
+      if (statusEl) statusEl.innerText = `${verb} ${json.race.priority}-Race: ${json.race.name} (${json.race.race_date}, ${json.race.distance_km} km).`;
+      showToast(`${verb} ${json.race.priority}-Race: ${json.race.name}`);
+      await state.onRefreshDashboard();
+      if (state.lastCalendarData) state.onRefreshCalendar();
+      if (state.lastSystemLogsLoaded) state.onRefreshSystemLogs();
+    } catch (err) {
+      if (statusEl) statusEl.innerText = `Failed to save race: ${err.message}`;
+      showToast(`Save race failed: ${err.message}`, true);
+    }
+  });
+}
+
+export async function deleteRace(id) {
+  const target = state.lastRaces.find(r => r.race_id === id);
+  const label = target ? `${target.name} (${target.race_date})` : id;
+  if (!window.confirm(`Delete race goal "${label}"?`)) return;
+  const statusEl = document.getElementById("raceStatus");
+  try {
+    await apiFetch(`/api/races/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (state.editingRaceId === id) cancelEditRace();
+    if (statusEl) statusEl.innerText = `Deleted race (${label}).`;
+    showToast("Race deleted.");
+    await state.onRefreshDashboard();
+    if (state.lastCalendarData) state.onRefreshCalendar();
+    if (state.lastSystemLogsLoaded) state.onRefreshSystemLogs();
+  } catch (err) {
+    if (statusEl) statusEl.innerText = `Failed to delete race: ${err.message}`;
+    showToast(`Delete race failed: ${err.message}`, true);
+  }
+}

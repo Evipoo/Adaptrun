@@ -1,0 +1,339 @@
+import os
+import threading
+from dataclasses import dataclass, asdict, replace
+
+CFG_LOCK = threading.RLock()
+
+VALID_DAY_ROLES = {"AUTO", "PIN_LONG_RUN", "PIN_SPEEDWORK", "PIN_EASY", "UNAVAILABLE"}
+
+DEFAULT_DAY_CONSTRAINTS = {
+    "0": {"role": "AUTO", "max_duration_min": 60},          # Mon
+    "1": {"role": "PIN_SPEEDWORK", "max_duration_min": 75}, # Tue
+    "2": {"role": "AUTO", "max_duration_min": 60},          # Wed
+    "3": {"role": "AUTO", "max_duration_min": 75},          # Thu
+    "4": {"role": "UNAVAILABLE", "max_duration_min": 0},    # Fri
+    "5": {"role": "PIN_LONG_RUN", "max_duration_min": 150}, # Sat
+    "6": {"role": "AUTO", "max_duration_min": 75},          # Sun
+}
+
+PERSISTED_KEYS = {
+    "tau1_fitness",
+    "tau2_fatigue",
+    "max_hr_default",
+    "resting_hr_default",
+    "lthr_override_bpm",
+    "lthr_source",
+    "hr_zone_model",
+    "metabolic_chronic_floor",
+    "mechanical_chronic_floor",
+    "max_ctl_ramp_per_week",
+    "starting_weekly_km_override",
+    "hrv_z_downgrade",
+    "hrv_z_rest",
+    "hrv_cv_alert",
+    "rhr_z_alert",
+    "acwr_caution",
+    "acwr_danger",
+    "sleep_downgrade_hours",
+    "sleep_rest_hours",
+    "training_modality",
+    "intervals_athlete_id",
+    "intervals_api_key",
+    "auto_sync_hour",
+    "weather_enabled",
+    "weather_lat",
+    "weather_lon",
+    "heat_hr_fallback_threshold_c",
+    "preferred_run_hour",
+    "push_horizon_days",
+    "sync_intervals_races",
+    "enable_fueling_cues",
+    "enable_shoe_alerts",
+    "compliance_throttle_warn_only",
+    "shoe_alert_km",
+    "shoe_roles",
+    "date_overrides",
+    "mobility_completed_dates",
+    "strength_completed_dates",
+    "body_weight_kg",
+    "enable_weekly_digest_webhook",
+    "last_weekly_digest_date",
+    "notification_webhook_url",
+    "rtr_cleared_date",
+    "day_constraints",
+    "weekly_schedule",
+    "max_weekday_run_min",
+}
+
+VALID_SHOE_ROLES = {"DAILY", "TEMPO", "LONG_RACE", "TRAIL"}
+
+
+def normalize_date_overrides(raw: dict) -> dict:
+    """Normalizes single-date schedule overrides ('YYYY-MM-DD' -> {role, max_duration_min})."""
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k, entry in raw.items():
+        day_s = str(k or "").strip()[:10]
+        if len(day_s) != 10 or day_s[4] != "-" or day_s[7] != "-" or not isinstance(entry, dict):
+            continue
+        role = str(entry.get("role", "AUTO")).strip().upper()
+        if role not in VALID_DAY_ROLES:
+            role = "AUTO"
+        try:
+            max_min = int(round(float(entry.get("max_duration_min", 60))))
+        except (ValueError, TypeError):
+            max_min = 60
+        if role == "UNAVAILABLE":
+            max_min = 0
+        else:
+            max_min = max(25, min(240, max_min))
+        out[day_s] = {"role": role, "max_duration_min": max_min}
+    return out
+
+
+def normalize_shoe_roles(raw: dict) -> dict:
+    """Normalizes display-only shoe role map (gear_id -> DAILY | TEMPO | LONG_RACE | TRAIL)."""
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k, v in raw.items():
+        gid = str(k or "").strip()
+        role = str(v or "").strip().upper()
+        if gid and role in VALID_SHOE_ROLES:
+            out[gid] = role
+    return out
+
+
+def resolve_day_constraint(cfg: "EngineConfig", target_day) -> dict:
+    """Resolves effective {role, max_duration_min, is_override} for `target_day`, honoring one-off `date_overrides`."""
+    constraints = normalize_day_constraints(cfg.day_constraints)
+    overrides = normalize_date_overrides(getattr(cfg, "date_overrides", None) or {})
+    iso = target_day.isoformat()
+    if iso in overrides:
+        return {**overrides[iso], "is_override": True}
+    return {**constraints[str(target_day.weekday())], "is_override": False}
+
+
+def normalize_day_constraints(raw: dict) -> dict:
+    """Normalizes a 7-day constraint map ('0'..'6') with valid roles and duration caps."""
+    out = {k: dict(v) for k, v in DEFAULT_DAY_CONSTRAINTS.items()}
+    if not isinstance(raw, dict):
+        return out
+    for k, entry in raw.items():
+        try:
+            dow_i = int(k)
+        except (ValueError, TypeError):
+            continue
+        if not (0 <= dow_i <= 6) or not isinstance(entry, dict):
+            continue
+        role = str(entry.get("role", "AUTO")).strip().upper()
+        if role not in VALID_DAY_ROLES:
+            role = "AUTO"
+        try:
+            max_min = int(round(float(entry.get("max_duration_min", out[str(dow_i)]["max_duration_min"]))))
+        except (ValueError, TypeError):
+            max_min = out[str(dow_i)]["max_duration_min"]
+        if role == "UNAVAILABLE":
+            max_min = 0
+        else:
+            max_min = max(25, min(240, max_min))
+        out[str(dow_i)] = {"role": role, "max_duration_min": max_min}
+    return out
+
+
+def migrate_weekly_schedule_to_constraints(weekly_schedule: dict, max_weekday_run_min: int = 75) -> dict:
+    """
+    Backward-compatible migration from v3.0 fixed `weekly_schedule` ('0'..'6' -> archetype)
+    into v4.0 flexible `day_constraints` ('0'..'6' -> {role, max_duration_min}).
+    """
+    wk_cap = max(25, min(180, int(max_weekday_run_min or 75)))
+    migrated = {}
+    for dow_i in range(7):
+        k = str(dow_i)
+        raw_val = None
+        if isinstance(weekly_schedule, dict):
+            raw_val = weekly_schedule.get(k) or weekly_schedule.get(dow_i)
+        wtype = str(raw_val or "").strip().upper()
+        is_wkday = dow_i < 5
+
+        if wtype == "REST":
+            migrated[k] = {"role": "UNAVAILABLE", "max_duration_min": 0}
+        elif wtype in ("LONG_RUN", "RACE_PACE_LONG"):
+            migrated[k] = {"role": "PIN_LONG_RUN", "max_duration_min": 150 if not is_wkday else max(90, wk_cap)}
+        elif wtype in ("THRESHOLD", "VO2MAX", "HILL_REPS", "TEMPO_Z3"):
+            migrated[k] = {"role": "PIN_SPEEDWORK", "max_duration_min": wk_cap if is_wkday else 90}
+        elif wtype in ("EASY_AEROBIC", "EASY_STRIDES"):
+            migrated[k] = {"role": "PIN_EASY", "max_duration_min": wk_cap if is_wkday else 75}
+        else:
+            migrated[k] = {"role": "AUTO", "max_duration_min": wk_cap if is_wkday else 120}
+    return normalize_day_constraints(migrated)
+
+
+@dataclass
+class EngineConfig:
+    # Banister individualized decay constants (days)
+    tau1_fitness: float = 42.0
+    tau2_fatigue: float = 7.0
+
+    # ACWR Floor & Ramp Cap (prevents low-volume return-to-run false positives)
+    metabolic_chronic_floor: float = 20.0   # minimum rTSS/day denominator
+    mechanical_chronic_floor: float = 18.0  # minimum mechanical load/day denominator
+    max_ctl_ramp_per_week: float = 6.0      # max safe +CTL/week
+    starting_weekly_km_override: float = 0.0  # 0.0 = Auto; >0 = manual Week 1 macrocycle anchor (km/wk)
+    max_volume_ramp_pct: float = 0.12       # +12% weekly running volume cap
+    min_volume_ramp_km: float = 5.0         # minimum absolute km ramp floor
+
+    # Biometric readiness thresholds (persisted in SQLite & tunable via backtester)
+    hrv_z_downgrade: float = -1.2
+    hrv_z_rest: float = -1.8
+    hrv_cv_alert: float = 10.0              # % 7-day HRV CV volatility
+    rhr_z_alert: float = 1.5
+    acwr_caution: float = 1.35
+    acwr_danger: float = 1.50
+    pa_hr_decoupling_alert: float = 5.0     # % steady-state cardiac drift
+    sleep_downgrade_hours: float = 5.5      # <5.5h sleep downgrades quality
+    sleep_rest_hours: float = 4.5           # <=4.5h sleep forces rest/recovery
+
+    # HR & Sanitizer thresholds
+    max_hr_default: int = 190
+    resting_hr_default: int = 48
+    lthr_override_bpm: int = 0              # 0 = auto-detect; >0 = locked manual or Intervals.icu LTHR
+    lthr_source: str = "AUTO"               # AUTO | INTERVALS_ICU | MANUAL
+    hr_zone_model: str = "FRIEL_LTHR"       # FRIEL_LTHR | KARVONEN_HRR | PCT_MAX_HR
+    cadence_lock_hr_pct: float = 0.92       # >92% MaxHR during easy GAP triggers flag
+    max_plausible_speed_ms: float = 7.5     # GPS spike guard (2:13/km)
+    pa_hr_min_duration_min: float = 45.0    # steady-state gate
+    pa_hr_max_elev_gain_per_km: float = 15.0
+
+    # v4.0 Flexible Day Constraints (0=Mon..6=Sun -> {role, max_duration_min})
+    day_constraints: dict = None
+    # Legacy v3.0 fields retained for backward-compatible migration
+    weekly_schedule: dict = None
+    max_weekday_run_min: int = 75
+
+    # Modality: "HYBRID" | "HR_ONLY" | "PACE_ONLY"
+    training_modality: str = "HYBRID"
+
+    # Weather / Heat Adaptation (Open-Meteo, persisted in SQLite)
+    weather_enabled: bool = False
+    weather_lat: float = 0.0
+    weather_lon: float = 0.0
+    heat_hr_fallback_threshold_c: float = 45.0  # Temp + Dew Point (°C) threshold for auto HR_ONLY fallback
+    preferred_run_hour: int = 6                 # Planned run hour (0-23) for Open-Meteo hourly forecast
+
+    # Intervals.icu credentials & scheduler (defaults from env, overridable via SQLite settings UI)
+    intervals_athlete_id: str = os.getenv("INTERVALS_ATHLETE_ID", "")
+    intervals_api_key: str = os.getenv("INTERVALS_API_KEY", "")
+    auto_sync_hour: int = int(os.getenv("AUTO_SYNC_HOUR", "5"))
+    push_horizon_days: int = 1              # 1, 3, or 7 days pushed to Intervals.icu calendar
+    sync_intervals_races: bool = False      # Import RACE_A/B/C events from Intervals.icu calendar
+    enable_fueling_cues: bool = False       # Opt-in display-only fueling cues on >=90m runs (zero compliance impact)
+    enable_shoe_alerts: bool = False        # Opt-in display-only shoe retirement badge (zero readiness/compliance impact)
+    compliance_throttle_warn_only: bool = False  # True = warn on low 14d adherence/creep without holding weekly ramp flat
+    shoe_alert_km: float = 600.0            # Midsole replacement alert threshold (km)
+    shoe_roles: dict = None                 # gear_id -> DAILY | TEMPO | LONG_RACE | TRAIL
+    date_overrides: dict = None             # YYYY-MM-DD -> {role, max_duration_min} for ad-hoc single-week swaps
+    mobility_completed_dates: list = None   # ISO dates where athlete completed daily mobility routine (last 90d)
+    strength_completed_dates: list = None   # ISO dates where athlete completed runner strength/prehab (last 90d)
+    body_weight_kg: float = 70.0            # Optional athlete weight (kg) for race-week carb-load grams/day
+    enable_weekly_digest_webhook: bool = False  # Optional Sunday weekly review webhook digest
+    last_weekly_digest_date: str = ""       # ISO YYYY-MM-DD of last sent weekly digest (idempotency guard)
+    notification_webhook_url: str = os.getenv("ADAPTRUN_WEBHOOK_URL", "")
+    rtr_cleared_date: str = ""              # ISO YYYY-MM-DD when athlete manually ended an active Return-to-Run Gate early
+    database_url: str = os.getenv("DATABASE_URL", "sqlite:///./adaptrun.db")
+
+    def __post_init__(self):
+        if not self.weekly_schedule:
+            self.weekly_schedule = {
+                "0": "EASY_STRIDES",
+                "1": "THRESHOLD",
+                "2": "EASY_AEROBIC",
+                "3": "HILL_REPS",
+                "4": "REST",
+                "5": "LONG_RUN",
+                "6": "EASY_AEROBIC",
+            }
+        if not self.day_constraints:
+            self.day_constraints = normalize_day_constraints(DEFAULT_DAY_CONSTRAINTS)
+        else:
+            self.day_constraints = normalize_day_constraints(self.day_constraints)
+        self.date_overrides = normalize_date_overrides(self.date_overrides or {})
+        self.shoe_roles = normalize_shoe_roles(self.shoe_roles or {})
+        self.mobility_completed_dates = sorted({str(d)[:10] for d in (self.mobility_completed_dates or []) if len(str(d)) >= 10})[-90:]
+        self.strength_completed_dates = sorted({str(d)[:10] for d in (self.strength_completed_dates or []) if len(str(d)) >= 10})[-90:]
+
+    def export_persisted(self) -> dict:
+        d = asdict(self)
+        return {k: d[k] for k in PERSISTED_KEYS}
+
+    def reset_to_defaults(self) -> None:
+        """Resets all persisted configuration fields back to fresh EngineConfig defaults."""
+        fresh = EngineConfig()
+        for k in PERSISTED_KEYS:
+            if hasattr(self, k):
+                val = getattr(fresh, k)
+                if isinstance(val, dict):
+                    setattr(self, k, {dk: (dict(dv) if isinstance(dv, dict) else dv) for dk, dv in val.items()})
+                elif isinstance(val, list):
+                    setattr(self, k, list(val))
+                else:
+                    setattr(self, k, val)
+
+    def apply_persisted(self, data: dict) -> None:
+        if not isinstance(data, dict):
+            return
+        for k, v in data.items():
+            if k == "day_constraints":
+                continue
+            if k in PERSISTED_KEYS and hasattr(self, k) and v is not None:
+                cur_val = getattr(self, k)
+                cur_type = type(cur_val)
+                try:
+                    if cur_type is bool:
+                        if isinstance(v, bool):
+                            setattr(self, k, v)
+                        else:
+                            setattr(self, k, str(v).strip().lower() in ("true", "1", "yes"))
+                    elif cur_type is dict and isinstance(v, dict):
+                        setattr(self, k, dict(v))
+                    elif cur_type is list and isinstance(v, list):
+                        setattr(self, k, list(v))
+                    else:
+                        setattr(self, k, cur_type(v))
+                except (ValueError, TypeError):
+                    pass
+
+        # Load v4.0 day_constraints if present, otherwise migrate legacy v3.0 weekly_schedule cleanly
+        if data.get("day_constraints") and isinstance(data["day_constraints"], dict):
+            self.day_constraints = normalize_day_constraints(data["day_constraints"])
+        elif data.get("weekly_schedule") and isinstance(data["weekly_schedule"], dict):
+            self.day_constraints = migrate_weekly_schedule_to_constraints(
+                data["weekly_schedule"], self.max_weekday_run_min
+            )
+        if isinstance(data.get("date_overrides"), dict):
+            self.date_overrides = normalize_date_overrides(data["date_overrides"])
+        if isinstance(data.get("shoe_roles"), dict):
+            self.shoe_roles = normalize_shoe_roles(data["shoe_roles"])
+        if isinstance(data.get("mobility_completed_dates"), list):
+            self.mobility_completed_dates = sorted({
+                str(d)[:10] for d in data["mobility_completed_dates"] if len(str(d)) >= 10
+            })[-90:]
+        if isinstance(data.get("strength_completed_dates"), list):
+            self.strength_completed_dates = sorted({
+                str(d)[:10] for d in data["strength_completed_dates"] if len(str(d)) >= 10
+            })[-90:]
+
+
+def snapshot_config(cfg: EngineConfig) -> EngineConfig:
+    """Returns a thread-safe deep snapshot of EngineConfig under CFG_LOCK."""
+    with CFG_LOCK:
+        return replace(
+            cfg,
+            day_constraints={k: dict(v) for k, v in (cfg.day_constraints or {}).items()},
+            weekly_schedule=dict(cfg.weekly_schedule or {}),
+            date_overrides={k: dict(v) for k, v in (cfg.date_overrides or {}).items()},
+            shoe_roles=dict(cfg.shoe_roles or {}),
+            mobility_completed_dates=list(cfg.mobility_completed_dates or []),
+            strength_completed_dates=list(cfg.strength_completed_dates or []),
+        )

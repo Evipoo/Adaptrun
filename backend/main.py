@@ -1,0 +1,1602 @@
+from contextlib import asynccontextmanager
+import hmac
+import os
+import re
+import tempfile
+import threading
+import uuid
+from urllib.parse import unquote
+from datetime import date, timedelta
+from typing import Any, Dict, Optional
+from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, PlainTextResponse, JSONResponse
+from starlette.background import BackgroundTask
+from pydantic import BaseModel
+from .config import (
+    EngineConfig, CFG_LOCK, normalize_day_constraints, migrate_weekly_schedule_to_constraints,
+    snapshot_config, resolve_day_constraint, normalize_date_overrides, VALID_SHOE_ROLES
+)
+from .models import DailyOverride, BacktestRequest, WellnessDay, RaceGoal, VALID_STATE_TAGS
+from .database import (
+    DB_PATH, init_db, load_activities, load_wellness, load_races, load_prescriptions,
+    save_wellness, save_activities, save_races, prune_missing_icu_races, save_prescriptions, get_race, delete_race,
+    save_race_course, load_race_course, delete_race_course,
+    save_settings, load_settings, log_post_run_feedback, set_state_tag_atomic,
+    seed_realistic_dataset, clear_all_training_data, replace_all_training_data,
+    save_pace_curve_points, load_pace_curve_points, get_db_version, _bump_db_version,
+    create_sqlite_backup, create_rolling_backup, restore_sqlite_backup, has_only_seed_data
+)
+from .sanitizer import sanitize_activity, detect_data_gaps
+from .physiology import (
+    compute_daily_metrics, estimate_lthr_and_zones,
+    compute_adaptive_deload_status, estimate_threshold_pace_prefit,
+    compute_adherence_profile, compute_calibration_suggestions,
+    compute_aerobic_efficiency_trend, compute_shoe_mileage,
+    recommend_shoe_for_workout, compute_last_execution_summary,
+    compute_niggle_correlations, compute_long_run_durability_log, compute_weekly_review
+)
+from .planner import build_prescription_record
+from .mobility import build_daily_mobility_plan, compute_mobility_streak, build_strength_prehab_plan
+from .gpx_pacing import parse_gpx_course, build_race_split_band
+from .selector import compute_athlete_state_vector, select_optimal_workout
+from .periodization import (
+    assemble_adaptation_bundle, build_periodization_plan, build_14day_schedule, build_training_calendar,
+    build_race_pacing_plan, build_race_week_countdown, project_race_day_fitness_and_times, compute_weekly_time_budget_km,
+    get_primary_upcoming_race, get_target_race_distance_km, predict_race_times, compute_durability_profile
+)
+from .backtester import run_backtest
+from .intervals_client import IntervalsClient, IntervalsAPIError, parse_gap_patch_csv, parse_activities_csv
+from .weather import fetch_open_meteo_weather
+from .scheduler import (
+    start_background_scheduler, stop_background_scheduler, get_scheduler_status, update_scheduler_hour,
+    run_morning_sync_and_push, run_focus_delta_sync, add_system_log, get_system_logs, get_backup_status,
+    send_morning_digest_webhook, send_weekly_digest_webhook, _SYNC_PUSH_LOCK
+)
+
+cfg = EngineConfig()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    os.makedirs(os.path.dirname(os.getenv("ADAPTRUN_DB_PATH", "./adaptrun.db")) or ".", exist_ok=True)
+    init_db()
+    if not load_wellness() and not load_activities():
+        seed_realistic_dataset()
+        add_system_log("INFO", "startup", "Initialized 730-day deterministic multi-sport seed dataset.")
+    persisted = load_settings()
+    if persisted:
+        with CFG_LOCK:
+            cfg.apply_persisted(persisted)
+            sync_h = cfg.auto_sync_hour
+        update_scheduler_hour(sync_h)
+        add_system_log("INFO", "startup", "Loaded persisted calibration, day constraints, and system settings from SQLite.")
+    start_background_scheduler(cfg)
+    try:
+        yield
+    finally:
+        stop_background_scheduler()
+
+app = FastAPI(title="AdaptRun Engine v5.9.2", version="5.9.2", lifespan=lifespan)
+
+def _extract_request_token(request) -> str:
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    hdr = request.headers.get("x-adaptrun-token")
+    if hdr:
+        return hdr.strip()
+    return unquote(request.cookies.get("adaptrun_token") or "").strip()
+
+@app.middleware("http")
+async def api_token_guard(request, call_next):
+    """
+    Optional shared-secret guard. When ADAPTRUN_AUTH_TOKEN is set, every /api/* call (including the
+    database backup download) plus OpenAPI/docs routes must present it as `Authorization: Bearer`,
+    `X-AdaptRun-Token`, or the `adaptrun_token` cookie. Unset = open (only safe on localhost).
+    """
+    expected = os.getenv("ADAPTRUN_AUTH_TOKEN", "").strip()
+    norm_path = re.sub(r"^/+", "/", request.url.path or "/")
+    is_protected = (
+        norm_path.startswith("/api/")
+        or norm_path in ("/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect")
+    )
+    if expected and is_protected:
+        supplied = _extract_request_token(request)
+        if not hmac.compare_digest(supplied.encode(), expected.encode()):
+            return JSONResponse({"detail": "Unauthorized: missing or invalid AdaptRun access token."}, status_code=401)
+    return await call_next(request)
+
+class SimulationRequest(BaseModel):
+    hrv_z: float
+    hrv_cv: float
+    rhr_z: float
+    sys_acwr: float
+    mech_acwr: float
+    sleep_hours: float = 7.5
+    pa_hr_valid_pct: Optional[float] = None
+    heavy_strength_yesterday: bool = False
+    current_ctl: Optional[float] = None
+    target_race_distance_km: Optional[float] = None
+    macrocycle_phase: Optional[str] = None
+    temp_c: Optional[float] = None
+    dew_point_c: Optional[float] = None
+    state_tag: str = "NORMAL"
+    planned_type: str = "AUTO"
+    modality: str = "HYBRID"
+    indoor_treadmill: bool = False
+
+class CalibrationRequest(BaseModel):
+    tau1_fitness: float = 42.0
+    tau2_fatigue: float = 7.0
+    max_hr_default: int = 190
+    lthr_override_bpm: int = 0
+    hr_zone_model: str = "FRIEL_LTHR"
+    metabolic_chronic_floor: float = 20.0
+    mechanical_chronic_floor: float = 18.0
+    max_ctl_ramp_per_week: float = 6.0
+    starting_weekly_km_override: float = 0.0
+    sleep_downgrade_hours: float = 5.5
+
+class WeeklyScheduleRequest(BaseModel):
+    day_constraints: Optional[Dict[str, Dict[str, Any]]] = None
+    weekly_schedule: Optional[Dict[str, str]] = None
+    max_weekday_run_min: int = 75
+
+class ThresholdsRequest(BaseModel):
+    hrv_z_downgrade: float = -1.2
+    hrv_cv_alert: float = 10.0
+    rhr_z_alert: float = 1.5
+    acwr_caution: float = 1.35
+
+class SystemSettingsRequest(BaseModel):
+    intervals_athlete_id: Optional[str] = None
+    intervals_api_key: Optional[str] = None
+    auto_sync_hour: Optional[int] = None
+    training_modality: Optional[str] = None
+    weather_enabled: Optional[bool] = None
+    weather_lat: Optional[float] = None
+    weather_lon: Optional[float] = None
+    heat_hr_fallback_threshold_c: Optional[float] = None
+    preferred_run_hour: Optional[int] = None
+    push_horizon_days: Optional[int] = None
+    sync_intervals_races: Optional[bool] = None
+    enable_fueling_cues: Optional[bool] = None
+    enable_shoe_alerts: Optional[bool] = None
+    compliance_throttle_warn_only: Optional[bool] = None
+    shoe_alert_km: Optional[float] = None
+    body_weight_kg: Optional[float] = None
+    enable_weekly_digest_webhook: Optional[bool] = None
+    notification_webhook_url: Optional[str] = None
+    clear_notification_webhook: Optional[bool] = None
+
+class DaySwapRequest(BaseModel):
+    date_a: date
+    date_b: date
+
+class ShoeRoleRequest(BaseModel):
+    gear_id: str
+    role: str = "DAILY"
+
+class RestoreBackupRequest(BaseModel):
+    filename: str
+
+class WebhookTestRequest(BaseModel):
+    webhook_url: Optional[str] = None
+
+class MobilityCompleteRequest(BaseModel):
+    day: Optional[date] = None
+    completed: bool = True
+
+class RpeLogRequest(BaseModel):
+    day: date
+    rpe: float
+    expected_rpe: float = 5.0
+    failed_workout: bool = False
+    injury_flag: bool = False
+    niggle_notes: str = ""
+
+class RaceCreateRequest(BaseModel):
+    name: str
+    race_date: date
+    distance_km: float
+    priority: str = "A"
+    elevation_gain_m: float = 0.0
+    elevation_loss_m: Optional[float] = None
+    terrain: str = "ROAD"
+    target_peak_km: Optional[float] = None
+    is_qualifier: bool = False
+
+class ClearRtrGateRequest(BaseModel):
+    clear_date: Optional[date] = None
+    restore: bool = False
+
+class GapDismissRequest(BaseModel):
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
+    dismiss_all: bool = False
+    gap_type: Optional[str] = None      # Optional filter: BIOMETRIC_GAP | ACTIVITY_GAP
+    state_tag: str = "NO_DATA"
+    notes: str = "Data unavailable (dismissed)"
+
+class IntervalsSyncRequest(BaseModel):
+    athlete_id: Optional[str] = None
+    api_key: Optional[str] = None
+    lookback_days: int = 365
+    replace_existing: bool = False
+
+
+
+_STATE_CACHE_LOCK = threading.RLock()
+_STATE_CACHE = {"key": None, "value": None}
+
+def _get_engine_state(cfg_snap: Optional[EngineConfig] = None):
+    cache_key = (get_db_version(), date.today().isoformat())
+    with _STATE_CACHE_LOCK:
+        if _STATE_CACHE["key"] == cache_key and _STATE_CACHE["value"] is not None:
+            return _STATE_CACHE["value"]
+
+    raw_acts = load_activities()
+    wellness = load_wellness()
+    prescriptions = load_prescriptions()
+    races = load_races()
+    pace_curves = load_pace_curve_points()
+    snap = cfg_snap or snapshot_config(cfg)
+    prefit_pace = estimate_threshold_pace_prefit(raw_acts, snap, pace_curve_points=pace_curves)
+    sanitized = [sanitize_activity(a, snap, threshold_pace_sec_km=prefit_pace) for a in raw_acts]
+    zones = estimate_lthr_and_zones(sanitized, wellness, snap, pace_curve_points=pace_curves)
+    today = date.today()
+    metrics = compute_daily_metrics(wellness, sanitized, snap, prescriptions=prescriptions, zones_info=zones, extend_to_today=True, races=races, today_ref=today)
+    if not metrics:
+        # Cold start on an empty DB: synthesize a single in-memory baseline row for today so
+        # /api/dashboard and /api/calendar render cleanly instead of returning HTTP 404.
+        metrics = compute_daily_metrics([WellnessDay(day=today, state_tag="NORMAL")], sanitized, snap, prescriptions=prescriptions, zones_info=zones, extend_to_today=True, races=races, today_ref=today)
+    gaps = detect_data_gaps(wellness, sanitized)
+    deload = compute_adaptive_deload_status(metrics, snap)
+    state_tuple = (sanitized, wellness, metrics, zones, gaps, deload)
+    with _STATE_CACHE_LOCK:
+        _STATE_CACHE["key"] = cache_key
+        _STATE_CACHE["value"] = state_tuple
+    return state_tuple
+
+def _get_live_weather(cfg_snap: Optional[EngineConfig] = None) -> Optional[dict]:
+    snap = cfg_snap or snapshot_config(cfg)
+    if not snap.weather_enabled:
+        return None
+    return fetch_open_meteo_weather(
+        snap.weather_lat,
+        snap.weather_lon,
+        preferred_run_hour=snap.preferred_run_hour,
+        hr_fallback_threshold_c=snap.heat_hr_fallback_threshold_c,
+    )
+
+_compute_weekly_time_budget_km = compute_weekly_time_budget_km
+
+def _build_today_adaptation_bundle(
+    planned_type: str = "AUTO",
+    modality: str = "HYBRID",
+    horizon_weeks: int = 52,
+    indoor_treadmill: bool = False,
+):
+    """Single-source-of-truth builder shared by dashboard, calendar, lock-prescription, and push-today."""
+    cfg_snap = snapshot_config(cfg)
+    sanitized, wellness, metrics, zones, gaps, deload = _get_engine_state(cfg_snap)
+    if not metrics:
+        raise HTTPException(status_code=404, detail="No wellness or activity data loaded yet.")
+    today = date.today()
+    today_iso = today.isoformat()
+    metrics_upto_today = [m for m in metrics if m["date"] <= today_iso] or metrics
+    today_m = metrics_upto_today[-1]
+    races = load_races()
+    prescriptions = load_prescriptions()
+    adherence = compute_adherence_profile(
+        metrics_upto_today, sanitized, prescriptions, zones, ref_date=today,
+        warn_only=cfg_snap.compliance_throttle_warn_only,
+    )
+    weather_info = _get_live_weather(cfg_snap)
+    assembled = assemble_adaptation_bundle(
+        today=today,
+        sanitized=sanitized,
+        metrics=metrics_upto_today,
+        zones=zones,
+        deload=deload,
+        races=races,
+        adherence=adherence,
+        cfg_snap=cfg_snap,
+        weather_info=weather_info,
+        planned_type=planned_type,
+        modality=modality,
+        horizon_weeks=horizon_weeks,
+        prescriptions=prescriptions,
+        indoor_treadmill=indoor_treadmill,
+    )
+    return {
+        "cfg": cfg_snap,
+        "today": today,
+        "today_metric": today_m,
+        "sanitized": sanitized,
+        "wellness": wellness,
+        "metrics": metrics_upto_today,
+        "zones": zones,
+        "gaps": gaps,
+        "deload": deload,
+        "races": races,
+        "prescriptions": prescriptions,
+        "adherence": adherence,
+        "weather_info": weather_info,
+        **assembled,
+    }
+
+@app.get("/api/dashboard")
+def get_dashboard(
+    planned_type: str = "AUTO",
+    modality: str = "HYBRID",
+    days: int = 90,
+    horizon_weeks: int = 52,
+    indoor_treadmill: bool = False,
+):
+    b = _build_today_adaptation_bundle(
+        planned_type=planned_type,
+        modality=modality,
+        horizon_weeks=horizon_weeks,
+        indoor_treadmill=indoor_treadmill,
+    )
+    cfg_snap = b["cfg"]
+    today = b["today"]
+    sanitized, metrics, zones = b["sanitized"], b["metrics"], b["zones"]
+    gaps, deload, races, adherence = b["gaps"], b["deload"], b["races"], b["adherence"]
+    periodization, target_dist, active_phase = b["periodization"], b["target_dist"], b["active_phase"]
+    weather_info, state_vec, adaptation = b["weather_info"], b["state_vec"], b["adaptation"]
+    current_ctl = float(metrics[-1]["ctl"])
+
+    schedule_14d = build_14day_schedule(
+        today_adaptation=adaptation,
+        zones_info=zones,
+        modality=adaptation["modality"],
+        current_ctl=current_ctl,
+        target_race_distance_km=target_dist,
+        macrocycle_phase=active_phase,
+        cfg=cfg_snap,
+        daily_metrics=metrics,
+        sanitized_activities=sanitized,
+        state_vector=state_vec,
+        start_day=today,
+        periodization=periodization,
+        races=races,
+        weather_info=weather_info,
+        indoor_treadmill=indoor_treadmill,
+    )
+
+    flagged_acts = [
+        a.model_dump() for a in sanitized
+        if a.cadence_lock_flagged or a.gps_spike_flagged or a.sanitizer_notes
+    ][-30:]
+
+    scored_days = [m for m in metrics if m.get("compliance_score") is not None]
+    compliance_audit = [
+        {
+            "date": m["date"],
+            "compliance_score": m["compliance_score"],
+            "status": m["compliance_status"],
+            "auto_failed_workout": m["auto_failed_workout"],
+            "reasons": m["compliance_reasons"],
+        }
+        for m in reversed(scored_days[-20:])
+    ]
+    avg_comp = round(sum(m["compliance_score"] for m in scored_days[-14:]) / len(scored_days[-14:]), 1) if scored_days else None
+
+    series = metrics[-days:] if (days > 0 and days < len(metrics)) else metrics
+    dur_prof = compute_durability_profile(metrics)
+    upcoming_a = next((r for r in races if r.race_date >= today and r.priority.upper() == "A"), None)
+    race_gpx = load_race_course(upcoming_a.race_id) if upcoming_a is not None else None
+    race_predictions = predict_race_times(
+        cs_pace_sec_km=zones.get("cs_pace_sec_km", 255.0),
+        d_prime_m=zones.get("d_prime_m", 180.0),
+        ctl=current_ctl,
+        median_pahr_90d=dur_prof["median_pahr_90d"],
+        weekly_km_28d=dur_prof["weekly_km_28d"],
+        upcoming_a_race=upcoming_a,
+        gpx_course=race_gpx,
+    )
+    target_pred = next((p for p in race_predictions if p.get("is_target_race")), None)
+    if target_pred is None and upcoming_a is not None:
+        target_pred = min(
+            race_predictions,
+            key=lambda p: abs(float(p.get("distance_km", 0.0)) - float(upcoming_a.distance_km)),
+            default=None,
+        )
+    race_pacing_plan = build_race_pacing_plan(upcoming_a, target_pred, zones, dur_prof, weather_info=weather_info, gpx_course=race_gpx)
+    proj_periodization = periodization
+    if upcoming_a is not None:
+        wks_needed = ((upcoming_a.race_date - (today - timedelta(days=today.weekday()))).days // 7) + 2
+        if wks_needed > len(periodization.get("weeks", [])):
+            proj_periodization = build_periodization_plan(
+                races,
+                horizon_weeks=min(104, max(horizon_weeks, wks_needed)),
+                daily_metrics=metrics,
+                max_volume_ramp_pct=min(0.08, cfg_snap.max_volume_ramp_pct),
+                compliance_throttle=adherence["compliance_throttle"],
+                max_ctl_ramp_per_week=cfg_snap.max_ctl_ramp_per_week,
+                weekly_time_budget_km=compute_weekly_time_budget_km(cfg_snap, zones),
+                starting_weekly_km_override=cfg_snap.starting_weekly_km_override,
+            )
+    race_day_projection = project_race_day_fitness_and_times(
+        upcoming_a_race=upcoming_a,
+        periodization=proj_periodization,
+        daily_metrics=metrics,
+        zones_info=zones,
+        cfg=cfg_snap,
+        durability_profile=dur_prof,
+        current_predictions=race_predictions,
+        today=today,
+    )
+    shoe_mileage = compute_shoe_mileage(sanitized, alert_km=cfg_snap.shoe_alert_km, shoe_roles=cfg_snap.shoe_roles)
+    recommended_shoe = recommend_shoe_for_workout(
+        shoe_mileage,
+        adaptation.get("adapted_type", "REST"),
+        terrain=periodization.get("target_race_terrain", "ROAD"),
+    )
+    last_execution = compute_last_execution_summary(metrics, sanitized, prescriptions=b["prescriptions"], today=today)
+    daily_mobility = build_daily_mobility_plan(
+        adaptation=adaptation,
+        today_metrics=metrics[-1],
+        activities=sanitized,
+        mode="post_run",
+        target_minutes=8,
+        completed_dates=cfg_snap.mobility_completed_dates,
+        today=today,
+    )
+    strength_prehab = build_strength_prehab_plan(
+        macrocycle_phase=active_phase,
+        day_constraints=cfg_snap.day_constraints,
+        course_profile=periodization.get("target_race_course_profile", "FLAT"),
+        today_metrics=metrics[-1],
+        activities=sanitized,
+        completed_dates=cfg_snap.strength_completed_dates,
+        today=today,
+        date_overrides=cfg_snap.date_overrides,
+        adaptation=adaptation,
+    )
+    race_split_band = build_race_split_band(race_pacing_plan, gpx_course=race_gpx)
+    race_week_countdown = build_race_week_countdown(
+        upcoming_a,
+        pacing_plan=race_pacing_plan,
+        today=today,
+        body_weight_kg=cfg_snap.body_weight_kg,
+    )
+    weekly_review = compute_weekly_review(
+        metrics,
+        sanitized,
+        zones_info=zones,
+        prescriptions=b["prescriptions"],
+        today=today,
+    )
+    niggle_patterns = compute_niggle_correlations(metrics, sanitized, shoe_mileage=shoe_mileage)
+    durability_log = compute_long_run_durability_log(sanitized, zones_info=zones, limit=15)
+    cal_suggestions = compute_calibration_suggestions(metrics, cfg_snap)
+    ef_trend = compute_aerobic_efficiency_trend(metrics, sanitized, zones, lookback_days=90)
+
+    return {
+        "latest": metrics[-1],
+        "resolved_planned_type": adaptation["adapted_type"],
+        "adaptation": adaptation,
+        "daily_mobility": daily_mobility,
+        "strength_prehab": strength_prehab,
+        "weekly_review": weekly_review,
+        "race_week_countdown": race_week_countdown,
+        "race_split_band": race_split_band,
+        "niggle_patterns": niggle_patterns,
+        "durability_log": durability_log,
+        "last_execution": last_execution,
+        "recommended_shoe": recommended_shoe,
+        "state_vector": state_vec,
+        "week_progress": adaptation.get("week_progress") or state_vec.get("week_progress"),
+        "weather": weather_info,
+        "adaptive_deload": deload,
+        "adherence": adherence,
+        "calibration_suggestions": cal_suggestions,
+        "ef_trend": ef_trend,
+        "race_predictions": race_predictions,
+        "race_day_projection": race_day_projection,
+        "race_pacing_plan": race_pacing_plan,
+        "shoe_mileage": shoe_mileage,
+        "weekly_config": {
+            "day_constraints": cfg_snap.day_constraints,
+            "date_overrides": cfg_snap.date_overrides,
+            "weekly_schedule": cfg_snap.weekly_schedule,
+            "max_weekday_run_min": cfg_snap.max_weekday_run_min,
+        },
+        "scheduler": get_scheduler_status(),
+        "schedule_14d": schedule_14d,
+        "periodization": periodization,
+        "zones": zones,
+        "gaps": gaps,
+        "races": [r.model_dump() for r in races],
+        "series": series,
+        "compliance": {
+            "avg_score_14d": avg_comp,
+            "scored_count": len(scored_days),
+            "auto_failed_count": sum(1 for m in scored_days if m["auto_failed_workout"]),
+            "audit": compliance_audit,
+        },
+        "calibration": {
+            "tau1_fitness": cfg_snap.tau1_fitness,
+            "tau2_fatigue": cfg_snap.tau2_fatigue,
+            "max_hr_default": cfg_snap.max_hr_default,
+            "lthr_override_bpm": cfg_snap.lthr_override_bpm,
+            "lthr_source": cfg_snap.lthr_source,
+            "hr_zone_model": cfg_snap.hr_zone_model,
+            "metabolic_chronic_floor": cfg_snap.metabolic_chronic_floor,
+            "mechanical_chronic_floor": cfg_snap.mechanical_chronic_floor,
+            "max_ctl_ramp_per_week": cfg_snap.max_ctl_ramp_per_week,
+            "starting_weekly_km_override": cfg_snap.starting_weekly_km_override,
+            "sleep_downgrade_hours": cfg_snap.sleep_downgrade_hours,
+        },
+        "thresholds": {
+            "hrv_z_downgrade": cfg_snap.hrv_z_downgrade,
+            "hrv_cv_alert": cfg_snap.hrv_cv_alert,
+            "rhr_z_alert": cfg_snap.rhr_z_alert,
+            "acwr_caution": cfg_snap.acwr_caution,
+        },
+        "system": {
+            "intervals_athlete_id": cfg_snap.intervals_athlete_id,
+            "intervals_api_key_set": bool(cfg_snap.intervals_api_key),
+            "auto_sync_hour": cfg_snap.auto_sync_hour,
+            "training_modality": cfg_snap.training_modality,
+            "weather_enabled": cfg_snap.weather_enabled,
+            "weather_lat": cfg_snap.weather_lat,
+            "weather_lon": cfg_snap.weather_lon,
+            "heat_hr_fallback_threshold_c": cfg_snap.heat_hr_fallback_threshold_c,
+            "preferred_run_hour": cfg_snap.preferred_run_hour,
+            "push_horizon_days": cfg_snap.push_horizon_days,
+            "sync_intervals_races": cfg_snap.sync_intervals_races,
+            "enable_fueling_cues": cfg_snap.enable_fueling_cues,
+            "enable_shoe_alerts": cfg_snap.enable_shoe_alerts,
+            "compliance_throttle_warn_only": cfg_snap.compliance_throttle_warn_only,
+            "shoe_alert_km": cfg_snap.shoe_alert_km,
+            "shoe_roles": cfg_snap.shoe_roles,
+            "body_weight_kg": cfg_snap.body_weight_kg,
+            "enable_weekly_digest_webhook": cfg_snap.enable_weekly_digest_webhook,
+            "notification_webhook_set": bool(cfg_snap.notification_webhook_url),
+            "total_activities_count": len(sanitized),
+            "rtr_cleared_date": cfg_snap.rtr_cleared_date,
+            "has_only_seed_data": has_only_seed_data(),
+            "backup_status": get_backup_status(DB_PATH),
+        },
+        "sanitizer_audit": list(reversed(flagged_acts)),
+    }
+
+@app.get("/api/mobility")
+def get_daily_mobility(
+    mode: str = "post_run",
+    minutes: int = 8,
+    planned_type: str = "AUTO",
+    modality: str = "HYBRID",
+    indoor_treadmill: bool = False,
+):
+    b = _build_today_adaptation_bundle(
+        planned_type=planned_type,
+        modality=modality,
+        horizon_weeks=52,
+        indoor_treadmill=indoor_treadmill,
+    )
+    return build_daily_mobility_plan(
+        adaptation=b["adaptation"],
+        today_metrics=b["metrics"][-1],
+        activities=b["sanitized"],
+        mode=mode,
+        target_minutes=minutes,
+        completed_dates=b["cfg"].mobility_completed_dates,
+        today=b["today"],
+    )
+
+@app.post("/api/mobility/complete")
+def mark_mobility_complete(req: Optional[MobilityCompleteRequest] = None):
+    payload = req or MobilityCompleteRequest()
+    target_day = payload.day or date.today()
+    iso = target_day.isoformat()
+    with CFG_LOCK:
+        cur = {str(d)[:10] for d in (cfg.mobility_completed_dates or []) if len(str(d)) >= 10}
+        if payload.completed:
+            cur.add(iso)
+        else:
+            cur.discard(iso)
+        cfg.mobility_completed_dates = sorted(cur)[-90:]
+        persisted_dump = cfg.export_persisted()
+        dates_snap = list(cfg.mobility_completed_dates)
+    save_settings(persisted_dump)
+    streak = compute_mobility_streak(dates_snap, today=date.today())
+    add_system_log("INFO", "mobility", f"{'Completed' if payload.completed else 'Unmarked'} daily running mobility routine for {iso} (streak: {streak['streak_days']}d).")
+    return {"status": "UPDATED", "day": iso, "completed": payload.completed, "streak": streak}
+
+@app.get("/api/strength")
+def get_strength_prehab():
+    b = _build_today_adaptation_bundle(planned_type="AUTO", modality=cfg.training_modality, horizon_weeks=52)
+    return build_strength_prehab_plan(
+        macrocycle_phase=b["active_phase"],
+        day_constraints=b["cfg"].day_constraints,
+        course_profile=b["periodization"].get("target_race_course_profile", "FLAT"),
+        today_metrics=b["metrics"][-1],
+        activities=b["sanitized"],
+        completed_dates=b["cfg"].strength_completed_dates,
+        today=b["today"],
+        date_overrides=b["cfg"].date_overrides,
+        adaptation=b["adaptation"],
+    )
+
+@app.post("/api/strength/complete")
+def mark_strength_complete(req: Optional[MobilityCompleteRequest] = None):
+    payload = req or MobilityCompleteRequest()
+    target_day = payload.day or date.today()
+    iso = target_day.isoformat()
+    with CFG_LOCK:
+        cur = {str(d)[:10] for d in (cfg.strength_completed_dates or []) if len(str(d)) >= 10}
+        if payload.completed:
+            cur.add(iso)
+        else:
+            cur.discard(iso)
+        cfg.strength_completed_dates = sorted(cur)[-90:]
+        persisted_dump = cfg.export_persisted()
+    save_settings(persisted_dump)
+    add_system_log("INFO", "strength", f"{'Completed' if payload.completed else 'Unmarked'} runner strength/prehab session for {iso}.")
+    return {"status": "UPDATED", "day": iso, "completed": payload.completed, "strength_prehab": get_strength_prehab()}
+
+@app.get("/api/weekly-review")
+def get_weekly_review():
+    b = _build_today_adaptation_bundle(planned_type="AUTO", modality=cfg.training_modality, horizon_weeks=52)
+    return compute_weekly_review(
+        b["metrics"], b["sanitized"], zones_info=b["zones"], prescriptions=b["prescriptions"], today=b["today"]
+    )
+
+@app.get("/api/calendar")
+def get_calendar(
+    weeks: int = 4,
+    past_weeks: int = 1,
+    planned_type: str = "AUTO",
+    modality: str = "HYBRID",
+    indoor_treadmill: bool = False,
+):
+    horizon_needed = max(52, min(104, int(weeks) + 4))
+    b = _build_today_adaptation_bundle(
+        planned_type=planned_type,
+        modality=modality,
+        horizon_weeks=horizon_needed,
+        indoor_treadmill=indoor_treadmill,
+    )
+    adaptation = b["adaptation"]
+    metrics = b["metrics"]
+    cal = build_training_calendar(
+        today_adaptation=adaptation,
+        zones_info=b["zones"],
+        modality=adaptation["modality"],
+        current_ctl=float(metrics[-1]["ctl"]),
+        target_race_distance_km=b["target_dist"],
+        macrocycle_phase=b["active_phase"],
+        cfg=b["cfg"],
+        daily_metrics=metrics,
+        sanitized_activities=b["sanitized"],
+        state_vector=b["state_vec"],
+        start_day=b["today"],
+        periodization=b["periodization"],
+        races=b["races"],
+        weeks=weeks,
+        past_weeks=past_weeks,
+        weather_info=b["weather_info"],
+        indoor_treadmill=indoor_treadmill,
+    )
+    w_info = b.get("weather_info") or {}
+    cal["weather_forecast_5d"] = w_info.get("forecast_5d") or []
+    return cal
+
+@app.post("/api/schedule/weekly")
+def update_weekly_schedule(req: WeeklyScheduleRequest):
+    with CFG_LOCK:
+        if req.day_constraints:
+            cfg.day_constraints = normalize_day_constraints(req.day_constraints)
+        elif req.weekly_schedule:
+            cfg.max_weekday_run_min = max(25, min(150, int(req.max_weekday_run_min)))
+            cfg.day_constraints = migrate_weekly_schedule_to_constraints(req.weekly_schedule, cfg.max_weekday_run_min)
+        persisted_dump = cfg.export_persisted()
+    save_settings(persisted_dump)
+    add_system_log("INFO", "schedule", "Updated v4.0 flexible day constraints & per-day duration caps.")
+    return {
+        "status": "PERSISTED",
+        "day_constraints": cfg.day_constraints,
+        "max_weekday_run_min": cfg.max_weekday_run_min,
+    }
+
+@app.post("/api/schedule/swap-days")
+def swap_schedule_days(req: DaySwapRequest):
+    if req.date_a == req.date_b:
+        raise HTTPException(status_code=400, detail="Choose two distinct dates to swap.")
+    if abs((req.date_b - req.date_a).days) > 28:
+        raise HTTPException(status_code=400, detail="Ad-hoc swaps must be within 28 days of each other.")
+    cutoff_iso = (date.today() - timedelta(days=7)).isoformat()
+    with CFG_LOCK:
+        eff_a = resolve_day_constraint(cfg, req.date_a)
+        eff_b = resolve_day_constraint(cfg, req.date_b)
+        pruned = {
+            k: v for k, v in normalize_date_overrides(cfg.date_overrides or {}).items()
+            if k >= cutoff_iso
+        }
+        pruned[req.date_a.isoformat()] = {"role": eff_b["role"], "max_duration_min": int(eff_b["max_duration_min"])}
+        pruned[req.date_b.isoformat()] = {"role": eff_a["role"], "max_duration_min": int(eff_a["max_duration_min"])}
+        cfg.date_overrides = normalize_date_overrides(pruned)
+        persisted_dump = cfg.export_persisted()
+        out_ov = dict(cfg.date_overrides)
+    save_settings(persisted_dump)
+    add_system_log(
+        "INFO", "schedule",
+        f"Swapped single-week schedule roles: {req.date_a.isoformat()} ({eff_b['role']}) <-> {req.date_b.isoformat()} ({eff_a['role']})."
+    )
+    return {"status": "SWAPPED", "date_a": req.date_a.isoformat(), "date_b": req.date_b.isoformat(), "date_overrides": out_ov}
+
+@app.delete("/api/schedule/date-overrides")
+def clear_schedule_date_overrides(day: Optional[date] = None):
+    with CFG_LOCK:
+        if day is not None:
+            cur = dict(cfg.date_overrides or {})
+            cur.pop(day.isoformat(), None)
+            cfg.date_overrides = normalize_date_overrides(cur)
+        else:
+            cfg.date_overrides = {}
+        persisted_dump = cfg.export_persisted()
+        out_ov = dict(cfg.date_overrides)
+    save_settings(persisted_dump)
+    add_system_log("INFO", "schedule", f"Cleared ad-hoc schedule swap override(s){f' for {day.isoformat()}' if day else ''}.")
+    return {"status": "CLEARED", "date_overrides": out_ov}
+
+@app.post("/api/shoes/role")
+def set_shoe_role(req: ShoeRoleRequest):
+    gid = (req.gear_id or "").strip()
+    role = (req.role or "DAILY").strip().upper()
+    if not gid:
+        raise HTTPException(status_code=400, detail="gear_id cannot be empty.")
+    if role not in VALID_SHOE_ROLES:
+        raise HTTPException(status_code=400, detail=f"Invalid shoe role '{role}'. Valid: {', '.join(sorted(VALID_SHOE_ROLES))}.")
+    with CFG_LOCK:
+        roles = dict(cfg.shoe_roles or {})
+        roles[gid] = role
+        cfg.shoe_roles = roles
+        persisted_dump = cfg.export_persisted()
+        out_roles = dict(cfg.shoe_roles)
+    save_settings(persisted_dump)
+    add_system_log("INFO", "shoes", f"Assigned shoe '{gid}' role -> {role}.")
+    return {"status": "PERSISTED", "gear_id": gid, "role": role, "shoe_roles": out_roles}
+
+@app.post("/api/prescriptions/record-today")
+def record_today_prescription(planned_type: str = "AUTO", modality: str = "HYBRID", indoor_treadmill: bool = False):
+    b = _build_today_adaptation_bundle(
+        planned_type=planned_type,
+        modality=modality,
+        horizon_weeks=52,
+        indoor_treadmill=indoor_treadmill,
+    )
+    if b["adaptation"].get("status") == "COMPLETED_TODAY":
+        raise HTTPException(status_code=400, detail="Today's run is already logged. Choose a manual Session Override only if locking an extra double.")
+    rx = build_prescription_record(b["adaptation"], b["zones"])
+    save_prescriptions([rx])
+    add_system_log("INFO", "compliance", f"Recorded prescription for {rx.day.isoformat()}: {rx.title} ({rx.target_duration_min:.0f}m).")
+    return {"status": "RECORDED", "prescription": rx.model_dump()}
+
+@app.post("/api/system/settings")
+def update_system_settings(req: SystemSettingsRequest):
+    # Validate inputs BEFORE acquiring CFG_LOCK or mutating live config
+    wh_url_validated = None
+    if not req.clear_notification_webhook and req.notification_webhook_url is not None and req.notification_webhook_url.strip() != "":
+        wh_url_validated = req.notification_webhook_url.strip()
+        if not (wh_url_validated.startswith("http://") or wh_url_validated.startswith("https://")):
+            raise HTTPException(status_code=400, detail="Webhook URL must start with http:// or https://.")
+
+    with CFG_LOCK:
+        if req.intervals_athlete_id is not None:
+            cfg.intervals_athlete_id = req.intervals_athlete_id.strip()
+        if req.intervals_api_key is not None and req.intervals_api_key.strip() != "":
+            cfg.intervals_api_key = req.intervals_api_key.strip()
+        if req.auto_sync_hour is not None:
+            cfg.auto_sync_hour = max(0, min(23, int(req.auto_sync_hour)))
+        if req.training_modality is not None:
+            tm_val = req.training_modality.strip().upper()
+            if tm_val in ("HYBRID", "HR_ONLY", "PACE_ONLY"):
+                cfg.training_modality = tm_val
+        if req.weather_enabled is not None:
+            cfg.weather_enabled = bool(req.weather_enabled)
+        if req.weather_lat is not None:
+            cfg.weather_lat = max(-90.0, min(90.0, float(req.weather_lat)))
+        if req.weather_lon is not None:
+            cfg.weather_lon = max(-180.0, min(180.0, float(req.weather_lon)))
+        if req.heat_hr_fallback_threshold_c is not None:
+            cfg.heat_hr_fallback_threshold_c = max(30.0, min(65.0, float(req.heat_hr_fallback_threshold_c)))
+        if req.preferred_run_hour is not None:
+            cfg.preferred_run_hour = max(0, min(23, int(req.preferred_run_hour)))
+        if req.push_horizon_days is not None:
+            ph = int(req.push_horizon_days)
+            cfg.push_horizon_days = ph if ph in (1, 3, 7) else 1
+        if req.sync_intervals_races is not None:
+            cfg.sync_intervals_races = bool(req.sync_intervals_races)
+        if req.enable_fueling_cues is not None:
+            cfg.enable_fueling_cues = bool(req.enable_fueling_cues)
+        if req.enable_shoe_alerts is not None:
+            cfg.enable_shoe_alerts = bool(req.enable_shoe_alerts)
+        if req.compliance_throttle_warn_only is not None:
+            cfg.compliance_throttle_warn_only = bool(req.compliance_throttle_warn_only)
+        if req.shoe_alert_km is not None:
+            cfg.shoe_alert_km = round(max(150.0, min(2000.0, float(req.shoe_alert_km))), 1)
+        if req.body_weight_kg is not None:
+            cfg.body_weight_kg = round(max(40.0, min(130.0, float(req.body_weight_kg))), 1)
+        if req.enable_weekly_digest_webhook is not None:
+            cfg.enable_weekly_digest_webhook = bool(req.enable_weekly_digest_webhook)
+        if req.clear_notification_webhook:
+            cfg.notification_webhook_url = ""
+        elif wh_url_validated is not None:
+            cfg.notification_webhook_url = wh_url_validated
+        persisted_dump = cfg.export_persisted()
+        sync_hr = cfg.auto_sync_hour
+        out_resp = {
+            "status": "PERSISTED",
+            "intervals_athlete_id": cfg.intervals_athlete_id,
+            "intervals_api_key_set": bool(cfg.intervals_api_key),
+            "auto_sync_hour": cfg.auto_sync_hour,
+            "training_modality": cfg.training_modality,
+            "weather_enabled": cfg.weather_enabled,
+            "weather_lat": cfg.weather_lat,
+            "weather_lon": cfg.weather_lon,
+            "heat_hr_fallback_threshold_c": cfg.heat_hr_fallback_threshold_c,
+            "preferred_run_hour": cfg.preferred_run_hour,
+            "push_horizon_days": cfg.push_horizon_days,
+            "sync_intervals_races": cfg.sync_intervals_races,
+            "enable_fueling_cues": cfg.enable_fueling_cues,
+            "enable_shoe_alerts": cfg.enable_shoe_alerts,
+            "compliance_throttle_warn_only": cfg.compliance_throttle_warn_only,
+            "shoe_alert_km": cfg.shoe_alert_km,
+            "body_weight_kg": cfg.body_weight_kg,
+            "enable_weekly_digest_webhook": cfg.enable_weekly_digest_webhook,
+            "notification_webhook_set": bool(cfg.notification_webhook_url),
+        }
+    update_scheduler_hour(sync_hr)
+    save_settings(persisted_dump)
+    add_system_log(
+        "INFO", "settings",
+        f"Updated system settings (Auto-Sync: {sync_hr:02d}:00, Modality: {out_resp['training_modality']}, Push: {out_resp['push_horizon_days']}d, Import Races: {'ON' if out_resp['sync_intervals_races'] else 'OFF'}, Run Hour: {out_resp['preferred_run_hour']:02d}:00)."
+    )
+    return out_resp
+
+@app.get("/api/system/logs")
+def fetch_system_logs():
+    return {
+        "scheduler": get_scheduler_status(),
+        "logs": get_system_logs(),
+        "backup_status": get_backup_status(DB_PATH),
+    }
+
+@app.post("/api/system/backup-now")
+def trigger_rolling_backup_now():
+    if not os.path.exists(DB_PATH):
+        raise HTTPException(status_code=404, detail="Database file not found.")
+    backup_dir = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)) or ".", "backups")
+    try:
+        bak_path = create_rolling_backup(backup_dir, keep=4, prefix="adaptrun-weekly", db_path=DB_PATH)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Backup failed: {exc}")
+    fname = os.path.basename(bak_path) if bak_path else None
+    if fname:
+        add_system_log("INFO", "backup", f"Created manual rolling SQLite backup: {fname}")
+    return {"status": "CREATED", "filename": fname, "backup_status": get_backup_status(DB_PATH)}
+
+@app.post("/api/system/restore-backup")
+def restore_rolling_backup(req: RestoreBackupRequest):
+    backup_dir = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)) or ".", "backups")
+    try:
+        res = restore_sqlite_backup(req.filename, backup_dir=backup_dir, db_path=DB_PATH)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Restore failed: {exc}")
+    # Reload persisted settings into live EngineConfig (resetting stale keys first)
+    persisted = load_settings(DB_PATH)
+    with CFG_LOCK:
+        cfg.reset_to_defaults()
+        if persisted:
+            cfg.apply_persisted(persisted)
+        sync_h = cfg.auto_sync_hour
+    # Invalidate engine state cache AFTER live cfg reload completes
+    with _STATE_CACHE_LOCK:
+        _STATE_CACHE["key"] = None
+        _STATE_CACHE["value"] = None
+    _bump_db_version()
+    update_scheduler_hour(sync_h)
+    add_system_log(
+        "INFO", "backup",
+        f"Restored SQLite database from '{res['restored_from']}' (safety snapshot: {res.get('safety_backup') or 'none'})."
+    )
+    return {"status": "RESTORED", **res, "backup_status": get_backup_status(DB_PATH)}
+
+@app.post("/api/system/test-webhook")
+def test_notification_webhook(req: Optional[WebhookTestRequest] = None):
+    cfg_snap = snapshot_config(cfg)
+    target_url = ((req.webhook_url if req else None) or cfg_snap.notification_webhook_url or "").strip()
+    if not target_url:
+        raise HTTPException(status_code=400, detail="Enter or save a Notification Webhook URL first.")
+    b = _build_today_adaptation_bundle(planned_type="AUTO", modality=cfg_snap.training_modality, horizon_weeks=52)
+    try:
+        res = send_morning_digest_webhook(
+            target_url,
+            b["adaptation"],
+            weather_info=b["weather_info"],
+            push_action="TEST_PING",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        add_system_log("ERROR", "webhook", f"Test notification webhook failed: {exc}")
+        raise HTTPException(status_code=502, detail=f"Webhook request failed: {exc}")
+    add_system_log("INFO", "webhook", f"Test notification webhook delivered (HTTP {res['http_status']}).")
+    return res
+
+@app.post("/api/system/test-weekly-digest")
+def test_weekly_digest_webhook(req: Optional[WebhookTestRequest] = None):
+    cfg_snap = snapshot_config(cfg)
+    target_url = ((req.webhook_url if req else None) or cfg_snap.notification_webhook_url or "").strip()
+    if not target_url:
+        raise HTTPException(status_code=400, detail="Enter or save a Notification Webhook URL first.")
+    b = _build_today_adaptation_bundle(planned_type="AUTO", modality=cfg_snap.training_modality, horizon_weeks=52)
+    review = compute_weekly_review(
+        b["metrics"], b["sanitized"], zones_info=b["zones"], prescriptions=b["prescriptions"], today=b["today"]
+    )
+    if not review:
+        raise HTTPException(status_code=404, detail="No completed prior week found yet for weekly review.")
+    try:
+        res = send_weekly_digest_webhook(target_url, review)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        add_system_log("ERROR", "webhook", f"Test weekly digest webhook failed: {exc}")
+        raise HTTPException(status_code=502, detail=f"Webhook request failed: {exc}")
+    add_system_log("INFO", "webhook", f"Test weekly digest webhook delivered (HTTP {res['http_status']}).")
+    return res
+
+@app.post("/api/system/run-sync-now")
+def trigger_morning_sync_now():
+    try:
+        res = run_morning_sync_and_push(cfg)
+        return {"result": res, "scheduler": get_scheduler_status(), "logs": get_system_logs()}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+def _cleanup_temp_file(path: str) -> None:
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+@app.get("/api/system/backup")
+def download_db_backup():
+    if not os.path.exists(DB_PATH):
+        raise HTTPException(status_code=404, detail="Database file not found.")
+    filename = f"adaptrun-backup-{date.today().isoformat()}.db"
+    fd, tmp_path = tempfile.mkstemp(prefix="adaptrun-backup-", suffix=".db")
+    os.close(fd)
+    try:
+        create_sqlite_backup(tmp_path, db_path=DB_PATH)
+    except Exception as exc:
+        _cleanup_temp_file(tmp_path)
+        raise HTTPException(status_code=500, detail=f"Backup failed: {exc}")
+    add_system_log("INFO", "backup", f"Downloaded atomic SQLite database backup ({filename}).")
+    return FileResponse(
+        tmp_path,
+        media_type="application/octet-stream",
+        filename=filename,
+        background=BackgroundTask(_cleanup_temp_file, tmp_path),
+    )
+
+@app.post("/api/simulate")
+def simulate_today(req: SimulationRequest):
+    cfg_snap = snapshot_config(cfg)
+    req_mod = (req.modality or cfg_snap.training_modality or "HYBRID").upper()
+    sanitized, _, metrics, zones, _, deload = _get_engine_state(cfg_snap)
+    if not metrics:
+        raise HTTPException(status_code=404, detail="No wellness or activity data loaded.")
+    today = date.today()
+    races = load_races()
+    prescriptions = load_prescriptions()
+    adherence = compute_adherence_profile(metrics, sanitized, prescriptions, zones, ref_date=today)
+    periodization = build_periodization_plan(
+        races,
+        horizon_weeks=52,
+        daily_metrics=metrics,
+        max_volume_ramp_pct=min(0.08, cfg_snap.max_volume_ramp_pct),
+        compliance_throttle=adherence["compliance_throttle"],
+        max_ctl_ramp_per_week=cfg_snap.max_ctl_ramp_per_week,
+        weekly_time_budget_km=compute_weekly_time_budget_km(cfg_snap, zones),
+        starting_weekly_km_override=cfg_snap.starting_weekly_km_override,
+    )
+    target_dist = req.target_race_distance_km if req.target_race_distance_km is not None else get_target_race_distance_km(races)
+    phase = req.macrocycle_phase if req.macrocycle_phase is not None else periodization["active_phase"]
+
+    sim_weather = None
+    if req.temp_c is not None and req.dew_point_c is not None:
+        sim_weather = {"temp_c": req.temp_c, "dew_point_c": req.dew_point_c, "source": "sandbox"}
+
+    sim_metrics = dict(metrics[-1])
+    sim_metrics.update({
+        "hrv_z": req.hrv_z,
+        "hrv_cv": req.hrv_cv,
+        "rhr_z": req.rhr_z,
+        "sys_acwr": req.sys_acwr,
+        "mech_acwr": req.mech_acwr,
+        "sleep_hours": req.sleep_hours,
+        "pa_hr_valid_pct": req.pa_hr_valid_pct,
+        "heavy_strength_yesterday": req.heavy_strength_yesterday,
+        "prev_strength_nm_load": 42.0 if req.heavy_strength_yesterday else 0.0,
+        "ctl": req.current_ctl if req.current_ctl is not None else sim_metrics["ctl"],
+        "state_tag": req.state_tag.upper(),
+    })
+    recent = list(metrics[-7:-1]) + [sim_metrics]
+    state_vec = compute_athlete_state_vector(
+        today,
+        list(metrics[:-1]) + [sim_metrics],
+        sanitized,
+        zones,
+        cfg_snap,
+        adaptive_deload=deload,
+        week_target_km=periodization.get("active_week_target_km"),
+        week_target_vert_m=periodization.get("active_week_target_vert_m"),
+        week_target_loss_m=periodization.get("active_week_target_loss_m"),
+    )
+    adaptation = select_optimal_workout(
+        target_day=today,
+        state_vector=state_vec,
+        today_metrics=sim_metrics,
+        recent_metrics=recent,
+        zones_info=zones,
+        cfg=cfg_snap,
+        target_race_distance_km=target_dist,
+        macrocycle_phase=phase,
+        weather_info=sim_weather,
+        modality_override=req_mod,
+        planned_override=req.planned_type,
+        week_target_km=periodization.get("active_week_target_km"),
+        races=races,
+        target_vert_m=periodization.get("active_week_target_vert_m"),
+        target_race_terrain=periodization.get("target_race_terrain", "ROAD"),
+        adherence_profile=adherence,
+        course_profile=periodization.get("target_race_course_profile", "FLAT"),
+        indoor_treadmill=bool(req.indoor_treadmill),
+    )
+    schedule_14d = build_14day_schedule(
+        today_adaptation=adaptation,
+        zones_info=zones,
+        modality=adaptation["modality"],
+        current_ctl=float(sim_metrics["ctl"]),
+        target_race_distance_km=target_dist,
+        macrocycle_phase=phase,
+        cfg=cfg_snap,
+        daily_metrics=list(metrics[:-1]) + [sim_metrics],
+        sanitized_activities=sanitized,
+        state_vector=state_vec,
+        start_day=today,
+        periodization=periodization,
+        races=races,
+        weather_info=weather_info,
+        indoor_treadmill=indoor_treadmill,
+    )
+    return {"adaptation": adaptation, "schedule_14d": schedule_14d}
+
+@app.post("/api/calibration")
+def update_calibration(req: CalibrationRequest):
+    with CFG_LOCK:
+        cfg.tau1_fitness = max(15.0, min(65.0, req.tau1_fitness))
+        cfg.tau2_fatigue = max(3.0, min(18.0, req.tau2_fatigue))
+        cfg.max_hr_default = max(140, min(220, req.max_hr_default))
+        if req.lthr_override_bpm and req.lthr_override_bpm > 0:
+            clamped_lthr = max(110, min(215, int(req.lthr_override_bpm)))
+            if not (cfg.lthr_source == "INTERVALS_ICU" and clamped_lthr == cfg.lthr_override_bpm):
+                cfg.lthr_source = "MANUAL"
+            cfg.lthr_override_bpm = clamped_lthr
+        else:
+            cfg.lthr_override_bpm = 0
+            cfg.lthr_source = "AUTO"
+        zm = (req.hr_zone_model or "FRIEL_LTHR").strip().upper()
+        cfg.hr_zone_model = zm if zm in ("FRIEL_LTHR", "KARVONEN_HRR", "PCT_MAX_HR") else "FRIEL_LTHR"
+        cfg.metabolic_chronic_floor = max(5.0, min(50.0, req.metabolic_chronic_floor))
+        cfg.mechanical_chronic_floor = max(5.0, min(50.0, req.mechanical_chronic_floor))
+        cfg.max_ctl_ramp_per_week = round(max(2.5, min(10.0, float(req.max_ctl_ramp_per_week))), 1)
+        raw_start_ov = float(req.starting_weekly_km_override or 0.0)
+        cfg.starting_weekly_km_override = round(max(15.0, min(150.0, raw_start_ov)), 1) if raw_start_ov > 0 else 0.0
+        cfg.sleep_downgrade_hours = max(4.0, min(8.0, req.sleep_downgrade_hours))
+        persisted_dump = cfg.export_persisted()
+        cal_out = {
+            "tau1_fitness": cfg.tau1_fitness,
+            "tau2_fatigue": cfg.tau2_fatigue,
+            "max_hr_default": cfg.max_hr_default,
+            "lthr_override_bpm": cfg.lthr_override_bpm,
+            "lthr_source": cfg.lthr_source,
+            "hr_zone_model": cfg.hr_zone_model,
+            "metabolic_chronic_floor": cfg.metabolic_chronic_floor,
+            "mechanical_chronic_floor": cfg.mechanical_chronic_floor,
+            "max_ctl_ramp_per_week": cfg.max_ctl_ramp_per_week,
+            "starting_weekly_km_override": cfg.starting_weekly_km_override,
+            "sleep_downgrade_hours": cfg.sleep_downgrade_hours,
+        }
+    save_settings(persisted_dump)
+    add_system_log(
+        "INFO", "calibration",
+        f"Saved calibration (tau1={cal_out['tau1_fitness']}, tau2={cal_out['tau2_fatigue']}, LTHR={cal_out['lthr_override_bpm'] or 'AUTO'}, model={cal_out['hr_zone_model']}, floors={cal_out['metabolic_chronic_floor']}/{cal_out['mechanical_chronic_floor']}, ctl_ramp={cal_out['max_ctl_ramp_per_week']})."
+    )
+    return {"status": "PERSISTED", "calibration": cal_out}
+
+@app.post("/api/thresholds")
+def apply_thresholds(req: ThresholdsRequest):
+    with CFG_LOCK:
+        cfg.hrv_z_downgrade = float(req.hrv_z_downgrade)
+        cfg.hrv_z_rest = min(cfg.hrv_z_rest, round(cfg.hrv_z_downgrade - 0.3, 2))
+        cfg.hrv_cv_alert = float(req.hrv_cv_alert)
+        cfg.rhr_z_alert = float(req.rhr_z_alert)
+        cfg.acwr_caution = float(req.acwr_caution)
+        cfg.acwr_danger = max(cfg.acwr_danger, round(cfg.acwr_caution + 0.15, 2))
+        persisted_dump = cfg.export_persisted()
+        out_th = {
+            "hrv_z_downgrade": cfg.hrv_z_downgrade,
+            "hrv_z_rest": cfg.hrv_z_rest,
+            "hrv_cv_alert": cfg.hrv_cv_alert,
+            "rhr_z_alert": cfg.rhr_z_alert,
+            "acwr_caution": cfg.acwr_caution,
+            "acwr_danger": cfg.acwr_danger,
+        }
+    save_settings(persisted_dump)
+    add_system_log("INFO", "backtester", f"Applied backtester thresholds (HRV Z={out_th['hrv_z_downgrade']}, CV={out_th['hrv_cv_alert']}%, ACWR={out_th['acwr_caution']}/{out_th['acwr_danger']}).")
+    return {"status": "PERSISTED", "thresholds": out_th}
+
+@app.post("/api/log-rpe")
+def post_log_rpe(req: RpeLogRequest):
+    res = log_post_run_feedback(
+        target_date=req.day,
+        rpe=req.rpe,
+        expected_rpe=req.expected_rpe,
+        failed_workout=req.failed_workout,
+        injury_flag=req.injury_flag,
+        niggle_notes=req.niggle_notes,
+    )
+    add_system_log("INFO", "rpe", f"Logged post-run RPE {req.rpe}/{req.expected_rpe} for {req.day.isoformat()}.")
+    return {"status": "LOGGED", **res}
+
+@app.post("/api/races")
+def add_race(req: RaceCreateRequest):
+    clean_name = req.name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Race name cannot be empty.")
+    if req.distance_km <= 0 or req.distance_km > 500:
+        raise HTTPException(status_code=400, detail="Race distance must be between 0.1 and 500 km.")
+    prio = req.priority.strip().upper()
+    if prio not in ("A", "B", "C"):
+        raise HTTPException(status_code=400, detail="Race priority must be A, B, or C.")
+    terr = (req.terrain or "ROAD").strip().upper()
+    if terr not in ("ROAD", "TRAIL"):
+        terr = "ROAD"
+    elev = max(0.0, min(20000.0, float(req.elevation_gain_m or 0.0)))
+    elev_loss = (
+        max(0.0, min(20000.0, float(req.elevation_loss_m)))
+        if req.elevation_loss_m is not None
+        else elev
+    )
+    race = RaceGoal(
+        race_id=f"r_{uuid.uuid4().hex[:6]}",
+        name=clean_name,
+        race_date=req.race_date,
+        distance_km=round(float(req.distance_km), 2),
+        priority=prio,
+        elevation_gain_m=round(elev, 1),
+        elevation_loss_m=round(elev_loss, 1),
+        terrain=terr,
+        target_peak_km=round(max(20.0, min(160.0, float(req.target_peak_km))), 1) if (req.target_peak_km is not None and float(req.target_peak_km) > 0) else None,
+        is_qualifier=bool(req.is_qualifier),
+    )
+    save_races([race])
+    add_system_log("INFO", "races", f"Added {race.priority}-Race: {race.name} ({race.race_date.isoformat()}, {race.distance_km} km).")
+    return {"status": "CREATED", "race": race.model_dump()}
+
+@app.put("/api/races/{race_id}")
+def update_race(race_id: str, req: RaceCreateRequest):
+    existing = get_race(race_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail=f"Race ID '{race_id}' not found.")
+    clean_name = req.name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Race name cannot be empty.")
+    if req.distance_km <= 0 or req.distance_km > 500:
+        raise HTTPException(status_code=400, detail="Race distance must be between 0.1 and 500 km.")
+    prio = req.priority.strip().upper()
+    if prio not in ("A", "B", "C"):
+        raise HTTPException(status_code=400, detail="Race priority must be A, B, or C.")
+    terr = (req.terrain or "ROAD").strip().upper()
+    if terr not in ("ROAD", "TRAIL"):
+        terr = "ROAD"
+    elev = max(0.0, min(20000.0, float(req.elevation_gain_m or 0.0)))
+    elev_loss = (
+        max(0.0, min(20000.0, float(req.elevation_loss_m)))
+        if req.elevation_loss_m is not None
+        else elev
+    )
+    updated = RaceGoal(
+        race_id=race_id,
+        name=clean_name,
+        race_date=req.race_date,
+        distance_km=round(float(req.distance_km), 2),
+        priority=prio,
+        elevation_gain_m=round(elev, 1),
+        elevation_loss_m=round(elev_loss, 1),
+        terrain=terr,
+        target_peak_km=round(max(20.0, min(160.0, float(req.target_peak_km))), 1) if (req.target_peak_km is not None and float(req.target_peak_km) > 0) else None,
+        target_pace_sec_km=existing.target_pace_sec_km,
+        is_qualifier=bool(req.is_qualifier),
+    )
+    save_races([updated])
+    add_system_log("INFO", "races", f"Updated {updated.priority}-Race: {updated.name} ({updated.race_date.isoformat()}, {updated.distance_km} km).")
+    return {"status": "UPDATED", "race": updated.model_dump()}
+
+@app.delete("/api/races/{race_id}")
+def remove_race(race_id: str):
+    delete_race(race_id)
+    add_system_log("INFO", "races", f"Deleted race ID {race_id}.")
+    return {"status": "DELETED", "race_id": race_id}
+
+@app.post("/api/races/{race_id}/gpx")
+async def upload_race_gpx(race_id: str, file: UploadFile = File(...)):
+    race = get_race(race_id)
+    if race is None:
+        raise HTTPException(status_code=404, detail=f"Race ID '{race_id}' not found.")
+    try:
+        raw_bytes = await file.read()
+        if len(raw_bytes) > 15 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="GPX file exceeds 15 MB limit.")
+        content = raw_bytes.decode("utf-8-sig", errors="replace")
+        course = parse_gpx_course(content, filename=file.filename or "course.gpx")
+        save_race_course(race_id, course)
+        # Update race elevation gain/loss from GPX if they were 0
+        if float(race.elevation_gain_m or 0.0) <= 0.0 and course["elevation_gain_m"] > 0:
+            updated = race.model_copy(update={
+                "elevation_gain_m": float(course["elevation_gain_m"]),
+                "elevation_loss_m": float(course["elevation_loss_m"]),
+            })
+            save_races([updated])
+        add_system_log(
+            "INFO", "races",
+            f"Uploaded GPX '{course['filename']}' for {race.name} ({course['distance_km']} km, +{course['elevation_gain_m']}m / -{course['elevation_loss_m']}m)."
+        )
+        return {"status": "UPLOADED", "race_id": race_id, "course": course}
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"GPX parse error: {exc}")
+
+@app.delete("/api/races/{race_id}/gpx")
+def remove_race_gpx(race_id: str):
+    delete_race_course(race_id)
+    add_system_log("INFO", "races", f"Removed uploaded GPX course for race ID {race_id}.")
+    return {"status": "DELETED", "race_id": race_id}
+
+@app.post("/api/backtest")
+def post_backtest(req: BacktestRequest):
+    cfg_snap = snapshot_config(cfg)
+    _, _, metrics, _, _, _ = _get_engine_state(cfg_snap)
+    return run_backtest(metrics, req, cfg=cfg_snap)
+
+@app.post("/api/gaps/dismiss")
+def dismiss_data_gaps(req: GapDismissRequest):
+    tag = (req.state_tag or "NO_DATA").strip().upper()
+    if tag not in VALID_STATE_TAGS:
+        raise HTTPException(status_code=400, detail=f"Invalid state_tag '{tag}'.")
+
+    _, wellness, _, _, gaps, _ = _get_engine_state()
+    w_by_day = {w.day: w for w in wellness}
+    ranges: list = []
+
+    if req.dismiss_all:
+        for g in gaps:
+            if req.gap_type and g.get("type") != req.gap_type:
+                continue
+            ranges.append((date.fromisoformat(g["start_date"]), date.fromisoformat(g["end_date"])))
+    else:
+        if req.start_date is None or req.end_date is None:
+            raise HTTPException(status_code=400, detail="Provide start_date and end_date, or set dismiss_all=true.")
+        if req.end_date < req.start_date:
+            raise HTTPException(status_code=400, detail="end_date cannot be earlier than start_date.")
+        ranges.append((req.start_date, req.end_date))
+
+    updated_days = {}
+    for s_d, e_d in ranges:
+        span = (e_d - s_d).days + 1
+        if span > 1825:
+            raise HTTPException(status_code=400, detail="Date range too large (max 1825 days).")
+        for offset in range(span):
+            d = s_d + timedelta(days=offset)
+            existing = w_by_day.get(d)
+            if existing is not None:
+                updated_days[d] = existing.model_copy(update={"state_tag": tag, "notes": req.notes or existing.notes})
+            else:
+                updated_days[d] = WellnessDay(day=d, state_tag=tag, notes=req.notes)
+
+    if updated_days:
+        save_wellness(list(updated_days.values()), overwrite_tags=True)
+        add_system_log("INFO", "gaps", f"Dismissed {len(updated_days)} gap day(s) across {len(ranges)} window(s) as {tag}.")
+
+    return {
+        "status": "DISMISSED",
+        "state_tag": tag,
+        "windows_dismissed": len(ranges),
+        "days_updated": len(updated_days),
+    }
+
+@app.post("/api/rtr-gate/clear")
+def clear_rtr_gate(req: Optional[ClearRtrGateRequest] = None):
+    payload = req or ClearRtrGateRequest()
+    with CFG_LOCK:
+        if payload.restore:
+            cfg.rtr_cleared_date = ""
+            status_lbl = "RESTORED"
+        else:
+            clear_d = payload.clear_date or date.today()
+            cfg.rtr_cleared_date = clear_d.isoformat()
+            status_lbl = "CLEARED"
+        persisted_dump = cfg.export_persisted()
+        cleared_val = cfg.rtr_cleared_date
+    save_settings(persisted_dump)
+    if status_lbl == "CLEARED":
+        add_system_log("INFO", "rtr-gate", f"Manually ended Return-to-Run Gate early (effective {cleared_val}).")
+    else:
+        add_system_log("INFO", "rtr-gate", "Restored automatic Return-to-Run Gate evaluation.")
+    return {"status": status_lbl, "rtr_cleared_date": cleared_val}
+
+@app.post("/api/state-tag")
+def set_state_tag(override: DailyOverride):
+    tag = (override.state_tag or "").strip().upper()
+    if tag not in VALID_STATE_TAGS:
+        raise HTTPException(status_code=400, detail=f"Invalid state_tag '{tag}'. Valid: {', '.join(sorted(VALID_STATE_TAGS))}.")
+    set_state_tag_atomic(override.day, tag, override.notes or "")
+    add_system_log("INFO", "state-tag", f"Set state tag {tag} on {override.day.isoformat()}.")
+    return {"status": "UPDATED", "day": override.day.isoformat(), "state_tag": tag}
+
+@app.post("/api/patch-csv")
+async def upload_patch_csv(file: UploadFile = File(...)):
+    try:
+        content = (await file.read()).decode("utf-8-sig")
+        patched = parse_gap_patch_csv(content)
+        if not patched:
+            raise HTTPException(status_code=400, detail="No valid wellness rows found. Check CSV headers (date,hrv_rmssd,rhr,sleep_hours,state_tag).")
+        count = save_wellness(patched)
+        add_system_log("INFO", "csv-import", f"Patched {count} wellness rows from CSV.")
+        return {"status": "PATCHED", "rows_updated": count}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        add_system_log("ERROR", "csv-import", f"Wellness CSV import failed: {exc}")
+        raise HTTPException(status_code=400, detail=f"Invalid wellness CSV: {exc}")
+
+@app.post("/api/import-activities-csv")
+async def upload_activities_csv(file: UploadFile = File(...)):
+    try:
+        content = (await file.read()).decode("utf-8-sig")
+        parsed = parse_activities_csv(content)
+        if not parsed:
+            raise HTTPException(status_code=400, detail="No valid activity rows found. Check CSV headers.")
+        count = save_activities(parsed)
+        add_system_log("INFO", "csv-import", f"Imported {count} activities from CSV.")
+        return {"status": "IMPORTED", "activities_saved": count}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        add_system_log("ERROR", "csv-import", f"Activities CSV import failed: {exc}")
+        raise HTTPException(status_code=400, detail=f"Invalid activities CSV: {exc}")
+
+@app.get("/api/templates/wellness-patch.csv", response_class=PlainTextResponse)
+def download_wellness_template():
+    return "date,hrv_rmssd,rhr,sleep_hours,state_tag\n2026-05-01,64.5,48,7.4,NORMAL\n2026-05-02,61.0,49,7.1,NORMAL\n"
+
+@app.get("/api/templates/activities.csv", response_class=PlainTextResponse)
+def download_activities_template():
+    return (
+        "activity_id,activity_date,sport_type,name,duration_min,distance_km,elevation_gain_m,elevation_loss_m,"
+        "avg_hr,max_hr,avg_cadence,avg_pace_sec_km,gap_sec_km,raw_tss,pa_hr_decoupling,rpe,expected_rpe\n"
+        "csv_1,2026-05-01,Run,Easy Aerobic Run,50,9.5,60,60,144,158,175,315,310,48,2.8,4,4\n"
+        "csv_2,2026-05-02,Ride,Zone 2 Bike,60,30.0,150,150,136,152,,0,0,50,,5,5\n"
+    )
+
+@app.post("/api/intervals/test")
+def test_intervals_connection(req: IntervalsSyncRequest):
+    aid = (req.athlete_id or cfg.intervals_athlete_id or "0").strip() or "0"
+    key = (req.api_key or cfg.intervals_api_key or "").strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="Provide an Intervals.icu API Key or save one in Settings & Logs first.")
+    try:
+        client = IntervalsClient(aid, key)
+        info = client.test_connection()
+        add_system_log("INFO", "intervals", f"Connection test OK: {info['name']} (ID: {info['athlete_id']}).")
+        return info
+    except IntervalsAPIError as exc:
+        add_system_log("ERROR", "intervals", f"Connection test failed: {exc}")
+        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc))
+    except Exception as exc:
+        add_system_log("ERROR", "intervals", f"Connection test error: {exc}")
+        raise HTTPException(status_code=500, detail=f"Connection test error: {exc}")
+
+@app.post("/api/intervals/sync")
+def sync_from_intervals(req: IntervalsSyncRequest):
+    aid = (req.athlete_id or cfg.intervals_athlete_id or "0").strip() or "0"
+    key = (req.api_key or cfg.intervals_api_key or "").strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="Provide an Intervals.icu API Key or save one in Settings & Logs.")
+    try:
+        client = IntervalsClient(aid, key)
+        newest = date.today()
+        oldest = newest - timedelta(days=req.lookback_days)
+        acts, well = client.fetch_multi_year(oldest, newest)
+        if req.replace_existing and (acts or well):
+            backup_dir = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)) or ".", "backups")
+            bak_path = create_rolling_backup(backup_dir, keep=4, prefix="pre-wipe", db_path=DB_PATH)
+            if bak_path:
+                add_system_log("INFO", "backup", f"Created pre-wipe SQLite backup: {os.path.basename(bak_path)}")
+            n_a, n_w = replace_all_training_data(acts, well, clear_seed_races=True)
+        else:
+            n_a = save_activities(acts)
+            n_w = save_wellness(well)
+        n_pc = 0
+        try:
+            pc_pts = client.fetch_run_pace_curves()
+            if pc_pts:
+                n_pc = save_pace_curve_points(pc_pts)
+        except Exception:
+            pass
+        n_races = 0
+        if cfg.sync_intervals_races:
+            try:
+                race_end = newest + timedelta(days=365)
+                icu_races = client.fetch_race_events(newest, race_end)
+                if icu_races:
+                    save_races(icu_races)
+                    n_races = len(icu_races)
+                prune_missing_icu_races(newest, race_end, {r.race_id for r in icu_races})
+            except Exception:
+                pass
+        hr_synced_note = ""
+        try:
+            hr_prof = client.fetch_athlete_hr_profile()
+            persisted_dump = None
+            with CFG_LOCK:
+                settings_changed = False
+                if hr_prof.get("max_hr"):
+                    cfg.max_hr_default = int(hr_prof["max_hr"])
+                    settings_changed = True
+                if hr_prof.get("resting_hr"):
+                    cfg.resting_hr_default = int(hr_prof["resting_hr"])
+                    settings_changed = True
+                if hr_prof.get("weight_kg"):
+                    cfg.body_weight_kg = round(max(40.0, min(130.0, float(hr_prof["weight_kg"]))), 1)
+                    settings_changed = True
+                if hr_prof.get("lthr") and cfg.lthr_source != "MANUAL":
+                    cfg.lthr_override_bpm = int(hr_prof["lthr"])
+                    cfg.lthr_source = "INTERVALS_ICU"
+                    settings_changed = True
+                if settings_changed:
+                    persisted_dump = cfg.export_persisted()
+                    hr_synced_note = f" | Profile synced (LTHR={cfg.lthr_override_bpm or 'AUTO'}, MaxHR={cfg.max_hr_default}, RHR={cfg.resting_hr_default}, Wt={cfg.body_weight_kg}kg)"
+            if persisted_dump is not None:
+                save_settings(persisted_dump)
+        except Exception:
+            pass
+        persisted_key_dump = None
+        with CFG_LOCK:
+            if req.api_key and not cfg.intervals_api_key:
+                cfg.intervals_athlete_id = aid
+                cfg.intervals_api_key = key
+                persisted_key_dump = cfg.export_persisted()
+        if persisted_key_dump is not None:
+            save_settings(persisted_key_dump)
+        add_system_log("INFO", "intervals", f"Manual sync pulled {n_a} activities & {n_w} wellness days ({req.lookback_days}d, replace={req.replace_existing}){hr_synced_note}.")
+        return {
+            "status": "SYNCED",
+            "activities_saved": n_a,
+            "wellness_days_saved": n_w,
+            "pace_curve_points_saved": n_pc,
+            "races_imported": n_races,
+            "replaced_existing": req.replace_existing,
+            "synced_lthr": cfg.lthr_override_bpm if cfg.lthr_source == "INTERVALS_ICU" else None,
+            "synced_max_hr": cfg.max_hr_default,
+        }
+    except IntervalsAPIError as exc:
+        add_system_log("ERROR", "intervals", f"Sync failed: {exc}")
+        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc))
+    except Exception as exc:
+        add_system_log("ERROR", "intervals", f"Unexpected sync error: {exc}")
+        raise HTTPException(status_code=500, detail=f"Unexpected sync error: {exc}")
+
+@app.post("/api/intervals/focus-sync")
+def focus_sync_from_intervals(lookback_days: int = 3):
+    try:
+        return run_focus_delta_sync(cfg, lookback_days=lookback_days, min_interval_sec=300)
+    except IntervalsAPIError as exc:
+        add_system_log("WARN", "focus-sync", f"Auto focus sync skipped: {exc}")
+        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc))
+    except Exception as exc:
+        add_system_log("WARN", "focus-sync", f"Auto focus sync error: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc))
+
+@app.post("/api/intervals/push-today")
+def push_today_to_intervals(planned_type: str = "AUTO", modality: str = "HYBRID", indoor_treadmill: bool = False):
+    b = _build_today_adaptation_bundle(
+        planned_type=planned_type,
+        modality=modality,
+        horizon_weeks=52,
+        indoor_treadmill=indoor_treadmill,
+    )
+    cfg_snap = b["cfg"]
+    if not cfg_snap.intervals_api_key:
+        raise HTTPException(status_code=400, detail="Configure your Intervals.icu API Key in Settings & Logs first.")
+    today = b["today"]
+    sanitized, metrics, zones = b["sanitized"], b["metrics"], b["zones"]
+    races, periodization, target_dist = b["races"], b["periodization"], b["target_dist"]
+    state_vec, adaptation = b["state_vec"], b["adaptation"]
+    already_done = adaptation.get("status") == "COMPLETED_TODAY"
+    if not already_done:
+        save_prescriptions([build_prescription_record(adaptation, zones)])
+    try:
+        with _SYNC_PUSH_LOCK:
+            client = IntervalsClient(cfg_snap.intervals_athlete_id or "0", cfg_snap.intervals_api_key)
+            push_days = int(cfg_snap.push_horizon_days) if int(cfg_snap.push_horizon_days) in (1, 3, 7) else 1
+            if push_days > 1:
+                sched_h = build_14day_schedule(
+                    today_adaptation=adaptation,
+                    zones_info=zones,
+                    modality=adaptation["modality"],
+                    current_ctl=float(metrics[-1]["ctl"]),
+                    target_race_distance_km=target_dist,
+                    macrocycle_phase=periodization["active_phase"],
+                    cfg=cfg_snap,
+                    daily_metrics=metrics,
+                    sanitized_activities=sanitized,
+                    state_vector=state_vec,
+                    start_day=today,
+                    periodization=periodization,
+                    races=races,
+                    weather_info=b["weather_info"],
+                    indoor_treadmill=indoor_treadmill,
+                )[:push_days]
+                if already_done:
+                    sched_h = sched_h[1:]
+                resp = client.push_schedule_horizon(sched_h, run_hour=cfg_snap.preferred_run_hour)
+                action_lbl = f"SYNCED_{len(sched_h)}D_UPCOMING" if already_done else f"SYNCED_{push_days}D"
+            elif already_done:
+                return {"status": "SKIPPED", "action": "COMPLETED_TODAY", "event": {}, "workout": adaptation["workout"]}
+            else:
+                resp = client.push_daily_workout(
+                    today,
+                    adaptation["workout"]["title"],
+                    adaptation["workout"]["intervals_icu_syntax"],
+                    workout_type=adaptation["adapted_type"],
+                    run_hour=cfg_snap.preferred_run_hour,
+                )
+                action_lbl = resp.get("action", "PUSHED") if isinstance(resp, dict) else "PUSHED"
+    except IntervalsAPIError as exc:
+        add_system_log("ERROR", "intervals", f"Push failed: {exc}")
+        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc))
+    add_system_log("INFO", "intervals", f"{action_lbl}: '{adaptation['workout']['title']}' ({adaptation['adapted_type']}) to Intervals.icu calendar.")
+    return {"status": "PUSHED", "action": action_lbl, "event": resp, "workout": adaptation["workout"]}
+
+FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend")
+if os.path.isdir(FRONTEND_DIR):
+    app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
+
+    @app.get("/")
+    def serve_index():
+        return FileResponse(os.path.join(FRONTEND_DIR, "index.html"))
+
+    @app.get("/manifest.json")
+    def serve_manifest():
+        return FileResponse(os.path.join(FRONTEND_DIR, "manifest.json"), media_type="application/manifest+json")
+
+    @app.get("/sw.js")
+    def serve_sw():
+        return FileResponse(os.path.join(FRONTEND_DIR, "sw.js"), media_type="application/javascript")
