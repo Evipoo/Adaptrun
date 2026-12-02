@@ -1,4 +1,4 @@
-# AdaptRun Engine — Canonical Feature Manifest (v5.9.2)
+# AdaptRun Engine — Canonical Feature Manifest (v5.9.3)
 
 Every release MUST preserve all items below and pass the modular regression test suite (`tests/`):
 
@@ -144,3 +144,6 @@ Every release MUST preserve all items below and pass the modular regression test
 - [x] **GPX Course Upload, Elevation-Adjusted Split Band & Printable Pace Wristband (`backend/gpx_pacing.py`, `backend/database.py`, `backend/main.py`, `frontend/js/plan.js`)** (zero-dependency stdlib GPX 1.0/1.1 parser with Haversine distance, 5-point elevation smoothing, 1 km buckets, and SQLite `race_courses` persistence via `POST/DELETE /api/races/{race_id}/gpx`; generates km-by-km Minetti/GAP elevation-adjusted splits with cumulative time, HR ceilings, terrain tags, gel checkpoints, and 1-click printable wrist pace band) (v5.8.0)
 - [x] **Race-Week Countdown & Body-Weight Carb-Load Planner (`backend/periodization.py`, `backend/config.py`, `frontend/js/today.js`, `frontend/js/system.js`)** (`build_race_week_countdown()` auto-activates on `Today` when an A-race is ≤ 14 days away with day-by-day taper, body-weight-scaled 48–72h carb-load targets (`body_weight_kg`), electrolyte pre-load, kit flat-lay, and race-morning breakfast milestones) (v5.8.0)
 - [x] **Full-Day Heat-Window Advisor (05:00–21:00) & 5-Day Run-Hour Weather Forecast (`backend/weather.py`, `backend/main.py`, `frontend/js/today.js`, `frontend/js/calendar.js`)** (upgrades Open-Meteo fetch to 5 days, scans full-day `05:00–21:00` hourly conditions to surface both Best AM and Best Afternoon/Evening windows tailored to `preferred_run_hour` plus a collapsible hourly heat curve on `Today`, and renders a 5-day heat-badge forecast strip on `Calendar`) (v5.8.0)
+
+## v5.9.3 — Base-Phase Quality Detection & 48h Spacing Fix
+- [x] **Base-Phase Quality & Aerobic Tempo Stimulus Classification (`backend/models.py`, `backend/selector.py`, `backend/intervals_client.py`, `backend/periodization.py`)** (strips parenthetical macrocycle phase tags like `(Base)` via `strip_phase_tag()` and uses `STRICT_EASY_NAME_TOKENS` so `[AdaptRun] Hill Repeats 5x45s (Base)`, `[AdaptRun] Lactate Threshold 2x5m (Base)`, `[AdaptRun] Aerobic Tempo ...`, `Sustained Road Climbs`, and `Downhill Eccentric Conditioning` reliably register as quality sessions across `parse_intervals_activity()`, `_is_high_intensity_activity()`, and `compute_athlete_state_vector()` even when HR lag keeps Z4+Z5 under 8 min, enforcing 48h hard/long spacing and keeping `days_since_high_intensity` accurate) (v5.9.3)

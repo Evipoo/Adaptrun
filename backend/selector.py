@@ -2,7 +2,7 @@ import statistics
 from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
 from .config import EngineConfig, normalize_day_constraints, resolve_day_constraint
-from .models import SanitizedActivity, VALID_RUN_SPORTS, name_has, EASY_NAME_TOKENS
+from .models import SanitizedActivity, VALID_RUN_SPORTS, name_has, EASY_NAME_TOKENS, STRICT_EASY_NAME_TOKENS, strip_phase_tag
 from .planner import evaluate_daily_adaptation, normalize_phase
 
 ALL_CANDIDATES = (
@@ -21,7 +21,24 @@ ALL_CANDIDATES = (
 )
 
 # Word-bounded keywords that mark a run as quality work when no time-in-zone data exists.
-QUALITY_NAME_TOKENS = ("threshold", "vo2", "vo2max", "vo2 max", "interval", "hill", "fartlek", "speed", "speedwork", "race", "time trial")
+QUALITY_NAME_TOKENS = (
+    "threshold",
+    "vo2",
+    "vo2max",
+    "vo2 max",
+    "interval",
+    "hill",
+    "fartlek",
+    "speed",
+    "speedwork",
+    "race",
+    "time trial",
+    "sustained climb",
+    "sustained road climb",
+    "road climb",
+    "downhill conditioning",
+    "downhill eccentric",
+)
 
 SPEEDWORK_TYPES = {"THRESHOLD", "VO2MAX", "HILL_REPS", "TEMPO_Z3", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING"}
 LONG_TYPES = {"LONG_RUN", "RACE_PACE_LONG"}
@@ -51,17 +68,17 @@ def _classify_activity_zones_min(act: SanitizedActivity, zones_info: Optional[di
         return round(low_m, 2), round(mod_m, 2), round(high_m, 2)
 
     dur = float(act.duration_min)
-    name_l = (act.name or "").lower()
+    name_clean = strip_phase_tag(act.name).lower()
     cs_pace = float((zones_info or {}).get("cs_pace_sec_km") or 255.0)
     z_map = {z["zone"]: z for z in (zones_info or {}).get("zones", [])}
     pace = act.gap_sec_km or act.avg_pace_sec_km
 
-    easy_named = name_has(name_l, *EASY_NAME_TOKENS)
-    if act.is_interval_or_race or (not easy_named and name_has(name_l, *QUALITY_NAME_TOKENS)):
+    easy_named = name_has(name_clean, *STRICT_EASY_NAME_TOKENS)
+    if act.is_interval_or_race or (not easy_named and name_has(name_clean, *QUALITY_NAME_TOKENS)):
         return round(dur * 0.55, 2), round(dur * 0.10, 2), round(dur * 0.35, 2)
-    if not easy_named and name_has(name_l, "tempo", "marathon pace", "progressive"):
+    if not easy_named and name_has(name_clean, "tempo", "marathon pace", "progressive"):
         return round(dur * 0.55, 2), round(dur * 0.35, 2), round(dur * 0.10, 2)
-    if name_has(name_l, "stride"):
+    if name_has(name_clean, "stride"):
         return round(dur * 0.90, 2), round(dur * 0.05, 2), round(dur * 0.05, 2)
 
     # Fallback to HR or GAP vs CS
@@ -85,8 +102,8 @@ def _is_high_intensity_activity(act: SanitizedActivity, zones_info: Optional[dic
     _, _, high_m = _classify_activity_zones_min(act, zones_info)
     if high_m >= 8.0:
         return True
-    name_l = (act.name or "").lower()
-    if act.is_interval_or_race or (not name_has(name_l, *EASY_NAME_TOKENS) and name_has(name_l, *QUALITY_NAME_TOKENS)):
+    name_clean = strip_phase_tag(act.name).lower()
+    if act.is_interval_or_race or (not name_has(name_clean, *STRICT_EASY_NAME_TOKENS) and name_has(name_clean, *QUALITY_NAME_TOKENS)):
         return True
     return False
 
@@ -286,11 +303,16 @@ def compute_athlete_state_vector(
 
     long_run_thresh_min = compute_dynamic_long_run_threshold(prior_runs, target_day)
     d_long = days_since(lambda a: _is_long_run_activity(a, min_duration_min=long_run_thresh_min))
-    d_high = days_since(lambda a: _is_high_intensity_activity(a, zones_info))
     d_thr = days_since(lambda a: name_has(a.name, "threshold") or (a.is_interval_or_race and not name_has(a.name, "vo2", "vo2max", "vo2 max", "hill")))
     d_vo2 = days_since(lambda a: name_has(a.name, "vo2", "vo2max", "vo2 max") or (not a.cadence_lock_flagged and (a.time_in_zones_min or {}).get("Z5", 0.0) >= 6.0))
     d_hills = days_since(lambda a: name_has(a.name, "hill", "climb", "climbing", "descent", "downhill"))
-    d_tempo = days_since(lambda a: name_has(a.name, "tempo") or (not a.cadence_lock_flagged and (a.time_in_zones_min or {}).get("Z3", 0.0) >= 15.0))
+    d_tempo = days_since(
+        lambda a: (
+            (not name_has(strip_phase_tag(a.name).lower(), *STRICT_EASY_NAME_TOKENS) and name_has(strip_phase_tag(a.name).lower(), "tempo"))
+            or (not a.cadence_lock_flagged and (a.time_in_zones_min or {}).get("Z3", 0.0) >= 15.0)
+        )
+    )
+    d_high = min(days_since(lambda a: _is_high_intensity_activity(a, zones_info)), d_tempo)
     d_strides = days_since(lambda a: name_has(a.name, "stride"))
 
     run_dates = {a.activity_date for a in prior_runs}

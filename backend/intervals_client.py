@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from datetime import date, timedelta
 from typing import List, Optional, Tuple
-from .models import ActivityIn, WellnessDay, RaceGoal, name_has, EASY_NAME_TOKENS, VALID_STATE_TAGS
+from .models import ActivityIn, WellnessDay, RaceGoal, name_has, EASY_NAME_TOKENS, STRICT_EASY_NAME_TOKENS, strip_phase_tag, VALID_STATE_TAGS
 
 
 class IntervalsAPIError(Exception):
@@ -185,7 +185,7 @@ def parse_intervals_activity(a: dict) -> Optional[ActivityIn]:
         elev_loss = elev_gain
 
     act_name = str(a.get("name") or "Intervals Activity")
-    name_l = act_name.lower()
+    name_clean = strip_phase_tag(act_name).lower()
     raw_ivs = a.get("icu_intervals")
     work_iv_count = sum(
         1 for iv in (raw_ivs if isinstance(raw_ivs, list) else [])
@@ -194,12 +194,14 @@ def parse_intervals_activity(a: dict) -> Optional[ActivityIn]:
     quality_keywords = (
         "race", "interval", "threshold", "vo2", "track", "tempo",
         "time trial", "fartlek", "hill rep", "repeats", "speedwork",
+        "sustained climb", "sustained road climb", "road climb",
+        "downhill conditioning", "downhill eccentric",
     )
-    easy_named = name_has(name_l, *EASY_NAME_TOKENS)
+    easy_named = name_has(name_clean, *STRICT_EASY_NAME_TOKENS)
     is_quality_or_race = (
         bool(a.get("race"))
         or work_iv_count >= 2
-        or (not easy_named and name_has(name_l, *quality_keywords))
+        or (not easy_named and name_has(name_clean, *quality_keywords))
     )
 
     raw_gear = a.get("gear")

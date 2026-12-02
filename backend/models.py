@@ -22,6 +22,17 @@ def name_has(name: Optional[str], *tokens: str) -> bool:
     return bool(pat.search((name or "").lower()))
 
 EASY_NAME_TOKENS = ("easy", "recovery", "shakeout", "base", "aerobic", "jog")
+STRICT_EASY_NAME_TOKENS = ("easy", "recovery", "shakeout", "jog")
+
+_PHASE_TAG_RE = re.compile(
+    r"\([^)]*\b(?:base|build|peak|specific|taper|recovery|prep)\b[^)]*\)",
+    re.IGNORECASE,
+)
+
+
+def strip_phase_tag(name: Optional[str]) -> str:
+    """Strips parenthetical macrocycle phase tags like '(Base)' or '(75m • Base)' before keyword checks."""
+    return _PHASE_TAG_RE.sub(" ", name or "").strip()
 
 class ActivityIn(BaseModel):
     activity_id: str

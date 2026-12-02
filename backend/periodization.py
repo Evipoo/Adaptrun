@@ -3,7 +3,7 @@ import statistics
 from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
 from .config import EngineConfig, normalize_day_constraints, resolve_day_constraint
-from .models import RaceGoal, SanitizedActivity, VALID_RUN_SPORTS, name_has
+from .models import RaceGoal, SanitizedActivity, VALID_RUN_SPORTS, name_has, STRICT_EASY_NAME_TOKENS, strip_phase_tag
 from .planner import normalize_phase
 from .selector import (
     compute_athlete_state_vector,
@@ -1915,21 +1915,22 @@ def _advance_recency_from_activities(
         nxt["long_run_threshold_min"] = rec["long_run_threshold_min"]
     lr_thresh = float(rec.get("long_run_threshold_min", 75.0) or 75.0)
     for a in day_runs:
-        name_l = (a.name or "").lower()
+        name_clean = strip_phase_tag(a.name).lower()
+        easy_named = name_has(name_clean, *STRICT_EASY_NAME_TOKENS)
         if _is_long_run_activity(a, min_duration_min=lr_thresh):
             nxt["days_since_long_run"] = 1
         if _is_high_intensity_activity(a, zones_info):
             nxt["days_since_high_intensity"] = 1
-        if name_has(name_l, "threshold") or (a.is_interval_or_race and not name_has(name_l, "vo2", "vo2max", "vo2 max", "hill")):
+        if name_has(name_clean, "threshold") or (a.is_interval_or_race and not name_has(name_clean, "vo2", "vo2max", "vo2 max", "hill")):
             nxt["days_since_threshold"] = 1
-        if name_has(name_l, "vo2", "vo2max", "vo2 max") or ((a.time_in_zones_min or {}).get("Z5", 0.0) >= 6.0):
+        if name_has(name_clean, "vo2", "vo2max", "vo2 max") or (not a.cadence_lock_flagged and (a.time_in_zones_min or {}).get("Z5", 0.0) >= 6.0):
             nxt["days_since_vo2max"] = 1
-        if name_has(name_l, "hill", "climb", "climbing", "descent", "downhill"):
+        if name_has(name_clean, "hill", "climb", "climbing", "descent", "downhill"):
             nxt["days_since_hills"] = 1
-        if name_has(name_l, "tempo") or ((a.time_in_zones_min or {}).get("Z3", 0.0) >= 15.0):
+        if (not easy_named and name_has(name_clean, "tempo")) or (not a.cadence_lock_flagged and (a.time_in_zones_min or {}).get("Z3", 0.0) >= 15.0):
             nxt["days_since_tempo"] = 1
             nxt["days_since_high_intensity"] = 1
-        if name_has(name_l, "stride"):
+        if name_has(name_clean, "stride"):
             nxt["days_since_strides"] = 1
     nxt["days_since_hard_or_long"] = min(nxt["days_since_long_run"], nxt["days_since_high_intensity"])
     return nxt
