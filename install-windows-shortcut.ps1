@@ -27,7 +27,7 @@ New-AppShortcut $DesktopShortcut $StartTarget "Launch AdaptRun Engine v5.10.0"
 $StartMenuDir = Join-Path ([Environment]::GetFolderPath("Programs")) "AdaptRun Engine"
 New-AppShortcut (Join-Path $StartMenuDir "AdaptRun Engine.lnk") $StartTarget "Launch AdaptRun Engine v5.10.0"
 if (Test-Path -LiteralPath $UpdateTarget) {
-    New-AppShortcut (Join-Path $StartMenuDir "Update AdaptRun.lnk") $UpdateTarget "Update AdaptRun Engine from a release ZIP"
+    New-AppShortcut (Join-Path $StartMenuDir "Update AdaptRun.lnk") $UpdateTarget "Update AdaptRun Engine from Git"
 }
 if (Test-Path -LiteralPath $UninstallTarget) {
     New-AppShortcut (Join-Path $StartMenuDir "Uninstall AdaptRun.lnk") $UninstallTarget "Uninstall AdaptRun Engine"
