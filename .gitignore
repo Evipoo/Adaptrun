@@ -1,0 +1,18 @@
+# Secrets & local database
+.env
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS & build artifacts
+.DS_Store
+Thumbs.db
+*.zip
