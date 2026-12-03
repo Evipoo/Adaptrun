@@ -175,6 +175,9 @@ def send_morning_digest_webhook(
             bm = hw["best_morning"]
             if bm.get("hour_fmt") and bm.get("temp_c") is not None:
                 heat_line += f" [Best AM: {bm['hour_fmt']} {bm['temp_c']}°C]"
+        c_adv = weather_info.get("condition_advisory")
+        if isinstance(c_adv, dict) and c_adv.get("advisory_note"):
+            heat_line += f" [{c_adv['advisory_note']}]"
     body_text = (
         f"AdaptRun Morning Brief ({adaptation.get('date', date.today().isoformat())})\n"
         f"Status: {status} | {title} ({dur_m}m)\n"

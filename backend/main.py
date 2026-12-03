@@ -15,7 +15,8 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel
 from .config import (
     EngineConfig, CFG_LOCK, normalize_day_constraints, migrate_weekly_schedule_to_constraints,
-    snapshot_config, resolve_day_constraint, normalize_date_overrides, VALID_SHOE_ROLES
+    snapshot_config, resolve_day_constraint, normalize_date_overrides, VALID_SHOE_ROLES,
+    normalize_next_quality_tss_modifier,
 )
 from .models import DailyOverride, BacktestRequest, WellnessDay, RaceGoal, VALID_STATE_TAGS
 from .database import (
@@ -76,7 +77,7 @@ async def lifespan(app: FastAPI):
     finally:
         stop_background_scheduler()
 
-app = FastAPI(title="AdaptRun Engine v5.9.3", version="5.9.3", lifespan=lifespan)
+app = FastAPI(title="AdaptRun Engine v5.10.0", version="5.10.0", lifespan=lifespan)
 
 def _extract_request_token(request) -> str:
     auth = request.headers.get("authorization", "")
@@ -209,6 +210,11 @@ class RaceCreateRequest(BaseModel):
 class ClearRtrGateRequest(BaseModel):
     clear_date: Optional[date] = None
     restore: bool = False
+
+class QualityTssModifierRequest(BaseModel):
+    scale: float
+    source_date: date
+    reason: str = "Rep-Split Debrief overreach adjustment"
 
 class GapDismissRequest(BaseModel):
     start_date: Optional[date] = None
@@ -346,6 +352,10 @@ def get_dashboard(
     gaps, deload, races, adherence = b["gaps"], b["deload"], b["races"], b["adherence"]
     periodization, target_dist, active_phase = b["periodization"], b["target_dist"], b["active_phase"]
     weather_info, state_vec, adaptation = b["weather_info"], b["state_vec"], b["adaptation"]
+    heat_acc = b.get("heat_acclimation")
+    active_q_mod = b.get("active_quality_tss_modifier")
+    ha_pct = float((heat_acc or {}).get("acclimation_pct") or 0.0)
+    q_tss_scale = float(active_q_mod["scale"]) if active_q_mod else 1.0
     current_ctl = float(metrics[-1]["ctl"])
 
     schedule_14d = build_14day_schedule(
@@ -364,6 +374,8 @@ def get_dashboard(
         races=races,
         weather_info=weather_info,
         indoor_treadmill=indoor_treadmill,
+        heat_acclimation_pct=ha_pct,
+        quality_tss_scale=q_tss_scale,
     )
 
     flagged_acts = [
@@ -404,7 +416,11 @@ def get_dashboard(
             key=lambda p: abs(float(p.get("distance_km", 0.0)) - float(upcoming_a.distance_km)),
             default=None,
         )
-    race_pacing_plan = build_race_pacing_plan(upcoming_a, target_pred, zones, dur_prof, weather_info=weather_info, gpx_course=race_gpx)
+    race_pacing_plan = build_race_pacing_plan(
+        upcoming_a, target_pred, zones, dur_prof,
+        weather_info=weather_info, gpx_course=race_gpx,
+        heat_acclimation=heat_acc, today=today,
+    )
     proj_periodization = periodization
     if upcoming_a is not None:
         wks_needed = ((upcoming_a.race_date - (today - timedelta(days=today.weekday()))).days // 7) + 2
@@ -435,7 +451,7 @@ def get_dashboard(
         adaptation.get("adapted_type", "REST"),
         terrain=periodization.get("target_race_terrain", "ROAD"),
     )
-    last_execution = compute_last_execution_summary(metrics, sanitized, prescriptions=b["prescriptions"], today=today)
+    last_execution = compute_last_execution_summary(metrics, sanitized, prescriptions=b["prescriptions"], today=today, zones_info=zones)
     daily_mobility = build_daily_mobility_plan(
         adaptation=adaptation,
         today_metrics=metrics[-1],
@@ -491,6 +507,8 @@ def get_dashboard(
         "state_vector": state_vec,
         "week_progress": adaptation.get("week_progress") or state_vec.get("week_progress"),
         "weather": weather_info,
+        "heat_acclimation": heat_acc,
+        "active_quality_tss_modifier": active_q_mod,
         "adaptive_deload": deload,
         "adherence": adherence,
         "calibration_suggestions": cal_suggestions,
@@ -664,6 +682,8 @@ def get_calendar(
     )
     adaptation = b["adaptation"]
     metrics = b["metrics"]
+    heat_acc = b.get("heat_acclimation")
+    active_q_mod = b.get("active_quality_tss_modifier")
     cal = build_training_calendar(
         today_adaptation=adaptation,
         zones_info=b["zones"],
@@ -682,6 +702,9 @@ def get_calendar(
         past_weeks=past_weeks,
         weather_info=b["weather_info"],
         indoor_treadmill=indoor_treadmill,
+        heat_acclimation_pct=float((heat_acc or {}).get("acclimation_pct") or 0.0),
+        quality_tss_scale=float(active_q_mod["scale"]) if active_q_mod else 1.0,
+        prescriptions=b["prescriptions"],
     )
     w_info = b.get("weather_info") or {}
     cal["weather_forecast_5d"] = w_info.get("forecast_5d") or []
@@ -1350,6 +1373,39 @@ def clear_rtr_gate(req: Optional[ClearRtrGateRequest] = None):
     else:
         add_system_log("INFO", "rtr-gate", "Restored automatic Return-to-Run Gate evaluation.")
     return {"status": status_lbl, "rtr_cleared_date": cleared_val}
+
+
+@app.post("/api/quality-tss-modifier")
+def set_quality_tss_modifier(req: QualityTssModifierRequest):
+    normalized = normalize_next_quality_tss_modifier({
+        "scale": req.scale,
+        "source_date": req.source_date.isoformat(),
+        "reason": req.reason,
+    })
+    if not normalized:
+        raise HTTPException(status_code=400, detail="Invalid Quality TSS scale (expected 0.65..0.95).")
+    with CFG_LOCK:
+        cfg.next_quality_tss_modifier = normalized
+        persisted_dump = cfg.export_persisted()
+    save_settings(persisted_dump)
+    with _STATE_CACHE_LOCK:
+        _STATE_CACHE["key"] = None
+        _STATE_CACHE["value"] = None
+    add_system_log("INFO", "coaching", f"Applied one-shot Quality Load Adjustment (-{normalized['pct_reduction']}% TSS) from {normalized['source_date']}.")
+    return {"status": "APPLIED", "modifier": normalized}
+
+
+@app.delete("/api/quality-tss-modifier")
+def clear_quality_tss_modifier():
+    with CFG_LOCK:
+        cfg.next_quality_tss_modifier = None
+        persisted_dump = cfg.export_persisted()
+    save_settings(persisted_dump)
+    with _STATE_CACHE_LOCK:
+        _STATE_CACHE["key"] = None
+        _STATE_CACHE["value"] = None
+    add_system_log("INFO", "coaching", "Cleared active one-shot Quality Load Adjustment.")
+    return {"status": "CLEARED", "cleared": True}
 
 @app.post("/api/state-tag")
 def set_state_tag(override: DailyOverride):

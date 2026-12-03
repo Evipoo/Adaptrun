@@ -257,6 +257,10 @@ export function renderRacePacingPlan(plan, splitBand = null) {
     </div>
   ` : "";
 
+  const haWarnHtml = plan.heat_acclimation_warning
+    ? `<div class="cond-advisory-banner" style="margin:10px 0;"><div><strong>&#9888; Heat Acclimation Alert:</strong> ${escHtml(plan.heat_acclimation_warning)}</div></div>`
+    : "";
+
   contentEl.className = "";
   contentEl.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
@@ -270,6 +274,7 @@ export function renderRacePacingPlan(plan, splitBand = null) {
       <div class="card" style="margin-bottom:0;"><div class="kpi-label">${escHtml(mc.category || "Medal / Seeding")}</div><div class="kpi-val" style="font-size:1.15rem;">${escHtml(mc.projected_band || "-")}</div><div class="kpi-sub">${nextBandPart}${seedingPart}</div></div>
     </div>
     <ul class="trigger-list" style="margin-bottom:0;">${(plan.execution_cues || []).map(c => `<li>${escHtml(c)}</li>`).join("")}</ul>
+    ${haWarnHtml}
     ${fuelingHtml}
     ${splitBandHtml}
   `;

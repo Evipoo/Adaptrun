@@ -1,4 +1,4 @@
-// AdaptRun Engine v5.9.2 — ES Module Entrypoint & Coordinator
+// AdaptRun Engine v5.10.0 — ES Module Entrypoint & Coordinator
 import {
   state, FOCUS_SYNC_COOLDOWN_MS, localIsoDate, escHtml, showToast,
   updateActivePreset, updateOverridePill, suggestExpectedRpe,
@@ -8,7 +8,7 @@ import { apiFetch, copySyntax, downloadDbBackup } from "./js/api.js";
 import { renderLoadAndBioCharts, renderMacroChart, renderEfTrend } from "./js/charts.js";
 import {
   renderHeroToday, renderOnboardingBanner, renderLastExecutionStrip, renderRaceWeekCountdown, renderWeeklyReview, openRpeForDate,
-  pushTodayToIntervals, recordTodayRx, moveTodayToTomorrow,
+  pushTodayToIntervals, recordTodayRx, moveTodayToTomorrow, enableTreadmillQuick, applyQualityTssModifier, clearQualityTssModifier,
   logRpeFeedback, saveStateTag, clearRtrGateEarly, restoreRtrGate,
 } from "./js/today.js";
 import {
@@ -292,8 +292,8 @@ async function refreshDashboard() {
 
   renderOnboardingBanner(data.system, data.races, data.weekly_config && data.weekly_config.day_constraints);
   renderRaceWeekCountdown(data.race_week_countdown);
-  renderHeroToday(data.adaptation, data.scheduler, data.system, data.shoe_mileage, data.recommended_shoe, data.weather);
-  renderLastExecutionStrip(data.last_execution);
+  renderHeroToday(data.adaptation, data.scheduler, data.system, data.shoe_mileage, data.recommended_shoe, data.weather, data.heat_acclimation, data.active_quality_tss_modifier);
+  renderLastExecutionStrip(data.last_execution, data.active_quality_tss_modifier);
   renderWeeklyReview(data.weekly_review);
   renderWeatherForecastStrip((data.weather && Array.isArray(data.weather.forecast_5d)) ? data.weather.forecast_5d : []);
   updateActivePreset("data-viewport", state.currentDays);
@@ -519,9 +519,13 @@ Object.assign(window, {
   clearDateOverrides,
   copySyntax,
   downloadDbBackup,
+  switchTab,
   pushTodayToIntervals,
   recordTodayRx,
   moveTodayToTomorrow,
+  enableTreadmillQuick,
+  applyQualityTssModifier,
+  clearQualityTssModifier,
   openRpeForDate,
   logRpeFeedback,
   saveStateTag,

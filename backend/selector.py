@@ -525,6 +525,8 @@ def select_optimal_workout(
     adherence_profile: Optional[dict] = None,
     course_profile: str = "FLAT",
     indoor_treadmill: bool = False,
+    heat_acclimation_pct: float = 0.0,
+    quality_tss_scale: float = 1.0,
 ) -> dict:
     """
     v4.0 Constraint-Aware Autonomous Workout Selector.
@@ -651,6 +653,8 @@ def select_optimal_workout(
             target_vert_m=target_vert_m,
             target_race_terrain=target_race_terrain,
             indoor_treadmill=indoor_treadmill,
+            heat_acclimation_pct=heat_acclimation_pct,
+            quality_tss_scale=quality_tss_scale if chosen in SPEEDWORK_TYPES else 1.0,
         )
         adaptation["tid_7d"] = tid_7d
         adaptation["week_progress"] = state_vector.get("week_progress")
@@ -1048,6 +1052,8 @@ def select_optimal_workout(
         target_race_terrain=target_race_terrain,
         course_profile=course_profile,
         indoor_treadmill=indoor_treadmill,
+        heat_acclimation_pct=heat_acclimation_pct,
+        quality_tss_scale=quality_tss_scale,
     )
     adaptation["week_progress"] = week_prog
 

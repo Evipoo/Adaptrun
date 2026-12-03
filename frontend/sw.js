@@ -1,4 +1,4 @@
-const CACHE_NAME = "adaptrun-v5.9.3";
+const CACHE_NAME = "adaptrun-v5.10.0";
 const STATIC_ASSETS = [
   "/",
   "/static/styles.css",

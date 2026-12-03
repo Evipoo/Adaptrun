@@ -14,7 +14,13 @@ from .selector import (
     _is_high_intensity_activity,
     _is_long_run_activity,
     LONG_TYPES,
+    SPEEDWORK_TYPES,
     HIGH_INTENSITY_TYPES,
+)
+from .physiology import (
+    compute_heat_acclimation,
+    get_active_quality_tss_modifier,
+    compute_rep_split_debrief,
 )
 
 DEFAULT_WEEKLY_SCHEDULE = {
@@ -255,6 +261,9 @@ def assemble_adaptation_bundle(
     metrics_upto = [m for m in (metrics or []) if str(m.get("date") or "")[:10] <= today.isoformat()]
     eff_metrics = metrics_upto if metrics_upto else (metrics or [])
     today_m_row = eff_metrics[-1] if eff_metrics else {}
+    heat_acc = compute_heat_acclimation(sanitized, ref_day=today)
+    active_q_mod = get_active_quality_tss_modifier(cfg_snap, today, sanitized, zones)
+    q_scale_val = float(active_q_mod["scale"]) if active_q_mod else 1.0
     if is_auto_mode and today_runs:
         adaptation = _build_completed_today_adaptation(
             today=today,
@@ -287,6 +296,8 @@ def assemble_adaptation_bundle(
             adherence_profile=adherence,
             course_profile=periodization.get("target_race_course_profile", "FLAT"),
             indoor_treadmill=indoor_treadmill,
+            heat_acclimation_pct=float(heat_acc.get("acclimation_pct") or 0.0),
+            quality_tss_scale=q_scale_val,
         )
     return {
         "req_mod": req_mod,
@@ -299,6 +310,8 @@ def assemble_adaptation_bundle(
         "active_week_loss": active_week_loss,
         "active_terrain": active_terrain,
         "state_vec": state_vec,
+        "heat_acclimation": heat_acc,
+        "active_quality_tss_modifier": active_q_mod,
         "adaptation": adaptation,
     }
 
@@ -517,6 +530,8 @@ def build_race_pacing_plan(
     durability_profile: Optional[dict] = None,
     weather_info: Optional[dict] = None,
     gpx_course: Optional[dict] = None,
+    heat_acclimation: Optional[dict] = None,
+    today: Optional[date] = None,
 ) -> Optional[dict]:
     """
     Asymmetric Road-Ultra Race-Day Pacing & Medal-Band Planner (v5.6.0).
@@ -779,6 +794,21 @@ def build_race_pacing_plan(
         fueling_cues.append(
             f"Warm/humid adjustment applied ({t_str} / Dew {d_str}): pre-load 500 ml electrolyte drink 90 min pre-start and use ice/sponges early."
         )
+    heat_acclimation_warning = None
+    ref_day = today or date.today()
+    days_to_race = (race.race_date - ref_day).days
+    if (
+        0 <= days_to_race <= 21
+        and (is_warm or is_hot)
+        and isinstance(heat_acclimation, dict)
+        and float(heat_acclimation.get("acclimation_pct", 100.0)) < 50.0
+    ):
+        ha_pct = float(heat_acclimation.get("acclimation_pct", 0.0))
+        heat_acclimation_warning = (
+            f"Low Heat Acclimation ({ha_pct:.0f}% < 50% with warm/hot race forecast in {days_to_race}d): "
+            f"target 2–4 warm 45–60m runs (or post-run hot-bath/sauna sessions) before final taper and start conservatively."
+        )
+        cues.append(heat_acclimation_warning)
     if d_km >= 50.0:
         fueling_cues.append("Ultra gut-protection cue: mix glucose+fructose gels with a small savory/real-food bite after hour 3 to avoid palate fatigue.")
 
@@ -823,6 +853,7 @@ def build_race_pacing_plan(
         "execution_cues": cues,
         "medal_context": medal_context,
         "fueling_plan": fueling_plan,
+        "heat_acclimation_warning": heat_acclimation_warning,
     }
 
 
@@ -1975,12 +2006,21 @@ def _weather_for_sim_day(weather_info: Optional[dict], sim_day: date) -> Optiona
         nxt_lvl = str(nxt.get("level") or "").upper()
         if (cur_sum - nxt_sum) >= 4.0 or (cur_lvl in ("HOT", "EXTREME") and nxt_lvl in ("COOL", "WARM")):
             cooler_ahead = True
+    from .weather import evaluate_condition_advisory
+    c_adv = evaluate_condition_advisory(
+        precip_mm=cur.get("precip_mm", 0.0),
+        precip_prob=cur.get("precip_prob", 0.0),
+        wind_kph=cur.get("wind_kph", 0.0),
+        wind_gust_kph=cur.get("wind_gust_kph", 0.0),
+        weather_code=cur.get("weather_code", 0),
+    )
     return {
         "temp_c": float(cur["temp_c"]),
         "dew_point_c": float(cur["dew_point_c"]),
         "heat_sum_c": cur_sum,
         "level": str(cur.get("level") or "COOL").upper(),
         "cooler_day_ahead": cooler_ahead,
+        "condition_advisory": c_adv,
     }
 
 
@@ -2002,6 +2042,8 @@ def build_14day_schedule(
     races: Optional[List[RaceGoal]] = None,
     weather_info: Optional[dict] = None,
     indoor_treadmill: bool = False,
+    heat_acclimation_pct: float = 0.0,
+    quality_tss_scale: float = 1.0,
 ) -> List[dict]:
     """
     v4.2 Phase- & Race-Aware Rolling 14-Day Forward Simulator.
@@ -2085,6 +2127,7 @@ def build_14day_schedule(
     sim_z2_sec_km = (float(z_map_sim["Z2"]["pace_fast_sec"]) + float(z_map_sim["Z2"]["pace_slow_sec"])) / 2.0 if "Z2" in z_map_sim else 330.0
 
     schedule: List[dict] = []
+    sim_q_scale = max(0.65, min(1.0, float(quality_tss_scale or 1.0)))
 
     for i in range(14):
         d = today + timedelta(days=i)
@@ -2192,11 +2235,18 @@ def build_14day_schedule(
                 target_race_terrain=(periodization or {}).get('target_race_terrain', 'ROAD'),
                 course_profile=(periodization or {}).get('target_race_course_profile', 'FLAT'),
                 indoor_treadmill=indoor_treadmill,
+                heat_acclimation_pct=heat_acclimation_pct,
+                quality_tss_scale=sim_q_scale,
             )
             wtype = ad["adapted_type"]
             wo = ad["workout"]
             rationale = ad.get("selection_rationale") or {}
             note = rationale.get("summary") or "Auto-selected"
+
+        if wtype in SPEEDWORK_TYPES and (wo.get("scaling") or {}).get("quality_tss_applied", sim_q_scale < 0.99):
+            sim_q_scale = 1.0
+        elif i == 0 and wtype in SPEEDWORK_TYPES and today_adaptation.get("status") != "COMPLETED_TODAY":
+            sim_q_scale = 1.0
 
         est_tss, est_mech, est_tid = estimate_workout_load_and_tid(wtype, wo.get("duration_min", 0))
         est_day_km = round((float(wo.get("duration_min", 0)) * 60.0) / max(200.0, sim_z2_sec_km), 1) if wtype not in ("REST", "COMPLETED_RUN") else 0.0
@@ -2339,6 +2389,9 @@ def build_training_calendar(
     past_weeks: int = 1,
     weather_info: Optional[dict] = None,
     indoor_treadmill: bool = False,
+    heat_acclimation_pct: float = 0.0,
+    quality_tss_scale: float = 1.0,
+    prescriptions: Optional[list] = None,
 ) -> dict:
     """
     Builds a Monday-Sunday training calendar combining:
@@ -2434,6 +2487,7 @@ def build_training_calendar(
     sim_week_monday = current_monday
 
     projected_by_date: Dict[date, dict] = {}
+    sim_q_scale_cal = max(0.65, min(1.0, float(quality_tss_scale or 1.0)))
     for i in range(max(0, future_days_count)):
         d = today + timedelta(days=i)
         d_monday = d - timedelta(days=d.weekday())
@@ -2541,11 +2595,18 @@ def build_training_calendar(
                 target_race_terrain=(periodization or {}).get("target_race_terrain", "ROAD"),
                 course_profile=(periodization or {}).get("target_race_course_profile", "FLAT"),
                 indoor_treadmill=indoor_treadmill,
+                heat_acclimation_pct=heat_acclimation_pct,
+                quality_tss_scale=sim_q_scale_cal,
             )
             wtype = ad["adapted_type"]
             wo = ad["workout"]
             rationale = ad.get("selection_rationale") or {}
             note = rationale.get("summary") or "Auto-selected"
+
+        if wtype in SPEEDWORK_TYPES and (wo.get("scaling") or {}).get("quality_tss_applied", sim_q_scale_cal < 0.99):
+            sim_q_scale_cal = 1.0
+        elif i == 0 and wtype in SPEEDWORK_TYPES and today_adaptation.get("status") != "COMPLETED_TODAY":
+            sim_q_scale_cal = 1.0
 
         dur_min = int(round(float(wo.get("duration_min", 0) or 0)))
         day_races = races_by_date.get(d, [])
@@ -2636,6 +2697,7 @@ def build_training_calendar(
         }
 
     # Assemble Monday-Sunday week rows
+    rx_by_date_cal = {p.day.isoformat(): p for p in (prescriptions or []) if getattr(p, "day", None) is not None}
     calendar_weeks: List[dict] = []
     total_weeks_span = n_past + n_weeks
     for w_idx in range(total_weeks_span):
@@ -2689,6 +2751,13 @@ def build_training_calendar(
                     wk_est_tss += tot_tss
                     wk_comp_km += tot_km
                     wk_comp_min += tot_min
+                    day_rx = rx_by_date_cal.get(d_iso)
+                    day_debrief = None
+                    for a in run_acts:
+                        if getattr(a, "work_reps", None):
+                            day_debrief = compute_rep_split_debrief(a, day_rx, zones_info)
+                            if day_debrief:
+                                break
                     days_list.append({
                         "date": d_iso,
                         "weekday": d.strftime("%a"),
@@ -2707,6 +2776,7 @@ def build_training_calendar(
                         "intervals_icu_syntax": "",
                         "note": f"Logged ({primary_a.sport_type})" + (f" • Compliance {comp_score}%" if comp_score is not None else ""),
                         "compliance_score": comp_score,
+                        "rep_debrief": day_debrief,
                         "races": [{"name": r.name, "priority": r.priority, "distance_km": r.distance_km} for r in day_races],
                     })
                 else:
@@ -2759,6 +2829,13 @@ def build_training_calendar(
                                 card["title"] = primary_today.name if len(run_today) == 1 else f"{primary_today.name} (+{len(run_today) - 1})"
                                 card["summary"] = f"{act_km:.1f} km • {_fmt_hours_min(act_min)} • {act_tss} TSS"
                                 card["note"] = f"Logged today ({primary_today.sport_type})" + (f" • Compliance {comp_today}%" if comp_today is not None else "")
+                                today_rx = rx_by_date_cal.get(d_iso)
+                                for rt_a in run_today:
+                                    if getattr(rt_a, "work_reps", None):
+                                        td_deb = compute_rep_split_debrief(rt_a, today_rx, zones_info)
+                                        if td_deb:
+                                            card["rep_debrief"] = td_deb
+                                            break
                         wk_comp_km += act_km
                         wk_comp_min += act_min
                 if card["workout_type"] != "REST" or used_today_actual:

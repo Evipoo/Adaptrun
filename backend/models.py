@@ -1,6 +1,6 @@
 import re
 from datetime import date
-from typing import Dict, Optional, List
+from typing import Any, Dict, Optional, List
 from pydantic import BaseModel, Field
 
 VALID_RUN_SPORTS = {"Run", "TrailRun", "VirtualRun"}
@@ -59,6 +59,7 @@ class ActivityIn(BaseModel):
     is_interval_or_race: bool = False
     time_in_zones_min: Optional[Dict[str, float]] = None  # {"Z1": 10.0, "Z2": 30.0, ...}
     best_efforts: Optional[List[Dict[str, float]]] = None # [{"duration_sec": 240.0, "distance_m": 1160.0}, ...]
+    work_reps: Optional[List[Dict[str, Any]]] = None      # Structured quality WORK intervals summary
     rpe: Optional[float] = None         # 1-10
     expected_rpe: Optional[float] = None
     failed_workout: bool = False

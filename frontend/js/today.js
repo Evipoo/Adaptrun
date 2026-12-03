@@ -156,7 +156,59 @@ export function renderOnboardingBanner(systemInfo, races, dayConstraints) {
   `;
 }
 
-export function renderLastExecutionStrip(execInfo) {
+export function renderRepDebriefBox(d, sourceDate = "", activeQualityMod = null, { compact = false } = {}) {
+  if (!d || !Array.isArray(d.reps) || !d.reps.length) return "";
+  const v = String(d.verdict || "EVEN_EXECUTION").toUpperCase();
+  const badgeCls = v === "SEVERE_OVERREACH"
+    ? "red"
+    : ((v === "MODERATE_OVERREACH" || v === "MILD_OVERREACH" || v === "UNDER_PACED") ? "amber" : "green");
+  const fadeVal = Number(d.fade_pct ?? 0);
+  const fadeSign = fadeVal > 0 ? `+${fadeVal}` : `${fadeVal}`;
+  const chipsHtml = d.reps.map(r => {
+    const hrPart = r.avg_hr != null ? ` • ${r.avg_hr}bpm` : "";
+    return `<span class="rep-chip mono">#${r.rep} ${escHtml(r.dur_fmt)} &bull; ${escHtml(r.pace_fmt)}${hrPart}</span>`;
+  }).join("");
+
+  let actionHtml = "";
+  if (!compact) {
+    const modMatches = activeQualityMod && (!sourceDate || activeQualityMod.source_date === sourceDate);
+    if (modMatches) {
+      actionHtml = `
+        <div class="rep-debrief-actions">
+          <span class="badge amber">Next Quality TSS Adjusted (-${activeQualityMod.pct_reduction}% TSS)</span>
+          <button type="button" class="secondary sm" onclick="clearQualityTssModifier()">Undo Adjustment</button>
+        </div>
+      `;
+    } else if (d.suggested_action === "ADJUST_QUALITY_TSS" && d.suggested_tss_scale) {
+      const reasonArg = `${d.label || v} (${fadeSign}% fade)`;
+      actionHtml = `
+        <div class="rep-debrief-actions">
+          <button type="button" class="secondary sm" onclick="applyQualityTssModifier(${d.suggested_tss_scale}, '${escHtml(sourceDate)}', '${escHtml(reasonArg)}')">Adjust Next Quality TSS (-${d.suggested_pct_reduction}%)</button>
+        </div>
+      `;
+    } else if (d.suggested_action === "REVIEW_CALIBRATION") {
+      actionHtml = `
+        <div class="rep-debrief-actions">
+          <button type="button" class="secondary sm" onclick="switchTab('lab')">Review Pace/HR Calibration</button>
+        </div>
+      `;
+    }
+  }
+
+  return `
+    <div class="rep-debrief-box">
+      <div class="rep-debrief-head">
+        <strong>Rep-Split Debrief <span class="kpi-sub mono">(${d.rep_count} reps &bull; ${escHtml(d.metric_basis || "GAP")})</span></strong>
+        <span class="badge ${badgeCls}">${escHtml(d.label || v)} (${fadeSign}%)</span>
+      </div>
+      <div class="rep-chip-row">${chipsHtml}</div>
+      ${d.coaching_note ? `<div class="kpi-sub" style="margin-top:4px;">${escHtml(d.coaching_note)}</div>` : ""}
+      ${actionHtml}
+    </div>
+  `;
+}
+
+export function renderLastExecutionStrip(execInfo, activeQualityMod = null) {
   const el = document.getElementById("lastExecutionStrip");
   if (!el) return;
   if (!execInfo || !execInfo.headline) {
@@ -170,6 +222,9 @@ export function renderLastExecutionStrip(execInfo) {
   const badgeHtml = sc != null
     ? `<span class="badge ${sc >= 80 ? "green" : "amber"}">${sc}% ${escHtml(execInfo.compliance_status || "")}</span>`
     : `<span class="badge blue">${execInfo.actual_tss ?? 0} rTSS</span>`;
+  const debriefHtml = execInfo.rep_debrief
+    ? renderRepDebriefBox(execInfo.rep_debrief, execInfo.date || "", activeQualityMod)
+    : "";
   el.style.display = "block";
   el.innerHTML = `
     <div class="exec-strip ${cls}">
@@ -181,6 +236,7 @@ export function renderLastExecutionStrip(execInfo) {
         ${!execInfo.rpe_logged ? `<button type="button" class="secondary sm" onclick="openRpeForDate('${escHtml(execInfo.date)}')">Log RPE</button>` : `<span class="badge green">RPE Logged</span>`}
       </div>
     </div>
+    ${debriefHtml}
   `;
   // Auto-expand Post-Run RPE drawer when today's run is logged without RPE
   const rpeDrawer = document.getElementById("rpeDrawer");
@@ -199,7 +255,7 @@ export function openRpeForDate(dateIso) {
   }
 }
 
-export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, shoeMileage = null, recommendedShoe = null, weatherInfo = null) {
+export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, shoeMileage = null, recommendedShoe = null, weatherInfo = null, heatAcclimation = null, activeQualityMod = null) {
   const sm = statusMeta(ad);
   const cardEl = document.getElementById("heroTodayCard");
   const bodyEl = document.getElementById("heroTodayBody") || cardEl;
@@ -233,7 +289,21 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
   if (ad.weather_adjustment) {
     const wa = ad.weather_adjustment;
     const heatNote = wa.force_hr_fallback ? "HR Fallback" : (wa.pace_penalty_pct > 0 ? `Heat +${wa.pace_penalty_pct}%` : "Cool");
-    metaItems.push(`<span class="hero-meta-item">Weather <strong>${wa.temp_c}&deg;C / Dew ${wa.dew_point_c}&deg;C</strong> (${heatNote})</span>`);
+    const dampBit = wa.acclimation_dampening_pct > 0 ? `, -${Math.round(wa.acclimation_dampening_pct)}% HA dampened` : "";
+    metaItems.push(`<span class="hero-meta-item">Weather <strong>${wa.temp_c}&deg;C / Dew ${wa.dew_point_c}&deg;C</strong> (${heatNote}${dampBit})</span>`);
+  }
+  const condAdv = ad.condition_advisory || (weatherInfo && weatherInfo.condition_advisory) || null;
+  if (condAdv && condAdv.is_strong_wind) {
+    const gustPart = condAdv.wind_gust_kph >= 40 ? ` (gusts ${Math.round(condAdv.wind_gust_kph)})` : "";
+    metaItems.push(`<span class="hero-meta-item">Wind <strong>${Math.round(condAdv.wind_kph)} km/h</strong>${gustPart}</span>`);
+  } else if (condAdv && condAdv.is_rainy && !condAdv.suggest_treadmill) {
+    metaItems.push(`<span class="hero-meta-item">Rain <strong>${condAdv.precip_mm}mm / ${Math.round(condAdv.precip_prob)}%</strong></span>`);
+  }
+  if (heatAcclimation && (heatAcclimation.acclimation_pct > 0 || (ad.weather_adjustment && ad.weather_adjustment.pace_penalty_pct > 0))) {
+    metaItems.push(`<span class="hero-meta-item" title="${escHtml(heatAcclimation.summary || "")}">Heat Acclimation <strong>${Math.round(heatAcclimation.acclimation_pct)}%</strong> (${escHtml(heatAcclimation.status || "")})</span>`);
+  }
+  if (activeQualityMod) {
+    metaItems.push(`<span class="hero-meta-item">Quality Load <strong>-${activeQualityMod.pct_reduction}% TSS</strong> <button type="button" class="secondary sm" style="padding:1px 6px;margin-left:4px;font-size:0.68rem;" onclick="clearQualityTssModifier()">Undo</button></span>`);
   }
   if (recommendedShoe && recommendedShoe.name) {
     metaItems.push(`<span class="hero-meta-item" title="${escHtml(recommendedShoe.reason || "")}">Shoe <strong>${escHtml(recommendedShoe.name)}</strong> (${recommendedShoe.total_km} km)</span>`);
@@ -313,7 +383,13 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
       const isPm = s.hour === pmHr;
       const isAm = s.hour === amHr;
       const tag = isPref ? "YOU" : (isPm ? "PM" : (isAm ? "AM" : ""));
-      const tip = `${s.hour_fmt} • ${s.temp_c}°C / Dew ${s.dew_point_c}°C (Sum ${s.heat_sum_c}°C) • ${lvl}${s.pace_penalty_pct > 0 ? ` • +${s.pace_penalty_pct}% pace` : " • 0% penalty"}`;
+      const wTag = s.is_heavy_rain_or_storm ? "Storm" : (s.is_rainy ? "Rain" : (s.is_strong_wind ? "Wind" : ""));
+      const wCls = s.is_heavy_rain_or_storm ? "storm" : (s.is_rainy ? "rain" : (s.is_strong_wind ? "wind" : ""));
+      const extraCond = [
+        s.is_rainy ? `Rain ${s.precip_mm}mm (${Math.round(s.precip_prob || 0)}%)` : "",
+        s.is_strong_wind ? `Wind ${Math.round(s.wind_kph || 0)} km/h` : "",
+      ].filter(Boolean).join(" • ");
+      const tip = `${s.hour_fmt} • ${s.temp_c}°C / Dew ${s.dew_point_c}°C (Sum ${s.heat_sum_c}°C) • ${lvl}${s.pace_penalty_pct > 0 ? ` • +${s.pace_penalty_pct}% pace` : " • 0% penalty"}${extraCond ? ` • ${extraCond}` : ""}`;
       return `
         <div class="heat-bar-row${isPref ? " is-pref" : ""}" title="${escHtml(tip)}">
           <span class="heat-bar-hr mono">${String(s.hour).padStart(2, "0")}h</span>
@@ -321,14 +397,15 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
             <div class="heat-bar-fill ${lvlCls}" style="width:${pct}%;--bar-i:${idx};"></div>
           </div>
           <span class="heat-bar-val mono">${Math.round(Number(s.temp_c))}&deg;</span>
+          <span class="heat-bar-cond${wTag ? ` active ${wCls}` : ""}">${wTag}</span>
           <span class="heat-bar-mark${tag ? " active" : ""}">${tag}</span>
         </div>
       `;
     }).join("");
     heatAsideHtml = `
-      <aside class="hero-heat-aside" aria-label="Full-day hourly heat curve">
+      <aside class="hero-heat-aside" aria-label="Full-day hourly weather and heat curve">
         <div class="heat-aside-head">
-          <span class="heat-aside-title">Heat Curve</span>
+          <span class="heat-aside-title">Weather &amp; Heat Curve</span>
           <span class="kpi-sub mono" style="font-size:0.68rem;">${escHtml(hw.scan_range || "05:00–21:00")}</span>
         </div>
         <div class="heat-aside-pills">${bestPmBadge}${bestAmBadge}</div>
@@ -390,6 +467,13 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
     </div>
   `;
 
+  const condBannerHtml = (!isDoneToday && condAdv && condAdv.suggest_treadmill && !isTreadmillEnabled())
+    ? `<div class="cond-advisory-banner">
+         <div><strong>Heavy Rain / Storm Advisory:</strong> ${escHtml(condAdv.advisory_note || "Severe wet weather at run hour.")}</div>
+         <button type="button" class="secondary sm" onclick="enableTreadmillQuick()">Switch to Treadmill</button>
+       </div>`
+    : "";
+
   const mainColHtml = `
     <div class="hero-main-col">
       <div class="hero-header">
@@ -405,6 +489,7 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
         </div>
         <div class="hero-actions">${actionsHtml}</div>
       </div>
+      ${condBannerHtml}
       <p class="hero-summary">${escHtml(ad.workout.summary)}</p>
       ${stepBarHtml}
       <div class="hero-meta-strip">${metaItems.join("")}</div>
@@ -470,6 +555,54 @@ export async function moveTodayToTomorrow() {
       if (state.lastSystemLogsLoaded) state.onRefreshSystemLogs();
     } catch (err) {
       showToast(`Swap failed: ${err.message}`, true);
+    }
+  });
+}
+
+export async function enableTreadmillQuick() {
+  const tmToggle = document.getElementById("indoorTreadmillToggle");
+  if (tmToggle) {
+    tmToggle.checked = true;
+  }
+  updateOverridePill();
+  showToast("Switched Today's prescription to Indoor Treadmill Mode.");
+  await state.onRefreshDashboard();
+  if (state.lastCalendarData) state.onRefreshCalendar();
+}
+
+export async function applyQualityTssModifier(scale, sourceDate, reason) {
+  return withBusyButton(async () => {
+    try {
+      const json = await apiFetch("/api/quality-tss-modifier", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scale: Number(scale),
+          source_date: String(sourceDate || ""),
+          reason: String(reason || "Rep-split overreach adjustment"),
+        }),
+      });
+      const pct = json && json.modifier ? json.modifier.pct_reduction : Math.round((1 - Number(scale)) * 100);
+      showToast(`Applied one-shot -${pct}% Target TSS adjustment for next quality session.`);
+      await state.onRefreshDashboard();
+      if (state.lastCalendarData) state.onRefreshCalendar();
+      if (state.lastSystemLogsLoaded) state.onRefreshSystemLogs();
+    } catch (err) {
+      showToast(`Failed to apply Quality TSS adjustment: ${err.message}`, true);
+    }
+  });
+}
+
+export async function clearQualityTssModifier() {
+  return withBusyButton(async () => {
+    try {
+      await apiFetch("/api/quality-tss-modifier", { method: "DELETE" });
+      showToast("Cleared one-shot Quality Load Adjustment.");
+      await state.onRefreshDashboard();
+      if (state.lastCalendarData) state.onRefreshCalendar();
+      if (state.lastSystemLogsLoaded) state.onRefreshSystemLogs();
+    } catch (err) {
+      showToast(`Failed to clear Quality TSS adjustment: ${err.message}`, true);
     }
   });
 }

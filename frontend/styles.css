@@ -1,4 +1,4 @@
-/* AdaptRun Engine v5.9.3 — Dark Olive, Sage & Cream Athletic Telemetry Theme */
+/* AdaptRun Engine v5.10.0 — Dark Olive, Sage & Cream Athletic Telemetry Theme */
 @font-face {
   font-family: 'Barlow Condensed';
   font-style: normal;
@@ -1798,7 +1798,7 @@ button.is-busy::before {
 /* v5.8.0 Compact Hero Drawers & Side Autofit Heat Curve Bar Chart */
 .hero-split-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 256px;
+  grid-template-columns: minmax(0, 1fr) 304px;
   gap: 18px;
   align-items: stretch;
 }
@@ -1925,7 +1925,7 @@ button.is-busy::before {
 }
 .heat-bar-row {
   display: grid;
-  grid-template-columns: 28px 1fr 28px 28px;
+  grid-template-columns: 28px 1fr 28px 46px 28px;
   align-items: center;
   gap: 5px;
   font-size: 0.72rem;
@@ -1934,6 +1934,16 @@ button.is-busy::before {
   border-radius: 4px;
   font-variant-numeric: tabular-nums;
 }
+.heat-bar-cond {
+  font-size: 0.62rem;
+  font-weight: 700;
+  text-align: center;
+  color: transparent;
+  letter-spacing: 0.02em;
+}
+.heat-bar-cond.active.rain { color: var(--blue); }
+.heat-bar-cond.active.wind { color: var(--amber); }
+.heat-bar-cond.active.storm { color: var(--red); }
 .heat-bar-row.is-pref {
   background: rgba(235, 235, 216, 0.12);
   outline: 1px solid rgba(235, 235, 216, 0.45);
@@ -2410,6 +2420,58 @@ a.btn:active {
   font-weight: 800;
   letter-spacing: 0.11em;
   color: var(--blue);
+}
+
+/* v5.10.0 Condition Advisories & Rep-Split Coaching Debrief */
+.cond-advisory-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  margin-bottom: 10px;
+  border-radius: var(--r-md);
+  background: rgba(212, 163, 89, 0.11);
+  border: 1px solid rgba(212, 163, 89, 0.42);
+  color: var(--cream);
+  font-size: 0.82rem;
+}
+.rep-debrief-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: rgba(37, 45, 26, 0.72);
+  border: 1px solid var(--border);
+}
+.rep-debrief-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+  font-size: 0.82rem;
+}
+.rep-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.rep-chip {
+  font-size: 0.72rem;
+  padding: 3px 7px;
+  border-radius: var(--r-sm);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border);
+  color: var(--text-soft);
+}
+.rep-debrief-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
 }
 
 /* Respect User Reduced-Motion Preferences */

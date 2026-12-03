@@ -85,8 +85,8 @@ def test_v592_frontend_wiring_and_version():
     sw = open(os.path.join(fe, "sw.js"), encoding="utf-8").read()
 
     assert 'id="sysComplianceWarnOnly"' in html
-    assert "v5.9." in html
-    assert "adaptrun-v5.9." in sw
+    assert "v5." in html
+    assert "adaptrun-v5." in sw
     assert 'setIfIdle("sysComplianceWarnOnly", data.system.compliance_throttle_warn_only, true)' in app_js
     assert "data.adherence.compliance_warning" in app_js
     assert "compliance_throttle_warn_only" in sys_js

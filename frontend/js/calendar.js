@@ -1,6 +1,6 @@
 import { state, DOW_LABELS, escHtml, showToast, withBusyButton, updateActivePreset, isTreadmillEnabled } from "./state.js";
 import { apiFetch } from "./api.js";
-import { renderWorkoutStepBar } from "./today.js";
+import { renderWorkoutStepBar, renderRepDebriefBox } from "./today.js";
 
 export function setCalendarWeeks(w) {
   state.calendarWeeksCount = w;
@@ -66,6 +66,11 @@ export function renderWeatherForecastStrip(days) {
         const cls = (lvl === "HOT" || lvl === "EXTREME") ? "hot" : (lvl === "WARM" ? "warm" : "");
         const bCls = (lvl === "HOT" || lvl === "EXTREME") ? "red" : (lvl === "WARM" ? "amber" : "green");
         const penTxt = d.force_hr_fallback ? "HR Fallback" : (d.pace_penalty_pct > 0 ? `+${d.pace_penalty_pct}% pace` : "Cool");
+        const condTags = [];
+        if (d.is_heavy_rain_or_storm) condTags.push(`<span class="badge red" style="font-size:0.64rem;padding:1px 5px;">Storm/Rain</span>`);
+        else if (d.is_rainy) condTags.push(`<span class="badge blue" style="font-size:0.64rem;padding:1px 5px;">Rain ${Math.round(d.precip_prob || 0)}%</span>`);
+        if (d.is_strong_wind) condTags.push(`<span class="badge amber" style="font-size:0.64rem;padding:1px 5px;">Wind ${Math.round(d.wind_kph || 0)}k</span>`);
+        const condRow = condTags.length ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px;">${condTags.join("")}</div>` : "";
         return `
           <div class="weather-day-chip ${cls}">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
@@ -74,6 +79,7 @@ export function renderWeatherForecastStrip(days) {
             </div>
             <div class="mono" style="font-size:0.95rem;font-weight:800;margin:3px 0;">${d.temp_c}&deg;C <span class="kpi-sub">/ Dew ${d.dew_point_c}&deg;C</span></div>
             <div class="kpi-sub">${String(d.hour ?? 6).padStart(2, "0")}:00 &bull; ${penTxt}</div>
+            ${condRow}
           </div>
         `;
       }).join("")}
@@ -231,6 +237,7 @@ export function inspectCalendarDay(dateIso) {
     <p style="margin:0 0 6px;">${escHtml(day.summary)}</p>
     ${stepBarHtml}
     <div class="kpi-sub">${escHtml(day.note || "")}${day.logged_today_km ? ` &bull; Logged today: ${day.logged_today_km} km (${day.logged_today_min}m)` : ""}</div>
+    ${day.rep_debrief ? renderRepDebriefBox(day.rep_debrief, day.date || "", null, { compact: true }) : ""}
     ${syntaxHtml}
   `;
 }

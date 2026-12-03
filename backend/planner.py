@@ -162,6 +162,8 @@ def evaluate_daily_adaptation(
     enable_fueling_cues: Optional[bool] = None,
     race_elevation_gain_m: float = 0.0,
     indoor_treadmill: bool = False,
+    heat_acclimation_pct: float = 0.0,
+    quality_tss_scale: float = 1.0,
 ) -> dict:
     """
     Core deterministic daily adaptation engine (v4.2).
@@ -356,30 +358,51 @@ def evaluate_daily_adaptation(
         if not triggers:
             triggers.append("All biometric, load-floor, strength-spacing, and decoupling gates green.")
 
-    # 9. Weather / Heat Adaptation (skipped in Indoor / Treadmill mode)
+    # 9. Weather / Heat Adaptation & Condition Advisories (skipped in Indoor / Treadmill mode)
     effective_modality = requested_modality
     heat_adj = None
+    cond_adv = None
     if indoor_treadmill:
         triggers.append("Indoor / Treadmill mode active: outdoor heat/humidity pace adjustment skipped; hill grades mapped to treadmill incline.")
-    elif weather_info and weather_info.get("temp_c") is not None and weather_info.get("dew_point_c") is not None:
-        heat_adj = compute_heat_adjustment(
-            weather_info["temp_c"],
-            weather_info["dew_point_c"],
-            hr_fallback_threshold_c=cfg.heat_hr_fallback_threshold_c,
-        )
-        heat_adj["source"] = weather_info.get("source", "manual")
-        if heat_adj["force_hr_fallback"] and effective_modality in ("HYBRID", "PACE_ONLY"):
-            prev_mod = effective_modality
-            effective_modality = "HR_ONLY"
-            triggers.append(
-                f"Heat/humidity guard (Temp {heat_adj['temp_c']}°C + Dew {heat_adj['dew_point_c']}°C = "
-                f"{heat_adj['heat_sum_c']}°C > {heat_adj['threshold_c']}°C): auto-switched modality from {prev_mod} to HR_ONLY."
+    elif weather_info:
+        if weather_info.get("temp_c") is not None and weather_info.get("dew_point_c") is not None:
+            heat_adj = compute_heat_adjustment(
+                weather_info["temp_c"],
+                weather_info["dew_point_c"],
+                hr_fallback_threshold_c=cfg.heat_hr_fallback_threshold_c,
+                heat_acclimation_pct=heat_acclimation_pct,
             )
-        elif heat_adj["pace_penalty_pct"] > 0 and effective_modality in ("HYBRID", "PACE_ONLY"):
-            triggers.append(
-                f"Heat pace adjustment (+{heat_adj['pace_penalty_pct']}% to Z4–Z5 targets for "
-                f"{heat_adj['temp_c']}°C / Dew {heat_adj['dew_point_c']}°C)."
-            )
+            heat_adj["source"] = weather_info.get("source", "manual")
+            if heat_adj["force_hr_fallback"] and effective_modality in ("HYBRID", "PACE_ONLY"):
+                prev_mod = effective_modality
+                effective_modality = "HR_ONLY"
+                triggers.append(
+                    f"Heat/humidity guard (Temp {heat_adj['temp_c']}°C + Dew {heat_adj['dew_point_c']}°C = "
+                    f"{heat_adj['heat_sum_c']}°C > {heat_adj['threshold_c']}°C): auto-switched modality from {prev_mod} to HR_ONLY."
+                )
+            elif heat_adj["pace_penalty_pct"] > 0 and effective_modality in ("HYBRID", "PACE_ONLY"):
+                damp_note = ""
+                if float(heat_adj.get("raw_pace_penalty_pct", 0.0)) > float(heat_adj["pace_penalty_pct"]):
+                    damp_note = f", dampened from +{heat_adj['raw_pace_penalty_pct']}% via {heat_adj['acclimation_pct']:.0f}% Heat Acclimation"
+                triggers.append(
+                    f"Heat pace adjustment (+{heat_adj['pace_penalty_pct']}% to Z4–Z5 targets for "
+                    f"{heat_adj['temp_c']}°C / Dew {heat_adj['dew_point_c']}°C{damp_note})."
+                )
+        raw_adv = weather_info.get("condition_advisory")
+        if isinstance(raw_adv, dict):
+            cond_adv = dict(raw_adv)
+            if cond_adv.get("suggest_treadmill") and adapted_type != "REST":
+                triggers.append(
+                    f"Condition Advisory: {cond_adv.get('advisory_note') or 'heavy rain/storm forecast'} — "
+                    f"consider switching to Indoor / Treadmill mode."
+                )
+            if cond_adv.get("suggest_wind_hr_cue") and adapted_type in (
+                "TEMPO_Z3", "HILL_REPS", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING", "THRESHOLD", "VO2MAX"
+            ):
+                triggers.append(
+                    f"Condition Advisory: Strong wind ({cond_adv.get('wind_kph', 0)} km/h) — "
+                    f"guide quality reps by HR/effort instead of forcing pace into headwinds."
+                )
 
     default_max_cap = 210 if float(target_race_distance_km or 21.1) >= 50.0 else 180
     max_dur = (
@@ -409,7 +432,11 @@ def evaluate_daily_adaptation(
         enable_fueling_cues=cfg.enable_fueling_cues if enable_fueling_cues is None else bool(enable_fueling_cues),
         race_elevation_gain_m=race_elevation_gain_m,
         indoor_treadmill=indoor_treadmill,
+        quality_tss_scale=quality_tss_scale,
     )
+    if (workout.get("scaling") or {}).get("quality_tss_applied"):
+        pct_red = int(round((1.0 - float((workout["scaling"].get("quality_tss_scale") or 1.0))) * 100.0))
+        triggers.append(f"Quality Load Adjustment (-{pct_red}% Target TSS from Rep-Split Debrief applied to main set).")
     return {
         "date": today_metrics["date"],
         "planned_type": planned_type,
@@ -433,6 +460,7 @@ def evaluate_daily_adaptation(
             "volume_cap_pct": post_race_vol_cap,
         },
         "weather_adjustment": heat_adj,
+        "condition_advisory": cond_adv,
         "triggers": triggers,
         "modality": effective_modality,
         "requested_modality": requested_modality,
@@ -546,6 +574,7 @@ def build_structured_workout(
     enable_fueling_cues: bool = False,
     race_elevation_gain_m: float = 0.0,
     indoor_treadmill: bool = False,
+    quality_tss_scale: float = 1.0,
 ) -> dict:
     wo = _build_structured_workout_core(
         workout_type=workout_type,
@@ -568,6 +597,7 @@ def build_structured_workout(
         enable_fueling_cues=enable_fueling_cues,
         race_elevation_gain_m=race_elevation_gain_m,
         indoor_treadmill=indoor_treadmill,
+        quality_tss_scale=quality_tss_scale,
     )
     if indoor_treadmill and (workout_type or "").upper() != "REST":
         wtype_u = (workout_type or "").upper()
@@ -612,6 +642,7 @@ def _build_structured_workout_core(
     enable_fueling_cues: bool = False,
     race_elevation_gain_m: float = 0.0,
     indoor_treadmill: bool = False,
+    quality_tss_scale: float = 1.0,
 ) -> dict:
     """
     CTL-, Macrocycle-Volume-, Race-Distance-, Phase-, and Heat-Scaled Dynamic Workout Generator (v4.2).
@@ -687,6 +718,17 @@ def _build_structured_workout_core(
             return f"{fast_lbl}-{slow_lbl} Pace"
         return f"{zone_key} Pace"
 
+    q_tss_scale = max(0.65, min(1.0, float(quality_tss_scale or 1.0)))
+    q_tss_applicable = (q_tss_scale < 0.99) and (wtype in ("TEMPO_Z3", "HILL_REPS", "THRESHOLD", "VO2MAX", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING"))
+
+    def _apply_q_rep_scale(reps_val: int, min_r: int) -> int:
+        if not q_tss_applicable or reps_val <= min_r:
+            return reps_val
+        scaled = int(round(reps_val * q_tss_scale))
+        if scaled >= reps_val:
+            scaled = reps_val - 1
+        return max(min_r, scaled)
+
     scaling_meta = {
         "current_ctl": round(current_ctl, 1),
         "target_race_distance_km": round(dist_km, 1),
@@ -700,6 +742,8 @@ def _build_structured_workout_core(
         "heat_pace_penalty_pct": round(heat_pace_penalty_pct, 2),
         "target_vert_m": int(round(target_vert_m)) if (target_vert_m and target_vert_m > 0) else 0,
         "target_race_terrain": (target_race_terrain or "ROAD").upper(),
+        "quality_tss_scale": round(q_tss_scale, 2),
+        "quality_tss_applied": q_tss_applicable,
     }
 
     is_trail_focus = (
@@ -821,6 +865,8 @@ def _build_structured_workout_core(
         tempo_min = _round5(base_tempo * week_vol_factor, 12, 45)
         if is_deload:
             tempo_min = max(12, tempo_min - 5)
+        if q_tss_applicable:
+            tempo_min = max(10, int(round(tempo_min * q_tss_scale)))
         wu_min, cd_min = 10, 10
         if dur_cap < wu_min + tempo_min + cd_min and dur_cap < 40:
             wu_min = cd_min = 5
@@ -842,6 +888,7 @@ def _build_structured_workout_core(
         reps = max(4, min(10, int(round(base_reps * max(0.8, min(1.25, week_vol_factor))))))
         if is_deload and reps > 4:
             reps -= 2
+        reps = _apply_q_rep_scale(reps, 3)
         wu_min, cd_min = 15, 10
         rep_s, jog_m = 45, 2
         def _hill_total(n: int) -> int:
@@ -895,6 +942,7 @@ def _build_structured_workout_core(
 
         if is_deload and reps > 2:
             reps -= 1
+        reps = _apply_q_rep_scale(reps, 2)
 
         wu_min, cd_min = 15, 10
         eff_cap = dur_cap
@@ -939,6 +987,7 @@ def _build_structured_workout_core(
 
         if is_deload and reps > 3:
             reps -= 1
+        reps = _apply_q_rep_scale(reps, 2)
 
         wu_min, cd_min = 15, 10
         eff_cap = dur_cap
@@ -972,6 +1021,7 @@ def _build_structured_workout_core(
         rec_min = 3
         if is_deload and reps > 2:
             reps -= 1
+        reps = _apply_q_rep_scale(reps, 2)
         wu_min, cd_min = 15, 10
         wu_min, cd_min, reps, rep_min, rec_min, total_min = _fit_interval_session(
             wu_min, cd_min, reps, rep_min, rec_min, dur_cap, min_reps=2, min_rep_min=6
@@ -997,6 +1047,7 @@ def _build_structured_workout_core(
     if wtype == "DOWNHILL_CONDITIONING":
         reps = 6 if (dist_km >= 55.0 and phase_bucket == "PEAK") else (5 if ctl_clamped >= 55 else 4)
         rep_min, rec_min = 4, 2
+        reps = _apply_q_rep_scale(reps, 2)
         wu_min, cd_min = 15, 10
         wu_min, cd_min, reps, rep_min, rec_min, total_min = _fit_interval_session(
             wu_min, cd_min, reps, rep_min, rec_min, dur_cap, min_reps=3, min_rep_min=3

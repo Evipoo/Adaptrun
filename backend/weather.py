@@ -10,10 +10,76 @@ _WEATHER_CACHE: Dict[Tuple[float, float, int, str], Tuple[float, Optional[dict],
 CACHE_TTL_SEC = 1800          # 30 minutes for valid forecasts
 FAILURE_CACHE_TTL_SEC = 300   # 5 minutes for upstream network/HTTP failures
 
+def evaluate_condition_advisory(
+    precip_mm: float = 0.0,
+    precip_prob: float = 0.0,
+    wind_kph: float = 0.0,
+    wind_gust_kph: float = 0.0,
+    weather_code: int = 0,
+) -> dict:
+    """
+    Evaluates non-destructive Wind & Rain Condition Advisories for an outdoor run slot:
+      - Rainy: precipitation >= 0.5 mm/h OR probability >= 60%
+      - Heavy Rain / Storm: precipitation >= 2.5 mm/h OR (probability >= 80% and >= 1.0 mm/h) OR WMO thunderstorm >= 95
+      - Strong Wind: sustained wind >= 28 km/h OR gusts >= 40 km/h (triggers HR/effort cue on quality reps)
+    Never downgrades workout archetypes or applies arbitrary fixed headwind slowdowns.
+    """
+    try:
+        p_mm = max(0.0, float(precip_mm or 0.0))
+    except (TypeError, ValueError):
+        p_mm = 0.0
+    try:
+        p_prob = max(0.0, min(100.0, float(precip_prob or 0.0)))
+    except (TypeError, ValueError):
+        p_prob = 0.0
+    try:
+        w_kph = max(0.0, float(wind_kph or 0.0))
+    except (TypeError, ValueError):
+        w_kph = 0.0
+    try:
+        wg_kph = max(0.0, float(wind_gust_kph or 0.0))
+    except (TypeError, ValueError):
+        wg_kph = 0.0
+    try:
+        wmo = int(weather_code or 0)
+    except (TypeError, ValueError):
+        wmo = 0
+
+    is_rainy = (p_mm >= 0.5) or (p_prob >= 60.0)
+    is_heavy_rain_or_storm = (p_mm >= 2.5) or (p_prob >= 80.0 and p_mm >= 1.0) or (wmo >= 95)
+    is_strong_wind = (w_kph >= 28.0) or (wg_kph >= 40.0)
+
+    tags = []
+    if is_heavy_rain_or_storm:
+        tags.append(f"Storm/Heavy Rain ({p_mm:.1f}mm, {int(round(p_prob))}%)")
+    elif is_rainy:
+        tags.append(f"Rain ({p_mm:.1f}mm, {int(round(p_prob))}%)")
+    if is_strong_wind:
+        gust_note = f", gusts {int(round(wg_kph))} km/h" if wg_kph >= 40.0 else ""
+        tags.append(f"Strong Wind ({int(round(w_kph))} km/h{gust_note})")
+
+    advisory_note = " • ".join(tags) if tags else ""
+    return {
+        "precip_mm": round(p_mm, 1),
+        "precip_prob": int(round(p_prob)),
+        "wind_kph": round(w_kph, 1),
+        "wind_gust_kph": round(wg_kph, 1),
+        "weather_code": wmo,
+        "is_rainy": is_rainy,
+        "is_heavy_rain_or_storm": is_heavy_rain_or_storm,
+        "is_strong_wind": is_strong_wind,
+        "suggest_treadmill": is_heavy_rain_or_storm,
+        "suggest_wind_hr_cue": is_strong_wind,
+        "summary_tags": tags,
+        "advisory_note": advisory_note,
+    }
+
+
 def compute_heat_adjustment(
     temp_c: float,
     dew_point_c: float,
     hr_fallback_threshold_c: float = 45.0,
+    heat_acclimation_pct: float = 0.0,
 ) -> dict:
     """
     Evidence-based heat & humidity adjustment for endurance running (metric °C),
@@ -23,31 +89,39 @@ def compute_heat_adjustment(
       32-39°C (122-134°F)   : linear 0.0% -> 1.5% (WARM)
       39-47°C (134-149°F)   : linear 1.5% -> 4.0% (HOT)
       > 47°C  (> 149°F)     : 4.0% + 0.5% per °C above 47°C, capped at 9.0% (EXTREME)
-    Triggers automatic fallback from HYBRID/PACE_ONLY to HR_ONLY when heat_sum > hr_fallback_threshold_c.
+    Heat Acclimation (0-100%) dampens pace_penalty_pct up to 45% (linear) while leaving
+    force_hr_fallback threshold untouched.
     """
     t = float(temp_c)
     dp = float(dew_point_c)
     heat_sum = round(t + dp, 1)
 
     if heat_sum <= 32.0:
-        penalty_pct = 0.0
+        raw_penalty_pct = 0.0
         level = "COOL"
     elif heat_sum <= 39.0:
-        penalty_pct = ((heat_sum - 32.0) / 7.0) * 1.5
+        raw_penalty_pct = ((heat_sum - 32.0) / 7.0) * 1.5
         level = "WARM"
     elif heat_sum <= 47.0:
-        penalty_pct = 1.5 + ((heat_sum - 39.0) / 8.0) * 2.5
+        raw_penalty_pct = 1.5 + ((heat_sum - 39.0) / 8.0) * 2.5
         level = "HOT"
     else:
-        penalty_pct = min(9.0, 4.0 + (heat_sum - 47.0) * 0.5)
+        raw_penalty_pct = min(9.0, 4.0 + (heat_sum - 47.0) * 0.5)
         level = "EXTREME"
+
+    ha_clamped = max(0.0, min(100.0, float(heat_acclimation_pct or 0.0)))
+    dampening_ratio = 0.45 * (ha_clamped / 100.0)
+    eff_penalty_pct = raw_penalty_pct * (1.0 - dampening_ratio)
 
     force_hr = heat_sum > float(hr_fallback_threshold_c)
     return {
         "temp_c": round(t, 1),
         "dew_point_c": round(dp, 1),
         "heat_sum_c": heat_sum,
-        "pace_penalty_pct": round(penalty_pct, 2),
+        "raw_pace_penalty_pct": round(raw_penalty_pct, 2),
+        "acclimation_pct": round(ha_clamped, 1),
+        "acclimation_dampening_pct": round(dampening_ratio * 100.0, 1),
+        "pace_penalty_pct": round(eff_penalty_pct, 2),
         "force_hr_fallback": force_hr,
         "threshold_c": round(float(hr_fallback_threshold_c), 1),
         "level": level,
@@ -96,18 +170,19 @@ def fetch_open_meteo_weather(
     url = (
         f"https://api.open-meteo.com/v1/forecast"
         f"?latitude={lat_r}&longitude={lon_r}"
-        f"&hourly=temperature_2m,dew_point_2m,relative_humidity_2m"
-        f"&current=temperature_2m,dew_point_2m,relative_humidity_2m"
+        f"&hourly=temperature_2m,dew_point_2m,relative_humidity_2m,precipitation,precipitation_probability,wind_speed_10m,wind_gusts_10m,weather_code"
+        f"&current=temperature_2m,dew_point_2m,relative_humidity_2m,precipitation,wind_speed_10m,wind_gusts_10m,weather_code"
         f"&forecast_days=5&timezone=auto"
     )
     try:
-        req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "AdaptRun/5.9.2"})
+        req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "AdaptRun/5.10.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
 
         temp_val = None
         dew_val = None
         hum_val = 0.0
+        pref_adv = evaluate_condition_advisory()
         used_source = "open-meteo-hourly"
 
         hourly = payload.get("hourly") or {}
@@ -115,6 +190,16 @@ def fetch_open_meteo_weather(
         h_temps = hourly.get("temperature_2m") or []
         h_dews = hourly.get("dew_point_2m") or []
         h_hums = hourly.get("relative_humidity_2m") or []
+        h_precip = hourly.get("precipitation") or []
+        h_pprob = hourly.get("precipitation_probability") or []
+        h_wind = hourly.get("wind_speed_10m") or []
+        h_gust = hourly.get("wind_gusts_10m") or []
+        h_wmo = hourly.get("weather_code") or []
+
+        def _at(arr, i, default=0.0):
+            if i is not None and i < len(arr) and arr[i] is not None:
+                return arr[i]
+            return default
 
         cur_time_raw = str((payload.get("current") or {}).get("time") or "")
         coord_day = cur_time_raw[:10] if len(cur_time_raw) >= 10 else (str(h_times[0])[:10] if h_times else day_key)
@@ -137,10 +222,16 @@ def fetch_open_meteo_weather(
             if h_temps[match_idx] is not None and h_dews[match_idx] is not None:
                 temp_val = float(h_temps[match_idx])
                 dew_val = float(h_dews[match_idx])
-                if match_idx < len(h_hums) and h_hums[match_idx] is not None:
-                    hum_val = float(h_hums[match_idx])
+                hum_val = float(_at(h_hums, match_idx, 0.0))
+                pref_adv = evaluate_condition_advisory(
+                    precip_mm=_at(h_precip, match_idx, 0.0),
+                    precip_prob=_at(h_pprob, match_idx, 0.0),
+                    wind_kph=_at(h_wind, match_idx, 0.0),
+                    wind_gust_kph=_at(h_gust, match_idx, 0.0),
+                    weather_code=_at(h_wmo, match_idx, 0),
+                )
 
-        # Build Full-Day Heat-Window Advisor (05:00-21:00 today, plus preferred_run_hour if outside range)
+        # Build Full-Day Heat & Condition Window Advisor (05:00-21:00 today, plus preferred_run_hour)
         # & 5-Day Run-Hour Forecast Strip
         today_day_slots = []
         daily_run_hour = {}
@@ -159,6 +250,23 @@ def fetch_open_meteo_weather(
             except (ValueError, IndexError):
                 continue
             adj = compute_heat_adjustment(float(tv), float(dv), hr_fallback_threshold_c=hr_thr_r)
+            adv = evaluate_condition_advisory(
+                precip_mm=_at(h_precip, idx, 0.0),
+                precip_prob=_at(h_pprob, idx, 0.0),
+                wind_kph=_at(h_wind, idx, 0.0),
+                wind_gust_kph=_at(h_gust, idx, 0.0),
+                weather_code=_at(h_wmo, idx, 0),
+            )
+            slot_meta = {
+                "precip_mm": adv["precip_mm"],
+                "precip_prob": adv["precip_prob"],
+                "wind_kph": adv["wind_kph"],
+                "wind_gust_kph": adv["wind_gust_kph"],
+                "weather_code": adv["weather_code"],
+                "is_rainy": adv["is_rainy"],
+                "is_heavy_rain_or_storm": adv["is_heavy_rain_or_storm"],
+                "is_strong_wind": adv["is_strong_wind"],
+            }
             if d_part == today_prefix and ((5 <= hr_int <= 21) or hr_int == run_hr):
                 today_day_slots.append({
                     "hour": hr_int,
@@ -168,6 +276,7 @@ def fetch_open_meteo_weather(
                     "heat_sum_c": adj["heat_sum_c"],
                     "pace_penalty_pct": adj["pace_penalty_pct"],
                     "level": adj["level"],
+                    **slot_meta,
                 })
             if hr_int == run_hr and d_part not in daily_run_hour:
                 try:
@@ -184,6 +293,7 @@ def fetch_open_meteo_weather(
                     "pace_penalty_pct": adj["pace_penalty_pct"],
                     "force_hr_fallback": adj["force_hr_fallback"],
                     "level": adj["level"],
+                    **slot_meta,
                 }
 
         heat_window = None
@@ -192,36 +302,64 @@ def fetch_open_meteo_weather(
             am_slots = [s for s in today_day_slots if 5 <= s["hour"] <= 10]
             pm_slots = [s for s in today_day_slots if 15 <= s["hour"] <= 21]
 
-            coolest = min(today_day_slots, key=lambda x: (x["heat_sum_c"], x["hour"]))
+            def _pick_best_slot(pool, prefer_later=False):
+                dry_safe = [s for s in pool if not s.get("is_rainy") and s.get("level") != "EXTREME"]
+                candidates = dry_safe if dry_safe else [s for s in pool if not s.get("is_heavy_rain_or_storm")] or pool
+                return min(
+                    candidates,
+                    key=lambda x: (
+                        1 if x.get("is_heavy_rain_or_storm") else 0,
+                        1 if x.get("is_rainy") else 0,
+                        x["heat_sum_c"],
+                        x.get("precip_mm", 0.0),
+                        x.get("wind_kph", 0.0),
+                        -x["hour"] if prefer_later else x["hour"],
+                    ),
+                )
+
+            coolest = _pick_best_slot(today_day_slots, prefer_later=False)
             warmest = max(today_day_slots, key=lambda x: (x["heat_sum_c"], x["hour"]))
-            best_am = min(am_slots, key=lambda x: (x["heat_sum_c"], x["hour"])) if am_slots else coolest
-            best_pm = min(pm_slots, key=lambda x: (x["heat_sum_c"], -x["hour"])) if pm_slots else coolest
+            best_am = _pick_best_slot(am_slots, prefer_later=False) if am_slots else coolest
+            best_pm = _pick_best_slot(pm_slots, prefer_later=True) if pm_slots else coolest
             pref_slot = next((x for x in today_day_slots if x["hour"] == run_hr), coolest)
             delta_pen = round(warmest["pace_penalty_pct"] - coolest["pace_penalty_pct"], 1)
 
+            def _cond_tag(s):
+                bits = []
+                if s.get("is_rainy"):
+                    bits.append(f"rain {s['precip_mm']}mm")
+                if s.get("is_strong_wind"):
+                    bits.append(f"wind {int(round(s['wind_kph']))} km/h")
+                return f" [{', '.join(bits)}]" if bits else ""
+
             is_pm_runner = run_hr >= 14
+            rain_avoided_note = ""
+            if any(s.get("is_rainy") for s in today_day_slots) and not coolest.get("is_rainy"):
+                rain_avoided_note = " (dry window preferred)"
+
             if warmest["pace_penalty_pct"] >= 1.0:
                 if is_pm_runner and best_pm:
                     pref_note = (
-                        f" vs your {pref_slot['hour_fmt']} slot ({pref_slot['temp_c']}°C, +{pref_slot['pace_penalty_pct']}%)"
-                        if pref_slot["hour"] != best_pm["hour"] and pref_slot["pace_penalty_pct"] > best_pm["pace_penalty_pct"]
+                        f" vs your {pref_slot['hour_fmt']} slot ({pref_slot['temp_c']}°C, +{pref_slot['pace_penalty_pct']}%{_cond_tag(pref_slot)})"
+                        if pref_slot["hour"] != best_pm["hour"] and (pref_slot["pace_penalty_pct"] > best_pm["pace_penalty_pct"] or pref_slot.get("is_rainy"))
                         else ""
                     )
                     advice = (
-                        f"Best PM window: {best_pm['hour_fmt']} ({best_pm['temp_c']}°C / Dew {best_pm['dew_point_c']}°C, {best_pm['level']}){pref_note} • "
-                        f"Best AM: {best_am['hour_fmt']} ({best_am['temp_c']}°C) • "
+                        f"Best PM window: {best_pm['hour_fmt']} ({best_pm['temp_c']}°C / Dew {best_pm['dew_point_c']}°C, {best_pm['level']}{_cond_tag(best_pm)}){pref_note}{rain_avoided_note} • "
+                        f"Best AM: {best_am['hour_fmt']} ({best_am['temp_c']}°C{_cond_tag(best_am)}) • "
                         f"Peak heat: {warmest['hour_fmt']} ({warmest['temp_c']}°C, +{warmest['pace_penalty_pct']}% pace penalty)."
                     )
                 else:
                     advice = (
-                        f"Best AM window: {best_am['hour_fmt']} ({best_am['temp_c']}°C / Dew {best_am['dew_point_c']}°C, {best_am['level']}) • "
-                        f"Best PM: {best_pm['hour_fmt']} ({best_pm['temp_c']}°C, {best_pm['level']}) • "
+                        f"Best AM window: {best_am['hour_fmt']} ({best_am['temp_c']}°C / Dew {best_am['dew_point_c']}°C, {best_am['level']}{_cond_tag(best_am)}){rain_avoided_note} • "
+                        f"Best PM: {best_pm['hour_fmt']} ({best_pm['temp_c']}°C, {best_pm['level']}{_cond_tag(best_pm)}) • "
                         f"Peak heat: {warmest['hour_fmt']} ({warmest['temp_c']}°C, +{warmest['pace_penalty_pct']}% pace penalty)."
                     )
             else:
+                extra_cond = f" • {pref_adv['advisory_note']}" if pref_adv.get("advisory_note") else ""
                 advice = (
-                    f"Comfortable all-day conditions ({coolest['temp_c']}°C–{warmest['temp_c']}°C across 05:00–21:00; "
-                    f"coolest AM {best_am['hour_fmt']} {best_am['temp_c']}°C, coolest PM {best_pm['hour_fmt']} {best_pm['temp_c']}°C)."
+                    f"Comfortable thermal conditions ({coolest['temp_c']}°C–{warmest['temp_c']}°C across 05:00–21:00; "
+                    f"best AM {best_am['hour_fmt']} {best_am['temp_c']}°C{_cond_tag(best_am)}, best PM {best_pm['hour_fmt']} {best_pm['temp_c']}°C{_cond_tag(best_pm)}){rain_avoided_note}{extra_cond}."
                 )
 
             heat_window = {
@@ -238,7 +376,7 @@ def fetch_open_meteo_weather(
                 "preferred_penalty_pct": pref_slot["pace_penalty_pct"],
                 "preferred_level": pref_slot["level"],
                 "warmest_hour": warmest["hour"],
-                "warmest_hour_fmt": warmest["hour_fmt"],
+                "warmest_hour_fmt": warmest["warmest_hour"] if False else warmest["hour_fmt"],
                 "warmest_temp_c": warmest["temp_c"],
                 "warmest_penalty_pct": warmest["pace_penalty_pct"],
                 "penalty_spread_pct": delta_pen,
@@ -254,6 +392,13 @@ def fetch_open_meteo_weather(
                 temp_val = float(cur["temperature_2m"])
                 dew_val = float(cur["dew_point_2m"])
                 hum_val = float(cur.get("relative_humidity_2m", 0.0) or 0.0)
+                pref_adv = evaluate_condition_advisory(
+                    precip_mm=cur.get("precipitation", 0.0),
+                    precip_prob=0.0,
+                    wind_kph=cur.get("wind_speed_10m", 0.0),
+                    wind_gust_kph=cur.get("wind_gusts_10m", 0.0),
+                    weather_code=cur.get("weather_code", 0),
+                )
                 used_source = "open-meteo-current"
 
         if temp_val is None or dew_val is None:
@@ -265,6 +410,12 @@ def fetch_open_meteo_weather(
             "temp_c": temp_val,
             "dew_point_c": dew_val,
             "humidity_pct": hum_val,
+            "precip_mm": pref_adv["precip_mm"],
+            "precip_prob": pref_adv["precip_prob"],
+            "wind_kph": pref_adv["wind_kph"],
+            "wind_gust_kph": pref_adv["wind_gust_kph"],
+            "weather_code": pref_adv["weather_code"],
+            "condition_advisory": pref_adv,
             "forecast_hour": run_hr,
             "source": used_source,
             "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

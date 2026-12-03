@@ -60,6 +60,7 @@ PERSISTED_KEYS = {
     "last_weekly_digest_date",
     "notification_webhook_url",
     "rtr_cleared_date",
+    "next_quality_tss_modifier",
     "day_constraints",
     "weekly_schedule",
     "max_weekday_run_min",
@@ -113,6 +114,32 @@ def resolve_day_constraint(cfg: "EngineConfig", target_day) -> dict:
     if iso in overrides:
         return {**overrides[iso], "is_override": True}
     return {**constraints[str(target_day.weekday())], "is_override": False}
+
+
+def normalize_next_quality_tss_modifier(raw) -> "dict | None":
+    """Normalizes one-shot opt-in quality TSS scale modifier persisted in SQLite."""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        scale = float(raw.get("scale", 1.0))
+    except (TypeError, ValueError):
+        return None
+    if not (0.65 <= scale <= 0.95):
+        return None
+    src_date = str(raw.get("source_date") or "").strip()[:10]
+    if len(src_date) != 10 or src_date[4] != "-" or src_date[7] != "-":
+        return None
+    try:
+        pct_red = int(round(float(raw.get("pct_reduction", (1.0 - scale) * 100.0))))
+    except (TypeError, ValueError):
+        pct_red = int(round((1.0 - scale) * 100.0))
+    pct_red = max(5, min(35, pct_red))
+    return {
+        "scale": round(scale, 2),
+        "pct_reduction": pct_red,
+        "source_date": src_date,
+        "reason": str(raw.get("reason") or "Rep-Split Debrief overreach adjustment").strip()[:200],
+    }
 
 
 def normalize_day_constraints(raw: dict) -> dict:
@@ -241,6 +268,7 @@ class EngineConfig:
     last_weekly_digest_date: str = ""       # ISO YYYY-MM-DD of last sent weekly digest (idempotency guard)
     notification_webhook_url: str = os.getenv("ADAPTRUN_WEBHOOK_URL", "")
     rtr_cleared_date: str = ""              # ISO YYYY-MM-DD when athlete manually ended an active Return-to-Run Gate early
+    next_quality_tss_modifier: dict = None  # One-shot opt-in quality TSS scale from Rep-Split Debrief
     database_url: str = os.getenv("DATABASE_URL", "sqlite:///./adaptrun.db")
 
     def __post_init__(self):
@@ -260,6 +288,7 @@ class EngineConfig:
             self.day_constraints = normalize_day_constraints(self.day_constraints)
         self.date_overrides = normalize_date_overrides(self.date_overrides or {})
         self.shoe_roles = normalize_shoe_roles(self.shoe_roles or {})
+        self.next_quality_tss_modifier = normalize_next_quality_tss_modifier(self.next_quality_tss_modifier)
         self.mobility_completed_dates = sorted({str(d)[:10] for d in (self.mobility_completed_dates or []) if len(str(d)) >= 10})[-90:]
         self.strength_completed_dates = sorted({str(d)[:10] for d in (self.strength_completed_dates or []) if len(str(d)) >= 10})[-90:]
 
@@ -284,7 +313,7 @@ class EngineConfig:
         if not isinstance(data, dict):
             return
         for k, v in data.items():
-            if k == "day_constraints":
+            if k in ("day_constraints", "next_quality_tss_modifier"):
                 continue
             if k in PERSISTED_KEYS and hasattr(self, k) and v is not None:
                 cur_val = getattr(self, k)
@@ -315,6 +344,8 @@ class EngineConfig:
             self.date_overrides = normalize_date_overrides(data["date_overrides"])
         if isinstance(data.get("shoe_roles"), dict):
             self.shoe_roles = normalize_shoe_roles(data["shoe_roles"])
+        if "next_quality_tss_modifier" in data:
+            self.next_quality_tss_modifier = normalize_next_quality_tss_modifier(data.get("next_quality_tss_modifier"))
         if isinstance(data.get("mobility_completed_dates"), list):
             self.mobility_completed_dates = sorted({
                 str(d)[:10] for d in data["mobility_completed_dates"] if len(str(d)) >= 10
@@ -334,6 +365,11 @@ def snapshot_config(cfg: EngineConfig) -> EngineConfig:
             weekly_schedule=dict(cfg.weekly_schedule or {}),
             date_overrides={k: dict(v) for k, v in (cfg.date_overrides or {}).items()},
             shoe_roles=dict(cfg.shoe_roles or {}),
+            next_quality_tss_modifier=(
+                dict(cfg.next_quality_tss_modifier)
+                if isinstance(cfg.next_quality_tss_modifier, dict)
+                else None
+            ),
             mobility_completed_dates=list(cfg.mobility_completed_dates or []),
             strength_completed_dates=list(cfg.strength_completed_dates or []),
         )

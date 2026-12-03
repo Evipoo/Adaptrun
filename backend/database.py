@@ -113,6 +113,8 @@ def _merge_feedback(incoming: ActivityIn, existing: ActivityIn) -> ActivityIn:
         updates["failed_workout"] = True
     if not incoming.injury_flag and existing.injury_flag:
         updates["injury_flag"] = True
+    if incoming.work_reps is None and existing.work_reps is not None:
+        updates["work_reps"] = existing.work_reps
     niggle = _extract_bracket_niggle(existing.name)
     if niggle and niggle not in (incoming.name or ""):
         updates["name"] = f"{incoming.name} {niggle}".strip()

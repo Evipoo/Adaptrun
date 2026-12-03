@@ -4,8 +4,17 @@ import re
 import statistics
 from datetime import date, timedelta
 from typing import Dict, List, Optional
-from .models import SanitizedActivity, WellnessDay, PrescriptionRecord, RaceGoal, VALID_RUN_SPORTS, name_has
-from .config import EngineConfig
+from .models import (
+    SanitizedActivity,
+    WellnessDay,
+    PrescriptionRecord,
+    RaceGoal,
+    VALID_RUN_SPORTS,
+    STRICT_EASY_NAME_TOKENS,
+    name_has,
+    strip_phase_tag,
+)
+from .config import EngineConfig, normalize_next_quality_tss_modifier
 from .weather import compute_heat_adjustment
 
 MEDICAL_BREAK_TAGS = {"INJURY", "ILLNESS"}
@@ -1758,10 +1767,11 @@ def compute_last_execution_summary(
     activities: List[SanitizedActivity],
     prescriptions: Optional[List[PrescriptionRecord]] = None,
     today: Optional[date] = None,
+    zones_info: Optional[dict] = None,
 ) -> Optional[dict]:
     """
     Summarizes the most recent prescribed vs. actual running execution (today or up to 3 days back)
-    so the Today tab surfaces immediate compliance feedback alongside the RPE check-in.
+    so the Today tab surfaces immediate compliance feedback alongside the RPE check-in and Rep-Split Debrief.
     """
     ref_day = today or date.today()
     metrics_by_date = {str(m.get("date"))[:10]: m for m in (daily_metrics or []) if m.get("date")}
@@ -1805,6 +1815,12 @@ def compute_last_execution_summary(
         comp_status = m_row.get("compliance_status")
         comp_reasons = m_row.get("compliance_reasons") or []
         has_rpe = any(a.rpe is not None for a in day_runs)
+        rep_debrief = None
+        for a in day_runs:
+            if getattr(a, "work_reps", None):
+                rep_debrief = compute_rep_split_debrief(a, rx, zones_info)
+                if rep_debrief:
+                    break
 
         if rx is not None:
             rx_min = int(round(float(rx.target_duration_min or 0.0)))
@@ -1834,6 +1850,7 @@ def compute_last_execution_summary(
             "compliance_status": comp_status,
             "compliance_reasons": comp_reasons,
             "rpe_logged": has_rpe,
+            "rep_debrief": rep_debrief,
             "headline": headline,
         }
     return None
@@ -2167,3 +2184,291 @@ def compute_weekly_review(
         "highlight": highlight,
         "takeaway": takeaway,
     }
+
+
+def compute_heat_acclimation(
+    activities: List[SanitizedActivity],
+    ref_day: Optional[date] = None,
+) -> dict:
+    """
+    Computes rolling Heat Acclimation (0-100%) over a 45-day window using empirical
+    thermophysiology kinetics (Daanen et al. 2018; Tyler et al. 2016; Racinais et al. 2015):
+      - Qualifying outdoor Heat Exposure: duration >= 30m (excludes VirtualRun/treadmill)
+        in heat_sum_c >= 34°C (or temp_c >= 22°C with heat_sum_c >= 32°C).
+      - Induction: +10% * clamp(dur/60, 0.5, 1.25) * heat_factor (0.6 WARM, 1.0 HOT, 1.15 EXTREME).
+      - Decay: 3-day plasma-volume grace period after last exposure, then -2.5%/day thereafter.
+    """
+    target_d = ref_day or date.today()
+    start_d = target_d - timedelta(days=44)
+    exp_start_14d = target_d - timedelta(days=13)
+
+    by_day: Dict[date, float] = {}
+    for a in (activities or []):
+        if a.sport_type not in VALID_RUN_SPORTS or a.sport_type == "VirtualRun":
+            continue
+        if str(a.activity_id or "").startswith("rpe_"):
+            continue
+        if not (start_d <= a.activity_date <= target_d):
+            continue
+        dur_m = float(a.duration_min or 0.0)
+        if dur_m < 30.0:
+            continue
+        nm_l = (a.name or "").lower()
+        if any(tok in nm_l for tok in ("treadmill", "indoor", "zwift")):
+            continue
+        t_c = 16.0 if a.temp_c is None else float(a.temp_c)
+        dp_c = 10.0 if a.dew_point_c is None else float(a.dew_point_c)
+        h_sum = t_c + dp_c
+        if not (h_sum >= 34.0 or (t_c >= 22.0 and h_sum >= 32.0)):
+            continue
+        dur_factor = max(0.5, min(1.25, dur_m / 60.0))
+        heat_factor = 1.15 if h_sum > 47.0 else (1.0 if h_sum >= 39.0 else 0.6)
+        gain = 10.0 * dur_factor * heat_factor
+        by_day[a.activity_date] = min(15.0, by_day.get(a.activity_date, 0.0) + gain)
+
+    ha = 0.0
+    days_since_exp = 99
+    last_exp_date: Optional[date] = None
+    exposures_14d = 0
+    for off in range(45):
+        d = start_d + timedelta(days=off)
+        day_gain = by_day.get(d, 0.0)
+        if day_gain > 0.0:
+            ha = min(100.0, ha + day_gain)
+            days_since_exp = 0
+            last_exp_date = d
+            if d >= exp_start_14d:
+                exposures_14d += 1
+        else:
+            days_since_exp += 1
+            if days_since_exp > 3 and ha > 0.0:
+                ha = max(0.0, ha - 2.5)
+
+    ha_r = round(ha, 1)
+    if ha_r >= 80.0:
+        status = "ACCLIMATED"
+    elif ha_r >= 50.0:
+        status = "PARTIAL"
+    elif ha_r >= 20.0:
+        status = "BUILDING"
+    else:
+        status = "UNACCLIMATED"
+
+    damp_pct = round(0.45 * ha_r, 1)
+    days_ago_out = (target_d - last_exp_date).days if last_exp_date is not None else None
+    if last_exp_date is None:
+        summary = "No qualifying outdoor heat exposures in the last 45 days."
+    else:
+        summary = (
+            f"{ha_r:.0f}% {status} ({exposures_14d} heat exposure{'s' if exposures_14d == 1 else 's'} in 14d; "
+            f"last {days_ago_out}d ago) • Dampens Hadley heat pace slowdown up to {damp_pct:.0f}%."
+        )
+
+    return {
+        "acclimation_pct": ha_r,
+        "status": status,
+        "exposures_14d": exposures_14d,
+        "days_since_last_exposure": days_ago_out,
+        "pace_dampening_pct": damp_pct,
+        "summary": summary,
+    }
+
+
+def compute_rep_split_debrief(
+    act: SanitizedActivity,
+    prescription: Optional[PrescriptionRecord] = None,
+    zones_info: Optional[dict] = None,
+) -> Optional[dict]:
+    """
+    Builds a display-first Rep-Split Debrief from persisted Work Reps (`act.work_reps`),
+    evaluating pacing fade via GAP-first and suggesting a tiered opt-in Quality Load Adjustment.
+    """
+    raw_reps = getattr(act, "work_reps", None)
+    if not isinstance(raw_reps, list) or len(raw_reps) < 2:
+        return None
+
+    clean_reps = []
+    all_have_gap = True
+    for idx, r in enumerate(raw_reps):
+        if not isinstance(r, dict):
+            continue
+        dur_s = float(r.get("duration_sec") or 0.0)
+        gap_s = r.get("gap_sec_km")
+        pace_s = r.get("pace_sec_km")
+        gap_v = float(gap_s) if (gap_s is not None and float(gap_s) > 0) else None
+        pace_v = float(pace_s) if (pace_s is not None and float(pace_s) > 0) else None
+        if gap_v is None:
+            all_have_gap = False
+        if (gap_v or pace_v) is None or dur_s <= 0:
+            continue
+        clean_reps.append({
+            "rep": int(r.get("rep") or (idx + 1)),
+            "duration_sec": dur_s,
+            "distance_m": r.get("distance_m"),
+            "gap_sec_km": gap_v,
+            "pace_sec_km": pace_v,
+            "avg_hr": r.get("avg_hr"),
+        })
+
+    if len(clean_reps) < 2:
+        return None
+
+    metric_basis = "GAP" if all_have_gap else "PACE"
+    eff_paces = [
+        float(r["gap_sec_km"] if metric_basis == "GAP" else (r["pace_sec_km"] or r["gap_sec_km"]))
+        for r in clean_reps
+    ]
+    if any(p <= 0 for p in eff_paces):
+        return None
+
+    def _fmt_p(sec: float) -> str:
+        m = int(sec // 60)
+        s = int(round(sec % 60))
+        if s == 60:
+            m += 1
+            s = 0
+        return f"{m}:{s:02d}/km"
+
+    def _fmt_d(dur_s: float) -> str:
+        sec_i = int(round(dur_s))
+        if sec_i >= 60:
+            m, s = divmod(sec_i, 60)
+            return f"{m}:{s:02d}"
+        return f"{sec_i}s"
+
+    rep1 = eff_paces[0]
+    last_rep = eff_paces[-1]
+    rep1_to_last = ((last_rep - rep1) / rep1) * 100.0
+    if len(eff_paces) >= 4:
+        first_half = sum(eff_paces[: len(eff_paces) // 2]) / (len(eff_paces) // 2)
+        half_to_last = ((last_rep - first_half) / first_half) * 100.0
+        fade_pct = round(max(rep1_to_last, half_to_last) if (rep1_to_last > 0 or half_to_last > 0) else rep1_to_last, 1)
+    else:
+        fade_pct = round(rep1_to_last, 1)
+
+    target_pace = float(prescription.target_pace_sec_km) if (prescription and prescription.target_pace_sec_km) else None
+    hot_start_pct = round(((target_pace - rep1) / target_pace) * 100.0, 1) if (target_pace and target_pace > 0) else None
+
+    hrs = [int(r["avg_hr"]) for r in clean_reps if r.get("avg_hr") is not None]
+    avg_work_hr = int(round(sum(hrs) / len(hrs))) if hrs else None
+    z_map = {z["zone"]: z for z in (zones_info or {}).get("zones", [])}
+    tgt_zone = str(getattr(prescription, "target_zone", "") or "").upper()
+    tgt_hr_min = float(z_map[tgt_zone]["hr_min"]) if tgt_zone in z_map else None
+
+    suggested_action = None
+    suggested_tss_scale = None
+    suggested_pct_reduction = 0
+    if fade_pct > 9.0:
+        verdict = "SEVERE_OVERREACH"
+        label = "Severe Fade / Overreach"
+        suggested_action = "ADJUST_QUALITY_TSS"
+        suggested_tss_scale = 0.75
+        suggested_pct_reduction = 25
+        note = (
+            f"Final rep faded {fade_pct:+.1f}% vs opening ({_fmt_p(rep1)} -> {_fmt_p(last_rep)} {metric_basis}). "
+            f"Consider trimming next quality session Target TSS by -25%."
+        )
+    elif fade_pct >= 6.0 or (hot_start_pct is not None and hot_start_pct >= 4.0 and fade_pct >= 5.0):
+        verdict = "MODERATE_OVERREACH"
+        label = "Positive Fade / Hot Start" if (hot_start_pct is not None and hot_start_pct >= 4.0) else "Moderate Late Fade"
+        suggested_action = "ADJUST_QUALITY_TSS"
+        suggested_tss_scale = 0.82
+        suggested_pct_reduction = 18
+        hot_bit = f"Rep 1 started {hot_start_pct:+.1f}% faster than target and faded " if (hot_start_pct is not None and hot_start_pct >= 4.0) else "Splits faded "
+        note = f"{hot_bit}{fade_pct:+.1f}% ({_fmt_p(rep1)} -> {_fmt_p(last_rep)} {metric_basis}). Optional: trim next quality TSS -18%."
+    elif fade_pct >= 3.5:
+        verdict = "MILD_OVERREACH"
+        label = "Mild Late Fade"
+        suggested_action = "ADJUST_QUALITY_TSS"
+        suggested_tss_scale = 0.90
+        suggested_pct_reduction = 10
+        note = f"Late rep slowed {fade_pct:+.1f}% ({_fmt_p(rep1)} -> {_fmt_p(last_rep)} {metric_basis}). Optional: light -10% next quality TSS trim."
+    elif (
+        target_pace
+        and target_pace > 0
+        and all(p >= target_pace * 1.04 for p in eff_paces)
+        and (avg_work_hr is None or (tgt_hr_min is not None and avg_work_hr < tgt_hr_min))
+    ):
+        verdict = "UNDER_PACED"
+        label = "Conservative / Under-Paced"
+        suggested_action = "REVIEW_CALIBRATION"
+        note = (
+            f"All {len(clean_reps)} reps stayed >=4% slower than {_fmt_p(target_pace)} ({metric_basis})"
+            f"{f' with avg HR {avg_work_hr} bpm below {tgt_zone}' if avg_work_hr and tgt_hr_min else ''}. Review Lab pace/HR calibration if intentional."
+        )
+    elif fade_pct <= -1.0:
+        verdict = "NEGATIVE_SPLIT"
+        label = "Strong Negative Split"
+        note = f"Finished {abs(fade_pct):.1f}% faster across {len(clean_reps)} {metric_basis} reps ({_fmt_p(rep1)} -> {_fmt_p(last_rep)})."
+    else:
+        verdict = "EVEN_EXECUTION"
+        label = "Controlled Even Splits"
+        note = f"Even execution across {len(clean_reps)} reps ({_fmt_p(rep1)} -> {_fmt_p(last_rep)} {metric_basis}, {fade_pct:+.1f}% drift)."
+
+    display_reps = []
+    for r, p_val in zip(clean_reps, eff_paces):
+        display_reps.append({
+            "rep": r["rep"],
+            "dur_fmt": _fmt_d(r["duration_sec"]),
+            "pace_fmt": _fmt_p(p_val),
+            "avg_hr": r["avg_hr"],
+        })
+
+    return {
+        "rep_count": len(clean_reps),
+        "metric_basis": metric_basis,
+        "rep1_pace_fmt": _fmt_p(rep1),
+        "last_rep_pace_fmt": _fmt_p(last_rep),
+        "fade_pct": fade_pct,
+        "hot_start_pct": hot_start_pct,
+        "avg_work_hr": avg_work_hr,
+        "verdict": verdict,
+        "label": label,
+        "coaching_note": note,
+        "suggested_action": suggested_action,
+        "suggested_tss_scale": suggested_tss_scale,
+        "suggested_pct_reduction": suggested_pct_reduction,
+        "reps": display_reps,
+    }
+
+
+def get_active_quality_tss_modifier(
+    cfg: EngineConfig,
+    ref_day: date,
+    activities: Optional[List[SanitizedActivity]] = None,
+    zones_info: Optional[dict] = None,
+) -> Optional[dict]:
+    """
+    Returns active one-shot Quality Load Adjustment (`next_quality_tss_modifier`) if not expired
+    (>10d old) and not yet consumed by a quality/tempo session strictly after `source_date`.
+    """
+    mod = normalize_next_quality_tss_modifier(getattr(cfg, "next_quality_tss_modifier", None))
+    if not mod:
+        return None
+    try:
+        src_d = date.fromisoformat(mod["source_date"])
+    except ValueError:
+        return None
+    if ref_day < src_d or (ref_day - src_d).days > 10:
+        return None
+
+    q_tokens = ("threshold", "vo2", "vo2max", "vo2 max", "interval", "hill", "fartlek", "speed", "speedwork", "race", "time trial", "sustained climb", "downhill conditioning")
+    for a in (activities or []):
+        if a.sport_type not in VALID_RUN_SPORTS or float(a.duration_min or 0.0) < 12.0:
+            continue
+        if not (src_d < a.activity_date <= ref_day):
+            continue
+        nm_clean = strip_phase_tag(a.name).lower()
+        easy_named = name_has(nm_clean, *STRICT_EASY_NAME_TOKENS)
+        tiz = a.time_in_zones_min or {}
+        high_m = sum(float(tiz.get(k, 0.0) or 0.0) for k in ("Z4", "Z5", "Z5a", "Z5b", "Z5c", "Z6", "Z7")) if not a.cadence_lock_flagged else 0.0
+        mod_m = float(tiz.get("Z3", 0.0) or 0.0) if not a.cadence_lock_flagged else 0.0
+        if (
+            a.is_interval_or_race
+            or (not easy_named and (name_has(nm_clean, *q_tokens) or name_has(nm_clean, "tempo")))
+            or high_m >= 8.0
+            or mod_m >= 15.0
+        ):
+            return None
+
+    return dict(mod)

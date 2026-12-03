@@ -143,6 +143,55 @@ def parse_best_efforts(a: dict) -> Optional[List[dict]]:
 
     return efforts if efforts else None
 
+
+def parse_work_reps(a: dict, is_quality: bool) -> Optional[List[dict]]:
+    """
+    Extracts compact Work Rep summaries from Intervals.icu `icu_intervals` for quality sessions
+    (`type == 'WORK'`, >= 20s, at least 2 reps). Omitted for non-quality runs to prevent
+    watch auto-laps from polluting SQLite storage or false-triggering Rep-Split Debriefs.
+    """
+    if not is_quality or not isinstance(a, dict):
+        return None
+    raw_ivs = a.get("icu_intervals")
+    if not isinstance(raw_ivs, list):
+        return None
+    reps: List[dict] = []
+    for item in raw_ivs:
+        if not isinstance(item, dict):
+            continue
+        itype = str(item.get("type") or "").strip().upper()
+        if itype != "WORK":
+            continue
+        dur_s = _safe_float(item.get("moving_time") or item.get("elapsed_time") or item.get("duration"))
+        if dur_s is None or dur_s < 20.0:
+            continue
+        dist_m = _safe_float(item.get("distance"))
+        avg_spd = _safe_float(item.get("average_speed") or item.get("speed"))
+        if (dist_m is None or dist_m <= 0) and avg_spd is not None and 1.2 <= avg_spd <= 8.5:
+            dist_m = avg_spd * dur_s
+        pace_s = None
+        if dist_m is not None and dist_m >= 30.0:
+            implied_spd = dist_m / dur_s
+            if 1.2 <= implied_spd <= 8.5:
+                pace_s = round(1000.0 / implied_spd, 1)
+        elif avg_spd is not None and 1.2 <= avg_spd <= 8.5:
+            pace_s = round(1000.0 / avg_spd, 1)
+        gap_s = _convert_gap_to_sec_km(item.get("gap"), pace_s)
+        hr_val = _safe_float(item.get("average_heartrate") or item.get("avg_hr"))
+        if hr_val is not None and not (60.0 <= hr_val <= 230.0):
+            hr_val = None
+        reps.append({
+            "rep": len(reps) + 1,
+            "duration_sec": round(float(dur_s), 1),
+            "distance_m": round(float(dist_m), 1) if dist_m is not None else None,
+            "pace_sec_km": pace_s,
+            "gap_sec_km": gap_s,
+            "avg_hr": int(round(hr_val)) if hr_val is not None else None,
+        })
+        if len(reps) >= 30:
+            break
+    return reps if len(reps) >= 2 else None
+
 def parse_intervals_activity(a: dict) -> Optional[ActivityIn]:
     """Safely parses one Intervals.icu JSON activity dict, skipping Strava-only stubs lacking dates."""
     if not isinstance(a, dict):
@@ -248,6 +297,7 @@ def parse_intervals_activity(a: dict) -> Optional[ActivityIn]:
         is_interval_or_race=is_quality_or_race,
         time_in_zones_min=_parse_zone_times(a.get("icu_hr_zone_times")) or _parse_zone_times(a.get("icu_pace_zone_times")),
         best_efforts=parse_best_efforts(a),
+        work_reps=parse_work_reps(a, is_quality_or_race),
         rpe=_safe_float(a.get("icu_rpe")),
         temp_c=(
             round(t_raw, 1)
