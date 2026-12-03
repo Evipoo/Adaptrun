@@ -6,8 +6,8 @@ import sqlite3
 import threading
 import uuid
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import List, Optional, Tuple
-from urllib.parse import quote
 import re
 from .models import ActivityIn, WellnessDay, RaceGoal, PrescriptionRecord, VALID_RUN_SPORTS
 
@@ -666,7 +666,8 @@ def create_sqlite_backup(dest_path: str, db_path: str = DB_PATH, scrub_secrets: 
 
 
 def _sqlite_ro_uri(path: str) -> str:
-    return f"file:{quote(os.path.abspath(path), safe='/')}?mode=ro"
+    """Cross-platform SQLite read-only file URI (safe on Windows drive letters & paths with spaces)."""
+    return f"{Path(path).resolve().as_uri()}?mode=ro"
 
 
 def inspect_sqlite_counts(db_path: str) -> dict:

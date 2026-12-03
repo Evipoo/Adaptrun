@@ -30,6 +30,11 @@ cp .env.example .env
 docker compose up --build -d
 ```
 
+## Quick Start (Windows)
+- **Guided Installer:** Double-click `Install-AdaptRun.bat` to detect or install Python 3.10+, set up an isolated `.venv`, and create Desktop/Start Menu shortcuts.
+- **Portable Launcher:** Double-click `start-windows.bat` to run directly in-place at `http://127.0.0.1:8000`.
+- See `WINDOWS-INSTALL.md` for updater (`update-windows.bat`), uninstaller (`uninstall-windows.bat`), and shortcut details.
+
 ## Security
 The API has no user accounts. By default both Quick Starts listen on localhost only. If you expose the port
 to a LAN or the internet, set `ADAPTRUN_AUTH_TOKEN` in `.env` (the UI will prompt for it once). The SQLite
