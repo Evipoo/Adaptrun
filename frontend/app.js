@@ -1,4 +1,4 @@
-// AdaptRun Engine v5.10.0 — ES Module Entrypoint & Coordinator
+// AdaptRun Engine v5.11.0 — ES Module Entrypoint & Coordinator
 import {
   state, FOCUS_SYNC_COOLDOWN_MS, localIsoDate, escHtml, showToast,
   updateActivePreset, updateOverridePill, suggestExpectedRpe,
@@ -14,6 +14,7 @@ import {
 import {
   setCalendarWeeks, renderCalendar, renderWeatherForecastStrip, inspectCalendarDay, closeCalendarDayDetail,
   refreshCalendar, swapScheduleDays, clearDateOverrides,
+  initCalendarLayout, setCalendarMobileMode, toggleSwapForm, openCalendarWeek, closeCalendarWeek, isCalendarMobile,
 } from "./js/calendar.js";
 import {
   renderWeeklyConfig, onDowRoleChange, onDowMaxChange, saveWeeklySchedule,
@@ -56,6 +57,8 @@ const swapBEl = document.getElementById("swapDateB");
 if (swapBEl && !swapBEl.value) swapBEl.value = localIsoDate(1);
 const raceDateInput = document.getElementById("raceDate");
 if (raceDateInput && !raceDateInput.value) raceDateInput.value = localIsoDate(112);
+
+initCalendarLayout();
 
 function switchTab(tabId) {
   document.querySelectorAll(".tab-btn, .tab-panel").forEach(el => el.classList.remove("active"));
@@ -512,6 +515,8 @@ Object.assign(window, {
   setViewport,
   setHorizon,
   setCalendarWeeks,
+  setCalendarMobileMode,
+  toggleSwapForm,
   refreshCalendar,
   inspectCalendarDay,
   closeCalendarDayDetail,
@@ -601,9 +606,19 @@ document.addEventListener("click", (ev) => {
     inspectCalendarDay(calCard.getAttribute("data-cal-date"));
     return;
   }
+  if (ev.target.closest("[data-cal-week-back]")) {
+    closeCalendarWeek();
+    return;
+  }
+  const calWeek = ev.target.closest("[data-cal-week]");
+  if (calWeek) {
+    openCalendarWeek(calWeek.getAttribute("data-cal-week"));
+    return;
+  }
   const fillSwap = ev.target.closest("[data-fill-swap]");
   if (fillSwap) {
     const dStr = fillSwap.getAttribute("data-fill-swap");
+    if (isCalendarMobile()) toggleSwapForm(true);
     const aEl = document.getElementById("swapDateA");
     if (aEl) { aEl.value = dStr; aEl.focus(); }
     showToast(`Swap Date A set to ${dStr}. Choose Swap With (B) and click Swap Days.`);

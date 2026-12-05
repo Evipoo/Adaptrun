@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="AdaptRun" />
-  <title>AdaptRun Engine v5.10.0</title>
+  <title>AdaptRun Engine v5.11.0</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="stylesheet" href="/static/styles.css" />
@@ -17,7 +17,7 @@
   <header class="topbar">
     <div class="brand">
       <img src="/static/icon.svg" class="brand-mark" alt="" aria-hidden="true" />
-      <h1>AdaptRun <span class="ver">v5.10.0</span></h1>
+      <h1>AdaptRun <span class="ver">v5.11.0</span></h1>
     </div>
 
     <nav class="tabs" aria-label="Primary Navigation">
@@ -203,8 +203,12 @@
     <section id="calendar" class="tab-panel">
       <div class="card">
         <h3>
-          <span>Training Calendar <span class="badge blue">Mon&ndash;Sun Weekly Totals</span></span>
-          <div class="preset-bar" style="margin:0;align-items:center;">
+          <span>Training Calendar <span class="badge blue cal-desktop-only">Mon&ndash;Sun Weekly Totals</span></span>
+          <div class="cal-mode-toggle cal-mobile-only" role="group" aria-label="Calendar view">
+            <button type="button" class="secondary sm" data-calmode="rolling" aria-pressed="true" onclick="setCalendarMobileMode('rolling')">Rolling</button>
+            <button type="button" class="secondary sm" data-calmode="block" aria-pressed="false" onclick="setCalendarMobileMode('block')">Block</button>
+          </div>
+          <div id="calPresetBar" class="preset-bar" style="margin:0;align-items:center;">
             <button type="button" class="secondary sm" data-calweeks="2" onclick="setCalendarWeeks(2)">2W</button>
             <button type="button" class="secondary sm active" data-calweeks="4" onclick="setCalendarWeeks(4)">4W</button>
             <button type="button" class="secondary sm" data-calweeks="8" onclick="setCalendarWeeks(8)">8W</button>
@@ -215,13 +219,19 @@
             </label>
           </div>
         </h3>
-        <div class="grid-4" id="calSummaryGrid" style="margin-bottom:0;">
+        <div class="grid-4 cal-desktop-only" id="calSummaryGrid" style="margin-bottom:0;">
           <div class="card" style="margin-bottom:0;"><div class="skeleton skeleton-line short"></div><div class="skeleton skeleton-line tall"></div></div>
           <div class="card" style="margin-bottom:0;"><div class="skeleton skeleton-line short"></div><div class="skeleton skeleton-line tall"></div></div>
           <div class="card" style="margin-bottom:0;"><div class="skeleton skeleton-line short"></div><div class="skeleton skeleton-line tall"></div></div>
           <div class="card" style="margin-bottom:0;"><div class="skeleton skeleton-line short"></div><div class="skeleton skeleton-line tall"></div></div>
         </div>
-        <div class="swap-bar">
+        <div id="calMobileSummary" class="cal-mobile-summary cal-mobile-only"></div>
+        <div class="cal-swap-toggle-row cal-mobile-only">
+          <button type="button" class="secondary sm" id="calSwapToggle" aria-expanded="false" aria-controls="calSwapBar" onclick="toggleSwapForm()">Swap days</button>
+          <span id="calSwapCount" class="badge amber" style="display:none;"></span>
+          <button type="button" class="secondary sm" id="calSwapResetMobile" style="display:none;" onclick="clearDateOverrides()">Reset swaps</button>
+        </div>
+        <div id="calSwapBar" class="swap-bar">
           <div class="form-group"><label for="swapDateA">Ad-Hoc Day Swap (A)</label><input id="swapDateA" type="date" /></div>
           <div class="form-group"><label for="swapDateB">Swap With (B)</label><input id="swapDateB" type="date" /></div>
           <button type="button" class="secondary sm" onclick="swapScheduleDays()">Swap Days (This Week Only)</button>
@@ -230,8 +240,8 @@
         </div>
       </div>
 
-      <div id="weatherForecastStrip" style="display:none;"></div>
-      <div id="calDayDetail" class="card" style="display:none;border-color:var(--accent);"></div>
+      <div id="weatherForecastStrip" class="cal-desktop-only" style="display:none;"></div>
+      <div id="calDayDetail" class="card cal-desktop-only" style="display:none;border-color:var(--accent);"></div>
 
       <div id="calendarBoard">
         <div class="empty-state"><strong>Loading training calendar...</strong>Computing weekly time, mileage, and daily workout cards.</div>

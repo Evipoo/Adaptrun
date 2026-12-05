@@ -1,9 +1,9 @@
-# AdaptRun Engine v5.10.0 — Windows Edition
+# AdaptRun Engine v5.11.0 — Windows Edition
 
 Self-contained Windows release with a zero-admin guided installer, Start Menu & Desktop shortcuts, in-place Git updater, and uninstaller.
 
 ## 1. Guided Installation (Recommended)
-1. Extract `adaptrun-engine-v5.10.0-windows.zip` to a temporary folder (or Downloads).
+1. Extract `adaptrun-engine-v5.11.0-windows.zip` to a temporary folder (or Downloads).
 2. Double-click **`Install-AdaptRun.bat`**.
 3. Follow the prompts:
    - Automatically detects Python 3.10+ (or offers 1-click user-scope Python 3.12 install via `winget`).

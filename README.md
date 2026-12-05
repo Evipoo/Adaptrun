@@ -1,4 +1,4 @@
-# AdaptRun Engine v5.10.0
+# AdaptRun Engine v5.11.0
 
 Self-hosted, local-first $N=1$ adaptive running training platform built with **FastAPI**, **SQLite (WAL mode)**, **Docker**, and a **6-tab modular vanilla JavaScript / Chart.js Progressive Web App (PWA)**.
 
