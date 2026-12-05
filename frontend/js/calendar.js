@@ -2,10 +2,326 @@ import { state, DOW_LABELS, escHtml, showToast, withBusyButton, updateActivePres
 import { apiFetch } from "./api.js";
 import { renderWorkoutStepBar, renderRepDebriefBox } from "./today.js";
 
+// ---------------------------------------------------------------------------
+// Mobile layout (<= 640px): Rolling (yesterday + today + 7 days) or Block (one row per week).
+// Desktop keeps the Mon–Sun grid below. Layout is chosen in JS because the markup differs.
+// ---------------------------------------------------------------------------
+export const CAL_MOBILE_QUERY = "(max-width: 640px)";
+const CAL_MODE_KEY = "adaptrun.calMobileMode";
+const ROLLING_WEEKS = 2;
+const ROLLING_PAST_WEEKS = 1;
+
+function readStoredMode() {
+  try {
+    return localStorage.getItem(CAL_MODE_KEY) === "block" ? "block" : "rolling";
+  } catch (_) {
+    return "rolling";
+  }
+}
+
+const calLayout = {
+  mql: null,
+  mode: readStoredMode(),
+  blockWeeks: 4,
+  blockFocusWeek: null, // start_date of a week drilled into from Block, outside the rolling window
+};
+
+export function isCalendarMobile() {
+  return !!(calLayout.mql && calLayout.mql.matches);
+}
+
+function activeWeeksCount() {
+  return isCalendarMobile() ? calLayout.blockWeeks : state.calendarWeeksCount;
+}
+
 export function setCalendarWeeks(w) {
-  state.calendarWeeksCount = w;
+  if (isCalendarMobile()) {
+    calLayout.blockWeeks = w;
+    calLayout.blockFocusWeek = null;
+  } else {
+    state.calendarWeeksCount = w;
+  }
   updateActivePreset("data-calweeks", w);
   refreshCalendar();
+}
+
+export function setCalendarMobileMode(mode) {
+  calLayout.mode = mode === "block" ? "block" : "rolling";
+  calLayout.blockFocusWeek = null;
+  state.selectedCalDate = null;
+  try { localStorage.setItem(CAL_MODE_KEY, calLayout.mode); } catch (_) { /* private mode */ }
+  applyCalendarLayoutClasses();
+  renderFromCacheOrRefetch();
+}
+
+export function toggleSwapForm(forceOpen) {
+  const panel = document.getElementById("calendar");
+  const btn = document.getElementById("calSwapToggle");
+  if (!panel) return;
+  const open = typeof forceOpen === "boolean" ? forceOpen : !panel.classList.contains("cal-swap-open");
+  panel.classList.toggle("cal-swap-open", open);
+  if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function applyCalendarLayoutClasses() {
+  const panel = document.getElementById("calendar");
+  if (!panel) return;
+  const mobile = isCalendarMobile();
+  panel.classList.toggle("cal-mobile", mobile);
+  panel.classList.toggle("cal-rolling", mobile && calLayout.mode === "rolling");
+  panel.classList.toggle("cal-block", mobile && calLayout.mode === "block");
+  document.querySelectorAll("[data-calmode]").forEach(el => {
+    const on = el.getAttribute("data-calmode") === calLayout.mode;
+    el.classList.toggle("active", on);
+    el.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+  updateActivePreset("data-calweeks", activeWeeksCount());
+}
+
+// What the current layout needs from /api/calendar.
+function wantedFetchParams() {
+  const showPastEl = document.getElementById("calShowPast");
+  const showPast = (showPastEl && showPastEl.checked) ? 1 : 0;
+  if (isCalendarMobile() && calLayout.mode === "rolling") {
+    return { weeks: ROLLING_WEEKS, pastWeeks: ROLLING_PAST_WEEKS };
+  }
+  return { weeks: activeWeeksCount(), pastWeeks: showPast };
+}
+
+// Rolling only needs yesterday..today+7, so any response with >= 2 forward weeks and
+// last week included covers it. Block and desktop need the exact horizon.
+function cacheCovers(cal, want) {
+  if (!cal || !Array.isArray(cal.weeks)) return false;
+  const haveWeeks = Number(cal.weeks_requested);
+  const havePast = Number(cal.past_weeks);
+  if (isCalendarMobile() && calLayout.mode === "rolling") {
+    return haveWeeks >= want.weeks && havePast >= want.pastWeeks;
+  }
+  return haveWeeks === want.weeks && havePast === want.pastWeeks;
+}
+
+function renderFromCacheOrRefetch() {
+  const cal = state.lastCalendarData;
+  if (cal && cacheCovers(cal, wantedFetchParams())) {
+    renderCalendar(cal);
+  } else if (cal) {
+    renderCalendar(cal); // show something immediately, then fetch the right horizon
+    refreshCalendar();
+  }
+}
+
+export function initCalendarLayout() {
+  if (!window.matchMedia) return;
+  calLayout.mql = window.matchMedia(CAL_MOBILE_QUERY);
+  const onChange = () => {
+    state.selectedCalDate = null;
+    const detail = document.getElementById("calDayDetail");
+    if (detail) detail.style.display = "none";
+    applyCalendarLayoutClasses();
+    renderFromCacheOrRefetch();
+  };
+  if (calLayout.mql.addEventListener) calLayout.mql.addEventListener("change", onChange);
+  else if (calLayout.mql.addListener) calLayout.mql.addListener(onChange);
+  applyCalendarLayoutClasses();
+}
+
+// ---------------------------------------------------------------------------
+// Calendar view model: response + mode -> rows. Pure; no DOM access.
+// ---------------------------------------------------------------------------
+function dayTypeClass(d) {
+  const wtUp = String(d.workout_type || "").toUpperCase();
+  if (wtUp === "REST") return "rest";
+  if (wtUp === "RACE_EXECUTION" || (d.races && d.races.length)) return "race";
+  if (wtUp === "LONG_RUN" || wtUp === "RACE_PACE_LONG" || wtUp === "B2B_FATIGUE_RUN") return "type-long";
+  if (wtUp === "THRESHOLD" || wtUp === "VO2MAX" || wtUp === "TEMPO_Z3") return "type-quality";
+  if (wtUp === "HILL_REPS" || wtUp === "SUSTAINED_CLIMB" || wtUp === "DOWNHILL_CONDITIONING") return "type-hills";
+  return "type-easy";
+}
+
+function weatherFlag(w) {
+  if (!w) return null;
+  const lvl = String(w.level || "").toUpperCase();
+  const parts = [];
+  if (w.is_heavy_rain_or_storm) parts.push("Storm/rain");
+  else if (w.is_rainy) parts.push(`Rain ${Math.round(w.precip_prob || 0)}%`);
+  if (w.is_strong_wind) parts.push(`Wind ${Math.round(w.wind_kph || 0)} km/h`);
+  if (lvl === "WARM" || lvl === "HOT" || lvl === "EXTREME") parts.push(`${lvl[0]}${lvl.slice(1).toLowerCase()} ${w.temp_c}°C`);
+  if (!parts.length) return null;
+  const severe = !!w.is_heavy_rain_or_storm || lvl === "HOT" || lvl === "EXTREME";
+  return { label: parts.join(", "), severe };
+}
+
+export function toDayRow(d, weatherByDate) {
+  const wtUp = String(d.workout_type || "").toUpperCase();
+  const isRest = wtUp === "REST";
+  const isDone = wtUp === "COMPLETED_RUN" || !!d.is_completed;
+  const race = (d.races && d.races.length) ? d.races[0] : null;
+  return {
+    kind: "day",
+    date: d.date,
+    weekday: d.weekday,
+    shortDate: String(d.date || "").slice(5),
+    isToday: !!d.is_today,
+    isPast: !!d.is_past,
+    isDone,
+    isRest,
+    typeClass: dayTypeClass(d),
+    badgeClass: calBadgeClass(d.workout_type),
+    badgeLabel: isDone ? "DONE" : calShortType(d.workout_type),
+    title: d.title || "",
+    km: d.estimated_km,
+    duration: d.duration_fmt,
+    race: race ? { name: race.name, priority: race.priority } : null,
+    swapped: !!d.is_date_override,
+    weather: weatherFlag(weatherByDate[d.date]),
+  };
+}
+
+function toWeekRow(wk) {
+  return {
+    kind: "week",
+    startDate: wk.start_date,
+    range: `${String(wk.start_date).slice(5)} – ${String(wk.end_date).slice(5)}`,
+    tag: wk.is_current_week ? "THIS WEEK" : (wk.is_past_week ? "LAST WEEK" : `W+${wk.week_index}`),
+    tagClass: wk.is_current_week ? "blue" : (wk.is_past_week ? "green" : "purple"),
+    isCurrent: !!wk.is_current_week,
+    isPast: !!wk.is_past_week,
+    phase: wk.phase || "",
+    km: wk.estimated_total_km,
+    time: wk.estimated_time_fmt,
+    actual: !!wk.is_past_week,
+    runs: wk.run_days_count,
+  };
+}
+
+export function buildCalendarViewModel(cal, { mode = "rolling", focusWeek = null } = {}) {
+  const weeks = (cal && Array.isArray(cal.weeks)) ? cal.weeks : [];
+  const weatherByDate = {};
+  ((cal && cal.weather_forecast_5d) || []).forEach(w => { if (w && w.date) weatherByDate[w.date] = w; });
+  const allDays = weeks.flatMap(wk => wk.days || []);
+  const cur = weeks.find(wk => wk.is_current_week);
+  const summary = cur ? {
+    km: cur.estimated_total_km,
+    time: cur.estimated_time_fmt,
+    doneKm: cur.completed_km > 0 ? cur.completed_km : null,
+  } : null;
+
+  const todayIdx = allDays.findIndex(d => d.is_today);
+  const rollingDates = todayIdx >= 0
+    ? allDays.slice(Math.max(0, todayIdx - 1), todayIdx + 8).map(d => d.date)
+    : [];
+
+  if (mode === "block" && focusWeek) {
+    const wk = weeks.find(w => w.start_date === focusWeek);
+    if (wk) return { summary, mode, focusWeek: toWeekRow(wk), rows: (wk.days || []).map(d => toDayRow(d, weatherByDate)) };
+  }
+  if (mode === "block") {
+    return {
+      summary,
+      mode,
+      rows: weeks.map(wk => ({
+        ...toWeekRow(wk),
+        overlapsRolling: (wk.days || []).some(d => rollingDates.includes(d.date)),
+      })),
+    };
+  }
+  const rows = todayIdx >= 0
+    ? allDays.slice(Math.max(0, todayIdx - 1), todayIdx + 8).map(d => toDayRow(d, weatherByDate))
+    : [];
+  return { summary, mode, rows };
+}
+
+// ---------------------------------------------------------------------------
+// Mobile rendering
+// ---------------------------------------------------------------------------
+function renderDayRowHtml(r, expanded, detailHtml) {
+  const cls = ["cal-row", r.typeClass];
+  if (r.isToday) cls.push("today");
+  if (r.isPast) cls.push("past");
+  if (r.isDone) cls.push("done");
+  if (r.isRest) cls.push("rest");
+  if (expanded) cls.push("expanded");
+  const detailId = `calRowDetail-${r.date}`;
+  const markers = [
+    r.race ? `<span class="badge purple">${escHtml(r.race.priority)}-Race: ${escHtml(r.race.name)}</span>` : "",
+    r.swapped ? `<span class="badge amber cal-row-mark">SWAPPED</span>` : "",
+    r.weather ? `<span class="badge ${r.weather.severe ? "red" : "amber"} cal-row-mark cal-row-weather" title="${escHtml(r.weather.label)}">${escHtml(r.weather.label)}</span>` : "",
+  ].join("");
+  const metrics = r.isRest
+    ? ""
+    : `<span class="cal-row-metrics"><span class="cal-row-km">${escHtml(r.km)} km</span><span class="cal-row-dur">${escHtml(r.duration)}</span></span>`;
+  return `
+    <li class="cal-row-item">
+      <button type="button" class="${cls.join(" ")}" data-cal-date="${escHtml(r.date)}" aria-expanded="${expanded ? "true" : "false"}" aria-controls="${detailId}">
+        <span class="cal-row-date"><span class="cal-row-dow">${escHtml(r.weekday)}</span><span class="cal-row-md">${escHtml(r.shortDate)}</span></span>
+        <span class="cal-row-main">
+          <span class="cal-row-head"><span class="badge ${r.badgeClass}">${r.isToday ? "TODAY • " : ""}${escHtml(r.badgeLabel)}</span>${r.isRest ? "" : `<span class="cal-row-title">${escHtml(r.title)}</span>`}</span>
+          ${markers ? `<span class="cal-row-marks">${markers}</span>` : ""}
+        </span>
+        ${metrics}
+      </button>
+      ${expanded ? `<div class="cal-row-detail" id="${detailId}">${detailHtml}</div>` : ""}
+    </li>
+  `;
+}
+
+function renderWeekRowHtml(r) {
+  const cls = ["cal-week-line"];
+  if (r.isCurrent) cls.push("current");
+  if (r.isPast) cls.push("past");
+  return `
+    <li class="cal-row-item">
+      <button type="button" class="${cls.join(" ")}" data-cal-week="${escHtml(r.startDate)}">
+        <span class="cal-row-date"><span class="cal-row-md">${escHtml(r.range)}</span><span class="badge ${r.tagClass}">${escHtml(r.tag)}</span></span>
+        <span class="cal-row-main"><span class="cal-week-phase">${escHtml(r.phase)}</span><span class="cal-week-runs">${escHtml(r.runs)} run${r.runs === 1 ? "" : "s"}</span></span>
+        <span class="cal-row-metrics"><span class="cal-row-km">${escHtml(r.km)} km</span><span class="cal-row-dur">${r.actual ? "" : "~"}${escHtml(r.time)}</span></span>
+      </button>
+    </li>
+  `;
+}
+
+function renderMobileCalendar(cal, boardEl) {
+  const vm = buildCalendarViewModel(cal, { mode: calLayout.mode, focusWeek: calLayout.blockFocusWeek });
+  const sumEl = document.getElementById("calMobileSummary");
+  if (sumEl) {
+    sumEl.innerHTML = vm.summary
+      ? `<strong>This week</strong> ${escHtml(vm.summary.km)} km &bull; ${escHtml(vm.summary.time)} planned${vm.summary.doneKm != null ? ` &bull; <span class="cal-sum-done">${escHtml(vm.summary.doneKm)} km done</span>` : ""}`
+      : "";
+  }
+  if (!vm.rows.length) {
+    boardEl.innerHTML = `<div class="empty-state"><strong>No days to show</strong>The calendar response did not include today.</div>`;
+    return;
+  }
+  const rowsHtml = vm.rows.map(r => {
+    if (r.kind === "week") return renderWeekRowHtml(r);
+    const expanded = state.selectedCalDate === r.date;
+    const day = state.calDaysByDate[r.date];
+    return renderDayRowHtml(r, expanded, expanded && day ? calendarDayDetailHtml(day, { inline: true }) : "");
+  }).join("");
+  const backHtml = vm.focusWeek
+    ? `<div class="cal-focus-head"><button type="button" class="secondary sm" data-cal-week-back>&larr; All weeks</button><span><strong>${escHtml(vm.focusWeek.range)}</strong> &bull; ${escHtml(vm.focusWeek.phase)}</span></div>`
+    : "";
+  const listCls = vm.mode === "block" && !vm.focusWeek ? "cal-list cal-list-weeks" : "cal-list cal-list-days";
+  boardEl.innerHTML = `${backHtml}<ul class="${listCls}">${rowsHtml}</ul>`;
+}
+
+export function openCalendarWeek(startDate) {
+  const vm = buildCalendarViewModel(state.lastCalendarData, { mode: "block" });
+  const row = vm.rows.find(r => r.startDate === startDate);
+  if (!row) return;
+  if (row.overlapsRolling) {
+    setCalendarMobileMode("rolling");
+    return;
+  }
+  calLayout.blockFocusWeek = startDate;
+  state.selectedCalDate = null;
+  renderCalendar(state.lastCalendarData);
+}
+
+export function closeCalendarWeek() {
+  calLayout.blockFocusWeek = null;
+  state.selectedCalDate = null;
+  renderCalendar(state.lastCalendarData);
 }
 
 export function calBadgeClass(wt) {
@@ -44,6 +360,13 @@ export function renderSwapStatus(dateOverrides) {
   const clearBtn = document.getElementById("clearSwapsBtn");
   const badge = document.getElementById("swapOverridesBadge");
   if (clearBtn) clearBtn.style.display = keys.length ? "inline-flex" : "none";
+  const countEl = document.getElementById("calSwapCount");
+  const resetMobile = document.getElementById("calSwapResetMobile");
+  if (countEl) {
+    countEl.textContent = `${keys.length} active`;
+    countEl.style.display = keys.length ? "inline-flex" : "none";
+  }
+  if (resetMobile) resetMobile.style.display = keys.length ? "inline-flex" : "none";
   if (badge) {
     badge.innerHTML = keys.length
       ? `<strong>${keys.length} active ad-hoc swap override(s):</strong> ${keys.sort().map(k => `${escHtml(k)} (${escHtml(ov[k].role.replace("PIN_", ""))})`).join(", ")}`
@@ -99,7 +422,15 @@ export function renderCalendar(cal) {
 
   if (!cal || !Array.isArray(cal.weeks) || !cal.weeks.length) {
     sumEl.innerHTML = "";
+    const mSum = document.getElementById("calMobileSummary");
+    if (mSum) mSum.innerHTML = "";
     boardEl.innerHTML = `<div class="empty-state"><strong>No calendar data available</strong>Sync activities or wellness data to build your training calendar.</div>`;
+    return;
+  }
+
+  cal.weeks.forEach(wk => (wk.days || []).forEach(d => { state.calDaysByDate[d.date] = d; }));
+  if (isCalendarMobile()) {
+    renderMobileCalendar(cal, boardEl);
     return;
   }
 
@@ -151,7 +482,6 @@ export function renderCalendar(cal) {
     `;
 
     const dayCards = (wk.days || []).map(d => {
-      state.calDaysByDate[d.date] = d;
       const clsParts = ["cal-day-card"];
       if (d.is_today) clsParts.push("today");
       if (d.is_past) clsParts.push("past");
@@ -201,45 +531,65 @@ export function renderCalendar(cal) {
   boardEl.innerHTML = headerHtml + rowsHtml;
 }
 
-export function inspectCalendarDay(dateIso) {
-  const day = state.calDaysByDate[dateIso];
-  const el = document.getElementById("calDayDetail");
-  if (!day || !el) return;
-  state.selectedCalDate = dateIso;
-  if (state.lastCalendarData) renderCalendar(state.lastCalendarData);
-
+export function calendarDayDetailHtml(day, { inline = false } = {}) {
   const bCls = calBadgeClass(day.workout_type);
   const stepBarHtml = (!day.is_past && day.workout_type !== "REST" && Array.isArray(day.steps) && day.steps.length)
     ? renderWorkoutStepBar(day.steps)
     : "";
+  const syntaxId = inline ? `calIcuSyntaxBox-${day.date}` : "calIcuSyntaxBox";
   const syntaxHtml = day.intervals_icu_syntax
     ? `<div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
          <span class="kpi-label">Intervals.icu Structured Workout Syntax</span>
-         <button type="button" class="secondary sm" onclick="copySyntax('calIcuSyntaxBox')">Copy Syntax</button>
+         <button type="button" class="secondary sm" onclick="copySyntax('${escHtml(syntaxId)}')">Copy Syntax</button>
        </div>
-       <pre id="calIcuSyntaxBox" class="mono">${escHtml(day.intervals_icu_syntax)}</pre>`
+       <pre id="${escHtml(syntaxId)}" class="mono">${escHtml(day.intervals_icu_syntax)}</pre>`
     : "";
   const swapActionBtn = !day.is_past
     ? `<button type="button" class="secondary sm" data-fill-swap="${escHtml(day.date)}">Use in Swap</button>`
     : "";
-
-  el.style.display = "block";
-  el.innerHTML = `
-    <h3>
+  const closeBtn = inline ? "" : `<button type="button" class="secondary sm" onclick="closeCalendarDayDetail()">Close</button>`;
+  const heading = inline
+    ? `<div class="cal-row-detail-head">
+         <span class="badge ${bCls}">${escHtml(day.workout_type)}</span>
+         <span class="badge blue">${day.estimated_km} km &bull; ${escHtml(day.duration_fmt)} &bull; ~${day.estimated_tss} TSS</span>
+         ${swapActionBtn}
+       </div>`
+    : `<h3>
       <span>${escHtml(day.weekday)} ${escHtml(day.date)} &mdash; ${escHtml(day.title)}</span>
       <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
         <span class="badge ${bCls}">${escHtml(day.workout_type)}</span>
         <span class="badge blue">${day.estimated_km} km &bull; ${escHtml(day.duration_fmt)} &bull; ~${day.estimated_tss} TSS</span>
         ${swapActionBtn}
-        <button type="button" class="secondary sm" onclick="closeCalendarDayDetail()">Close</button>
+        ${closeBtn}
       </div>
-    </h3>
+    </h3>`;
+  return `
+    ${heading}
     <p style="margin:0 0 6px;">${escHtml(day.summary)}</p>
     ${stepBarHtml}
     <div class="kpi-sub">${escHtml(day.note || "")}${day.logged_today_km ? ` &bull; Logged today: ${day.logged_today_km} km (${day.logged_today_min}m)` : ""}</div>
     ${day.rep_debrief ? renderRepDebriefBox(day.rep_debrief, day.date || "", null, { compact: true }) : ""}
     ${syntaxHtml}
   `;
+}
+
+export function inspectCalendarDay(dateIso) {
+  const day = state.calDaysByDate[dateIso];
+  if (!day) return;
+  if (isCalendarMobile()) {
+    // Accordion: one open at a time, tap again to collapse.
+    state.selectedCalDate = state.selectedCalDate === dateIso ? null : dateIso;
+    if (state.lastCalendarData) renderCalendar(state.lastCalendarData);
+    const btn = document.querySelector(`#calendarBoard [data-cal-date="${CSS.escape(dateIso)}"]`);
+    if (btn) btn.focus({ preventScroll: true });
+    return;
+  }
+  const el = document.getElementById("calDayDetail");
+  if (!el) return;
+  state.selectedCalDate = dateIso;
+  if (state.lastCalendarData) renderCalendar(state.lastCalendarData);
+  el.style.display = "block";
+  el.innerHTML = calendarDayDetailHtml(day);
 }
 
 export function closeCalendarDayDetail() {
@@ -256,10 +606,9 @@ export async function refreshCalendar() {
   const planned = document.getElementById("plannedSelect").value;
   const modality = document.getElementById("modalitySelect").value;
   const tm = isTreadmillEnabled() ? "true" : "false";
-  const showPastEl = document.getElementById("calShowPast");
-  const pastWeeks = (showPastEl && showPastEl.checked) ? 1 : 0;
+  const { weeks, pastWeeks } = wantedFetchParams();
   try {
-    const data = await apiFetch(`/api/calendar?weeks=${state.calendarWeeksCount}&past_weeks=${pastWeeks}&planned_type=${planned}&modality=${modality}&indoor_treadmill=${tm}`);
+    const data = await apiFetch(`/api/calendar?weeks=${weeks}&past_weeks=${pastWeeks}&planned_type=${planned}&modality=${modality}&indoor_treadmill=${tm}`);
     if (reqId !== calReqSeq) return;
     renderCalendar(data);
   } catch (err) {

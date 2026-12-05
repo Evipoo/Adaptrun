@@ -467,10 +467,15 @@ def test_v5100_frontend_version_and_docs_wiring():
     readme = open(os.path.join(base_dir, "README.md"), encoding="utf-8").read()
     features = open(os.path.join(base_dir, "FEATURES.md"), encoding="utf-8").read()
 
-    assert "v5.10.0" in html
-    assert "adaptrun-v5.10.0" in sw
-    assert "v5.10.0" in css
-    assert "v5.10.0" in readme
+    # The release version must be consistent everywhere; v5.10.0 stays documented in FEATURES.md.
+    import re
+    main_py = open(os.path.join(base_dir, "backend", "main.py"), encoding="utf-8").read()
+    ver = re.search(r'version="([0-9.]+)"', main_py).group(1)
+    assert f"v{ver}" in html
+    assert f"adaptrun-v{ver}" in sw
+    assert f"v{ver}" in css
+    assert f"v{ver}" in readme
+    assert f"v{ver}" in features
     assert "v5.10.0" in features
     for fn_name in ("enableTreadmillQuick", "applyQualityTssModifier", "clearQualityTssModifier", "switchTab"):
         assert f"export " in today_js if fn_name != "switchTab" else True

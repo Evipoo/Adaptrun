@@ -1,0 +1,4 @@
+# Dev/test-only dependencies (not used by the installers).
+# Browser tests: pip install -r requirements-dev.txt && python -m playwright install chromium
+-r requirements.txt
+playwright>=1.40

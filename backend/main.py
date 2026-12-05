@@ -77,7 +77,7 @@ async def lifespan(app: FastAPI):
     finally:
         stop_background_scheduler()
 
-app = FastAPI(title="AdaptRun Engine v5.10.0", version="5.10.0", lifespan=lifespan)
+app = FastAPI(title="AdaptRun Engine v5.11.0", version="5.11.0", lifespan=lifespan)
 
 def _extract_request_token(request) -> str:
     auth = request.headers.get("authorization", "")
