@@ -84,6 +84,7 @@ class SanitizedActivity(ActivityIn):
     cadence_lock_flagged: bool = False
     gps_spike_flagged: bool = False
     pa_hr_valid: bool = False
+    pa_hr_heat_confounded: bool = False  # Outdoor YELLOW+ WBGT run with Pa:Hr drift > alert (thermal, not fatigue)
     sanitized_tss: float = 0.0
     mechanical_load: float = 0.0
     neuromuscular_load: float = 0.0

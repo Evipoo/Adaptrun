@@ -2,6 +2,10 @@ from typing import List, Tuple
 from datetime import timedelta
 from .models import ActivityIn, SanitizedActivity, WellnessDay, VALID_RUN_SPORTS, VALID_STRENGTH_SPORTS, name_has
 from .config import EngineConfig
+from .weather import compute_wbgt_shade_c, classify_acsm_wbgt_band
+
+PA_HR_HEAT_CONFOUND_WBGT_C = 22.3  # ACSM YELLOW shade-WBGT floor
+INDOOR_NAME_TOKENS = ("treadmill", "indoor", "zwift")
 
 UPPER_ONLY_KEYWORDS = ("upper", "arm", "arms", "chest", "back", "shoulder", "core", "abs", "mobility", "yoga", "stretch")
 LOWER_BODY_KEYWORDS = ("lower", "leg", "legs", "squat", "deadlift", "lunge", "plyo", "calf", "hamstring", "glute", "full body", "heavy", "strength", "kettlebell")
@@ -104,6 +108,7 @@ def sanitize_activity(
     cadence_lock = False
     gps_spike = False
     pa_hr_valid = False
+    pa_hr_heat_confounded = False
 
     is_run = act.sport_type in VALID_RUN_SPORTS
     pace = act.gap_sec_km or act.avg_pace_sec_km
@@ -156,10 +161,21 @@ def sanitize_activity(
             if (act.sport_type == "Run" and act.gap_sec_km is not None and act.gap_sec_km > 0)
             else cfg.pa_hr_max_elev_gain_per_km
         )
+        # Heat confound: outdoor YELLOW+ shade WBGT drift above the alert threshold reflects acute
+        # thermoregulatory cardiac drift, not hidden aerobic fatigue. Stable (<= alert) warm runs stay valid.
+        is_indoor = act.sport_type == "VirtualRun" or any(tok in (act.name or "").lower() for tok in INDOOR_NAME_TOKENS)
+        wbgt_c = None
+        if not is_indoor and act.temp_c is not None and act.dew_point_c is not None:
+            wbgt_c = compute_wbgt_shade_c(float(act.temp_c), float(act.dew_point_c))
+        alert = float(cfg.pa_hr_decoupling_alert)
+        if wbgt_c is not None and wbgt_c >= PA_HR_HEAT_CONFOUND_WBGT_C and float(act.pa_hr_decoupling) > alert:
+            pa_hr_heat_confounded = True
+
         if (
             act.duration_min >= cfg.pa_hr_min_duration_min
             and not act.is_interval_or_race
             and elev_per_km_gate <= max_elev_gate
+            and not pa_hr_heat_confounded
         ):
             pa_hr_valid = True
         else:
@@ -170,6 +186,11 @@ def sanitize_activity(
                 reasons.append("interval/race session")
             if elev_per_km_gate > max_elev_gate:
                 reasons.append(f"hilly ({elev_per_km_gate:.1f} m/km)")
+            if pa_hr_heat_confounded:
+                reasons.append(
+                    f"heat-confounded: {float(act.pa_hr_decoupling):.1f}% drift > {alert:g}% at shade WBGT "
+                    f"{wbgt_c:.1f}°C {classify_acsm_wbgt_band(wbgt_c)}; excluded from readiness strain"
+                )
             notes.append(f"Pa:Hr gated off ({', '.join(reasons)}).")
 
     # 4. Sanitized Systemic TSS (with hr_load / power_load telemetry fallback)
@@ -207,6 +228,7 @@ def sanitize_activity(
         cadence_lock_flagged=cadence_lock,
         gps_spike_flagged=gps_spike,
         pa_hr_valid=pa_hr_valid,
+        pa_hr_heat_confounded=pa_hr_heat_confounded,
         sanitized_tss=sanitized_tss,
         mechanical_load=mech_load,
         neuromuscular_load=nm_load,

@@ -812,7 +812,8 @@ def compute_daily_metrics(
         injury_event = any(a.injury_flag for a in day_acts) or (tag_upper == "INJURY")
 
         # Internal/External Cardiac Cost Drift (hr_load / pace_load >= cc_ratio_thresh * 60d median on >=10 baseline runs).
-        # Note: Heart-rate-based internal/external load drift is confounded by Heat Stress (thermal cardiac drift).
+        # Note: Heart-rate-based internal/external load drift is confounded by Heat Stress (thermal cardiac drift);
+        # heat-gated Pa:Hr runs (`pa_hr_heat_confounded`) are excluded from both today's ratio and the baseline.
         cc_ratio_thresh = float(getattr(cfg, "cardiac_cost_drift_ratio", 1.22))
         cutoff_cc = d - timedelta(days=60)
         while cardiac_cost_60d_deque and cardiac_cost_60d_deque[0][0] < cutoff_cc:
@@ -822,6 +823,7 @@ def compute_daily_metrics(
             if (
                 a.sport_type in VALID_RUN_SPORTS
                 and not a.cadence_lock_flagged
+                and not a.pa_hr_heat_confounded
                 and a.hr_load is not None
                 and a.pace_load is not None
                 and float(a.hr_load) > 5.0
