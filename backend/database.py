@@ -141,13 +141,21 @@ def _merge_feedback(incoming: ActivityIn, existing: ActivityIn) -> ActivityIn:
     return incoming.model_copy(update=updates) if updates else incoming
 
 _AMBIENT_FIELDS = ("temp_c", "dew_point_c", "start_hour")
+# Stream-derived values persisted locally (Intervals.icu often returns `decoupling: null`); an omitted
+# incoming value must never erase them on a later sync, while a fresh upstream value still wins.
+_PRESERVE_IF_OMITTED_FIELDS = _AMBIENT_FIELDS + ("pa_hr_decoupling",)
+
+# Activity stream cache horizon: 365d backfill window (SEASONAL_365D LT1 / 186-365d LT2 fallbacks) + 5d slack.
+STREAM_BACKFILL_WINDOW_DAYS = 365
+STREAM_RETENTION_DAYS = STREAM_BACKFILL_WINDOW_DAYS + 5
 
 def _merge_ambient(incoming: ActivityIn, existing: ActivityIn) -> ActivityIn:
-    """Keeps stored ambient temp / dew point / local start hour when the incoming sync row omits them
-    (Intervals.icu rarely reports weather; Open-Meteo backfills must survive later delta syncs)."""
+    """Keeps stored ambient temp / dew point / local start hour and stream-computed Pa:Hr Decoupling when the
+    incoming sync row omits them (Intervals.icu rarely reports weather or decoupling; Open-Meteo and stream
+    backfills must survive later delta syncs)."""
     updates = {
         fld: getattr(existing, fld)
-        for fld in _AMBIENT_FIELDS
+        for fld in _PRESERVE_IF_OMITTED_FIELDS
         if getattr(incoming, fld, None) is None and getattr(existing, fld, None) is not None
     }
     return incoming.model_copy(update=updates) if updates else incoming
@@ -743,7 +751,11 @@ def load_hr_curve_points(db_path: Optional[str] = None) -> List[dict]:
 
 
 def save_activity_streams(streams: List[dict], db_path: Optional[str] = None) -> int:
-    """Upserts cached per-activity telemetry streams (or UNAVAILABLE negative markers) in SQLite."""
+    """
+    Upserts cached per-activity telemetry streams (or UNAVAILABLE negative markers) in SQLite.
+    Items carrying a numeric `pa_hr_decoupling` (stream-computed) also fill the stored activity row's missing
+    `pa_hr_decoupling` in the same transaction; existing upstream values are never overwritten.
+    """
     if not streams:
         return 0
     conn = get_conn(DB_PATH if db_path is None else db_path)
@@ -780,6 +792,8 @@ def save_activity_streams(streams: List[dict], db_path: Optional[str] = None) ->
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (act_id, act_date, status, step_sec, payload_json, f_date),
             )
+            if status == "OK" and item.get("pa_hr_decoupling") is not None:
+                _fill_missing_pahr_cur(cur, act_id, float(item["pa_hr_decoupling"]))
             saved += 1
         conn.commit()
     except Exception:
@@ -790,6 +804,21 @@ def save_activity_streams(streams: List[dict], db_path: Optional[str] = None) ->
     if saved > 0:
         _bump_db_version()
     return saved
+
+
+def _fill_missing_pahr_cur(cur: sqlite3.Cursor, activity_id: str, pa_hr_pct: float) -> bool:
+    """Sets `pa_hr_decoupling` on a stored activity only when it is currently missing."""
+    row = cur.execute("SELECT payload FROM activities WHERE activity_id = ?", (activity_id,)).fetchone()
+    if row is None:
+        return False
+    act = ActivityIn.model_validate_json(row["payload"])
+    if act.pa_hr_decoupling is not None:
+        return False
+    cur.execute(
+        "UPDATE activities SET payload = ? WHERE activity_id = ?",
+        (act.model_copy(update={"pa_hr_decoupling": round(pa_hr_pct, 2)}).model_dump_json(), activity_id),
+    )
+    return True
 
 
 def load_activity_streams(cutoff_date: Optional[date] = None, db_path: Optional[str] = None) -> Dict[str, dict]:
@@ -835,7 +864,7 @@ def load_cached_stream_ids(db_path: Optional[str] = None, include_unavailable: b
     return {str(r["activity_id"]) for r in rows if r["activity_id"]}
 
 
-def prune_old_activity_streams(keep_days: int = 185, db_path: Optional[str] = None, today_ref: Optional[date] = None) -> int:
+def prune_old_activity_streams(keep_days: int = STREAM_RETENTION_DAYS, db_path: Optional[str] = None, today_ref: Optional[date] = None) -> int:
     """Deletes cached streams older than `keep_days` to bound SQLite storage."""
     ref_d = today_ref or date.today()
     cutoff = (ref_d - timedelta(days=max(30, int(keep_days)))).isoformat()

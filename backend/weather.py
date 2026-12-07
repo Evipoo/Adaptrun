@@ -540,7 +540,7 @@ def backfill_activities_ambient_weather(
 ) -> int:
     """
     Backfills missing `temp_c` / `dew_point_c` on outdoor running activities within the last
-    `lookback_days` (default 90; 180 when backfilling LT1 WBGT gates) using Open-Meteo's Historical Weather Archive API
+    `lookback_days` (default 90; 180 when backfilling LT1 WBGT gates, up to 365 for seasonal manual syncs) using Open-Meteo's Historical Weather Archive API
     at each activity's local `start_hour` (falling back to `default_hour` for rows lacking it).
     Returns the number of activities updated; swallows network/HTTP failures gracefully.
     """

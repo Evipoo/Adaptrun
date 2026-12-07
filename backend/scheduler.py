@@ -14,7 +14,7 @@ from .database import (
     DB_PATH, load_activities, load_wellness, load_races, load_prescriptions,
     save_activities, save_wellness, save_races, prune_missing_icu_races, save_prescriptions, save_settings,
     save_pace_curve_points, load_pace_curve_points, save_hr_curve_points, load_hr_curve_points,
-    load_activity_streams, create_rolling_backup, inspect_sqlite_counts
+    load_activity_streams, STREAM_RETENTION_DAYS, STREAM_BACKFILL_WINDOW_DAYS, create_rolling_backup, inspect_sqlite_counts
 )
 from .periodization import assemble_adaptation_bundle, build_14day_schedule
 from .intervals_client import IntervalsClient, backfill_activity_streams
@@ -387,7 +387,7 @@ def run_focus_delta_sync(
                     all_stored_acts,
                     db_path=db_path,
                     max_per_sync=10,
-                    window_days=180,
+                    window_days=STREAM_BACKFILL_WINDOW_DAYS,
                     sleep_sec=0.1,
                     today_ref=today,
                     retry_unavailable_if_empty=True,
@@ -507,7 +507,7 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
                     raw_all,
                     db_path=DB_PATH,
                     max_per_sync=15,
-                    window_days=180,
+                    window_days=STREAM_BACKFILL_WINDOW_DAYS,
                     sleep_sec=0.1,
                     today_ref=today,
                     retry_unavailable_if_empty=True,
@@ -516,7 +516,7 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
                 add_system_log("WARN", "scheduler", f"Morning stream backfill error: {exc}")
         pace_curves = load_pace_curve_points()
         hr_curves = load_hr_curve_points(db_path=DB_PATH)
-        act_streams = load_activity_streams(cutoff_date=today - timedelta(days=185), db_path=DB_PATH)
+        act_streams = load_activity_streams(cutoff_date=today - timedelta(days=STREAM_RETENTION_DAYS), db_path=DB_PATH)
         prefit_pace = estimate_threshold_pace_prefit(raw_all, cfg_snap, pace_curve_points=pace_curves)
         act_streams = presanitize_activity_streams(act_streams, threshold_pace_sec_km=prefit_pace)
         raw_enriched = enrich_activities_with_stream_pahr(raw_all, act_streams)

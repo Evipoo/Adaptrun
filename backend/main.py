@@ -28,7 +28,7 @@ from .database import (
     save_settings, load_settings, log_post_run_feedback, set_state_tag_atomic,
     seed_realistic_dataset, clear_all_training_data, replace_all_training_data,
     save_pace_curve_points, load_pace_curve_points, save_hr_curve_points, load_hr_curve_points,
-    load_activity_streams, get_db_version, _bump_db_version,
+    load_activity_streams, STREAM_RETENTION_DAYS, STREAM_BACKFILL_WINDOW_DAYS, get_db_version, _bump_db_version,
     create_sqlite_backup, create_rolling_backup, restore_sqlite_backup, restore_sqlite_from_path, has_only_seed_data
 )
 from .sanitizer import sanitize_activity, detect_data_gaps
@@ -313,7 +313,7 @@ def _get_engine_state(cfg_snap: Optional[EngineConfig] = None):
     races = load_races()
     pace_curves = load_pace_curve_points()
     hr_curves = load_hr_curve_points(db_path=DB_PATH)
-    act_streams = load_activity_streams(cutoff_date=today - timedelta(days=185), db_path=DB_PATH)
+    act_streams = load_activity_streams(cutoff_date=today - timedelta(days=STREAM_RETENTION_DAYS), db_path=DB_PATH)
     snap = cfg_snap or snapshot_config(cfg)
     # Pre-fit CS pace from raw activities (no stream dependency), then sanitize each cached stream
     # exactly once with CS/GAP-aware cadence-lock scrubbing and reuse it for Pa:Hr, zones, and TIZ.
@@ -1744,7 +1744,9 @@ def sync_from_intervals(req: IntervalsSyncRequest):
         newest = date.today()
         oldest = newest - timedelta(days=req.lookback_days)
         acts, well = client.fetch_multi_year(oldest, newest)
-        maybe_backfill_activities_weather(acts, snapshot_config(cfg), lookback_days=180)
+        # Seasonal (181-365d) runs need shade WBGT for the SEASONAL_365D LT1 drift gate
+        wx_lookback = max(180, min(365, int(req.lookback_days)))
+        maybe_backfill_activities_weather(acts, snapshot_config(cfg), lookback_days=wx_lookback)
         if req.replace_existing and (acts or well):
             backup_dir = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)) or ".", "backups")
             bak_path = create_rolling_backup(backup_dir, keep=4, prefix="pre-wipe", db_path=DB_PATH)
@@ -1783,7 +1785,7 @@ def sync_from_intervals(req: IntervalsSyncRequest):
                 all_stored_acts,
                 db_path=DB_PATH,
                 max_per_sync=30,
-                window_days=180,
+                window_days=STREAM_BACKFILL_WINDOW_DAYS,
                 sleep_sec=0.15,
                 today_ref=newest,
                 retry_unavailable_if_empty=True,

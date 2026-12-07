@@ -1515,41 +1515,54 @@ def backfill_activity_streams(
     activities: List[ActivityIn],
     db_path: str,
     max_per_sync: int = 15,
-    window_days: int = 180,
+    window_days: Optional[int] = None,
     sleep_sec: float = 0.15,
     today_ref: Optional[date] = None,
     retry_unavailable_if_empty: bool = False,
 ) -> dict:
     """
     Incrementally backfills missing per-activity telemetry streams over the last `window_days`
-    into SQLite `activity_streams`, capping requests per sync and stopping gracefully on HTTP 429.
-    Prioritizes >= 45m steady runs (newest first) ahead of shorter runs.
+    (default 365, so SEASONAL_365D LT1 and 186-365d LT2 stream fallbacks have data) into SQLite
+    `activity_streams`, capping requests per sync and stopping gracefully on HTTP 429.
+    Ordering: every `<= 180d` run first (>= 45m steady, then >= 20m, then short; newest first), then
+    `181-365d` seasonal steady/threshold (>= 20m) runs, so recent backfill speed is unaffected.
+    For steady >= 45m runs lacking `pa_hr_decoupling`, the stream-computed Pa:Hr Decoupling is persisted
+    onto the stored activity row in the same transaction as the stream (upstream values are never overwritten).
     Negative/unavailable markers are cached for 404/empty-HR runs so they are never re-fetched
     unless `retry_unavailable_if_empty=True` and zero OK streams are cached yet.
     """
-    from .database import load_cached_stream_ids, save_activity_streams, prune_old_activity_streams
+    from .database import (
+        load_cached_stream_ids, save_activity_streams, prune_old_activity_streams, STREAM_BACKFILL_WINDOW_DAYS,
+    )
+    from .hr_zones import compute_stream_pa_hr_decoupling
 
+    win = max(30, int(STREAM_BACKFILL_WINDOW_DAYS if window_days is None else window_days))
     ref_d = today_ref or date.today()
-    cutoff = ref_d - timedelta(days=max(30, int(window_days)))
+    cutoff = ref_d - timedelta(days=win)
+    recent_cutoff = ref_d - timedelta(days=180)
     if retry_unavailable_if_empty:
         ok_ids = load_cached_stream_ids(db_path, include_unavailable=False)
         cached_ids = set() if len(ok_ids) == 0 else load_cached_stream_ids(db_path, include_unavailable=True)
     else:
         cached_ids = load_cached_stream_ids(db_path, include_unavailable=True)
 
+    def _is_steady_45(a: ActivityIn) -> bool:
+        return float(a.duration_min or 0.0) >= 45.0 and not a.is_interval_or_race
+
     candidates = [
         a for a in (activities or [])
         if a.sport_type in VALID_RUN_SPORTS
         and float(a.duration_min or 0.0) >= 15.0
         and a.activity_date >= cutoff
+        # Seasonal (181-365d) runs only feed steady LT1 / >= 20m LT2 fallbacks; skip short ones
+        and (a.activity_date >= recent_cutoff or float(a.duration_min or 0.0) >= 20.0)
         and not str(a.activity_id or "").startswith(("csv_", "rpe_"))
         and str(a.activity_id) not in cached_ids
     ]
     candidates.sort(
         key=lambda a: (
-            0 if (float(a.duration_min or 0.0) >= 45.0 and not a.is_interval_or_race) else (
-                1 if float(a.duration_min or 0.0) >= 20.0 else 2
-            ),
+            0 if a.activity_date >= recent_cutoff else 1,
+            0 if _is_steady_45(a) else (1 if float(a.duration_min or 0.0) >= 20.0 else 2),
             -a.activity_date.toordinal(),
             str(a.activity_id),
         )
@@ -1564,20 +1577,30 @@ def backfill_activity_streams(
     rate_limited = False
     last_error: Optional[str] = None
     processed = 0
+    pahr_persisted = 0
 
     for idx, act in enumerate(batch):
         processed += 1
         try:
             stream = client.fetch_activity_streams(act.activity_id)
             if stream is not None:
-                to_save.append({
+                item = {
                     "activity_id": act.activity_id,
                     "activity_date": act.activity_date.isoformat(),
                     "status": "OK",
                     "sample_step_sec": int(stream.get("sample_step_sec", 1)),
                     "payload": stream,
                     "fetched_date": ref_d.isoformat(),
-                })
+                }
+                if act.pa_hr_decoupling is None and _is_steady_45(act):
+                    try:
+                        pahr_res = compute_stream_pa_hr_decoupling(stream)
+                    except Exception:
+                        pahr_res = None
+                    if pahr_res is not None:
+                        item["pa_hr_decoupling"] = pahr_res["pa_hr_pct"]
+                        pahr_persisted += 1
+                to_save.append(item)
                 fetched_ok += 1
             else:
                 to_save.append({
@@ -1605,10 +1628,11 @@ def backfill_activity_streams(
 
     if to_save:
         save_activity_streams(to_save, db_path=db_path)
-    prune_old_activity_streams(keep_days=int(window_days) + 5, db_path=db_path, today_ref=ref_d)
+    prune_old_activity_streams(keep_days=win + 5, db_path=db_path, today_ref=ref_d)
 
     return {
         "fetched_ok": fetched_ok,
+        "pahr_persisted": pahr_persisted,
         "marked_unavailable": marked_unavailable,
         "errors": errors,
         "rate_limited": rate_limited,
