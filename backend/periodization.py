@@ -261,7 +261,7 @@ def assemble_adaptation_bundle(
     metrics_upto = [m for m in (metrics or []) if str(m.get("date") or "")[:10] <= today.isoformat()]
     eff_metrics = metrics_upto if metrics_upto else (metrics or [])
     today_m_row = eff_metrics[-1] if eff_metrics else {}
-    heat_acc = compute_heat_acclimation(sanitized, ref_day=today)
+    heat_acc = compute_heat_acclimation(sanitized, ref_day=today, max_dampening_pct=cfg_snap.max_heat_dampening_pct)
     active_q_mod = get_active_quality_tss_modifier(cfg_snap, today, sanitized, zones)
     q_scale_val = float(active_q_mod["scale"]) if active_q_mod else 1.0
     if is_auto_mode and today_runs:
@@ -419,7 +419,7 @@ def predict_race_times(
     t_hm = t_10k * ((21.0975 / 10.0) ** 1.06)
 
     # Vickers & Vertosick (2016, Additional File 1) 1-race + weekly mileage marathon velocity equation
-    t_riegel_m = t_10k * ((42.195 / 10.0) ** 1.06)
+    t_riegel_m = t_10k * ((42.195 / 10.0) ** 1.07)
     v_riegel_m = 42195.0 / t_riegel_m
     weekly_miles = (float(weekly_km_28d) / 1.609344) if (weekly_km_28d is not None and float(weekly_km_28d) > 0) else 30.0
     v_vv = max(1.0, 0.16018617 + 0.83076202 * v_riegel_m + 0.06423826 * (weekly_miles / 10.0))

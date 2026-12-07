@@ -1,4 +1,4 @@
-import { state, DOW_LABELS, escHtml, showToast, withBusyButton, updateActivePreset, isTreadmillEnabled } from "./state.js";
+import { state, DOW_LABELS, escHtml, showToast, withBusyButton, updateActivePreset, isTreadmillEnabled, heatBandMeta } from "./state.js";
 import { apiFetch } from "./api.js";
 import { renderWorkoutStepBar, renderRepDebriefBox } from "./today.js";
 
@@ -136,19 +136,6 @@ function dayTypeClass(d) {
   if (wtUp === "THRESHOLD" || wtUp === "VO2MAX" || wtUp === "TEMPO_Z3") return "type-quality";
   if (wtUp === "HILL_REPS" || wtUp === "SUSTAINED_CLIMB" || wtUp === "DOWNHILL_CONDITIONING") return "type-hills";
   return "type-easy";
-}
-
-function heatBandMeta(level) {
-  const lvl = String(level || "GREEN").toUpperCase();
-  const severe = lvl === "RED" || lvl === "BLACK" || lvl === "HOT" || lvl === "EXTREME";
-  const moderate = lvl === "MODERATE" || lvl === "YELLOW" || lvl === "WARM";
-  return {
-    lvl,
-    severe,
-    moderate,
-    chipCls: severe ? "hot" : (moderate ? "warm" : ""),
-    badgeCls: severe ? "red" : (moderate ? "amber" : "green"),
-  };
 }
 
 function weatherFlag(w) {

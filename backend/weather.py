@@ -633,3 +633,35 @@ def backfill_activities_ambient_weather(
         if changed:
             updated += 1
     return updated
+
+
+def fetch_weather_for_config(cfg_snap) -> Optional[dict]:
+    """Fetches current run-hour forecast using weather coordinates and thresholds from `cfg_snap`."""
+    if not getattr(cfg_snap, "weather_enabled", False):
+        return None
+    return fetch_open_meteo_weather(
+        cfg_snap.weather_lat,
+        cfg_snap.weather_lon,
+        preferred_run_hour=cfg_snap.preferred_run_hour,
+        hr_fallback_threshold_c=cfg_snap.heat_hr_fallback_threshold_c,
+        hr_fallback_wbgt_c=cfg_snap.heat_hr_fallback_wbgt_c,
+    )
+
+
+def maybe_backfill_activities_weather(activities: list, cfg_snap) -> int:
+    """Safely backfills ambient temp/dew point on imported activities when weather coordinates are configured."""
+    if not (
+        getattr(cfg_snap, "weather_enabled", False)
+        and (float(getattr(cfg_snap, "weather_lat", 0.0) or 0.0) != 0.0 or float(getattr(cfg_snap, "weather_lon", 0.0) or 0.0) != 0.0)
+        and activities
+    ):
+        return 0
+    try:
+        return backfill_activities_ambient_weather(
+            activities,
+            cfg_snap.weather_lat,
+            cfg_snap.weather_lon,
+            default_hour=cfg_snap.preferred_run_hour,
+        )
+    except Exception:
+        return 0

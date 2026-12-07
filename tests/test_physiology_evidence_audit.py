@@ -1,7 +1,9 @@
 """Comprehensive regression suite for the AdaptRun Physiology & Model Evidence Audit (Models 1-8)."""
 from datetime import date, timedelta
 import math
+import os
 import statistics
+import tempfile
 
 import pytest
 
@@ -9,7 +11,12 @@ from backend.config import EngineConfig
 from backend.gpx_pacing import _grade_pace_multiplier, compute_gpx_course_difficulty, parse_gpx_course
 from backend.intervals_client import _is_wellness_flag_active, parse_intervals_activity, parse_intervals_wellness_row
 from backend.models import ActivityIn, RaceGoal, WellnessDay
-from backend.periodization import build_periodization_plan, predict_race_times, project_race_day_fitness_and_times
+from backend.periodization import (
+    assemble_adaptation_bundle,
+    build_periodization_plan,
+    predict_race_times,
+    project_race_day_fitness_and_times,
+)
 from backend.physiology import (
     _heat_adjust_ef,
     compute_adaptive_deload_status,
@@ -304,3 +311,239 @@ def test_81_vickers_vertosick_marathon_depends_on_weekly_km_not_ctl_or_pahr():
     # Invariant to CTL and Pa:Hr once failed stacked terms are removed
     assert p80_hi_ctl[3]["pace_sec_km"] == p80[3]["pace_sec_km"]
     assert p80_hi_ctl[2]["pace_sec_km"] == p80[2]["pace_sec_km"]
+
+    # Exact Vickers & Vertosick (2016) Additional File 1 Model 1 check using Riegel exponent 1.07
+    t_10k = (10000.0 - 180.0) / (1000.0 / 250.0)
+    t_r107 = t_10k * ((42.195 / 10.0) ** 1.07)
+    v_r107 = 42195.0 / t_r107
+    v_vv_expected = 0.16018617 + 0.83076202 * v_r107 + 0.06423826 * ((50.0 / 1.609344) / 10.0)
+    expected_m_pace = round((42195.0 / v_vv_expected) / 42.195, 1)
+    assert p50[3]["pace_sec_km"] == pytest.approx(expected_m_pace, abs=0.1)
+
+
+def test_assemble_bundle_passes_configured_max_heat_dampening_pct():
+    cfg = EngineConfig(max_heat_dampening_pct=60.0)
+    today = date(2026, 2, 10)
+    acts = []
+    for i in range(10):
+        a = ActivityIn(
+            activity_id=f"ha-{i}",
+            activity_date=today - timedelta(days=10 - i),
+            sport_type="Run",
+            name="Hot Run",
+            duration_min=60.0,
+            distance_km=10.0,
+            avg_hr=150.0,
+            avg_pace_sec_km=360.0,
+            gap_sec_km=360.0,
+            raw_tss=60.0,
+            temp_c=30.0,
+            dew_point_c=18.0,
+        )
+        acts.append(sanitize_activity(a, cfg))
+    well = [WellnessDay(day=today - timedelta(days=10 - i), hrv_rmssd=60.0, rhr=50.0, sleep_hours=7.5) for i in range(11)]
+    zones = estimate_lthr_and_zones(acts, well, cfg)
+    metrics = compute_daily_metrics(well, acts, cfg, zones_info=zones, extend_to_today=True, today_ref=today)
+    bundle = assemble_adaptation_bundle(
+        today=today,
+        sanitized=acts,
+        metrics=metrics,
+        zones=zones,
+        deload={"recommended": False, "streak_days": 0, "reasons": []},
+        races=[],
+        adherence={"compliance_throttle": False, "avg_compliance_14d": 100.0},
+        cfg_snap=cfg,
+    )
+    ha = bundle["heat_acclimation"]
+    expected = round(min(60.0, 60.0 * (ha["acclimation_pct"] / 100.0)), 1)
+    assert ha["acclimation_pct"] > 50.0
+    assert ha["pace_dampening_pct"] == pytest.approx(expected, abs=0.1)
+
+
+def test_365d_cs_fallback_no_mixed_decay_tilt_and_no_left_edge_bias():
+    cfg = EngineConfig()
+    ref = date(2026, 11, 1)
+    # True athlete hyperbolic curve: CS = 3.6 m/s, D' = 200 m -> D(t) = 3.6*t + 200
+    # Mix a <=90d short effort (age=20d) with a >90d long effort (age=200d) so 90d pool fails (only 1 point)
+    # and 365d fallback must NOT tilt CS/D' with unequal 1.0 vs 0.967 decay weights.
+    short_recent = sanitize_activity(ActivityIn(
+        activity_id="s_recent", activity_date=ref - timedelta(days=20), sport_type="Run", name="4m Effort",
+        duration_min=4.0, distance_km=(3.6 * 240.0 + 200.0) / 1000.0,
+        gap_sec_km=240.0 / ((3.6 * 240.0 + 200.0) / 1000.0),
+    ), cfg)
+    long_old = sanitize_activity(ActivityIn(
+        activity_id="l_old", activity_date=ref - timedelta(days=200), sport_type="Run", name="20m Effort",
+        duration_min=20.0, distance_km=(3.6 * 1200.0 + 200.0) / 1000.0,
+        gap_sec_km=1200.0 / ((3.6 * 1200.0 + 200.0) / 1000.0),
+    ), cfg)
+    fit_mixed = fit_critical_speed_model([short_recent, long_old], reference_date=ref)
+    assert fit_mixed["cs_model"] == "HYPERBOLIC_2P"
+    assert fit_mixed["cs_speed_ms"] == pytest.approx(3.6, abs=0.02)
+    assert fit_mixed["d_prime_m"] == pytest.approx(200.0, abs=10.0)
+
+    # Dense pace curve with left-edge points (2.6, 4.1, 6.6, 10.1, 15.1, 22.1m) AND midpoint points:
+    # midpoint selection picks near band midpoints instead of collapsing to every band's left edge.
+    dense_durs = [2.6, 3.25, 4.1, 5.25, 6.6, 8.25, 10.1, 12.5, 15.1, 18.5, 22.1, 28.5]
+    pts_dense = [
+        {"window_days": 90, "duration_sec": d * 60.0, "distance_m": 3.6 * (d * 60.0) + 200.0, "fetched_date": ref.isoformat()}
+        for d in dense_durs
+    ]
+    fit_dense = fit_critical_speed_model([], reference_date=ref, pace_curve_points=pts_dense)
+    assert fit_dense["cs_model"] == "HYPERBOLIC_2P"
+    used_durs = [p["duration_min"] for p in fit_dense["cs_points_used"]]
+    assert used_durs == [3.2, 5.2, 8.2, 12.5, 18.5, 28.5]
+
+
+def test_api_calibration_macrocycle_ramp_and_csv_weather_backfill(monkeypatch):
+    import asyncio
+    import io
+    from starlette.datastructures import UploadFile
+    import backend.main as M
+    import backend.database as DB
+    import backend.weather as W
+
+    with tempfile.TemporaryDirectory() as td:
+        test_db = os.path.join(td, "audit_api.db")
+        orig_db = DB.DB_PATH
+        orig_main_db = M.DB_PATH
+        orig_cfg_dump = M.cfg.export_persisted()
+        try:
+            DB.DB_PATH = test_db
+            M.DB_PATH = test_db
+            DB.init_db(test_db)
+            for fn_name in (
+                "load_activities",
+                "load_wellness",
+                "load_races",
+                "load_prescriptions",
+                "load_pace_curve_points",
+                "save_settings",
+                "save_activities",
+                "has_only_seed_data",
+            ):
+                orig_fn = getattr(DB, fn_name)
+                monkeypatch.setattr(M, fn_name, lambda *a, _f=orig_fn, **kw: _f(*a, db_path=test_db, **kw))
+            monkeypatch.setattr(M, "load_race_course", lambda rid: DB.load_race_course(rid, db_path=test_db))
+            monkeypatch.setattr(M, "get_backup_status", lambda *a, **kw: {"status": "ok"})
+            monkeypatch.setattr(M, "add_system_log", lambda *a, **kw: None)
+            with M._STATE_CACHE_LOCK:
+                M._STATE_CACHE["key"] = None
+                M._STATE_CACHE["value"] = None
+
+            today = date.today()
+            acts = [
+                ActivityIn(
+                    activity_id=f"seed-{i}",
+                    activity_date=today - timedelta(days=35 - i),
+                    sport_type="Run",
+                    name="Steady Run",
+                    duration_min=36.0,
+                    distance_km=6.0,
+                    avg_hr=145.0,
+                    avg_pace_sec_km=360.0,
+                    gap_sec_km=360.0,
+                    raw_tss=40.0,
+                )
+                for i in range(35)
+            ]
+            well = [
+                WellnessDay(day=today - timedelta(days=35 - i), hrv_rmssd=60.0, rhr=50.0, sleep_hours=7.5, state_tag="NORMAL")
+                for i in range(36)
+            ]
+            DB.save_activities(acts, db_path=test_db)
+            DB.save_wellness(well, db_path=test_db)
+
+            # 1. /api/calibration persists & clamps newly exposed heuristic fields
+            cal_resp = M.update_calibration(M.CalibrationRequest(
+                macrocycle_ramp_pct=0.14,
+                ctl_scale_min=15.0,
+                ctl_scale_max=100.0,
+                ctl_factor_min=0.70,
+                ctl_factor_max=1.35,
+                mech_acwr_caution=1.45,
+                vert_acwr_block=1.55,
+                loss_acwr_block=1.40,
+                vert_chronic_floor_m_day=42.0,
+                strength_nm_threshold_multiplier=0.90,
+                strength_nm_fallback_threshold=35.0,
+                enable_heavy_strength_guard=False,
+                assume_generic_strength_is_lower_body=False,
+            ))["calibration"]
+            assert cal_resp["macrocycle_ramp_pct"] == pytest.approx(0.14)
+            assert cal_resp["ctl_scale_min"] == pytest.approx(15.0)
+            assert cal_resp["ctl_scale_max"] == pytest.approx(100.0)
+            assert cal_resp["ctl_factor_min"] == pytest.approx(0.70)
+            assert cal_resp["ctl_factor_max"] == pytest.approx(1.35)
+            assert cal_resp["mech_acwr_caution"] == pytest.approx(1.45)
+            assert cal_resp["vert_acwr_block"] == pytest.approx(1.55)
+            assert cal_resp["loss_acwr_block"] == pytest.approx(1.40)
+            assert cal_resp["vert_chronic_floor_m_day"] == pytest.approx(42.0)
+            assert cal_resp["strength_nm_threshold_multiplier"] == pytest.approx(0.90)
+            assert cal_resp["strength_nm_fallback_threshold"] == pytest.approx(35.0)
+            assert cal_resp["enable_heavy_strength_guard"] is False
+            assert cal_resp["assume_generic_strength_is_lower_body"] is False
+
+            # Extended race horizon (> 52w) & simulate_today honor macrocycle_ramp_pct = 0.14
+            DB.save_races([RaceGoal(
+                race_id="far_m",
+                name="Far Marathon",
+                race_date=today + timedelta(weeks=60),
+                distance_km=42.2,
+                priority="A",
+            )], db_path=test_db)
+
+            seen_ramps = []
+            orig_build_plan = M.build_periodization_plan
+            def _spy_build_plan(*args, **kwargs):
+                seen_ramps.append(kwargs.get("max_volume_ramp_pct"))
+                return orig_build_plan(*args, **kwargs)
+            monkeypatch.setattr(M, "build_periodization_plan", _spy_build_plan)
+
+            dash = M.get_dashboard()
+            assert "enable_heavy_strength_guard" not in dash["system"]
+            assert "assume_generic_strength_is_lower_body" not in dash["system"]
+            assert dash["calibration"]["ctl_scale_min"] == pytest.approx(15.0)
+            assert dash["calibration"]["strength_nm_fallback_threshold"] == pytest.approx(35.0)
+            assert seen_ramps and all(r == pytest.approx(0.14) for r in seen_ramps)
+
+            seen_ramps.clear()
+            M.simulate_today(M.SimulationRequest(
+                hrv_z=0.0, hrv_cv=3.0, rhr_z=0.0, sys_acwr=1.0, mech_acwr=1.0,
+            ))
+            assert seen_ramps == [pytest.approx(0.14)]
+
+            # 2. /api/import-activities-csv triggers ambient weather backfill when weather is enabled
+            M.update_system_settings(M.SystemSettingsRequest(
+                weather_enabled=True,
+                weather_lat=-33.96,
+                weather_lon=25.60,
+                preferred_run_hour=6,
+            ))
+
+            backfill_calls = []
+            def _fake_backfill(act_list, lat, lon, default_hour=6):
+                backfill_calls.append((len(act_list), lat, lon, default_hour))
+                for a in act_list:
+                    a.temp_c = 24.5
+                    a.dew_point_c = 15.0
+                return len(act_list)
+
+            monkeypatch.setattr(W, "backfill_activities_ambient_weather", _fake_backfill)
+            csv_body = (
+                "activity_id,activity_date,sport_type,name,duration_min,distance_km,avg_hr,avg_pace_sec_km,gap_sec_km,raw_tss\n"
+                f"csv_wb_1,{(today - timedelta(days=2)).isoformat()},Run,Morning Run,45,8.0,145,337,335,45\n"
+            )
+            upload = UploadFile(filename="activities.csv", file=io.BytesIO(csv_body.encode("utf-8")))
+            r_csv = asyncio.run(M.upload_activities_csv(upload))
+            assert r_csv["status"] == "IMPORTED"
+            assert len(backfill_calls) == 1
+            saved_csv_act = next(a for a in DB.load_activities(db_path=test_db) if a.activity_id == "csv_wb_1")
+            assert saved_csv_act.temp_c == pytest.approx(24.5)
+            assert saved_csv_act.dew_point_c == pytest.approx(15.0)
+        finally:
+            DB.DB_PATH = orig_db
+            M.DB_PATH = orig_main_db
+            M.cfg.apply_persisted(orig_cfg_dump)
+            with M._STATE_CACHE_LOCK:
+                M._STATE_CACHE["key"] = None
+                M._STATE_CACHE["value"] = None

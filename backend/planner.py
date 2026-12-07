@@ -1,9 +1,175 @@
+from dataclasses import dataclass
 from datetime import date
 import re
 from typing import List, Optional, Tuple
 from .config import EngineConfig
 from .models import PrescriptionRecord
 from .weather import compute_heat_adjustment
+
+
+@dataclass(frozen=True)
+class CtlVolumeScale:
+    """Heuristic running-CTL volume scaling bounds (linear ramp scale_min..scale_max -> factor_min..factor_max)."""
+
+    scale_min: float = 20.0
+    scale_max: float = 95.0
+    factor_min: float = 0.72
+    factor_max: float = 1.32
+
+    @classmethod
+    def from_config(cls, cfg: EngineConfig) -> "CtlVolumeScale":
+        return cls(
+            scale_min=float(getattr(cfg, "ctl_scale_min", 20.0)),
+            scale_max=float(getattr(cfg, "ctl_scale_max", 95.0)),
+            factor_min=float(getattr(cfg, "ctl_factor_min", 0.72)),
+            factor_max=float(getattr(cfg, "ctl_factor_max", 1.32)),
+        )
+
+    def clamp_ctl(self, current_ctl: float) -> float:
+        return max(float(self.scale_min), min(float(self.scale_max), float(current_ctl)))
+
+    def factor_for(self, current_ctl: float) -> float:
+        span = max(1.0, float(self.scale_max) - float(self.scale_min))
+        clamped = self.clamp_ctl(current_ctl)
+        return float(self.factor_min) + ((clamped - float(self.scale_min)) / span) * (
+            float(self.factor_max) - float(self.factor_min)
+        )
+
+
+def evaluate_base_readiness_strain(today_metrics: dict, recent_metrics: List[dict], cfg: EngineConfig) -> dict:
+    """
+    Shared biometric + load-strain evaluator used by both planner.py and selector.py.
+    Returns `red_override`, `strain_points` (with collinear load flags capped at 2 pts),
+    detailed `triggers`, and concise `notes`.
+    """
+    triggers: List[str] = []
+    notes: List[str] = []
+    strain_points = 0
+    red_override = False
+
+    # 1. Explicit State Tag override (Red)
+    state_tag = today_metrics.get("state_tag", "NORMAL")
+    if state_tag in ("INJURY", "ILLNESS"):
+        red_override = True
+        triggers.append(f"Explicit state tag active: {state_tag}. Mandatory rest/rehab protocol.")
+        notes.append(f"state tag {state_tag}")
+
+    # 2. Biometric readiness
+    hrv_z_raw = today_metrics.get("hrv_z", 0.0)
+    hrv_cv_raw = today_metrics.get("hrv_cv", 0.0)
+    rhr_z_raw = today_metrics.get("rhr_z", 0.0)
+    hrv_z = float(hrv_z_raw)
+    hrv_cv = float(hrv_cv_raw)
+    rhr_z = float(rhr_z_raw)
+
+    if hrv_z <= cfg.hrv_z_rest:
+        red_override = True
+        triggers.append(f"HRV Z-score critical ({hrv_z_raw} <= {cfg.hrv_z_rest}).")
+        notes.append(f"critical HRV Z ({hrv_z})")
+    elif hrv_z <= cfg.hrv_z_downgrade:
+        strain_points += 1
+        triggers.append(f"[+1 pt] HRV Z-score suppressed ({hrv_z_raw} <= {cfg.hrv_z_downgrade}).")
+        notes.append(f"suppressed HRV Z ({hrv_z})")
+
+    if hrv_cv >= cfg.hrv_cv_alert and hrv_z < 0:
+        strain_points += 1
+        triggers.append(f"[+1 pt] HRV volatility elevated (CV {hrv_cv_raw}% >= {cfg.hrv_cv_alert}% with negative Z-score).")
+        notes.append(f"HRV CV {hrv_cv}%")
+
+    if rhr_z >= cfg.rhr_z_alert:
+        strain_points += 1
+        triggers.append(f"[+1 pt] Resting HR elevated (Z = +{rhr_z_raw} >= +{cfg.rhr_z_alert}).")
+        notes.append(f"elevated RHR Z (+{rhr_z})")
+
+    # 3. Sleep duration (conservative coaching safety margins, not clinical diagnostic cutoffs)
+    sleep_h = today_metrics.get("sleep_hours")
+    if sleep_h is not None:
+        if sleep_h <= cfg.sleep_rest_hours:
+            red_override = True
+            triggers.append(f"Severe sleep deficit ({sleep_h:.1f}h <= {cfg.sleep_rest_hours}h). Mandatory recovery.")
+            notes.append(f"severe sleep deficit ({sleep_h:.1f}h)")
+        elif sleep_h < cfg.sleep_downgrade_hours:
+            strain_points += 1
+            triggers.append(f"[+1 pt] Insufficient sleep ({sleep_h:.1f}h < {cfg.sleep_downgrade_hours}h). Downgrading intensity.")
+            notes.append(f"low sleep ({sleep_h:.1f}h)")
+
+    # 4 & 5. Floored Multi-Sport Systemic / Uncoupled Mechanical ACWR + Ramp Caps (capped at 2 pts).
+    # Systemic ACWR is demoted from hard Red override to at most +1 load caution point
+    # (Lolli 2019 / Impellizzeri 2020 / Frandsen 2025: coupled ratio lacks standalone injury specificity).
+    load_caution_pts = 0
+    sys_acwr_raw = today_metrics.get("sys_acwr", 1.0)
+    sys_acwr_val = float(sys_acwr_raw)
+    if sys_acwr_val >= cfg.acwr_danger:
+        load_caution_pts += 1
+        triggers.append(f"Systemic ACWR elevated ({sys_acwr_raw} >= {cfg.acwr_danger}; caution only, Lolli 2019 / Impellizzeri 2020 / Frandsen 2025).")
+        notes.append(f"Systemic ACWR elevated ({sys_acwr_raw}; caution only)")
+    elif sys_acwr_val >= cfg.acwr_caution:
+        load_caution_pts += 1
+        triggers.append(f"Systemic ACWR caution ({sys_acwr_raw} >= {cfg.acwr_caution}).")
+        notes.append(f"Systemic ACWR caution ({sys_acwr_raw})")
+
+    mech_acwr_raw = today_metrics.get("mech_acwr", 1.0)
+    mech_caut = float(getattr(cfg, "mech_acwr_caution", cfg.acwr_danger))
+    if float(mech_acwr_raw) >= mech_caut:
+        load_caution_pts += 1
+        triggers.append(f"Uncoupled Mechanical ACWR spike ({mech_acwr_raw} >= {mech_caut}). Swap impact for easy/cross-train.")
+        notes.append(f"Mechanical ACWR spike ({mech_acwr_raw})")
+
+    if today_metrics.get("ctl_ramp_exceeded"):
+        load_caution_pts += 1
+        triggers.append(f"7d CTL ramp cap exceeded (+{today_metrics.get('ctl_ramp_7d', 0)} > +{cfg.max_ctl_ramp_per_week}).")
+        notes.append("CTL ramp cap")
+    if today_metrics.get("vol_ramp_exceeded"):
+        load_caution_pts += 1
+        vol_pct = int(round(float(getattr(cfg, "vol_ramp_2w_pct", 0.25)) * 100))
+        vol_floor = int(round(float(getattr(cfg, "vol_ramp_low_vol_floor_km", 20.0))))
+        triggers.append(f"2-week running volume ramp cap exceeded (>+{vol_pct}% 2w / >{vol_floor}km floor).")
+        notes.append("volume ramp cap")
+    if today_metrics.get("long_run_spike_exceeded") or today_metrics.get("long_run_spike_recent"):
+        load_caution_pts += 1
+        triggers.append("Single-session long-run spike (>15% above 30d longest run, Frandsen 2025).")
+        notes.append("single-session long-run spike")
+
+    capped_load_pts = min(2, load_caution_pts)
+    strain_points += capped_load_pts
+    if load_caution_pts > 2:
+        triggers.append(f"(Capped load-ramp strain points at {capped_load_pts}/2 from {load_caution_pts} load flags to avoid collinearity.)")
+
+    # 7. Validated Steady-State Pa:Hr (last 3 days) or Internal/External Cardiac Cost Drift fallback
+    recent_pahr = [m["pa_hr_valid_pct"] for m in recent_metrics[-3:] if m.get("pa_hr_valid_pct") is not None]
+    if recent_pahr and max(recent_pahr) > cfg.pa_hr_decoupling_alert:
+        strain_points += 1
+        triggers.append(f"[+1 pt] Validated steady-state Pa:Hr decoupling {max(recent_pahr)}% > {cfg.pa_hr_decoupling_alert}% (hidden aerobic fatigue).")
+        notes.append(f"Pa:Hr drift ({max(recent_pahr)}%)")
+    elif not recent_pahr and today_metrics.get("cardiac_cost_elevated"):
+        cc_ratio = float(getattr(cfg, "cardiac_cost_drift_ratio", 1.22))
+        strain_points += 1
+        triggers.append(f"[+1 pt] Elevated internal/external cardiac cost (HR load / Pace load >= {cc_ratio:.2f}x 60d baseline).")
+        notes.append(f"cardiac cost drift (HR/Pace load >= {cc_ratio:.2f}x baseline)")
+
+    # 7b. Subjective Wellness Distress (Intervals.icu 1-4 scale where 4 = severe; capped at +1 pt)
+    subj_flags = []
+    for key in ("soreness", "fatigue", "feel", "mood"):
+        v = today_metrics.get(key)
+        if v is not None and int(v) >= 4:
+            subj_flags.append(f"{key}={int(v)}/4")
+    sq_val = today_metrics.get("sleep_quality")
+    sleep_already_flagged = (sleep_h is not None and sleep_h < cfg.sleep_downgrade_hours)
+    if sq_val is not None and int(sq_val) >= 4 and not sleep_already_flagged:
+        subj_flags.append(f"sleep_quality={int(sq_val)}/4")
+    if subj_flags:
+        strain_points += 1
+        triggers.append(f"[+1 pt] Severe subjective wellness distress ({', '.join(subj_flags)}).")
+        notes.append(f"subjective distress ({', '.join(subj_flags)})")
+
+    return {
+        "red_override": red_override,
+        "strain_points": strain_points,
+        "load_caution_pts": load_caution_pts,
+        "capped_load_pts": capped_load_pts,
+        "triggers": triggers,
+        "notes": notes,
+    }
 
 
 _STEP_LINE_RE = re.compile(r"^-\s*(\d+(?:\.\d+)?)\s*(m|min|s|sec|km)\s+(.*)$", re.IGNORECASE)
@@ -175,79 +341,14 @@ def evaluate_daily_adaptation(
     - Coupled macrocycle week_target_km scaling, 180m Marathon / 210m Ultra LR caps, and RACE_EXECUTION.
     """
     requested_modality = (modality_override or cfg.training_modality or "HYBRID").upper()
-    triggers: List[str] = []
-    # Heuristic strain-point aggregation (severity 1 at >= 1 pt, escalated to REST_OVERRIDE at >= 3 pts)
-    strain_points = 0
-    red_override = False
-
-    # 1. Explicit State Tag override (Red)
     state_tag = today_metrics.get("state_tag", "NORMAL")
-    if state_tag in ("INJURY", "ILLNESS"):
-        red_override = True
-        triggers.append(f"Explicit state tag active: {state_tag}. Mandatory rest/rehab protocol.")
-
-    # 2. Biometric readiness
-    hrv_z = today_metrics["hrv_z"]
-    hrv_cv = today_metrics["hrv_cv"]
-    rhr_z = today_metrics["rhr_z"]
-
-    if hrv_z <= cfg.hrv_z_rest:
-        red_override = True
-        triggers.append(f"HRV Z-score critical ({hrv_z} <= {cfg.hrv_z_rest}).")
-    elif hrv_z <= cfg.hrv_z_downgrade:
-        strain_points += 1
-        triggers.append(f"[+1 pt] HRV Z-score suppressed ({hrv_z} <= {cfg.hrv_z_downgrade}).")
-
-    if hrv_cv >= cfg.hrv_cv_alert and hrv_z < 0:
-        strain_points += 1
-        triggers.append(f"[+1 pt] HRV volatility elevated (CV {hrv_cv}% >= {cfg.hrv_cv_alert}% with negative Z-score).")
-
-    if rhr_z >= cfg.rhr_z_alert:
-        strain_points += 1
-        triggers.append(f"[+1 pt] Resting HR elevated (Z = +{rhr_z} >= +{cfg.rhr_z_alert}).")
-
-    # 3. Sleep duration (conservative coaching safety margins, not clinical diagnostic cutoffs)
+    hrv_z = float(today_metrics.get("hrv_z", 0.0))
     sleep_h = today_metrics.get("sleep_hours")
-    if sleep_h is not None:
-        if sleep_h <= cfg.sleep_rest_hours:
-            red_override = True
-            triggers.append(f"Severe sleep deficit ({sleep_h:.1f}h <= {cfg.sleep_rest_hours}h). Mandatory recovery.")
-        elif sleep_h < cfg.sleep_downgrade_hours:
-            strain_points += 1
-            triggers.append(f"[+1 pt] Insufficient sleep ({sleep_h:.1f}h < {cfg.sleep_downgrade_hours}h). Downgrading intensity.")
-
-    # 4 & 5. Floored Multi-Sport Systemic / Uncoupled Mechanical ACWR + Ramp Caps (capped at 2 pts).
-    # Systemic ACWR is demoted from hard Red override to at most +1 load caution point
-    # (Lolli 2019 / Impellizzeri 2020 / Frandsen 2025: coupled ratio lacks standalone injury specificity).
-    load_caution_pts = 0
-    if today_metrics["sys_acwr"] >= cfg.acwr_danger:
-        load_caution_pts += 1
-        triggers.append(f"Systemic ACWR elevated ({today_metrics['sys_acwr']} >= {cfg.acwr_danger}; caution only, Lolli 2019 / Impellizzeri 2020 / Frandsen 2025).")
-    elif today_metrics["sys_acwr"] >= cfg.acwr_caution:
-        load_caution_pts += 1
-        triggers.append(f"Systemic ACWR caution ({today_metrics['sys_acwr']} >= {cfg.acwr_caution}).")
-
-    mech_caut = float(getattr(cfg, "mech_acwr_caution", cfg.acwr_danger))
-    if today_metrics["mech_acwr"] >= mech_caut:
-        load_caution_pts += 1
-        triggers.append(f"Uncoupled Mechanical ACWR spike ({today_metrics['mech_acwr']} >= {mech_caut}). Swap impact for easy/cross-train.")
-
-    if today_metrics["ctl_ramp_exceeded"]:
-        load_caution_pts += 1
-        triggers.append(f"7d CTL ramp cap exceeded (+{today_metrics['ctl_ramp_7d']} > +{cfg.max_ctl_ramp_per_week}).")
-    if today_metrics["vol_ramp_exceeded"]:
-        load_caution_pts += 1
-        vol_pct = int(round(float(getattr(cfg, "vol_ramp_2w_pct", 0.25)) * 100))
-        vol_floor = int(round(float(getattr(cfg, "vol_ramp_low_vol_floor_km", 20.0))))
-        triggers.append(f"2-week running volume ramp cap exceeded (>+{vol_pct}% 2w / >{vol_floor}km floor).")
-    if today_metrics.get("long_run_spike_exceeded") or today_metrics.get("long_run_spike_recent"):
-        load_caution_pts += 1
-        triggers.append("Single-session long-run spike (>15% above 30d longest run, Frandsen 2025).")
-
-    capped_load_pts = min(2, load_caution_pts)
-    strain_points += capped_load_pts
-    if load_caution_pts > 2:
-        triggers.append(f"(Capped load-ramp strain points at {capped_load_pts}/2 from {load_caution_pts} load flags to avoid collinearity.)")
+    base_strain = evaluate_base_readiness_strain(today_metrics, recent_metrics, cfg)
+    triggers: List[str] = list(base_strain["triggers"])
+    # Heuristic strain-point aggregation (severity 1 at >= 1 pt, escalated to REST_OVERRIDE at >= 3 pts)
+    strain_points = int(base_strain["strain_points"])
+    red_override = bool(base_strain["red_override"])
 
     # 6. Heavy Lower-Body Strength Yesterday Guard (Neuromuscular Interference)
     heavy_strength_yest = bool(today_metrics.get("heavy_strength_yesterday", False)) and bool(getattr(cfg, "enable_heavy_strength_guard", True))
@@ -261,30 +362,6 @@ def evaluate_daily_adaptation(
             f"[+1 pt] Heavy lower-body strength yesterday (NM load {prev_nm:.1f}) before {planned_type}. "
             "Downgrading high-intensity running to protect neuromuscular recovery."
         )
-
-    # 7. Validated Steady-State Pa:Hr (last 3 days) or Internal/External Cardiac Cost Drift fallback
-    recent_pahr = [m["pa_hr_valid_pct"] for m in recent_metrics[-3:] if m.get("pa_hr_valid_pct") is not None]
-    if recent_pahr and max(recent_pahr) > cfg.pa_hr_decoupling_alert:
-        strain_points += 1
-        triggers.append(f"[+1 pt] Validated steady-state Pa:Hr decoupling {max(recent_pahr)}% > {cfg.pa_hr_decoupling_alert}% (hidden aerobic fatigue).")
-    elif not recent_pahr and today_metrics.get("cardiac_cost_elevated"):
-        cc_ratio = float(getattr(cfg, "cardiac_cost_drift_ratio", 1.22))
-        strain_points += 1
-        triggers.append(f"[+1 pt] Elevated internal/external cardiac cost (HR load / Pace load >= {cc_ratio:.2f}x 60d baseline).")
-
-    # 7b. Subjective Wellness Distress (Intervals.icu 1-4 scale where 4 = severe; capped at +1 pt)
-    subj_flags = []
-    for key in ("soreness", "fatigue", "feel", "mood"):
-        v = today_metrics.get(key)
-        if v is not None and int(v) >= 4:
-            subj_flags.append(f"{key}={int(v)}/4")
-    sq_val = today_metrics.get("sleep_quality")
-    sleep_already_flagged = (sleep_h is not None and sleep_h < cfg.sleep_downgrade_hours)
-    if sq_val is not None and int(sq_val) >= 4 and not sleep_already_flagged:
-        subj_flags.append(f"sleep_quality={int(sq_val)}/4")
-    if subj_flags:
-        strain_points += 1
-        triggers.append(f"[+1 pt] Severe subjective wellness distress ({', '.join(subj_flags)}).")
 
     # Additive severity resolution (heuristic equal-weight strain-point aggregation rule)
     if red_override:
@@ -451,10 +528,7 @@ def evaluate_daily_adaptation(
         race_elevation_gain_m=race_elevation_gain_m,
         indoor_treadmill=indoor_treadmill,
         quality_tss_scale=quality_tss_scale,
-        ctl_scale_min=float(getattr(cfg, "ctl_scale_min", 20.0)),
-        ctl_scale_max=float(getattr(cfg, "ctl_scale_max", 95.0)),
-        ctl_factor_min=float(getattr(cfg, "ctl_factor_min", 0.72)),
-        ctl_factor_max=float(getattr(cfg, "ctl_factor_max", 1.32)),
+        ctl_scale=CtlVolumeScale.from_config(cfg),
     )
     if (workout.get("scaling") or {}).get("quality_tss_applied"):
         pct_red = int(round((1.0 - float((workout["scaling"].get("quality_tss_scale") or 1.0))) * 100.0))
@@ -600,10 +674,7 @@ def build_structured_workout(
     race_elevation_gain_m: float = 0.0,
     indoor_treadmill: bool = False,
     quality_tss_scale: float = 1.0,
-    ctl_scale_min: float = 20.0,
-    ctl_scale_max: float = 95.0,
-    ctl_factor_min: float = 0.72,
-    ctl_factor_max: float = 1.32,
+    ctl_scale: Optional[CtlVolumeScale] = None,
 ) -> dict:
     wo = _build_structured_workout_core(
         workout_type=workout_type,
@@ -627,10 +698,7 @@ def build_structured_workout(
         race_elevation_gain_m=race_elevation_gain_m,
         indoor_treadmill=indoor_treadmill,
         quality_tss_scale=quality_tss_scale,
-        ctl_scale_min=ctl_scale_min,
-        ctl_scale_max=ctl_scale_max,
-        ctl_factor_min=ctl_factor_min,
-        ctl_factor_max=ctl_factor_max,
+        ctl_scale=ctl_scale,
     )
     if indoor_treadmill and (workout_type or "").upper() != "REST":
         wtype_u = (workout_type or "").upper()
@@ -676,10 +744,7 @@ def _build_structured_workout_core(
     race_elevation_gain_m: float = 0.0,
     indoor_treadmill: bool = False,
     quality_tss_scale: float = 1.0,
-    ctl_scale_min: float = 20.0,
-    ctl_scale_max: float = 95.0,
-    ctl_factor_min: float = 0.72,
-    ctl_factor_max: float = 1.32,
+    ctl_scale: Optional[CtlVolumeScale] = None,
 ) -> dict:
     """
     CTL-, Macrocycle-Volume-, Race-Distance-, Phase-, and Heat-Scaled Dynamic Workout Generator (v4.2).
@@ -692,13 +757,10 @@ def _build_structured_workout_core(
     z = {item["zone"]: item for item in zones_info["zones"]}
     phase_bucket, is_deload = normalize_phase(macrocycle_phase)
 
-    # Heuristic running-CTL volume scaling (linear ramp ctl_scale_min..ctl_scale_max -> ctl_factor_min..ctl_factor_max)
-    # and heuristic CTL step cutoffs (50, 55, 60) below that tier rep/stride counts across fitness bands.
-    ctl_span = max(1.0, float(ctl_scale_max) - float(ctl_scale_min))
-    ctl_clamped = max(float(ctl_scale_min), min(float(ctl_scale_max), float(current_ctl)))
-    ctl_factor = float(ctl_factor_min) + ((ctl_clamped - float(ctl_scale_min)) / ctl_span) * (
-        float(ctl_factor_max) - float(ctl_factor_min)
-    )
+    # Heuristic running-CTL volume scaling and CTL step cutoffs (50, 55, 60) below that tier rep/stride counts.
+    scale_obj = ctl_scale or CtlVolumeScale()
+    ctl_clamped = scale_obj.clamp_ctl(current_ctl)
+    ctl_factor = scale_obj.factor_for(current_ctl)
 
     phase_mult_map = {
         "BASE": 0.90,

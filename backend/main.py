@@ -48,7 +48,7 @@ from .periodization import (
 )
 from .backtester import run_backtest
 from .intervals_client import IntervalsClient, IntervalsAPIError, parse_gap_patch_csv, parse_activities_csv
-from .weather import fetch_open_meteo_weather
+from .weather import fetch_weather_for_config, maybe_backfill_activities_weather
 from .scheduler import (
     start_background_scheduler, stop_background_scheduler, get_scheduler_status, update_scheduler_hour,
     run_morning_sync_and_push, run_focus_delta_sync, add_system_log, get_system_logs, get_backup_status,
@@ -145,6 +145,16 @@ class CalibrationRequest(BaseModel):
     cardiac_cost_drift_ratio: Optional[float] = None
     compliance_min_score_pct: Optional[float] = None
     compliance_max_easy_creep_pct: Optional[float] = None
+    ctl_scale_min: Optional[float] = None
+    ctl_scale_max: Optional[float] = None
+    ctl_factor_min: Optional[float] = None
+    ctl_factor_max: Optional[float] = None
+    mech_acwr_caution: Optional[float] = None
+    vert_acwr_block: Optional[float] = None
+    loss_acwr_block: Optional[float] = None
+    vert_chronic_floor_m_day: Optional[float] = None
+    strength_nm_threshold_multiplier: Optional[float] = None
+    strength_nm_fallback_threshold: Optional[float] = None
     enable_heavy_strength_guard: Optional[bool] = None
     assume_generic_strength_is_lower_body: Optional[bool] = None
 
@@ -176,8 +186,6 @@ class SystemSettingsRequest(BaseModel):
     enable_fueling_cues: Optional[bool] = None
     enable_shoe_alerts: Optional[bool] = None
     compliance_throttle_warn_only: Optional[bool] = None
-    enable_heavy_strength_guard: Optional[bool] = None
-    assume_generic_strength_is_lower_body: Optional[bool] = None
     shoe_alert_km: Optional[float] = None
     body_weight_kg: Optional[float] = None
     enable_weekly_digest_webhook: Optional[bool] = None
@@ -280,20 +288,7 @@ def _get_engine_state(cfg_snap: Optional[EngineConfig] = None):
 
 def _get_live_weather(cfg_snap: Optional[EngineConfig] = None) -> Optional[dict]:
     snap = cfg_snap or snapshot_config(cfg)
-    if not snap.weather_enabled:
-        return None
-    import inspect
-    kwargs = {
-        "preferred_run_hour": snap.preferred_run_hour,
-        "hr_fallback_threshold_c": snap.heat_hr_fallback_threshold_c,
-    }
-    try:
-        params = inspect.signature(fetch_open_meteo_weather).parameters
-        if "hr_fallback_wbgt_c" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            kwargs["hr_fallback_wbgt_c"] = snap.heat_hr_fallback_wbgt_c
-    except (TypeError, ValueError):
-        pass
-    return fetch_open_meteo_weather(snap.weather_lat, snap.weather_lon, **kwargs)
+    return fetch_weather_for_config(snap)
 
 _compute_weekly_time_budget_km = compute_weekly_time_budget_km
 
@@ -451,7 +446,7 @@ def get_dashboard(
                 races,
                 horizon_weeks=min(104, max(horizon_weeks, wks_needed)),
                 daily_metrics=metrics,
-                max_volume_ramp_pct=min(0.08, cfg_snap.max_volume_ramp_pct),
+                max_volume_ramp_pct=float(getattr(cfg_snap, "macrocycle_ramp_pct", 0.08)),
                 compliance_throttle=adherence["compliance_throttle"],
                 max_ctl_ramp_per_week=cfg_snap.max_ctl_ramp_per_week,
                 weekly_time_budget_km=compute_weekly_time_budget_km(cfg_snap, zones),
@@ -578,6 +573,16 @@ def get_dashboard(
             "cardiac_cost_drift_ratio": cfg_snap.cardiac_cost_drift_ratio,
             "compliance_min_score_pct": cfg_snap.compliance_min_score_pct,
             "compliance_max_easy_creep_pct": cfg_snap.compliance_max_easy_creep_pct,
+            "ctl_scale_min": cfg_snap.ctl_scale_min,
+            "ctl_scale_max": cfg_snap.ctl_scale_max,
+            "ctl_factor_min": cfg_snap.ctl_factor_min,
+            "ctl_factor_max": cfg_snap.ctl_factor_max,
+            "mech_acwr_caution": cfg_snap.mech_acwr_caution,
+            "vert_acwr_block": cfg_snap.vert_acwr_block,
+            "loss_acwr_block": cfg_snap.loss_acwr_block,
+            "vert_chronic_floor_m_day": cfg_snap.vert_chronic_floor_m_day,
+            "strength_nm_threshold_multiplier": cfg_snap.strength_nm_threshold_multiplier,
+            "strength_nm_fallback_threshold": cfg_snap.strength_nm_fallback_threshold,
             "enable_heavy_strength_guard": cfg_snap.enable_heavy_strength_guard,
             "assume_generic_strength_is_lower_body": cfg_snap.assume_generic_strength_is_lower_body,
         },
@@ -604,8 +609,6 @@ def get_dashboard(
             "enable_fueling_cues": cfg_snap.enable_fueling_cues,
             "enable_shoe_alerts": cfg_snap.enable_shoe_alerts,
             "compliance_throttle_warn_only": cfg_snap.compliance_throttle_warn_only,
-            "enable_heavy_strength_guard": cfg_snap.enable_heavy_strength_guard,
-            "assume_generic_strength_is_lower_body": cfg_snap.assume_generic_strength_is_lower_body,
             "shoe_alert_km": cfg_snap.shoe_alert_km,
             "shoe_roles": cfg_snap.shoe_roles,
             "body_weight_kg": cfg_snap.body_weight_kg,
@@ -882,10 +885,6 @@ def update_system_settings(req: SystemSettingsRequest):
             cfg.enable_shoe_alerts = bool(req.enable_shoe_alerts)
         if req.compliance_throttle_warn_only is not None:
             cfg.compliance_throttle_warn_only = bool(req.compliance_throttle_warn_only)
-        if req.enable_heavy_strength_guard is not None:
-            cfg.enable_heavy_strength_guard = bool(req.enable_heavy_strength_guard)
-        if req.assume_generic_strength_is_lower_body is not None:
-            cfg.assume_generic_strength_is_lower_body = bool(req.assume_generic_strength_is_lower_body)
         if req.shoe_alert_km is not None:
             cfg.shoe_alert_km = round(max(150.0, min(2000.0, float(req.shoe_alert_km))), 1)
         if req.body_weight_kg is not None:
@@ -916,8 +915,6 @@ def update_system_settings(req: SystemSettingsRequest):
             "enable_fueling_cues": cfg.enable_fueling_cues,
             "enable_shoe_alerts": cfg.enable_shoe_alerts,
             "compliance_throttle_warn_only": cfg.compliance_throttle_warn_only,
-            "enable_heavy_strength_guard": cfg.enable_heavy_strength_guard,
-            "assume_generic_strength_is_lower_body": cfg.assume_generic_strength_is_lower_body,
             "shoe_alert_km": cfg.shoe_alert_km,
             "body_weight_kg": cfg.body_weight_kg,
             "enable_weekly_digest_webhook": cfg.enable_weekly_digest_webhook,
@@ -1133,7 +1130,7 @@ def simulate_today(req: SimulationRequest):
         races,
         horizon_weeks=52,
         daily_metrics=metrics,
-        max_volume_ramp_pct=min(0.08, cfg_snap.max_volume_ramp_pct),
+        max_volume_ramp_pct=float(getattr(cfg_snap, "macrocycle_ramp_pct", 0.08)),
         compliance_throttle=adherence["compliance_throttle"],
         max_ctl_ramp_per_week=cfg_snap.max_ctl_ramp_per_week,
         weekly_time_budget_km=compute_weekly_time_budget_km(cfg_snap, zones),
@@ -1250,6 +1247,28 @@ def update_calibration(req: CalibrationRequest):
             cfg.compliance_min_score_pct = round(max(40.0, min(95.0, float(req.compliance_min_score_pct))), 1)
         if req.compliance_max_easy_creep_pct is not None:
             cfg.compliance_max_easy_creep_pct = round(max(5.0, min(50.0, float(req.compliance_max_easy_creep_pct))), 1)
+        if req.ctl_scale_min is not None:
+            cfg.ctl_scale_min = round(max(5.0, min(80.0, float(req.ctl_scale_min))), 1)
+        if req.ctl_scale_max is not None:
+            cfg.ctl_scale_max = round(max(30.0, min(180.0, float(req.ctl_scale_max))), 1)
+        cfg.ctl_scale_max = round(max(cfg.ctl_scale_max, cfg.ctl_scale_min + 10.0), 1)
+        if req.ctl_factor_min is not None:
+            cfg.ctl_factor_min = round(max(0.40, min(1.00, float(req.ctl_factor_min))), 2)
+        if req.ctl_factor_max is not None:
+            cfg.ctl_factor_max = round(max(1.00, min(1.80, float(req.ctl_factor_max))), 2)
+        cfg.ctl_factor_max = round(max(cfg.ctl_factor_max, cfg.ctl_factor_min + 0.10), 2)
+        if req.mech_acwr_caution is not None:
+            cfg.mech_acwr_caution = round(max(1.10, min(2.50, float(req.mech_acwr_caution))), 2)
+        if req.vert_acwr_block is not None:
+            cfg.vert_acwr_block = round(max(1.10, min(2.50, float(req.vert_acwr_block))), 2)
+        if req.loss_acwr_block is not None:
+            cfg.loss_acwr_block = round(max(1.10, min(2.50, float(req.loss_acwr_block))), 2)
+        if req.vert_chronic_floor_m_day is not None:
+            cfg.vert_chronic_floor_m_day = round(max(5.0, min(200.0, float(req.vert_chronic_floor_m_day))), 1)
+        if req.strength_nm_threshold_multiplier is not None:
+            cfg.strength_nm_threshold_multiplier = round(max(0.40, min(1.50, float(req.strength_nm_threshold_multiplier))), 2)
+        if req.strength_nm_fallback_threshold is not None:
+            cfg.strength_nm_fallback_threshold = round(max(10.0, min(100.0, float(req.strength_nm_fallback_threshold))), 1)
         if req.enable_heavy_strength_guard is not None:
             cfg.enable_heavy_strength_guard = bool(req.enable_heavy_strength_guard)
         if req.assume_generic_strength_is_lower_body is not None:
@@ -1275,6 +1294,16 @@ def update_calibration(req: CalibrationRequest):
             "cardiac_cost_drift_ratio": cfg.cardiac_cost_drift_ratio,
             "compliance_min_score_pct": cfg.compliance_min_score_pct,
             "compliance_max_easy_creep_pct": cfg.compliance_max_easy_creep_pct,
+            "ctl_scale_min": cfg.ctl_scale_min,
+            "ctl_scale_max": cfg.ctl_scale_max,
+            "ctl_factor_min": cfg.ctl_factor_min,
+            "ctl_factor_max": cfg.ctl_factor_max,
+            "mech_acwr_caution": cfg.mech_acwr_caution,
+            "vert_acwr_block": cfg.vert_acwr_block,
+            "loss_acwr_block": cfg.loss_acwr_block,
+            "vert_chronic_floor_m_day": cfg.vert_chronic_floor_m_day,
+            "strength_nm_threshold_multiplier": cfg.strength_nm_threshold_multiplier,
+            "strength_nm_fallback_threshold": cfg.strength_nm_fallback_threshold,
             "enable_heavy_strength_guard": cfg.enable_heavy_strength_guard,
             "assume_generic_strength_is_lower_body": cfg.assume_generic_strength_is_lower_body,
         }
@@ -1574,6 +1603,7 @@ async def upload_activities_csv(file: UploadFile = File(...)):
         parsed = parse_activities_csv(content)
         if not parsed:
             raise HTTPException(status_code=400, detail="No valid activity rows found. Check CSV headers.")
+        maybe_backfill_activities_weather(parsed, snapshot_config(cfg))
         count = save_activities(parsed)
         add_system_log("INFO", "csv-import", f"Imported {count} activities from CSV.")
         return {"status": "IMPORTED", "activities_saved": count}
@@ -1625,17 +1655,7 @@ def sync_from_intervals(req: IntervalsSyncRequest):
         newest = date.today()
         oldest = newest - timedelta(days=req.lookback_days)
         acts, well = client.fetch_multi_year(oldest, newest)
-        if cfg.weather_enabled and (cfg.weather_lat != 0.0 or cfg.weather_lon != 0.0) and acts:
-            try:
-                from .weather import backfill_activities_ambient_weather
-                backfill_activities_ambient_weather(
-                    acts,
-                    cfg.weather_lat,
-                    cfg.weather_lon,
-                    default_hour=cfg.preferred_run_hour,
-                )
-            except Exception:
-                pass
+        maybe_backfill_activities_weather(acts, snapshot_config(cfg))
         if req.replace_existing and (acts or well):
             backup_dir = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)) or ".", "backups")
             bak_path = create_rolling_backup(backup_dir, keep=4, prefix="pre-wipe", db_path=DB_PATH)

@@ -167,3 +167,22 @@ export function setChartVisibility(canvasId, emptyId, hasData, emptyHtml = "") {
     empty.innerHTML = emptyHtml || "<strong>No data yet</strong>Sync Intervals.icu or upload CSV files to populate this chart.";
   }
 }
+
+export function heatBandMeta(level) {
+  const lvl = String(level || "GREEN").toUpperCase();
+  const severe = lvl === "RED" || lvl === "BLACK" || lvl === "HOT" || lvl === "EXTREME";
+  const moderate = lvl === "MODERATE" || lvl === "YELLOW" || lvl === "WARM";
+  const barCls = (lvl === "RED" || lvl === "BLACK" || lvl === "EXTREME")
+    ? "extreme"
+    : ((lvl === "YELLOW" || lvl === "HOT")
+      ? "hot"
+      : ((lvl === "MODERATE" || lvl === "WARM") ? "warm" : "cool"));
+  return {
+    lvl,
+    severe,
+    moderate,
+    chipCls: severe ? "hot" : (moderate ? "warm" : ""),
+    badgeCls: severe ? "red" : (moderate ? "amber" : "green"),
+    barCls,
+  };
+}

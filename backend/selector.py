@@ -3,7 +3,7 @@ from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
 from .config import EngineConfig, normalize_day_constraints, resolve_day_constraint
 from .models import SanitizedActivity, VALID_RUN_SPORTS, name_has, EASY_NAME_TOKENS, STRICT_EASY_NAME_TOKENS, strip_phase_tag
-from .planner import evaluate_daily_adaptation, normalize_phase
+from .planner import evaluate_base_readiness_strain, evaluate_daily_adaptation, normalize_phase
 
 ALL_CANDIDATES = (
     "REST",
@@ -389,87 +389,13 @@ def compute_athlete_state_vector(
 
 def _evaluate_readiness_level(today_metrics: dict, recent_metrics: List[dict], cfg: EngineConfig) -> Tuple[int, int, List[str]]:
     """
-    Lightweight readiness pre-check mirroring planner.py (with collinear load cap at 2 pts)
+    Lightweight readiness pre-check sharing `evaluate_base_readiness_strain` with planner.py
     so the candidate scorer knows whether today is Green (0), Caution (1), or Red (2).
     """
-    strain_points = 0
-    red_override = False
-    notes: List[str] = []
-
-    tag = today_metrics.get("state_tag", "NORMAL")
-    if tag in ("INJURY", "ILLNESS"):
-        red_override = True
-        notes.append(f"state tag {tag}")
-
-    hrv_z = float(today_metrics.get("hrv_z", 0.0))
-    hrv_cv = float(today_metrics.get("hrv_cv", 0.0))
-    rhr_z = float(today_metrics.get("rhr_z", 0.0))
-    if hrv_z <= cfg.hrv_z_rest:
-        red_override = True
-        notes.append(f"critical HRV Z ({hrv_z})")
-    elif hrv_z <= cfg.hrv_z_downgrade:
-        strain_points += 1
-        notes.append(f"suppressed HRV Z ({hrv_z})")
-    if hrv_cv >= cfg.hrv_cv_alert and hrv_z < 0:
-        strain_points += 1
-        notes.append(f"HRV CV {hrv_cv}%")
-    if rhr_z >= cfg.rhr_z_alert:
-        strain_points += 1
-        notes.append(f"elevated RHR Z (+{rhr_z})")
-
-    sleep_h = today_metrics.get("sleep_hours")
-    if sleep_h is not None:
-        if sleep_h <= cfg.sleep_rest_hours:
-            red_override = True
-            notes.append(f"severe sleep deficit ({sleep_h:.1f}h)")
-        elif sleep_h < cfg.sleep_downgrade_hours:
-            strain_points += 1
-            notes.append(f"low sleep ({sleep_h:.1f}h)")
-
-    load_pts = 0
-    sys_acwr_val = float(today_metrics.get("sys_acwr", 1.0))
-    if sys_acwr_val >= cfg.acwr_danger:
-        load_pts += 1
-        notes.append(f"Systemic ACWR elevated ({today_metrics.get('sys_acwr')}; caution only)")
-    elif sys_acwr_val >= cfg.acwr_caution:
-        load_pts += 1
-        notes.append(f"Systemic ACWR caution ({today_metrics.get('sys_acwr')})")
-    mech_caut = float(getattr(cfg, "mech_acwr_caution", cfg.acwr_danger))
-    if float(today_metrics.get("mech_acwr", 1.0)) >= mech_caut:
-        load_pts += 1
-        notes.append(f"Mechanical ACWR spike ({today_metrics.get('mech_acwr')})")
-    if today_metrics.get("ctl_ramp_exceeded"):
-        load_pts += 1
-        notes.append("CTL ramp cap")
-    if today_metrics.get("vol_ramp_exceeded"):
-        load_pts += 1
-        notes.append("volume ramp cap")
-    if today_metrics.get("long_run_spike_exceeded") or today_metrics.get("long_run_spike_recent"):
-        load_pts += 1
-        notes.append("single-session long-run spike")
-    strain_points += min(2, load_pts)
-
-    recent_pahr = [m["pa_hr_valid_pct"] for m in recent_metrics[-3:] if m.get("pa_hr_valid_pct") is not None]
-    if recent_pahr and max(recent_pahr) > cfg.pa_hr_decoupling_alert:
-        strain_points += 1
-        notes.append(f"Pa:Hr drift ({max(recent_pahr)}%)")
-    elif not recent_pahr and today_metrics.get("cardiac_cost_elevated"):
-        cc_ratio = float(getattr(cfg, "cardiac_cost_drift_ratio", 1.22))
-        strain_points += 1
-        notes.append(f"cardiac cost drift (HR/Pace load >= {cc_ratio:.2f}x baseline)")
-
-    subj_flags = [
-        f"{k}={int(today_metrics[k])}/4"
-        for k in ("soreness", "fatigue", "feel", "mood")
-        if today_metrics.get(k) is not None and int(today_metrics[k]) >= 4
-    ]
-    sq_val = today_metrics.get("sleep_quality")
-    sleep_already_flagged = (sleep_h is not None and sleep_h < cfg.sleep_downgrade_hours)
-    if sq_val is not None and int(sq_val) >= 4 and not sleep_already_flagged:
-        subj_flags.append(f"sleep_quality={int(sq_val)}/4")
-    if subj_flags:
-        strain_points += 1
-        notes.append(f"subjective distress ({', '.join(subj_flags)})")
+    res = evaluate_base_readiness_strain(today_metrics, recent_metrics, cfg)
+    red_override = bool(res["red_override"])
+    strain_points = int(res["strain_points"])
+    notes = res["notes"]
 
     if red_override or strain_points >= 3:
         return 2, strain_points, notes

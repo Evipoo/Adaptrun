@@ -990,12 +990,13 @@ def fit_critical_speed_model(
         dur_min: float,
         t_sec: float,
         raw_speed_ms: float,
-        decay_factor: float,
+        decay_factor: float = 1.0,
     ) -> Optional[dict]:
         b_info = _band_info(dur_min)
         if b_info is None:
             return None
         b_idx, bname = b_info
+        age_decay = 1.0 if age_days <= 90 else max(0.88, 1.0 - 0.0003 * (age_days - 90))
         eff_speed_ms = raw_speed_ms * decay_factor
         return {
             "activity_id": act_id,
@@ -1003,6 +1004,8 @@ def fit_critical_speed_model(
             "age_days": age_days,
             "duration_min": round(dur_min, 1),
             "t_sec": t_sec,
+            "raw_speed_ms": raw_speed_ms,
+            "age_decay": round(age_decay, 3),
             "eff_speed_ms": round(eff_speed_ms, 3),
             "eff_dist_m": eff_speed_ms * t_sec,
             "decay_factor": round(decay_factor, 3),
@@ -1023,14 +1026,14 @@ def fit_critical_speed_model(
             raw_speed_ms = (a.distance_km * 1000.0) / t_sec
 
         age_days = max(0, (ref_date - a.activity_date).days)
-        decay_365 = 1.0 if age_days <= 90 else max(0.88, 1.0 - 0.0003 * (age_days - 90))
         dt_iso = a.activity_date.isoformat()
 
-        pt_365 = _make_pt(a.activity_id, dt_iso, age_days, a.duration_min, t_sec, raw_speed_ms, decay_365)
+        # Keep uniform 1.0 weight inside each pool so mixed-age points never tilt OLS slope/D'.
+        pt_365 = _make_pt(a.activity_id, dt_iso, age_days, a.duration_min, t_sec, raw_speed_ms, 1.0)
         if pt_365 is not None:
             pool_365_pts.append(pt_365)
             if age_days <= 90:
-                pool_90_pts.append(pt_365)
+                pool_90_pts.append(dict(pt_365))
 
         # Also inspect embedded Intervals.icu best-effort pace curves / work intervals
         for eff in (getattr(a, "best_efforts", None) or []):
@@ -1045,11 +1048,11 @@ def fit_critical_speed_model(
             if not (1.8 <= e_raw_speed <= 7.5):
                 continue
             e_dur_min = e_t_sec / 60.0
-            e_pt_365 = _make_pt(a.activity_id, dt_iso, age_days, e_dur_min, e_t_sec, e_raw_speed, decay_365)
+            e_pt_365 = _make_pt(a.activity_id, dt_iso, age_days, e_dur_min, e_t_sec, e_raw_speed, 1.0)
             if e_pt_365 is not None:
                 pool_365_pts.append(e_pt_365)
                 if age_days <= 90:
-                    pool_90_pts.append(e_pt_365)
+                    pool_90_pts.append(dict(e_pt_365))
 
     # Incorporate persisted Intervals.icu athlete pace-curve anchors (90d into Pool 90d, >90d into Pool 365d)
     for pc in (pace_curve_points or []):
@@ -1073,7 +1076,6 @@ def fit_critical_speed_model(
                 fetch_lag = 0
         p_dur_min = p_t_sec / 60.0
         if p_win <= 90:
-            p_decay_90 = 1.0 if fetch_lag <= 90 else max(0.88, 1.0 - 0.0003 * (fetch_lag - 90))
             p_pt = _make_pt(
                 f"pace_curve_{p_win}d",
                 fetched_str or ref_date.isoformat(),
@@ -1081,13 +1083,12 @@ def fit_critical_speed_model(
                 p_dur_min,
                 p_t_sec,
                 p_raw_speed,
-                p_decay_90,
+                1.0,
             )
             if p_pt is not None:
                 pool_90_pts.append(p_pt)
         else:
             p_age = fetch_lag + 180
-            p_decay_365 = 1.0 if p_age <= 90 else max(0.88, 1.0 - 0.0003 * (p_age - 90))
             p_pt = _make_pt(
                 f"pace_curve_{p_win}d",
                 fetched_str or ref_date.isoformat(),
@@ -1095,7 +1096,7 @@ def fit_critical_speed_model(
                 p_dur_min,
                 p_t_sec,
                 p_raw_speed,
-                p_decay_365,
+                1.0,
             )
             if p_pt is not None:
                 pool_365_pts.append(p_pt)
@@ -1136,45 +1137,70 @@ def fit_critical_speed_model(
             r2 = (1.0 - ss_res / ss_tot) if ss_tot > 0 else 0.0
             if r2 < 0.98:
                 return None
-        cs_pace = round(1000.0 / cs_ms, 1)
+        # Apply uniform staleness decay only when all fitted points are >90d old (avoids tilting CS/D').
+        min_age = min(p["age_days"] for p in pts_s)
+        stale_decay = 1.0 if min_age <= 90 else max(0.88, 1.0 - 0.0003 * (min_age - 90))
+        cs_ms_decayed = max(2.2, min(6.5, cs_ms * stale_decay))
+        cs_pace = round(1000.0 / cs_ms_decayed, 1)
+        points_out = []
+        for p in pts_s:
+            eff_sp = p["eff_speed_ms"] * stale_decay
+            points_out.append({
+                "bucket": p["bucket"],
+                "date": p["date"],
+                "age_days": p["age_days"],
+                "duration_min": p["duration_min"],
+                "decay_factor": round(stale_decay, 3),
+                "eff_pace_fmt": _fmt_pace(1000.0 / eff_sp),
+            })
         return {
-            "cs_speed_ms": round(cs_ms, 3),
+            "cs_speed_ms": round(cs_ms_decayed, 3),
             "cs_pace_sec_km": cs_pace,
             "cs_pace_fmt": _fmt_pace(cs_pace),
             "d_prime_m": round(d_prime_m, 1),
             "cs_model": "HYPERBOLIC_2P",
-            "cs_points_used": [
-                {k: p[k] for k in ("bucket", "date", "age_days", "duration_min", "decay_factor", "eff_pace_fmt")}
-                for p in pts_s
-            ],
+            "cs_points_used": points_out,
         }
 
     def _fit_pool(pool_pts: List[dict]) -> Optional[dict]:
-        band_buckets: Dict[int, List[dict]] = {i: [] for i in range(len(NARROW_BANDS))}
+        if not pool_pts:
+            return None
+        # Compute upper Pareto speed frontier first across all durations so faster efforts eliminate
+        # slower submaximal efforts at shorter durations without favoring left edges of bands.
+        best_by_t: Dict[float, dict] = {}
         for pt in pool_pts:
+            t_key = round(pt["t_sec"], 1)
+            prev = best_by_t.get(t_key)
+            if prev is None or pt["eff_speed_ms"] > prev["eff_speed_ms"]:
+                best_by_t[t_key] = pt
+        sorted_pts = [best_by_t[k] for k in sorted(best_by_t)]
+        frontier_rev: List[dict] = []
+        max_longer_speed = 0.0
+        for pt in reversed(sorted_pts):
+            if pt["eff_speed_ms"] > max_longer_speed:
+                frontier_rev.append(pt)
+                max_longer_speed = pt["eff_speed_ms"]
+        frontier = list(reversed(frontier_rev))
+
+        band_buckets: Dict[int, List[dict]] = {i: [] for i in range(len(NARROW_BANDS))}
+        for pt in frontier:
             b_idx = pt.get("_band_idx")
             if b_idx is not None:
                 band_buckets[b_idx].append(pt)
 
-        raw_anchors: List[dict] = []
+        # Within each band on the Pareto frontier, pick the point closest to band midpoint
+        # (eliminates left-edge selection bias across dense pace curves).
+        anchors: List[dict] = []
         for b_idx, (lo, hi, _) in enumerate(NARROW_BANDS):
             pts_in_band = band_buckets[b_idx]
             if pts_in_band:
                 band_mid = (lo + hi) / 2.0
-                best = max(
+                rep = min(
                     pts_in_band,
-                    key=lambda p: (p["eff_speed_ms"], -abs(p["duration_min"] - band_mid)),
+                    key=lambda p: (abs(p["duration_min"] - band_mid), -p["eff_speed_ms"]),
                 )
-                raw_anchors.append(best)
-
-        # Enforce monotonic Pareto speed frontier (shorter efforts must be strictly faster than longer efforts)
-        raw_anchors.sort(key=lambda p: p["t_sec"])
-        anchors: List[dict] = []
-        for idx_a, pt in enumerate(raw_anchors):
-            longer_pts = raw_anchors[idx_a + 1:]
-            if longer_pts and pt["eff_speed_ms"] <= max(lp["eff_speed_ms"] for lp in longer_pts):
-                continue
-            anchors.append(pt)
+                anchors.append(rep)
+        anchors.sort(key=lambda p: p["t_sec"])
 
         fit_res = _try_ols_fit(anchors)
         if fit_res is None and len(anchors) >= 3:
@@ -1188,7 +1214,12 @@ def fit_critical_speed_model(
 
     fit_res = _fit_pool(pool_90_pts)
     if fit_res is None:
-        fit_res = _fit_pool(pool_365_pts)
+        # Prefer pure 365d pace-curve anchors first if available, else unified <=365d pool
+        pc_365_only = [p for p in pool_365_pts if str(p.get("activity_id", "")).startswith("pace_curve_")]
+        if pc_365_only:
+            fit_res = _fit_pool(pc_365_only)
+        if fit_res is None:
+            fit_res = _fit_pool(pool_365_pts)
     if fit_res is not None:
         return fit_res
 
@@ -1197,12 +1228,13 @@ def fit_critical_speed_model(
     all_short_pts = [p for p in all_pts if p["bucket"] == "short"]
 
     if all_long_pts:
-        best_l = max(all_long_pts, key=lambda p: p["eff_speed_ms"])
+        best_l = max(all_long_pts, key=lambda p: p["raw_speed_ms"] * p["age_decay"])
+        best_l_eff = best_l["raw_speed_ms"] * best_l["age_decay"]
         short_floor_ms = 0.0
         if all_short_pts:
-            best_short_ms = max(p["eff_speed_ms"] for p in all_short_pts)
+            best_short_ms = max(p["raw_speed_ms"] * p["age_decay"] for p in all_short_pts)
             short_floor_ms = best_short_ms * 0.85
-        cs_ms = max(2.2, min(6.5, max(best_l["eff_speed_ms"] * 0.98, short_floor_ms)))
+        cs_ms = max(2.2, min(6.5, max(best_l_eff * 0.98, short_floor_ms)))
         cs_pace = round(1000.0 / cs_ms, 1)
         return {
             "cs_speed_ms": round(cs_ms, 3),
@@ -1210,9 +1242,14 @@ def fit_critical_speed_model(
             "cs_pace_fmt": _fmt_pace(cs_pace),
             "d_prime_m": 180.0,
             "cs_model": "FALLBACK_LONG_EFFORT",
-            "cs_points_used": [
-                {k: best_l[k] for k in ("bucket", "date", "age_days", "duration_min", "decay_factor", "eff_pace_fmt")}
-            ],
+            "cs_points_used": [{
+                "bucket": best_l["bucket"],
+                "date": best_l["date"],
+                "age_days": best_l["age_days"],
+                "duration_min": best_l["duration_min"],
+                "decay_factor": best_l["age_decay"],
+                "eff_pace_fmt": _fmt_pace(1000.0 / best_l_eff),
+            }],
         }
 
     sustained_candidates = [a for a in recent_runs if a.duration_min >= 15.0]

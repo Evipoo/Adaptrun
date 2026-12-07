@@ -23,7 +23,7 @@ from .physiology import (
     compute_adaptive_deload_status, compute_adherence_profile, compute_weekly_review
 )
 from .planner import build_prescription_record
-from .weather import fetch_open_meteo_weather
+from .weather import fetch_weather_for_config, maybe_backfill_activities_weather
 
 logger = logging.getLogger("adaptrun.scheduler")
 
@@ -413,17 +413,7 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
     try:
         client = IntervalsClient(cfg_snap.intervals_athlete_id or "0", cfg_snap.intervals_api_key)
         acts, well = client.fetch_multi_year(today - timedelta(days=7), today)
-        if cfg_snap.weather_enabled and (cfg_snap.weather_lat != 0.0 or cfg_snap.weather_lon != 0.0) and acts:
-            try:
-                from .weather import backfill_activities_ambient_weather
-                backfill_activities_ambient_weather(
-                    acts,
-                    cfg_snap.weather_lat,
-                    cfg_snap.weather_lon,
-                    default_hour=cfg_snap.preferred_run_hour,
-                )
-            except Exception:
-                pass
+        maybe_backfill_activities_weather(acts, cfg_snap)
         save_activities(acts)
         save_wellness(well)
         try:
@@ -474,24 +464,7 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
             max_easy_creep_pct=cfg_snap.compliance_max_easy_creep_pct,
         )
         deload = compute_adaptive_deload_status(metrics, cfg_snap)
-        weather_info = None
-        if cfg_snap.weather_enabled:
-            import inspect
-            w_kwargs = {
-                "preferred_run_hour": cfg_snap.preferred_run_hour,
-                "hr_fallback_threshold_c": cfg_snap.heat_hr_fallback_threshold_c,
-            }
-            try:
-                w_params = inspect.signature(fetch_open_meteo_weather).parameters
-                if "hr_fallback_wbgt_c" in w_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in w_params.values()):
-                    w_kwargs["hr_fallback_wbgt_c"] = cfg_snap.heat_hr_fallback_wbgt_c
-            except (TypeError, ValueError):
-                pass
-            weather_info = fetch_open_meteo_weather(
-                cfg_snap.weather_lat,
-                cfg_snap.weather_lon,
-                **w_kwargs,
-            )
+        weather_info = fetch_weather_for_config(cfg_snap)
         bundle = assemble_adaptation_bundle(
             today=today,
             sanitized=all_acts,

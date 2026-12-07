@@ -1,4 +1,4 @@
-import { state, localIsoDate, escHtml, showToast, withBusyButton, updateOverridePill, isTreadmillEnabled } from "./state.js";
+import { state, localIsoDate, escHtml, showToast, withBusyButton, updateOverridePill, isTreadmillEnabled, heatBandMeta } from "./state.js";
 import { apiFetch } from "./api.js";
 
 export function statusMeta(ad) {
@@ -376,12 +376,9 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
       ? `<span class="heat-aside-pill am" title="Best morning slot (05:00–10:00)">AM ${escHtml(hw.best_morning.hour_fmt)} (${hw.best_morning.temp_c}&deg;)</span>`
       : "";
     const barsHtml = keySlots.map((s, idx) => {
-      const lvl = String(s.level || "GREEN").toUpperCase();
-      const lvlCls = (lvl === "RED" || lvl === "BLACK" || lvl === "EXTREME")
-        ? "extreme"
-        : ((lvl === "YELLOW" || lvl === "HOT")
-          ? "hot"
-          : ((lvl === "MODERATE" || lvl === "WARM") ? "warm" : "cool"));
+      const hb = heatBandMeta(s.level);
+      const lvl = hb.lvl;
+      const lvlCls = hb.barCls;
       const sumVal = Number(s.heat_sum_c || 0);
       const pct = Math.max(16, Math.min(100, Math.round(((sumVal - minSum) / span) * 100)));
       const isPref = s.hour === prefHr;
