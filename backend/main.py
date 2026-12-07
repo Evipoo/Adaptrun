@@ -35,6 +35,7 @@ from .sanitizer import sanitize_activity, detect_data_gaps
 from .hr_zones import (
     enrich_activities_with_stream_pahr, apply_local_stream_time_in_zones, presanitize_activity_streams,
     evaluate_calibration_test_prompt,
+    should_clear_scheduled_calibration_test,
 )
 from .physiology import (
     compute_daily_metrics, estimate_lthr_and_zones,
@@ -1826,17 +1827,9 @@ def sync_from_intervals(req: IntervalsSyncRequest):
                     cfg.body_weight_kg = round(max(40.0, min(130.0, float(hr_prof["weight_kg"]))), 1)
                     settings_changed = True
                 # Clear completed/expired opt-in calibration test schedule if date passed or test synced
-                sched_cal = getattr(cfg, "scheduled_calibration_test", None)
-                if isinstance(sched_cal, dict) and sched_cal.get("scheduled_date"):
-                    s_date = str(sched_cal["scheduled_date"])[:10]
-                    test_run_arrived = any(
-                        a.activity_date.isoformat() >= s_date
-                        and ("lthr" in (a.name or "").lower() or "aet" in (a.name or "").lower())
-                        for a in acts
-                    )
-                    if s_date < newest.isoformat() or test_run_arrived:
-                        cfg.scheduled_calibration_test = None
-                        settings_changed = True
+                if should_clear_scheduled_calibration_test(getattr(cfg, "scheduled_calibration_test", None), acts, newest):
+                    cfg.scheduled_calibration_test = None
+                    settings_changed = True
                 if settings_changed:
                     persisted_dump = cfg.export_persisted()
                     hr_synced_note = f" | Profile synced (MaxHR={cfg.max_hr_default}, RHR={cfg.resting_hr_default}, Wt={cfg.body_weight_kg}kg; AdaptRun owns LTHR)"

@@ -18,7 +18,10 @@ from typing import Dict, List, Optional, Tuple
 
 from .config import EngineConfig, resolve_day_constraint
 from .gpx_pacing import _minetti_cost_ratio
-from .models import ActivityIn, PrescriptionRecord, SanitizedActivity, VALID_RUN_SPORTS, WellnessDay
+from .models import (
+    ActivityIn, PrescriptionRecord, SanitizedActivity, VALID_RUN_SPORTS, WellnessDay,
+    is_aet_calibration_name, is_lthr_calibration_name,
+)
 from .weather import classify_acsm_wbgt_band, compute_wbgt_shade_c
 
 
@@ -442,10 +445,12 @@ def compute_stream_pa_hr_decoupling(
     stream: dict,
     warmup_sec: float = 600.0,
     min_steady_sec: float = 1800.0,
+    cooldown_sec: float = 0.0,
 ) -> Optional[dict]:
     """
     Computes internal Pa:Hr Decoupling from a cached activity stream:
-      1. Trims initial `warmup_sec` (default 10 min) and skips stopped/walking segments (< 1.0 m/s).
+      1. Trims initial `warmup_sec` (default 10 min) and trailing `cooldown_sec` (default none), and skips
+         stopped/walking segments (< 1.0 m/s).
       2. Computes Grade-Adjusted Speed (GAP m/s) via Intervals.icu `gap` stream or Minetti grade cost.
       3. Splits steady moving time into equal-duration first and second halves.
       4. Rejects non-steady progressive/interval sessions (> 12% GAP difference between halves).
@@ -470,9 +475,12 @@ def compute_stream_pa_hr_decoupling(
         return None
 
     start_t = times[0]
+    cooldown_start_t = times[-1] - max(0.0, float(cooldown_sec)) if cooldown_sec > 0.0 else None
     steady_samples: List[Tuple[float, float, float]] = []  # (gap_ms, hr, dt)
     for i in range(n):
         if (times[i] - start_t) < warmup_sec:
+            continue
+        if cooldown_start_t is not None and times[i] >= cooldown_start_t:
             continue
         if pauses[i] or dts[i] <= 0.0:
             continue
@@ -654,6 +662,8 @@ def _extract_lthr_30m_final20_hr(stream: dict) -> Optional[float]:
     For a 30m LTHR Field Test, finds the highest sustained 30m contiguous block and
     returns the average HR of its FINAL 20 minutes (discarding the first 10 minutes
     of that 30-min effort block, per Joe Friel's 30m LTHR protocol).
+    Segments holding 1750-1799s of clean HR (e.g. after a scrubbed optical spike bucket)
+    are evaluated as a single whole-segment block so minor dropouts never drop the test.
     """
     san = stream if "dt" in stream and "is_pause" in stream else sanitize_hr_stream(stream)
     times = san["time"]
@@ -687,8 +697,10 @@ def _extract_lthr_30m_final20_hr(stream: dict) -> Optional[float]:
     best_30m_avg: Optional[float] = None
     best_final20_avg: Optional[float] = None
     for seg in segments:
-        if sum(d for _, d in seg) < 1750.0:
+        seg_total = sum(d for _, d in seg)
+        if seg_total < 1750.0:
             continue
+        block_sec = min(1800.0, seg_total)
         # Prefix arrays for fast 30m block + trailing 20m slice evaluation
         m = len(seg)
         pref_t = [0.0] * (m + 1)
@@ -701,9 +713,9 @@ def _extract_lthr_30m_final20_hr(stream: dict) -> Optional[float]:
         mid = 0
         for r in range(m):
             end_t = pref_t[r + 1]
-            if end_t < 1800.0:
+            if end_t < block_sec - 1e-6:
                 continue
-            start_30_t = end_t - 1800.0
+            start_30_t = max(0.0, end_t - block_sec)
             start_20_t = end_t - 1200.0
             while l + 1 < r and pref_t[l + 1] <= start_30_t:
                 l += 1
@@ -712,7 +724,7 @@ def _extract_lthr_30m_final20_hr(stream: dict) -> Optional[float]:
             # Exact weighted sums using fractional edge interpolation
             frac_l = max(0.0, start_30_t - pref_t[l])
             w30 = (pref_w[r + 1] - pref_w[l]) - frac_l * seg[l][0]
-            avg30 = w30 / 1800.0
+            avg30 = w30 / block_sec
 
             frac_m = max(0.0, start_20_t - pref_t[mid])
             w20 = (pref_w[r + 1] - pref_w[mid]) - frac_m * seg[mid][0]
@@ -721,6 +733,43 @@ def _extract_lthr_30m_final20_hr(stream: dict) -> Optional[float]:
                 best_30m_avg = avg30
                 best_final20_avg = avg20
     return round(best_final20_avg, 1) if best_final20_avg is not None else None
+
+
+AET_FULL_PROTOCOL_MIN_SEC = 72 * 60.0
+
+
+def _aet_test_trim_sec(stream: dict) -> Tuple[float, float]:
+    """
+    Warmup/cooldown trim for a 60m AeT Drift Test stream. A full AdaptRun protocol stream (>= 72m:
+    15m warmup + 60m steady + 5m cooldown) trims 15m/5m; standalone ~60m tests keep a 10m warmup trim.
+    """
+    times = [t for t in (stream.get("time") or []) if t is not None]
+    span = (float(times[-1]) - float(times[0])) if len(times) >= 2 else 0.0
+    if span >= AET_FULL_PROTOCOL_MIN_SEC:
+        return 900.0, 300.0
+    return 600.0, 0.0
+
+
+def should_clear_scheduled_calibration_test(
+    sched: Optional[dict],
+    activities: Optional[List],
+    today: date,
+) -> bool:
+    """
+    True when a persisted opt-in calibration test schedule is complete (a matching test run synced on or
+    after its scheduled date) or expired (its scheduled date has passed).
+    """
+    if not isinstance(sched, dict) or not sched.get("scheduled_date"):
+        return False
+    s_date = str(sched["scheduled_date"])[:10]
+    if s_date < today.isoformat():
+        return True
+    return any(
+        getattr(a, "activity_date", None) is not None
+        and a.activity_date.isoformat() >= s_date
+        and (is_lthr_calibration_name(a.name) or is_aet_calibration_name(a.name))
+        for a in (activities or [])
+    )
 
 
 def detect_completed_calibration_tests(
@@ -737,18 +786,11 @@ def detect_completed_calibration_tests(
     for a in (activities or []):
         if a.sport_type not in VALID_RUN_SPORTS or a.cadence_lock_flagged or a.gps_spike_flagged:
             continue
-        name_l = (a.name or "").lower()
         rx_wt = rx_by_day.get(a.activity_date)
         stream = (activity_streams or {}).get(str(a.activity_id))
 
-        is_lthr_test = (
-            ("lthr" in name_l and ("calibration" in name_l or "30m" in name_l or "test" in name_l))
-            or rx_wt == "CALIBRATION_LTHR_30M"
-        )
-        is_aet_test = (
-            ("aet" in name_l and ("drift" in name_l or "60m" in name_l or "calibration" in name_l or "test" in name_l))
-            or rx_wt == "CALIBRATION_AET_60M"
-        )
+        is_lthr_test = is_lthr_calibration_name(a.name) or rx_wt == "CALIBRATION_LTHR_30M"
+        is_aet_test = is_aet_calibration_name(a.name) or rx_wt == "CALIBRATION_AET_60M"
 
         if is_lthr_test and float(a.duration_min or 0.0) >= 28.0:
             lt2_hr = _extract_lthr_30m_final20_hr(stream) if stream else None
@@ -767,7 +809,12 @@ def detect_completed_calibration_tests(
                     "notes": f"Auto-detected 30m LTHR test (final 20m avg {lt2_hr:.0f} bpm) from '{a.name}'.",
                 })
         elif is_aet_test and float(a.duration_min or 0.0) >= 55.0:
-            pahr_res = compute_stream_pa_hr_decoupling(stream, warmup_sec=600.0, min_steady_sec=2400.0) if stream else None
+            pahr_res = None
+            if stream:
+                wu_sec, cd_sec = _aet_test_trim_sec(stream)
+                pahr_res = compute_stream_pa_hr_decoupling(
+                    stream, warmup_sec=wu_sec, min_steady_sec=2400.0, cooldown_sec=cd_sec,
+                )
             if pahr_res is not None:
                 drift = pahr_res["pa_hr_pct"]
                 hr_val = pahr_res["steady_avg_hr"]
@@ -1187,7 +1234,12 @@ def estimate_candidate_lt1(
             if is_180d:
                 diag["excluded_short"] += 1
             continue
-        if a.is_interval_or_race or a.cadence_lock_flagged or a.gps_spike_flagged:
+        if (
+            a.is_interval_or_race
+            or a.cadence_lock_flagged
+            or a.gps_spike_flagged
+            or is_lthr_calibration_name(a.name)
+        ):
             if is_180d:
                 diag["excluded_interval_or_flag"] += 1
             continue

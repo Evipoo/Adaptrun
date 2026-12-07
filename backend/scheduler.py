@@ -18,7 +18,10 @@ from .database import (
 )
 from .periodization import assemble_adaptation_bundle, build_14day_schedule
 from .intervals_client import IntervalsClient, backfill_activity_streams
-from .hr_zones import enrich_activities_with_stream_pahr, apply_local_stream_time_in_zones, presanitize_activity_streams
+from .hr_zones import (
+    enrich_activities_with_stream_pahr, apply_local_stream_time_in_zones, presanitize_activity_streams,
+    should_clear_scheduled_calibration_test,
+)
 from .sanitizer import sanitize_activity
 from .physiology import (
     compute_daily_metrics, estimate_lthr_and_zones, estimate_threshold_pace_prefit,
@@ -304,6 +307,24 @@ def maybe_run_weekly_backup(
         add_system_log("INFO", "backup", f"Created weekly rolling SQLite backup: {os.path.basename(created)}")
     return created
 
+def clear_completed_calibration_schedule(cfg: EngineConfig, activities, today: date, db_path: str = DB_PATH) -> bool:
+    """
+    Clears and persists a completed (matching test synced) or expired (date passed) opt-in calibration
+    test schedule. Shared by morning sync and focus-sync; manual sync applies the same rule.
+    """
+    persisted_dump = None
+    with CFG_LOCK:
+        sched = getattr(cfg, "scheduled_calibration_test", None)
+        if should_clear_scheduled_calibration_test(sched, activities, today):
+            cfg.scheduled_calibration_test = None
+            persisted_dump = cfg.export_persisted()
+    if persisted_dump is None:
+        return False
+    save_settings(persisted_dump, db_path=db_path)
+    add_system_log("INFO", "calibration", f"Cleared completed/expired scheduled calibration test ({sched.get('test_type')}).")
+    return True
+
+
 def run_focus_delta_sync(
     cfg: EngineConfig,
     lookback_days: int = 3,
@@ -410,6 +431,10 @@ def run_focus_delta_sync(
         }
 
         new_act_count = len(set(after_acts.keys()) - set(before_acts.keys()))
+        try:
+            clear_completed_calibration_schedule(cfg, acts, today, db_path=db_path)
+        except Exception as exc:
+            add_system_log("WARN", "focus-sync", f"Calibration schedule clear failed: {exc}")
         hc_saved = 0
         need_hc = new_act_count > 0 or len(load_hr_curve_points(db_path=db_path)) == 0
         if need_hc and hasattr(client, "fetch_run_hr_curves"):
@@ -500,6 +525,11 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
                 pass
 
         raw_all = load_activities()
+        try:
+            if clear_completed_calibration_schedule(cfg, acts, today):
+                cfg_snap = _snapshot_cfg(cfg)
+        except Exception as exc:
+            add_system_log("WARN", "scheduler", f"Calibration schedule clear failed: {exc}")
         if hasattr(client, "fetch_activity_streams"):
             try:
                 backfill_activity_streams(

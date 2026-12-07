@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
-from .models import ActivityIn, WellnessDay, RaceGoal, name_has, EASY_NAME_TOKENS, STRICT_EASY_NAME_TOKENS, strip_phase_tag, VALID_STATE_TAGS, VALID_RUN_SPORTS
+from .models import ActivityIn, WellnessDay, RaceGoal, name_has, EASY_NAME_TOKENS, STRICT_EASY_NAME_TOKENS, strip_phase_tag, VALID_STATE_TAGS, VALID_RUN_SPORTS, is_lthr_calibration_name
 
 logger = logging.getLogger("adaptrun.intervals")
 
@@ -267,6 +267,7 @@ def parse_intervals_activity(a: dict) -> Optional[ActivityIn]:
         bool(a.get("race"))
         or work_iv_count >= 2
         or (not easy_named and name_has(name_clean, *quality_keywords))
+        or is_lthr_calibration_name(name_clean)
     )
 
     raw_gear = a.get("gear")
