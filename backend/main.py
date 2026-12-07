@@ -33,7 +33,7 @@ from .database import (
 )
 from .sanitizer import sanitize_activity, detect_data_gaps
 from .hr_zones import (
-    enrich_activities_with_stream_pahr, apply_local_stream_time_in_zones,
+    enrich_activities_with_stream_pahr, apply_local_stream_time_in_zones, presanitize_activity_streams,
     evaluate_calibration_test_prompt,
 )
 from .physiology import (
@@ -315,8 +315,11 @@ def _get_engine_state(cfg_snap: Optional[EngineConfig] = None):
     hr_curves = load_hr_curve_points(db_path=DB_PATH)
     act_streams = load_activity_streams(cutoff_date=today - timedelta(days=185), db_path=DB_PATH)
     snap = cfg_snap or snapshot_config(cfg)
+    # Pre-fit CS pace from raw activities (no stream dependency), then sanitize each cached stream
+    # exactly once with CS/GAP-aware cadence-lock scrubbing and reuse it for Pa:Hr, zones, and TIZ.
+    prefit_pace = estimate_threshold_pace_prefit(raw_acts, snap, pace_curve_points=pace_curves)
+    act_streams = presanitize_activity_streams(act_streams, threshold_pace_sec_km=prefit_pace)
     enriched_acts = enrich_activities_with_stream_pahr(raw_acts, act_streams)
-    prefit_pace = estimate_threshold_pace_prefit(enriched_acts, snap, pace_curve_points=pace_curves)
     sanitized = [sanitize_activity(a, snap, threshold_pace_sec_km=prefit_pace) for a in enriched_acts]
     zones = estimate_lthr_and_zones(
         sanitized,

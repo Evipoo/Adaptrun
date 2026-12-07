@@ -46,14 +46,37 @@ def _minetti_gap_multiplier(grade_pct: Optional[float]) -> float:
     return ratio if g >= 0.0 else max(0.85, ratio)
 
 
-def sanitize_hr_stream(stream: dict) -> dict:
+CADENCE_LOCK_LEGACY_EASY_MS = 3.2      # Flat fallback easy-pace ceiling when no Critical Speed is known
+CADENCE_LOCK_EASY_PACE_MULT = 1.16     # Easy (Z1-Z2) pace = slower than 1.16x CS pace (matches sanitizer.py)
+CADENCE_LOCK_CLIMB_SPEED_DROP = 0.85   # Raw speed < 85% of median moving speed w/o grade/GAP => possible climb
+
+
+def _valid_threshold_pace(threshold_pace_sec_km: Optional[float]) -> Optional[float]:
+    try:
+        p = float(threshold_pace_sec_km) if threshold_pace_sec_km is not None else None
+    except (TypeError, ValueError):
+        return None
+    if p is None or not math.isfinite(p) or p <= 0.0:
+        return None
+    return p
+
+
+def sanitize_hr_stream(stream: dict, threshold_pace_sec_km: Optional[float] = None) -> dict:
     """
     Cleans raw per-activity telemetry streams:
       1. Computes per-sample forward duration `dt` (pause gaps > 10s get `dt = 0` & mark segment breaks).
       2. Scrubs out-of-range HR (< 60 or > 230 bpm).
       3. Scrubs isolated optical spikes/dropouts (> 25 bpm jump returning within <= 10s).
-      4. Scrubs mid-run cadence-lock bursts (>= 30s contiguous at easy pace < 3.2 m/s where HR matches cadence).
+      4. Scrubs mid-run cadence-lock bursts (>= 30s contiguous at easy effort where HR matches cadence).
+
+    Easy effort for cadence-lock detection:
+      - With `threshold_pace_sec_km` (Critical Speed pace): grade-adjusted speed (Intervals.icu `gap`
+        stream, else Minetti-adjusted `velocity_smooth` x `grade_smooth`) slower than 1.16x CS pace.
+        Samples lacking grade/GAP telemetry whose raw speed collapses below 85% of the run's median
+        moving speed are treated as possible unadjusted climbs and never scrubbed.
+      - Without it (standalone fallback): legacy flat raw `velocity_smooth < 3.2 m/s`.
     """
+    cs_pace = _valid_threshold_pace(threshold_pace_sec_km)
     time_arr = list(stream.get("time") or [])
     hr_raw = list(stream.get("heartrate") or [])
     n = min(len(time_arr), len(hr_raw))
@@ -69,6 +92,7 @@ def sanitize_hr_stream(stream: dict) -> dict:
             "cadence": [],
             "gap": [],
             "scrubbed_count": 0,
+            "cadence_lock_threshold_pace_sec_km": cs_pace,
         }
 
     times = [float(time_arr[i]) for i in range(n)]
@@ -185,18 +209,37 @@ def sanitize_hr_stream(stream: dict) -> dict:
             scrubbed += 1
 
     # Scrub mid-run cadence-lock bursts (>= 30s contiguous easy-pace HR matching cadence)
+    easy_ceiling_ms = (1000.0 / (cs_pace * CADENCE_LOCK_EASY_PACE_MULT)) if cs_pace else CADENCE_LOCK_LEGACY_EASY_MS
+    moving = [v for v in vel if v is not None and v >= 1.0]
+    median_moving_ms = statistics.median(moving) if moving else None
+
+    def _is_easy_effort(i: int) -> bool:
+        v_raw = vel[i]
+        if v_raw is None:
+            return False
+        if cs_pace is None:
+            return v_raw < CADENCE_LOCK_LEGACY_EASY_MS
+        g_ms = gap[i]
+        if g_ms is not None and 0.5 <= g_ms <= 8.0:
+            effort_ms = g_ms
+        elif grade[i] is not None:
+            effort_ms = v_raw * _minetti_gap_multiplier(grade[i])
+        else:
+            if median_moving_ms is not None and v_raw < CADENCE_LOCK_CLIMB_SPEED_DROP * median_moving_ms:
+                return False  # Possible steep climb without grade/GAP telemetry: preserve
+            effort_ms = v_raw
+        return effort_ms < easy_ceiling_ms
+
     if any(c is not None for c in cad) and any(v is not None for v in vel):
         cand_run_start: Optional[int] = None
         for idx in range(n + 1):
             is_cand = False
             if idx < n and not is_pause[idx] and clean_hr[idx] is not None:
                 c_val = cad[idx]
-                v_val = vel[idx]
                 h_val = clean_hr[idx]
                 if (
                     c_val is not None
-                    and v_val is not None
-                    and v_val < 3.2
+                    and _is_easy_effort(idx)
                     and c_val >= 155.0
                     and h_val > 165.0
                     and abs(h_val - c_val) / c_val <= 0.035
@@ -226,7 +269,29 @@ def sanitize_hr_stream(stream: dict) -> dict:
         "cadence": cad,
         "gap": gap,
         "scrubbed_count": scrubbed,
+        "cadence_lock_threshold_pace_sec_km": cs_pace,
+        "cadence_lock_easy_ceiling_ms": round(easy_ceiling_ms, 3),
     }
+
+
+def presanitize_activity_streams(
+    activity_streams: Optional[Dict[str, dict]],
+    threshold_pace_sec_km: Optional[float] = None,
+) -> Dict[str, dict]:
+    """
+    Sanitizes every cached activity stream exactly once (CS/GAP-aware cadence-lock scrubbing) so
+    Pa:Hr enrichment, HR zone evaluation, and local Time-in-Zones reuse the same clean streams.
+    Already-sanitized streams (carrying `dt` / `is_pause`) are passed through untouched.
+    """
+    out: Dict[str, dict] = {}
+    for act_id, stream in (activity_streams or {}).items():
+        if not isinstance(stream, dict):
+            continue
+        if "dt" in stream and "is_pause" in stream:
+            out[act_id] = stream
+        else:
+            out[act_id] = sanitize_hr_stream(stream, threshold_pace_sec_km=threshold_pace_sec_km)
+    return out
 
 
 def compute_stream_peak_hrs(

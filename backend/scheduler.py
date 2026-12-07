@@ -18,7 +18,7 @@ from .database import (
 )
 from .periodization import assemble_adaptation_bundle, build_14day_schedule
 from .intervals_client import IntervalsClient, backfill_activity_streams
-from .hr_zones import enrich_activities_with_stream_pahr, apply_local_stream_time_in_zones
+from .hr_zones import enrich_activities_with_stream_pahr, apply_local_stream_time_in_zones, presanitize_activity_streams
 from .sanitizer import sanitize_activity
 from .physiology import (
     compute_daily_metrics, estimate_lthr_and_zones, estimate_threshold_pace_prefit,
@@ -490,8 +490,9 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
         pace_curves = load_pace_curve_points()
         hr_curves = load_hr_curve_points(db_path=DB_PATH)
         act_streams = load_activity_streams(cutoff_date=today - timedelta(days=185), db_path=DB_PATH)
+        prefit_pace = estimate_threshold_pace_prefit(raw_all, cfg_snap, pace_curve_points=pace_curves)
+        act_streams = presanitize_activity_streams(act_streams, threshold_pace_sec_km=prefit_pace)
         raw_enriched = enrich_activities_with_stream_pahr(raw_all, act_streams)
-        prefit_pace = estimate_threshold_pace_prefit(raw_enriched, cfg_snap, pace_curve_points=pace_curves)
         all_acts = [sanitize_activity(a, cfg_snap, threshold_pace_sec_km=prefit_pace) for a in raw_enriched]
         all_well = load_wellness()
 
