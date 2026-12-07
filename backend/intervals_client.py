@@ -301,15 +301,15 @@ def parse_intervals_activity(a: dict) -> Optional[ActivityIn]:
         rpe=_safe_float(a.get("icu_rpe")),
         temp_c=(
             round(t_raw, 1)
-            if (t_raw := _safe_float(a.get("average_weather_temp") if a.get("average_weather_temp") is not None else a.get("average_temp"))) is not None
+            if (t_raw := _safe_float(a.get("average_weather_temp"))) is not None
             and -30.0 <= t_raw <= 55.0
-            else 16.0
+            else None
         ),
         dew_point_c=(
             round(dp_raw, 1)
             if (dp_raw := _safe_float(a.get("dew_point") if a.get("dew_point") is not None else a.get("average_weather_dew_point"))) is not None
             and -30.0 <= dp_raw <= 35.0
-            else 10.0
+            else None
         ),
         gear_id=gear_id,
         gear_name=gear_name,
@@ -362,19 +362,46 @@ def parse_athlete_hr_profile(athlete_json: dict) -> dict:
 
 
 def _is_wellness_flag_active(val) -> bool:
-    """Returns True if an Intervals.icu sickness/injury field indicates an active condition."""
-    if val is None or val is False:
+    """
+    Returns True if an Intervals.icu sickness/injury field indicates an active condition
+    on Intervals.icu's 1-4 scale (1=None/Healthy, 2=Niggle/Mild, 3=Poor/Sick, 4=Injured/Very Sick).
+    """
+    if val is None or isinstance(val, bool):
+        return bool(val)
+    if isinstance(val, (int, float)):
+        return val >= 3
+    s = str(val).strip().lower()
+    if not s or s in ("0", "0.0", "1", "1.0", "2", "2.0", "false", "none", "null", "no", "normal", "healthy", "niggle", "mild"):
+        return False
+    try:
+        return float(s) >= 3.0
+    except ValueError:
+        return True
+
+
+def _is_wellness_niggle(val) -> bool:
+    """
+    Returns True if an Intervals.icu sickness/injury field indicates level 2 (Niggle/Mild)
+    without crossing into active INJURY/ILLNESS (>= 3).
+    """
+    if val is None or isinstance(val, bool):
         return False
     if isinstance(val, (int, float)):
-        return val > 0
+        return val == 2
     s = str(val).strip().lower()
-    return s not in ("", "0", "0.0", "false", "none", "null", "no", "normal")
+    if s in ("niggle", "mild"):
+        return True
+    try:
+        return float(s) == 2.0
+    except ValueError:
+        return False
 
 
 def parse_intervals_wellness_row(w: dict) -> Optional[WellnessDay]:
     """
     Parses one Intervals.icu wellness JSON dict into a WellnessDay.
-    Automatically maps Intervals.icu `injury` / `sickness` fields to `INJURY` / `ILLNESS` state tags.
+    Maps Intervals.icu `injury` / `sickness` >= 3 to `INJURY` / `ILLNESS` state tags,
+    while level 2 (Niggle/Mild) keeps `NORMAL` and records a note.
     """
     if not isinstance(w, dict) or not w.get("id"):
         return None
@@ -386,12 +413,20 @@ def parse_intervals_wellness_row(w: dict) -> Optional[WellnessDay]:
     sleep_s = _safe_float(w.get("sleepSecs"))
     state_tag = "NORMAL"
     notes_parts = []
-    if _is_wellness_flag_active(w.get("injury")):
+    inj_raw = w.get("injury")
+    sick_raw = w.get("sickness")
+    if _is_wellness_flag_active(inj_raw):
         state_tag = "INJURY"
-        notes_parts.append(f"Intervals.icu injury={w.get('injury')}")
-    elif _is_wellness_flag_active(w.get("sickness")):
-        state_tag = "ILLNESS"
-        notes_parts.append(f"Intervals.icu sickness={w.get('sickness')}")
+        notes_parts.append(f"Intervals.icu injury={inj_raw}")
+    elif _is_wellness_niggle(inj_raw):
+        notes_parts.append("Intervals.icu injury=2 (Niggle)")
+
+    if _is_wellness_flag_active(sick_raw):
+        if state_tag == "NORMAL":
+            state_tag = "ILLNESS"
+        notes_parts.append(f"Intervals.icu sickness={sick_raw}")
+    elif _is_wellness_niggle(sick_raw):
+        notes_parts.append("Intervals.icu sickness=2 (Mild)")
 
     raw_comment = str(w.get("comments") or w.get("notes") or "").strip()
     if raw_comment:
@@ -1044,8 +1079,10 @@ def parse_activities_csv(csv_text: str) -> List[ActivityIn]:
         if raw_tss is not None and raw_tss <= 0.0 and dur_min > 0:
             raw_tss = None
 
-        temp_val = fnum(["temp_c", "avg temp", "min temp"])
-        temp_c = 16.0 if temp_val is None else temp_val
+        temp_val = fnum(["ambient_temp_c", "weather_temp_c"])
+        temp_c = round(temp_val, 1) if (temp_val is not None and -30.0 <= temp_val <= 55.0) else None
+        dew_val = fnum(["dew_point_c", "weather_dew_point_c"])
+        dew_point_c = round(dew_val, 1) if (dew_val is not None and -30.0 <= dew_val <= 35.0) else None
 
         explicit_id = (row.get("id") or row.get("activity_id") or "").strip()
         if explicit_id:
@@ -1084,6 +1121,7 @@ def parse_activities_csv(csv_text: str) -> List[ActivityIn]:
             failed_workout=str(row.get("failed_workout", "")).strip().lower() in ("true", "1", "yes"),
             injury_flag=str(row.get("injury_flag", "")).strip().lower() in ("true", "1", "yes"),
             temp_c=temp_c,
+            dew_point_c=dew_point_c,
             gear_id=(row.get("gear_id") or "").strip() or None,
             gear_name=(row.get("gear_name") or row.get("gear") or row.get("shoe") or row.get("shoes") or "").strip() or None,
         ))

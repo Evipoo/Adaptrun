@@ -33,19 +33,29 @@ def _fmt_time(sec: float) -> str:
     return f"{m}:{s:02d}"
 
 
+def _minetti_cost_ratio(grade_frac: float) -> float:
+    """
+    Exact Minetti et al. (2002, J Appl Physiol 93:1039-1046) energy cost of running
+    polynomial C_r(i) / C_r(0), where C_r(0) = 3.6 J/(kg*m).
+    """
+    g = max(-0.25, min(0.30, float(grade_frac)))
+    cr = 155.4 * (g ** 5) - 30.4 * (g ** 4) - 43.3 * (g ** 3) + 46.3 * (g ** 2) + 19.5 * g + 3.6
+    return cr / 3.6
+
+
 def _grade_pace_multiplier(grade_frac: float) -> float:
     """
-    Simplified Minetti/GAP metabolic cost curve for distance road/trail running:
-    - Uphills slow pace progressively (~+6% per +1% grade, steeper above +6%)
-    - Gentle downhills (-1% to -6%) speed up slightly (~-2.5% per -1% grade, capped at -8% to protect quads)
-    - Steep descents (< -9%) lose net speed due to eccentric braking.
+    Grade-adjusted pace multiplier for race split pacing:
+    - Uphills (g >= 0): exact Minetti et al. (2002) metabolic cost ratio C_r(i) / C_r(0).
+    - Gentle downhills (-8% <= g < 0): quad-protection pacing heuristic reaching 0.92x at -8%.
+    - Steep descents (g < -8%): quad-protection pacing heuristic with eccentric braking penalty up to 1.08x.
     """
-    g = max(-0.20, min(0.25, float(grade_frac)))
+    g = max(-0.25, min(0.30, float(grade_frac)))
     if g >= 0:
-        return 1.0 + g * 5.8 + (g * g) * 28.0
+        return _minetti_cost_ratio(g)
     if g >= -0.08:
-        return max(0.92, 1.0 + g * 2.4)
-    # Steep braking penalty below -8%
+        return max(0.92, 1.0 + g * 1.0)
+    # Steep braking pacing heuristic below -8%
     return min(1.08, 0.92 + (-0.08 - g) * 1.4)
 
 
@@ -102,6 +112,7 @@ def parse_gpx_course(gpx_xml: str, filename: str = "course.gpx") -> dict:
             smooth_eles.append(sum(filled_eles[lo:hi]) / (hi - lo))
 
     cum_dist_m = 0.0
+    minetti_equiv_m = 0.0
     total_gain = 0.0
     total_loss = 0.0
     km_buckets: List[dict] = []
@@ -122,6 +133,9 @@ def parse_gpx_course(gpx_xml: str, filename: str = "course.gpx") -> dict:
             total_gain += de
         else:
             total_loss += abs(de)
+        seg_grade = max(-0.25, min(0.25, de / seg_d))
+        seg_mult = _minetti_cost_ratio(seg_grade) if seg_grade >= 0 else max(0.85, _minetti_cost_ratio(seg_grade))
+        minetti_equiv_m += seg_d * seg_mult
         cum_dist_m += seg_d
 
         cursor_dist = prev_dist_m
@@ -185,6 +199,7 @@ def parse_gpx_course(gpx_xml: str, filename: str = "course.gpx") -> dict:
         "filename": str(filename or "course.gpx"),
         "point_count": len(pts),
         "distance_km": total_km,
+        "minetti_equiv_km": round(minetti_equiv_m / 1000.0, 2),
         "elevation_gain_m": int(round(total_gain)),
         "elevation_loss_m": int(round(total_loss)),
         "min_ele_m": int(round(min(smooth_eles))),
@@ -198,32 +213,42 @@ def parse_gpx_course(gpx_xml: str, filename: str = "course.gpx") -> dict:
 def compute_gpx_course_difficulty(gpx_course: Optional[dict]) -> dict:
     """
     Analyzes per-km GPX segments to quantify:
-    - `steep_climb_extra_km`: nonlinear metabolic/muscular penalty for concentrated climbs (>=6% grade)
-      beyond the flat linear 0.8 km / 100 m gain rule.
+    - `minetti_equiv_km` / `minetti_extra_km`: Minetti-integrated equivalent distance
+      (from trackpoint-level `minetti_equiv_km` when available, or integrated over `km_segments`).
+    - `steep_climb_extra_km`: retained at 0.0 for schema compatibility (arbitrary stacked 0.35 km/100m
+      penalty removed in favor of direct Minetti grade integration).
     - `h1_gain_share` / `h1_loss_share`: first-half vs second-half climb/descent asymmetry (0.0..1.0).
     """
+    empty = {
+        "minetti_equiv_km": 0.0,
+        "minetti_extra_km": 0.0,
+        "steep_climb_extra_km": 0.0,
+        "h1_gain_share": 0.5,
+        "h1_loss_share": 0.5,
+        "steep_km_count": 0,
+    }
     if not isinstance(gpx_course, dict):
-        return {"steep_climb_extra_km": 0.0, "h1_gain_share": 0.5, "h1_loss_share": 0.5, "steep_km_count": 0}
+        return dict(empty)
     segs = gpx_course.get("km_segments") or []
     if not isinstance(segs, list) or not segs:
-        return {"steep_climb_extra_km": 0.0, "h1_gain_share": 0.5, "h1_loss_share": 0.5, "steep_km_count": 0}
+        return dict(empty)
 
     total_dist = sum(max(0.05, float(s.get("dist_km") or 1.0)) for s in segs)
     mid_dist = total_dist / 2.0
     cum_d = 0.0
     h1_gain = h2_gain = 0.0
     h1_loss = h2_loss = 0.0
-    steep_gain_m = 0.0
     steep_km_count = 0
+    integrated_equiv_km = 0.0
 
     for s in segs:
         d_seg = max(0.05, float(s.get("dist_km") or 1.0))
         g_m = max(0.0, float(s.get("gain_m") or 0.0))
         l_m = max(0.0, float(s.get("loss_m") or 0.0))
-        grade = float(s.get("avg_grade_pct") or 0.0)
-        if grade >= 6.0 or (g_m / d_seg) >= 60.0:
-            steep_gain_m += g_m
+        grade_pct = float(s.get("avg_grade_pct") or 0.0)
+        if grade_pct >= 6.0 or (g_m / d_seg) >= 60.0:
             steep_km_count += 1
+        integrated_equiv_km += d_seg * _grade_pace_multiplier(grade_pct / 100.0)
         seg_mid = cum_d + d_seg * 0.5
         if seg_mid <= mid_dist:
             h1_gain += g_m
@@ -233,11 +258,19 @@ def compute_gpx_course_difficulty(gpx_course: Optional[dict]) -> dict:
             h2_loss += l_m
         cum_d += d_seg
 
+    raw_minetti = gpx_course.get("minetti_equiv_km")
+    if raw_minetti is not None and float(raw_minetti) > 0:
+        minetti_equiv_km = float(raw_minetti)
+    else:
+        minetti_equiv_km = integrated_equiv_km
+
+    minetti_extra_km = round(max(0.0, minetti_equiv_km - total_dist), 2)
     tot_g = h1_gain + h2_gain
     tot_l = h1_loss + h2_loss
-    extra_km = min(total_dist * 0.15, (steep_gain_m / 100.0) * 0.35)
     return {
-        "steep_climb_extra_km": round(extra_km, 2),
+        "minetti_equiv_km": round(minetti_equiv_km, 2),
+        "minetti_extra_km": minetti_extra_km,
+        "steep_climb_extra_km": 0.0,
         "h1_gain_share": round(h1_gain / tot_g, 3) if tot_g > 20.0 else 0.5,
         "h1_loss_share": round(h1_loss / tot_l, 3) if tot_l > 20.0 else 0.5,
         "steep_km_count": steep_km_count,

@@ -161,11 +161,15 @@ def test_v41_sync_preserves_manual_injury_tag():
         assert loaded2[d].state_tag == "NORMAL"
         assert loaded2[d].notes == "Recovered"
 
-        # 4. Intervals.icu wellness parser maps sickness / injury fields automatically
-        w_sick = parse_intervals_wellness_row({"id": "2026-11-21", "hrv": 52, "restingHR": 54, "sleepSecs": 25200, "sickness": 2})
-        w_inj = parse_intervals_wellness_row({"id": "2026-11-22", "hrv": 61, "restingHR": 49, "sleepSecs": 27000, "injury": 1, "comments": "Achilles"})
+        # 4. Intervals.icu wellness parser maps 1-4 scale: 1=None, 2=Niggle/Mild (NORMAL + note), >=3=INJURY/ILLNESS
+        w_niggle = parse_intervals_wellness_row({"id": "2026-11-21", "hrv": 52, "restingHR": 54, "sleepSecs": 25200, "sickness": 2})
+        w_none = parse_intervals_wellness_row({"id": "2026-11-22", "hrv": 61, "restingHR": 49, "sleepSecs": 27000, "injury": 1, "comments": "Achilles"})
+        w_inj = parse_intervals_wellness_row({"id": "2026-11-23", "hrv": 48, "restingHR": 56, "sleepSecs": 25200, "injury": 4, "comments": "Calf"})
+        w_sick = parse_intervals_wellness_row({"id": "2026-11-24", "hrv": 45, "restingHR": 58, "sleepSecs": 25200, "sickness": 3})
+        assert w_niggle is not None and w_niggle.state_tag == "NORMAL" and "Mild" in w_niggle.notes
+        assert w_none is not None and w_none.state_tag == "NORMAL" and "Achilles" in w_none.notes
+        assert w_inj is not None and w_inj.state_tag == "INJURY" and "Calf" in w_inj.notes
         assert w_sick is not None and w_sick.state_tag == "ILLNESS"
-        assert w_inj is not None and w_inj.state_tag == "INJURY" and "Achilles" in w_inj.notes
     finally:
         if os.path.exists(db_path):
             os.remove(db_path)

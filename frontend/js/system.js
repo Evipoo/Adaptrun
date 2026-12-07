@@ -75,6 +75,16 @@ export function renderBackupStatus(bs) {
   `;
 }
 
+async function _afterDatabaseRestore(json, el, summaryText, toastText) {
+  if (json.backup_status) renderBackupStatus(json.backup_status);
+  if (el) el.innerText = summaryText;
+  showToast(toastText);
+  state.modalityHydrated = false;
+  await state.onRefreshDashboard();
+  if (state.lastCalendarData) state.onRefreshCalendar();
+  refreshSystemLogs();
+}
+
 export async function restoreBackup(filename) {
   if (!filename) return;
   if (!window.confirm(`Restore database from "${filename}"? A pre-restore safety backup of your current database will be taken automatically and your API key / webhook will be preserved.`)) {
@@ -89,15 +99,47 @@ export async function restoreBackup(filename) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ filename }),
       });
-      if (json.backup_status) renderBackupStatus(json.backup_status);
-      if (el) el.innerText = `Restored ${json.restored_from} (safety snapshot: ${json.safety_backup || "none"}).`;
-      showToast(`Database restored from ${json.restored_from}.`);
-      await state.onRefreshDashboard();
-      if (state.lastCalendarData) state.onRefreshCalendar();
-      refreshSystemLogs();
+      await _afterDatabaseRestore(
+        json,
+        el,
+        `Restored ${json.restored_from} (safety snapshot: ${json.safety_backup || "none"}).`,
+        `Database restored from ${json.restored_from}.`,
+      );
     } catch (err) {
       if (el) el.innerText = `Restore failed: ${err.message}`;
       showToast(`Restore failed: ${err.message}`, true);
+    }
+  });
+}
+
+export async function importDbBackup() {
+  const input = document.getElementById("dbImportFile");
+  const file = input && input.files && input.files[0];
+  const el = document.getElementById("sysActionStatus");
+  if (!file) {
+    if (el) el.innerText = "Select a SQLite backup (.db) file first.";
+    return showToast("Select a SQLite backup (.db) file first.", true);
+  }
+  if (!window.confirm(`Import "${file.name}" and replace the current SQLite database? A pre-restore safety backup of your current database will be taken automatically and your API key / webhook will be preserved.`)) {
+    return;
+  }
+  return withBusyButton(async () => {
+    if (el) el.innerText = `Importing SQLite backup ${file.name}...`;
+    const fd = new FormData();
+    fd.append("file", file);
+    try {
+      const json = await apiFetch("/api/system/import-backup", { method: "POST", body: fd });
+      input.value = "";
+      const c = json.counts || {};
+      await _afterDatabaseRestore(
+        json,
+        el,
+        `Imported ${json.restored_from} (${c.activities ?? 0} activities, ${c.wellness ?? 0} wellness days, ${c.races ?? 0} races; safety snapshot: ${json.safety_backup || "none"}).`,
+        `Database imported from ${json.restored_from}.`,
+      );
+    } catch (err) {
+      if (el) el.innerText = `Import failed: ${err.message}`;
+      showToast(`Import failed: ${err.message}`, true);
     }
   });
 }

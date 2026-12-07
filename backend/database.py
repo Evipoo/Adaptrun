@@ -688,53 +688,77 @@ def inspect_sqlite_counts(db_path: str) -> dict:
     return out
 
 
-def restore_sqlite_backup(
-    backup_filename: str,
+def restore_sqlite_from_path(
+    src_path: str,
     backup_dir: str,
     db_path: str = DB_PATH,
+    source_label: Optional[str] = None,
 ) -> dict:
     """
-    Safely restores a rolling SQLite backup into `db_path`:
-    1. Rejects path traversal; resolves strictly inside `backup_dir`.
-    2. Verifies SQLite integrity & core tables (`activities`, `wellness`, `settings`).
-    3. Takes a `pre-restore-*.db` safety snapshot of the live DB first.
-    4. Preserves current live `intervals_api_key` and `notification_webhook_url` secrets
-       (since rolling backups intentionally scrub secrets).
-    5. Atomically copies the backup via `sqlite3.Connection.backup()` and bumps `_DB_VERSION`.
+    Safely restores a SQLite backup file at `src_path` into `db_path`:
+    1. Verifies `src_path` exists, is not `db_path` itself, starts with the SQLite 3 header,
+       passes `PRAGMA integrity_check`, and has the required core tables & columns.
+    2. Takes a `pre-restore-*.db` safety snapshot of the live DB first (if non-empty).
+    3. Preserves current live `intervals_api_key` and `notification_webhook_url` secrets
+       (since exported/rolling backups intentionally scrub secrets).
+    4. Atomically copies the backup via `sqlite3.Connection.backup()`, ensures WAL & newer tables
+       via `init_db(db_path)`, and bumps `_DB_VERSION`.
     """
-    clean_name = os.path.basename(str(backup_filename or "").strip())
-    if not clean_name or clean_name != str(backup_filename or "").strip() or not clean_name.endswith(".db"):
-        raise ValueError("Invalid backup filename.")
-    bdir_abs = os.path.abspath(backup_dir)
-    src_path = os.path.abspath(os.path.join(bdir_abs, clean_name))
-    if not src_path.startswith(bdir_abs + os.sep) or not os.path.isfile(src_path):
-        raise FileNotFoundError(f"Backup file '{clean_name}' not found.")
+    if not src_path or not os.path.isfile(src_path):
+        raise FileNotFoundError(f"Backup file '{source_label or src_path}' not found.")
+    if db_path and os.path.abspath(src_path) == os.path.abspath(db_path):
+        raise ValueError("Cannot restore a database onto itself.")
 
-    # Verify SQLite integrity & schema
-    chk = sqlite3.connect(_sqlite_ro_uri(src_path), uri=True, timeout=10.0)
+    with open(src_path, "rb") as fh:
+        header = fh.read(16)
+    if header != b"SQLite format 3\x00":
+        raise ValueError("Uploaded file is not a valid SQLite 3 database.")
+
+    required_cols = {
+        "activities": {"activity_id", "activity_date", "payload"},
+        "wellness": {"day", "payload"},
+        "settings": {"key", "value"},
+    }
+    try:
+        chk = sqlite3.connect(_sqlite_ro_uri(src_path), uri=True, timeout=10.0)
+    except sqlite3.DatabaseError as exc:
+        raise ValueError(f"Invalid or corrupted SQLite database: {exc}") from exc
     try:
         integ = chk.execute("PRAGMA integrity_check;").fetchone()
         if not integ or str(integ[0]).lower() != "ok":
             raise ValueError(f"Backup failed integrity check: {integ}")
         tables = {r[0] for r in chk.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        required = {"activities", "wellness", "settings"}
+        required = set(required_cols.keys())
         if not required.issubset(tables):
             raise ValueError(f"Backup missing required tables: {sorted(required - tables)}")
+        for tbl, cols in required_cols.items():
+            present = {str(r[1]) for r in chk.execute(f"PRAGMA table_info({tbl})").fetchall()}
+            if not cols.issubset(present):
+                raise ValueError(f"Backup table '{tbl}' missing required columns: {sorted(cols - present)}")
+    except sqlite3.DatabaseError as exc:
+        raise ValueError(f"Invalid or corrupted SQLite database: {exc}") from exc
     finally:
         chk.close()
 
+    bdir_abs = os.path.abspath(backup_dir)
     # Preserve live secrets before overwriting
     preserved_secrets = {}
-    if os.path.exists(db_path):
-        live_settings = load_settings(db_path)
+    safety_path = None
+    if db_path and os.path.exists(db_path) and os.path.getsize(db_path) > 0:
+        try:
+            live_settings = load_settings(db_path)
+        except sqlite3.OperationalError:
+            live_settings = {}
         for sk in ("intervals_api_key", "notification_webhook_url"):
             if live_settings.get(sk):
                 preserved_secrets[sk] = live_settings[sk]
         safety_path = create_rolling_backup(bdir_abs, keep=4, prefix="pre-restore", db_path=db_path)
-    else:
-        safety_path = None
 
-    src_conn = sqlite3.connect(src_path, timeout=15.0)
+    parent = os.path.dirname(os.path.abspath(db_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    src_conn = sqlite3.connect(_sqlite_ro_uri(src_path), uri=True, timeout=15.0)
     dst_conn = get_conn(db_path)
     try:
         src_conn.backup(dst_conn)
@@ -749,12 +773,33 @@ def restore_sqlite_backup(
         dst_conn.close()
         src_conn.close()
 
+    init_db(db_path)
     _bump_db_version()
     return {
-        "restored_from": clean_name,
+        "restored_from": source_label or os.path.basename(src_path),
         "safety_backup": os.path.basename(safety_path) if safety_path else None,
         "counts": inspect_sqlite_counts(db_path),
     }
+
+
+def restore_sqlite_backup(
+    backup_filename: str,
+    backup_dir: str,
+    db_path: str = DB_PATH,
+) -> dict:
+    """
+    Safely restores a rolling SQLite backup into `db_path`:
+    1. Rejects path traversal; resolves strictly inside `backup_dir`.
+    2. Delegates validation, safety snapshot, secret preservation, and atomic copy to `restore_sqlite_from_path`.
+    """
+    clean_name = os.path.basename(str(backup_filename or "").strip())
+    if not clean_name or clean_name != str(backup_filename or "").strip() or not clean_name.endswith(".db"):
+        raise ValueError("Invalid backup filename.")
+    bdir_abs = os.path.abspath(backup_dir)
+    src_path = os.path.abspath(os.path.join(bdir_abs, clean_name))
+    if not src_path.startswith(bdir_abs + os.sep) or not os.path.isfile(src_path):
+        raise FileNotFoundError(f"Backup file '{clean_name}' not found.")
+    return restore_sqlite_from_path(src_path, backup_dir=bdir_abs, db_path=db_path, source_label=clean_name)
 
 def create_rolling_backup(
     backup_dir: str,

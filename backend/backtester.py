@@ -121,9 +121,9 @@ def _grid_search_slice(
         end_idx=end_idx,
         cfg=cfg,
     )
-    for hz in (-1.0, -1.2, -1.5, -1.8):
-        for hcv in (8.0, 10.0, 12.0):
-            for rz in (1.2, 1.5, 1.8):
+    for hz in (-0.5, -0.75, -1.0, -1.25):
+        for hcv in (4.0, 5.0, 6.0, 7.5):
+            for rz in (0.75, 1.0, 1.25, 1.5):
                 for ac in (1.25, 1.35, 1.45, 1.55):
                     cand = evaluate_thresholds(
                         daily_metrics, hz, hcv, rz, ac, req.lead_window_days,

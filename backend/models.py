@@ -64,8 +64,8 @@ class ActivityIn(BaseModel):
     expected_rpe: Optional[float] = None
     failed_workout: bool = False
     injury_flag: bool = False
-    temp_c: float = 16.0
-    dew_point_c: float = 10.0
+    temp_c: Optional[float] = None
+    dew_point_c: Optional[float] = None
     gear_id: Optional[str] = None       # Optional shoe/gear identifier (display-only)
     gear_name: Optional[str] = None     # Optional shoe/gear display name (display-only)
 
@@ -128,9 +128,9 @@ class DailyOverride(BaseModel):
     notes: str = ""
 
 class BacktestRequest(BaseModel):
-    hrv_z_downgrade: float = -1.2
-    hrv_cv_alert: float = 10.0
-    rhr_z_alert: float = 1.5
+    hrv_z_downgrade: float = -0.75
+    hrv_cv_alert: float = 6.0
+    rhr_z_alert: float = 1.0
     acwr_caution: float = 1.35
     lead_window_days: int = 3
     run_grid_search: bool = True

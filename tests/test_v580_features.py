@@ -395,13 +395,14 @@ def test_v580_weather_full_day_heat_window_and_5day_forecast():
         w_am = fetch_open_meteo_weather(-33.9, 18.4, preferred_run_hour=6)
     assert "Best AM window:" in w_am["heat_window"]["advice"] and "Best PM:" in w_am["heat_window"]["advice"]
 
-    # 3. Verify warm-climate / South Africa Temp+Dew recalibration tiers
-    assert compute_heat_adjustment(20.0, 11.0)["level"] == "COOL"
-    assert compute_heat_adjustment(22.0, 14.0)["level"] == "WARM"
+    # 3. Verify unshifted Hadley + ACSM WBGT risk bands (Armstrong 2007 / Roberts 2023)
+    assert compute_heat_adjustment(20.0, 11.0)["level"] == "GREEN"
+    assert compute_heat_adjustment(22.0, 14.0)["level"] == "MODERATE"
     assert compute_heat_adjustment(22.0, 14.0)["force_hr_fallback"] is False
-    assert compute_heat_adjustment(29.0, 16.0)["level"] == "HOT"
-    assert compute_heat_adjustment(32.0, 17.0)["level"] == "EXTREME"
+    assert compute_heat_adjustment(29.0, 16.0)["level"] == "YELLOW"
     assert compute_heat_adjustment(32.0, 17.0)["force_hr_fallback"] is True
+    assert compute_heat_adjustment(35.0, 22.0)["level"] == "BLACK"
+    assert compute_heat_adjustment(35.0, 22.0)["force_hr_fallback"] is True
 
 
 def test_v580_frontend_ui_wiring_and_sw_version():

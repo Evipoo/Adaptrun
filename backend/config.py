@@ -28,12 +28,29 @@ PERSISTED_KEYS = {
     "mechanical_chronic_floor",
     "max_ctl_ramp_per_week",
     "starting_weekly_km_override",
+    "ctl_scale_min",
+    "ctl_scale_max",
+    "ctl_factor_min",
+    "ctl_factor_max",
     "hrv_z_downgrade",
     "hrv_z_rest",
     "hrv_cv_alert",
     "rhr_z_alert",
     "acwr_caution",
     "acwr_danger",
+    "mech_acwr_caution",
+    "vert_acwr_block",
+    "loss_acwr_block",
+    "vert_chronic_floor_m_day",
+    "cardiac_cost_drift_ratio",
+    "vol_ramp_2w_pct",
+    "vol_ramp_low_vol_floor_km",
+    "single_session_spike_pct",
+    "single_session_spike_min_km",
+    "adaptive_deload_streak_days",
+    "macrocycle_ramp_pct",
+    "compliance_min_score_pct",
+    "compliance_max_easy_creep_pct",
     "sleep_downgrade_hours",
     "sleep_rest_hours",
     "training_modality",
@@ -44,7 +61,13 @@ PERSISTED_KEYS = {
     "weather_lat",
     "weather_lon",
     "heat_hr_fallback_threshold_c",
+    "max_heat_dampening_pct",
+    "heat_hr_fallback_wbgt_c",
     "preferred_run_hour",
+    "enable_heavy_strength_guard",
+    "strength_nm_threshold_multiplier",
+    "strength_nm_fallback_threshold",
+    "assume_generic_strength_is_lower_body",
     "push_horizon_days",
     "sync_intervals_races",
     "enable_fueling_cues",
@@ -199,28 +222,53 @@ def migrate_weekly_schedule_to_constraints(weekly_schedule: dict, max_weekday_ru
 
 @dataclass
 class EngineConfig:
-    # Banister individualized decay constants (days)
+    # Coggan PMC EWMA decay constants (42d/7d; Hellard 2006 / Busso 2003 note individual Banister time constants are poorly identifiable and time-varying)
     tau1_fitness: float = 42.0
     tau2_fatigue: float = 7.0
 
-    # ACWR Floor & Ramp Cap (prevents low-volume return-to-run false positives)
-    metabolic_chronic_floor: float = 20.0   # minimum rTSS/day denominator
-    mechanical_chronic_floor: float = 18.0  # minimum mechanical load/day denominator
-    max_ctl_ramp_per_week: float = 6.0      # max safe +CTL/week
+    # Heuristic chronic floors & load ramp caps (prevents low-volume return-to-run false positives)
+    metabolic_chronic_floor: float = 20.0   # heuristic minimum rTSS/day denominator
+    mechanical_chronic_floor: float = 18.0  # heuristic minimum mechanical load/day denominator
+    max_ctl_ramp_per_week: float = 6.0      # coaching convention max +CTL/week
     starting_weekly_km_override: float = 0.0  # 0.0 = Auto; >0 = manual Week 1 macrocycle anchor (km/wk)
-    max_volume_ramp_pct: float = 0.12       # +12% weekly running volume cap
+    max_volume_ramp_pct: float = 0.12       # legacy weekly ramp reference (retained for compatibility)
     min_volume_ramp_km: float = 5.0         # minimum absolute km ramp floor
+    vol_ramp_2w_pct: float = 0.25           # +25% 2-week running volume cap (Nielsen 2014: >30% over 2w raises risk)
+    vol_ramp_low_vol_floor_km: float = 20.0 # exempt low-volume comebacks <= 20 km/wk from 2w volume ramp caution
+    single_session_spike_pct: float = 0.15  # Frandsen (2025) single-session spike >15% above 30d longest run
+    single_session_spike_min_km: float = 10.0  # minimum run distance (km) before single-session spike guard fires
+    adaptive_deload_streak_days: int = 4    # consecutive strain days to trigger adaptive deload
+    macrocycle_ramp_pct: float = 0.08       # macrocycle weekly progression ramp target
+    compliance_min_score_pct: float = 75.0  # heuristic 14d adherence warning/throttle threshold
+    compliance_max_easy_creep_pct: float = 15.0  # heuristic 14d easy-day Z3-Z5 creep threshold
 
-    # Biometric readiness thresholds (persisted in SQLite & tunable via backtester)
-    hrv_z_downgrade: float = -1.2
-    hrv_z_rest: float = -1.8
-    hrv_cv_alert: float = 10.0              # % 7-day HRV CV volatility
-    rhr_z_alert: float = 1.5
+    # Heuristic CTL -> workout volume scaling bounds (Model 1.4)
+    ctl_scale_min: float = 20.0
+    ctl_scale_max: float = 95.0
+    ctl_factor_min: float = 0.72
+    ctl_factor_max: float = 1.32
+
+    # Biometric readiness thresholds (ln(RMSSD) & 60d daily SD scale; persisted in SQLite & tunable via backtester)
+    hrv_z_downgrade: float = -0.75          # Plews/Buchheit SWC-anchored (beyond -0.5 SD_daily)
+    hrv_z_rest: float = -1.5
+    hrv_cv_alert: float = 6.0               # % 7-day ln(RMSSD) CV volatility (Flatt & Esco 2015, 2016)
+    rhr_z_alert: float = 1.0                # 60d daily-SD scale
     acwr_caution: float = 1.35
     acwr_danger: float = 1.50
+    mech_acwr_caution: float = 1.50         # musculoskeletal heuristic mechanical ACWR caution threshold
+    vert_acwr_block: float = 1.45           # musculoskeletal heuristic vertical climb ACWR block threshold
+    loss_acwr_block: float = 1.35           # musculoskeletal heuristic eccentric descent ACWR block threshold
+    vert_chronic_floor_m_day: float = 35.7  # heuristic 250 m/wk vertical/loss chronic floor (m/day)
+    cardiac_cost_drift_ratio: float = 1.22  # heuristic hr_load / pace_load drift ratio (confounded by heat stress)
     pa_hr_decoupling_alert: float = 5.0     # % steady-state cardiac drift
-    sleep_downgrade_hours: float = 5.5      # <5.5h sleep downgrades quality
-    sleep_rest_hours: float = 4.5           # <=4.5h sleep forces rest/recovery
+    sleep_downgrade_hours: float = 5.5      # conservative safety margin: <5.5h sleep downgrades quality
+    sleep_rest_hours: float = 4.5           # conservative safety margin: <=4.5h sleep forces rest/recovery
+
+    # Strength neuromuscular guard heuristics (Model 5)
+    enable_heavy_strength_guard: bool = True
+    strength_nm_threshold_multiplier: float = 0.85
+    strength_nm_fallback_threshold: float = 30.0
+    assume_generic_strength_is_lower_body: bool = True
 
     # HR & Sanitizer thresholds
     max_hr_default: int = 190
@@ -247,6 +295,8 @@ class EngineConfig:
     weather_lat: float = 0.0
     weather_lon: float = 0.0
     heat_hr_fallback_threshold_c: float = 45.0  # Temp + Dew Point (°C) threshold for auto HR_ONLY fallback
+    max_heat_dampening_pct: float = 45.0        # Configurable heuristic max heat-acclimation pace dampening (%)
+    heat_hr_fallback_wbgt_c: float = 25.6       # ACSM WBGT Red band threshold (°C) for auto HR_ONLY fallback
     preferred_run_hour: int = 6                 # Planned run hour (0-23) for Open-Meteo hourly forecast
 
     # Intervals.icu credentials & scheduler (defaults from env, overridable via SQLite settings UI)

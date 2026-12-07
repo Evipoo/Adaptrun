@@ -13,8 +13,14 @@ def compute_gap_tss(duration_min: float, gap_sec_km: float, threshold_pace_sec_k
     intensity_factor = min(1.25, max(0.50, threshold_pace_sec_km / gap_sec_km))
     return round((duration_min / 60.0) * (intensity_factor ** 2) * 100.0, 1)
 
-def is_lower_body_strength_session(act: ActivityIn) -> bool:
-    """Identifies lower-body or full-body strength sessions that impose running-relevant neuromuscular fatigue."""
+def is_lower_body_strength_session(act: ActivityIn, assume_generic_lower_body: bool = True) -> bool:
+    """
+    Identifies lower-body or full-body strength sessions that impose running-relevant neuromuscular fatigue.
+
+    Unvalidated musculoskeletal heuristic: relies on `UPPER_ONLY_KEYWORDS` vs `LOWER_BODY_KEYWORDS`
+    word-boundary token matching on the activity title, falling back to `duration_min >= 25.0`
+    for generic untagged strength sessions only when `assume_generic_lower_body` is True.
+    """
     if act.sport_type not in VALID_STRENGTH_SPORTS:
         return False
     name = act.name or ""
@@ -23,18 +29,24 @@ def is_lower_body_strength_session(act: ActivityIn) -> bool:
         return False
     if has_lower:
         return True
-    # Default for generic WeightTraining/Crossfit >= 25 min
-    return act.duration_min >= 25.0
+    # Default for generic WeightTraining/Crossfit >= 25 min when enabled
+    return bool(assume_generic_lower_body) and act.duration_min >= 25.0
 
-def compute_strength_neuromuscular_load(act: ActivityIn) -> Tuple[float, bool]:
+def compute_strength_neuromuscular_load(
+    act: ActivityIn,
+    assume_generic_lower_body: bool = True,
+) -> Tuple[float, bool]:
     """
     Computes neuromuscular load for strength sessions.
-    Lower-body / heavy strength sessions carry a 1.25x weighting and RPE scaling.
+
+    Unvalidated musculoskeletal heuristic: scales `duration_min * 0.75 * rpe_mult * body_mult`
+    with `body_mult = 1.25` for lower/full-body strength vs `0.35` for upper/core-only sessions
+    and `rpe_mult = clamp(rpe / 6.0, 0.6, 1.6)` (default RPE 6.0).
     Returns (neuromuscular_load, is_lower_body_strength).
     """
     if act.sport_type not in VALID_STRENGTH_SPORTS or act.duration_min <= 0:
         return 0.0, False
-    is_lower = is_lower_body_strength_session(act)
+    is_lower = is_lower_body_strength_session(act, assume_generic_lower_body=assume_generic_lower_body)
     rpe_val = act.rpe if (act.rpe is not None and act.rpe > 0) else 6.0
     rpe_mult = max(0.6, min(1.6, rpe_val / 6.0))
     body_mult = 1.25 if is_lower else 0.35
@@ -45,15 +57,20 @@ def compute_mechanical_load(
     act: ActivityIn,
     threshold_pace_sec_km: float = 255.0,
     ignore_speed_factor: bool = False,
+    assume_generic_lower_body: bool = True,
 ) -> float:
     """
-    Mechanical / Musculoskeletal Load Index.
-    - Running sports: distance + downhill eccentric descent + high-speed zone factor.
-    - Lower-body strength training: contributes 50% of its neuromuscular load to mechanical load.
-    - Non-impact cross-training (Ride, Swim): contributes 0.0 mechanical load while still feeding Systemic CTL/ATL.
+    Mechanical / Musculoskeletal Load Index (unvalidated musculoskeletal heuristic).
+    - Running sports: base distance impact (`4.5 * distance_km`) + downhill eccentric descent
+      (`(elevation_loss_m / 100) * 6.5 * grade_mult`) scaled by high-speed intensity factor
+      (`1.35` Z5 >=1.03x CS, `1.18` Z4 >=0.95x CS, `1.08` Z3 >=0.88x CS, else `1.0`).
+    - Lower-body strength training: contributes `0.50 * neuromuscular_load` to mechanical load.
+    - Non-impact cross-training (Ride, Swim): contributes `0.0` mechanical load while still feeding Systemic CTL/ATL.
     """
     if act.sport_type in VALID_STRENGTH_SPORTS:
-        nm_load, is_lower = compute_strength_neuromuscular_load(act)
+        nm_load, is_lower = compute_strength_neuromuscular_load(
+            act, assume_generic_lower_body=assume_generic_lower_body
+        )
         return round(nm_load * 0.50, 1) if is_lower else 0.0
 
     if act.sport_type not in VALID_RUN_SPORTS or act.distance_km <= 0:
@@ -169,13 +186,19 @@ def sanitize_activity(
     else:
         sanitized_tss = compute_gap_tss(act.duration_min, pace or (threshold_pace_sec_km * 1.2), threshold_pace_sec_km)
 
+    assume_generic_lower = bool(getattr(cfg, "assume_generic_strength_is_lower_body", True))
     if avg_speed_corrupted:
         mech_load = 0.0
     else:
         mech_load = compute_mechanical_load(
-            act, threshold_pace_sec_km, ignore_speed_factor=max_speed_spike
+            act,
+            threshold_pace_sec_km,
+            ignore_speed_factor=max_speed_spike,
+            assume_generic_lower_body=assume_generic_lower,
         )
-    nm_load, is_lower_str = compute_strength_neuromuscular_load(act)
+    nm_load, is_lower_str = compute_strength_neuromuscular_load(
+        act, assume_generic_lower_body=assume_generic_lower
+    )
     if is_run and not avg_speed_corrupted:
         nm_load = mech_load
 

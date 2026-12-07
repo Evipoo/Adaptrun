@@ -427,13 +427,15 @@ def _evaluate_readiness_level(today_metrics: dict, recent_metrics: List[dict], c
             notes.append(f"low sleep ({sleep_h:.1f}h)")
 
     load_pts = 0
-    if float(today_metrics.get("sys_acwr", 1.0)) >= cfg.acwr_danger:
-        red_override = True
-        notes.append(f"Systemic ACWR danger ({today_metrics.get('sys_acwr')})")
-    elif float(today_metrics.get("sys_acwr", 1.0)) >= cfg.acwr_caution:
+    sys_acwr_val = float(today_metrics.get("sys_acwr", 1.0))
+    if sys_acwr_val >= cfg.acwr_danger:
+        load_pts += 1
+        notes.append(f"Systemic ACWR elevated ({today_metrics.get('sys_acwr')}; caution only)")
+    elif sys_acwr_val >= cfg.acwr_caution:
         load_pts += 1
         notes.append(f"Systemic ACWR caution ({today_metrics.get('sys_acwr')})")
-    if float(today_metrics.get("mech_acwr", 1.0)) >= cfg.acwr_danger:
+    mech_caut = float(getattr(cfg, "mech_acwr_caution", cfg.acwr_danger))
+    if float(today_metrics.get("mech_acwr", 1.0)) >= mech_caut:
         load_pts += 1
         notes.append(f"Mechanical ACWR spike ({today_metrics.get('mech_acwr')})")
     if today_metrics.get("ctl_ramp_exceeded"):
@@ -442,6 +444,9 @@ def _evaluate_readiness_level(today_metrics: dict, recent_metrics: List[dict], c
     if today_metrics.get("vol_ramp_exceeded"):
         load_pts += 1
         notes.append("volume ramp cap")
+    if today_metrics.get("long_run_spike_exceeded") or today_metrics.get("long_run_spike_recent"):
+        load_pts += 1
+        notes.append("single-session long-run spike")
     strain_points += min(2, load_pts)
 
     recent_pahr = [m["pa_hr_valid_pct"] for m in recent_metrics[-3:] if m.get("pa_hr_valid_pct") is not None]
@@ -449,8 +454,9 @@ def _evaluate_readiness_level(today_metrics: dict, recent_metrics: List[dict], c
         strain_points += 1
         notes.append(f"Pa:Hr drift ({max(recent_pahr)}%)")
     elif not recent_pahr and today_metrics.get("cardiac_cost_elevated"):
+        cc_ratio = float(getattr(cfg, "cardiac_cost_drift_ratio", 1.22))
         strain_points += 1
-        notes.append("cardiac cost drift (HR/Pace load >= 1.22x baseline)")
+        notes.append(f"cardiac cost drift (HR/Pace load >= {cc_ratio:.2f}x baseline)")
 
     subj_flags = [
         f"{k}={int(today_metrics[k])}/4"
@@ -548,7 +554,7 @@ def select_optimal_workout(
     readiness_sev, _, readiness_notes = _evaluate_readiness_level(today_metrics, recent_metrics, cfg)
     rtr_active = bool(today_metrics.get("rtr_gate_active", False))
     deload_rec = bool(fat.get("adaptive_deload_recommended", False)) or is_deload or (phase_bucket == "RECOVERY")
-    heavy_str_yest = bool(today_metrics.get("heavy_strength_yesterday", False))
+    heavy_str_yest = bool(today_metrics.get("heavy_strength_yesterday", False)) and bool(getattr(cfg, "enable_heavy_strength_guard", True))
     last_q_failed = bool(fat.get("last_quality_failed", False))
 
     # Scheduled A/B Race Day lock & 48h pre-race shakeout (v4.2)
@@ -756,9 +762,11 @@ def select_optimal_workout(
         c_prof = str(course_profile or "FLAT").upper()
         vert_acwr_val = float(today_metrics.get("vert_acwr", 1.0) or 1.0)
         loss_acwr_val = float(today_metrics.get("loss_acwr", 1.0) or 1.0)
-        if vert_acwr_val >= 1.45:
-            blocked.setdefault("SUSTAINED_CLIMB", f"Vertical ACWR {vert_acwr_val} >= 1.45 (climbing load guard)")
-            blocked.setdefault("HILL_REPS", f"Vertical ACWR {vert_acwr_val} >= 1.45 (climbing load guard)")
+        vert_block = float(getattr(cfg, "vert_acwr_block", 1.45))
+        loss_block = float(getattr(cfg, "loss_acwr_block", 1.35))
+        if vert_acwr_val >= vert_block:
+            blocked.setdefault("SUSTAINED_CLIMB", f"Vertical ACWR {vert_acwr_val} >= {vert_block:.2f} (climbing load guard)")
+            blocked.setdefault("HILL_REPS", f"Vertical ACWR {vert_acwr_val} >= {vert_block:.2f} (climbing load guard)")
         if c_prof not in ("UPHILL", "UNDULATING") and not (target_vert_m and float(target_vert_m) >= 150.0):
             blocked.setdefault("SUSTAINED_CLIMB", "Flat course target; sustained climbs not required")
 
@@ -768,8 +776,8 @@ def select_optimal_workout(
         )
         if c_prof not in ("DOWNHILL", "UNDULATING") or phase_bucket not in ("BUILD", "PEAK"):
             blocked.setdefault("DOWNHILL_CONDITIONING", "Requires Build/Peak phase on downhill/undulating course")
-        elif loss_acwr_val >= 1.35:
-            blocked.setdefault("DOWNHILL_CONDITIONING", f"Downhill loss ACWR {loss_acwr_val} >= 1.35 (eccentric guard)")
+        elif loss_acwr_val >= loss_block:
+            blocked.setdefault("DOWNHILL_CONDITIONING", f"Downhill loss ACWR {loss_acwr_val} >= {loss_block:.2f} (eccentric guard)")
         elif float(today_metrics.get("mech_acwr", 1.0)) >= 1.25:
             blocked.setdefault("DOWNHILL_CONDITIONING", f"Mechanical ACWR {today_metrics.get('mech_acwr')} >= 1.25 (eccentric guard)")
         elif today_metrics.get("soreness") is not None and int(today_metrics["soreness"]) >= 3:

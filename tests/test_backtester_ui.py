@@ -44,9 +44,13 @@ def test_full_730d_pipeline_lthr_and_backtester():
         adaptation = evaluate_daily_adaptation(metrics[-1], metrics[-7:], "THRESHOLD", zones, cfg)
         assert "Z2 HR" in adaptation["workout"]["intervals_icu_syntax"]
 
-        bt = run_backtest(metrics, BacktestRequest(run_grid_search=True))
-        assert bt["current_ruleset"]["total_evaluated_days"] > 600
-        assert bt["recommended_ruleset"]["f1_score"] >= bt["current_ruleset"]["f1_score"]
+        bt_insample = run_backtest(metrics, BacktestRequest(run_grid_search=True, walk_forward=False))
+        assert bt_insample["current_ruleset"]["total_evaluated_days"] > 600
+        assert bt_insample["recommended_ruleset"]["f1_score"] >= bt_insample["current_ruleset"]["f1_score"]
+
+        bt_wf = run_backtest(metrics, BacktestRequest(run_grid_search=True, walk_forward=True))
+        assert bt_wf["walk_forward"]["num_folds"] >= 5
+        assert bt_wf["recommended_ruleset"]["total_evaluated_days"] > 600
     finally:
         if os.path.exists(db_path):
             os.remove(db_path)

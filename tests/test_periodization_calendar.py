@@ -184,17 +184,15 @@ def test_v43_durability_adjusts_marathon_prediction():
     preds_durable = predict_race_times(250.0, d_prime_m=180.0, ctl=55.0, median_pahr_90d=2.0, weekly_km_28d=85.0)
     preds_fragile = predict_race_times(250.0, d_prime_m=180.0, ctl=55.0, median_pahr_90d=7.5, weekly_km_28d=25.0)
 
-    # 5K and 10K remain anchored to CS + D' (unchanged by marathon durability)
+    # 5K, 10K (2P hyperbolic) and HM (Riegel 1.06) remain anchored without unvalidated durability terms
     assert preds_durable[0]["pace_sec_km"] == preds_fragile[0]["pace_sec_km"]
     assert preds_durable[1]["pace_sec_km"] == preds_fragile[1]["pace_sec_km"]
+    assert preds_durable[2]["pace_sec_km"] == preds_fragile[2]["pace_sec_km"]
 
-    # Half Marathon and Marathon are significantly faster for the durable high-volume runner
-    assert preds_durable[2]["pace_sec_km"] < preds_fragile[2]["pace_sec_km"]
+    # Marathon uses Vickers & Vertosick (2016) weekly mileage equation: higher volume predicts faster marathon
     assert preds_durable[3]["pace_sec_km"] < preds_fragile[3]["pace_sec_km"]
-    # Marathon durability gap should exceed Half Marathon gap (per km)
-    hm_gap = preds_fragile[2]["pace_sec_km"] - preds_durable[2]["pace_sec_km"]
     mar_gap = preds_fragile[3]["pace_sec_km"] - preds_durable[3]["pace_sec_km"]
-    assert mar_gap > hm_gap > 3.0
+    assert mar_gap > 3.0
 
     # Verify compute_durability_profile extracts 90d median Pa:Hr and 28d weekly km
     sample_metrics = [{"run_km": 10.0, "pa_hr_valid_pct": (2.0 if i % 2 == 0 else 4.0)} for i in range(60)]
@@ -832,8 +830,9 @@ def test_v562_race_day_fitness_and_times_projection_85_vs_100_with_capped_cs():
     # 2. Taper sheds acute fatigue so Race-Day TSB is positive (fresh on race morning)
     assert s100["race_day_tsb"] > 5.0 and s85["race_day_tsb"] > 5.0
 
-    # 3. Capped CS gain strictly <= 1.5% and 100% >= 85% >= 0
-    assert 0.0 < s85["cs_gain_pct"] <= s100["cs_gain_pct"] <= 1.5
+    # 3. Speculative CTL->CS gain projections removed (cs_gain_pct == 0.0; volume drives Vickers & Vertosick times)
+    assert s85["cs_gain_pct"] == 0.0 and s100["cs_gain_pct"] == 0.0
+    assert proj["cs_gain_cap_pct"] == 0.0
 
     # 4. Comparison rows show faster times at 100% Ceiling <= 85% Realistic < Current Fitness for Marathon & Comrades
     assert len(proj["comparison_rows"]) == len(cur_preds)

@@ -1,0 +1,16 @@
+# ADR-0003: True Mark Hadley Heat Curve, Shade WBGT Risk Bands, and Ambient Weather Ingestion
+
+Supersedes [ADR-0001](0001-heat-acclimation-kinetics-and-dampening.md).
+
+AdaptRun models thermal pace slowdowns using the **true unshifted Mark Hadley Temp+Dew (°F) curve** (`sum_f = 1.8 * (temp_c + dew_point_c) + 64.0`, ranging from `0%` at `<= 100°F` up to `10%` above `170°F`), paired with **configurable Heat Acclimation dampening** (`EngineConfig.max_heat_dampening_pct`, defaulting to `45%` and clamped to `0–75%` as an operational heuristic rather than a parameter derived from Daanen et al. 2018 or Tyler et al. 2016), **shade WBGT risk classification** (`compute_wbgt_shade_c()` via August-Roche-Magnus RH, Stull 2011 psychrometric wet-bulb, and Lemke & Kjellstrom 2012 `0.7 * Tw + 0.3 * Ta`) mapped to **ACSM exertional heat-stress bands** (`GREEN`, `MODERATE`, `YELLOW`, `RED`, `BLACK`; Armstrong et al. 2007; Roberts et al. 2023) with `force_hr_fallback` triggered at `wbgt_c >= heat_hr_fallback_wbgt_c` (`25.6°C`) or `heat_sum_c > heat_hr_fallback_threshold_c`, a **50% heat-penalty scaling** on short intermittent work intervals (`Z4–Z5` / `HILL_REPS`) relative to continuous steady runs, and **strict ambient weather ingestion** that rejects wrist-warmed watch `average_temp` / Garmin CSV `"avg temp"` / `"min temp"` and defaults missing ambient values to `None` for backfill via Open-Meteo's Historical Weather Archive (`backfill_activities_ambient_weather()`).
+
+## Considered Options
+
+- **Keeping the warm-climate-shifted metric curve and fixed 45% HA dampening with `16.0°C / 10.0°C` wrist fallbacks:** Rejected because shifting the Hadley threshold to `32°C` (`122°F`) under-penalized moderate humidity/heat combinations (`100–122°F`), `temp_c + dew_point_c` alone ignores evaporative cooling limits captured by WBGT, wrist-mounted watch thermistors (`average_temp` / `"avg temp"`) are biased upward by skin temperature, and hardcoding `16.0°C / 10.0°C` defaults masked missing weather data and prevented archive backfill.
+- **Applying 100% of continuous-run pace penalties to short interval repetitions:** Rejected because brief `WORK` bouts with recovery periods accumulate less core thermal strain than sustained threshold/tempo efforts, so scaling interval pace penalties to 50% avoids over-slowing intermittent speedwork while keeping continuous tempo/long runs at full adjustment.
+
+## Consequences
+
+- `compute_heat_adjustment()` returns `wbgt_c`, `wbgt_band`, `hr_fallback_wbgt_c`, and sets `level` to the ACSM WBGT band (`GREEN`/`MODERATE`/`YELLOW`/`RED`/`BLACK`); `_pick_best_slot()` avoids `RED` and `BLACK` slots alongside rain.
+- `parse_intervals_activity()` and `parse_activities_csv()` leave `temp_c` and `dew_point_c` as `None` unless explicit ambient weather fields are present and in physiological bounds (`-30..55°C` temp, `-30..35°C` dew point), allowing `backfill_activities_ambient_weather()` to populate outdoor runs within the last 90 days from Open-Meteo archive data without corrupting Heat Acclimation or Efficiency Factor baselines with wrist-sensor bias.
+- `ADR-0001` remains preserved for historical context on the 3-day grace / `-2.5%/day` decay kinetics, with its dampening and baseline assumptions superseded by this decision.

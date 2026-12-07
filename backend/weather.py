@@ -1,8 +1,9 @@
 import json
+import math
 import threading
 import time
 import urllib.request
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Dict, Optional, Tuple
 
 _WEATHER_LOCK = threading.RLock()
@@ -19,9 +20,11 @@ def evaluate_condition_advisory(
 ) -> dict:
     """
     Evaluates non-destructive Wind & Rain Condition Advisories for an outdoor run slot:
-      - Rainy: precipitation >= 0.5 mm/h OR probability >= 60%
-      - Heavy Rain / Storm: precipitation >= 2.5 mm/h OR (probability >= 80% and >= 1.0 mm/h) OR WMO thunderstorm >= 95
-      - Strong Wind: sustained wind >= 28 km/h OR gusts >= 40 km/h (triggers HR/effort cue on quality reps)
+      - Rainy: precipitation >= 0.5 mm/h OR probability >= 60% (operational heuristic)
+      - Heavy Rain / Storm: precipitation >= 2.5 mm/h OR (probability >= 80% and >= 1.0 mm/h)
+        [operational heuristics] OR WMO weather code >= 95 (standard WMO thunderstorm classification)
+      - Strong Wind: sustained wind >= 28 km/h OR gusts >= 40 km/h (operational heuristic;
+        triggers HR/effort cue on quality reps)
     Never downgrades workout archetypes or applies arbitrary fixed headwind slowdowns.
     """
     try:
@@ -75,55 +78,132 @@ def evaluate_condition_advisory(
     }
 
 
+def compute_wbgt_shade_c(temp_c: float, dew_point_c: float) -> float:
+    """
+    Estimates shade Wet-Bulb Globe Temperature (WBGT, °C) from ambient air temperature
+    and dew point:
+      1. Relative humidity (%) via August-Roche-Magnus (Alduchov & Eskridge 1996 coefficients).
+      2. Psychrometric wet-bulb temperature Tw (°C) via Stull (2011).
+      3. Shade WBGT = 0.7 * Tw + 0.3 * Ta (Lemke & Kjellstrom 2012).
+    """
+    t = float(temp_c)
+    dp = float(dew_point_c)
+    rh = max(
+        1.0,
+        min(
+            100.0,
+            100.0 * math.exp((17.625 * dp) / (243.04 + dp) - (17.625 * t) / (243.04 + t)),
+        ),
+    )
+    tw = (
+        t * math.atan(0.151977 * math.sqrt(rh + 8.313659))
+        + math.atan(t + rh)
+        - math.atan(rh - 1.676331)
+        + 0.00391838 * (rh ** 1.5) * math.atan(0.023101 * rh)
+        - 4.686035
+    )
+    return round(0.7 * tw + 0.3 * t, 1)
+
+
+def classify_acsm_wbgt_band(wbgt_c: float) -> str:
+    """
+    Classifies shade WBGT (°C) into ACSM exertional heat-stress risk bands
+    (Armstrong et al. 2007; Roberts et al. 2023):
+      < 18.3°C  -> GREEN
+      18.3–22.3 -> MODERATE
+      22.3–25.7 -> YELLOW
+      25.7–27.8 -> RED
+      >= 27.8°C -> BLACK
+    """
+    w = float(wbgt_c)
+    if w < 18.3:
+        return "GREEN"
+    if w < 22.3:
+        return "MODERATE"
+    if w < 25.7:
+        return "YELLOW"
+    if w < 27.8:
+        return "RED"
+    return "BLACK"
+
+
 def compute_heat_adjustment(
     temp_c: float,
     dew_point_c: float,
     hr_fallback_threshold_c: float = 45.0,
     heat_acclimation_pct: float = 0.0,
+    max_dampening_pct: float = 45.0,
+    hr_fallback_wbgt_c: float = 25.6,
 ) -> dict:
     """
-    Evidence-based heat & humidity adjustment for endurance running (metric °C),
-    calibrated to the Mark Hadley / Maximum Performance Running Temp+Dew table
-    (converted accurately via T_C + DP_C = (Sum_F - 64) / 1.8 for warm-climate runners):
-      <= 32°C (<= 122°F sum): 0.0% pace slowdown (COOL)
-      32-39°C (122-134°F)   : linear 0.0% -> 1.5% (WARM)
-      39-47°C (134-149°F)   : linear 1.5% -> 4.0% (HOT)
-      > 47°C  (> 149°F)     : 4.0% + 0.5% per °C above 47°C, capped at 9.0% (EXTREME)
-    Heat Acclimation (0-100%) dampens pace_penalty_pct up to 45% (linear) while leaving
-    force_hr_fallback threshold untouched.
+    Evidence-based heat & humidity pace adjustment and WBGT risk classification.
+    Uses the true unshifted Mark Hadley / Maximum Performance Running Temp+Dew (°F)
+    piecewise linear pace-slowdown curve (`sum_f = 1.8 * (temp_c + dew_point_c) + 64.0`):
+      <= 100°F sum : 0.0%
+      100–110°F    : 0.0% -> 0.5%
+      110–120°F    : 0.5% -> 1.0%
+      120–130°F    : 1.0% -> 2.0%
+      130–140°F    : 2.0% -> 3.0%
+      140–150°F    : 3.0% -> 4.5%
+      150–160°F    : 4.5% -> 6.0%
+      160–170°F    : 6.0% -> 8.0%
+      > 170°F      : 8.0% + 0.2% per °F, capped at 10.0%
+
+    Heat Acclimation (0–100%) linearly dampens `pace_penalty_pct` up to `max_dampening_pct`
+    (clamped to [0%, 75%]); note that `max_dampening_pct` is a configurable operational
+    heuristic (not derived from Daanen et al. 2018 or Tyler et al. 2016).
+    Thermal safety classification uses shade WBGT (Stull 2011; Lemke & Kjellstrom 2012)
+    and ACSM risk bands (`GREEN`/`MODERATE`/`YELLOW`/`RED`/`BLACK`). `force_hr_fallback`
+    triggers when `wbgt_c >= hr_fallback_wbgt_c` OR `heat_sum_c > hr_fallback_threshold_c`.
     """
     t = float(temp_c)
     dp = float(dew_point_c)
     heat_sum = round(t + dp, 1)
+    sum_f = 1.8 * (t + dp) + 64.0
 
-    if heat_sum <= 32.0:
+    if sum_f <= 100.0:
         raw_penalty_pct = 0.0
-        level = "COOL"
-    elif heat_sum <= 39.0:
-        raw_penalty_pct = ((heat_sum - 32.0) / 7.0) * 1.5
-        level = "WARM"
-    elif heat_sum <= 47.0:
-        raw_penalty_pct = 1.5 + ((heat_sum - 39.0) / 8.0) * 2.5
-        level = "HOT"
+    elif sum_f <= 110.0:
+        raw_penalty_pct = ((sum_f - 100.0) / 10.0) * 0.5
+    elif sum_f <= 120.0:
+        raw_penalty_pct = 0.5 + ((sum_f - 110.0) / 10.0) * 0.5
+    elif sum_f <= 130.0:
+        raw_penalty_pct = 1.0 + ((sum_f - 120.0) / 10.0) * 1.0
+    elif sum_f <= 140.0:
+        raw_penalty_pct = 2.0 + ((sum_f - 130.0) / 10.0) * 1.0
+    elif sum_f <= 150.0:
+        raw_penalty_pct = 3.0 + ((sum_f - 140.0) / 10.0) * 1.5
+    elif sum_f <= 160.0:
+        raw_penalty_pct = 4.5 + ((sum_f - 150.0) / 10.0) * 1.5
+    elif sum_f <= 170.0:
+        raw_penalty_pct = 6.0 + ((sum_f - 160.0) / 10.0) * 2.0
     else:
-        raw_penalty_pct = min(9.0, 4.0 + (heat_sum - 47.0) * 0.5)
-        level = "EXTREME"
+        raw_penalty_pct = min(10.0, 8.0 + (sum_f - 170.0) * 0.2)
 
     ha_clamped = max(0.0, min(100.0, float(heat_acclimation_pct or 0.0)))
-    dampening_ratio = 0.45 * (ha_clamped / 100.0)
+    max_damp_pct_val = float(45.0 if max_dampening_pct is None else max_dampening_pct)
+    max_damp = max(0.0, min(0.75, max_damp_pct_val / 100.0))
+    dampening_ratio = max_damp * (ha_clamped / 100.0)
     eff_penalty_pct = raw_penalty_pct * (1.0 - dampening_ratio)
 
-    force_hr = heat_sum > float(hr_fallback_threshold_c)
+    wbgt_c = compute_wbgt_shade_c(t, dp)
+    wbgt_band = classify_acsm_wbgt_band(wbgt_c)
+    level = wbgt_band
+    wbgt_thr = float(25.6 if hr_fallback_wbgt_c is None else hr_fallback_wbgt_c)
+    force_hr = (wbgt_c >= wbgt_thr) or (heat_sum > float(hr_fallback_threshold_c))
     return {
         "temp_c": round(t, 1),
         "dew_point_c": round(dp, 1),
         "heat_sum_c": heat_sum,
+        "wbgt_c": wbgt_c,
+        "wbgt_band": wbgt_band,
         "raw_pace_penalty_pct": round(raw_penalty_pct, 2),
         "acclimation_pct": round(ha_clamped, 1),
         "acclimation_dampening_pct": round(dampening_ratio * 100.0, 1),
         "pace_penalty_pct": round(eff_penalty_pct, 2),
         "force_hr_fallback": force_hr,
         "threshold_c": round(float(hr_fallback_threshold_c), 1),
+        "hr_fallback_wbgt_c": round(wbgt_thr, 1),
         "level": level,
     }
 
@@ -137,6 +217,7 @@ def fetch_open_meteo_weather(
     preferred_run_hour: int = 6,
     timeout: int = 8,
     hr_fallback_threshold_c: float = 45.0,
+    hr_fallback_wbgt_c: float = 25.6,
 ) -> Optional[dict]:
     """
     Fetches hourly run-time forecast temperature (°C), dew point (°C), and relative humidity (%)
@@ -147,6 +228,7 @@ def fetch_open_meteo_weather(
     lat_r = round(float(lat), 3)
     lon_r = round(float(lon), 3)
     hr_thr_r = round(float(hr_fallback_threshold_c), 1)
+    wbgt_thr = float(25.6 if hr_fallback_wbgt_c is None else hr_fallback_wbgt_c)
     day_key = date.today().isoformat()
     key = (lat_r, lon_r, run_hr, day_key)
     now = time.time()
@@ -162,7 +244,13 @@ def fetch_open_meteo_weather(
                 out = dict(payload_val)
                 if isinstance(out.get("forecast_5d"), list):
                     out["forecast_5d"] = [
-                        {**d, "force_hr_fallback": float(d.get("heat_sum_c", 0.0)) > hr_thr_r}
+                        {
+                            **d,
+                            "force_hr_fallback": (
+                                (float(d.get("wbgt_c", 0.0)) >= wbgt_thr)
+                                or (float(d.get("heat_sum_c", 0.0)) > hr_thr_r)
+                            ),
+                        }
                         for d in out["forecast_5d"]
                     ]
                 return out
@@ -249,7 +337,12 @@ def fetch_open_meteo_weather(
                 hr_int = int(ts_s[11:13])
             except (ValueError, IndexError):
                 continue
-            adj = compute_heat_adjustment(float(tv), float(dv), hr_fallback_threshold_c=hr_thr_r)
+            adj = compute_heat_adjustment(
+                float(tv),
+                float(dv),
+                hr_fallback_threshold_c=hr_thr_r,
+                hr_fallback_wbgt_c=wbgt_thr,
+            )
             adv = evaluate_condition_advisory(
                 precip_mm=_at(h_precip, idx, 0.0),
                 precip_prob=_at(h_pprob, idx, 0.0),
@@ -274,6 +367,8 @@ def fetch_open_meteo_weather(
                     "temp_c": adj["temp_c"],
                     "dew_point_c": adj["dew_point_c"],
                     "heat_sum_c": adj["heat_sum_c"],
+                    "wbgt_c": adj["wbgt_c"],
+                    "wbgt_band": adj["wbgt_band"],
                     "pace_penalty_pct": adj["pace_penalty_pct"],
                     "level": adj["level"],
                     **slot_meta,
@@ -290,6 +385,8 @@ def fetch_open_meteo_weather(
                     "temp_c": adj["temp_c"],
                     "dew_point_c": adj["dew_point_c"],
                     "heat_sum_c": adj["heat_sum_c"],
+                    "wbgt_c": adj["wbgt_c"],
+                    "wbgt_band": adj["wbgt_band"],
                     "pace_penalty_pct": adj["pace_penalty_pct"],
                     "force_hr_fallback": adj["force_hr_fallback"],
                     "level": adj["level"],
@@ -303,7 +400,7 @@ def fetch_open_meteo_weather(
             pm_slots = [s for s in today_day_slots if 15 <= s["hour"] <= 21]
 
             def _pick_best_slot(pool, prefer_later=False):
-                dry_safe = [s for s in pool if not s.get("is_rainy") and s.get("level") != "EXTREME"]
+                dry_safe = [s for s in pool if not s.get("is_rainy") and s.get("level") not in ("RED", "BLACK")]
                 candidates = dry_safe if dry_safe else [s for s in pool if not s.get("is_heavy_rain_or_storm")] or pool
                 return min(
                     candidates,
@@ -430,3 +527,109 @@ def fetch_open_meteo_weather(
         with _WEATHER_LOCK:
             _WEATHER_CACHE[key] = (now, None, False)
         return None
+
+
+def backfill_activities_ambient_weather(
+    activities,
+    lat: float,
+    lon: float,
+    default_hour: int = 6,
+    timeout: int = 10,
+) -> int:
+    """
+    Backfills missing `temp_c` / `dew_point_c` on outdoor running activities within the last
+    90 days using Open-Meteo's Historical Weather Archive API at `default_hour`.
+    Returns the number of activities updated; swallows network/HTTP failures gracefully.
+    """
+    try:
+        lat_f = float(lat)
+        lon_f = float(lon)
+    except (TypeError, ValueError):
+        return 0
+    if not (-90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0) or (lat_f == 0.0 and lon_f == 0.0):
+        return 0
+
+    today = date.today()
+    cutoff = today - timedelta(days=90)
+    candidates = []
+    for act in activities or []:
+        if getattr(act, "sport_type", None) not in ("Run", "TrailRun"):
+            continue
+        name_l = (getattr(act, "name", None) or "").lower()
+        if any(tok in name_l for tok in ("treadmill", "indoor", "zwift")):
+            continue
+        act_date = getattr(act, "activity_date", None)
+        if not isinstance(act_date, date) or act_date < cutoff or act_date > today:
+            continue
+        if getattr(act, "temp_c", None) is None or getattr(act, "dew_point_c", None) is None:
+            candidates.append(act)
+
+    if not candidates:
+        return 0
+
+    start_d = min(a.activity_date for a in candidates)
+    end_d = max(a.activity_date for a in candidates)
+    run_hr = max(0, min(23, int(default_hour)))
+    lat_r = round(lat_f, 4)
+    lon_r = round(lon_f, 4)
+
+    url = (
+        f"https://archive-api.open-meteo.com/v1/archive"
+        f"?latitude={lat_r}&longitude={lon_r}"
+        f"&start_date={start_d.isoformat()}&end_date={end_d.isoformat()}"
+        f"&hourly=temperature_2m,dew_point_2m&timezone=auto"
+    )
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "AdaptRun/5.11.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return 0
+
+    hourly = (payload or {}).get("hourly") or {}
+    h_times = hourly.get("time") or []
+    h_temps = hourly.get("temperature_2m") or []
+    h_dews = hourly.get("dew_point_2m") or []
+
+    lookup: Dict[Tuple[str, int], Tuple[Optional[float], Optional[float]]] = {}
+    for idx, t_str in enumerate(h_times):
+        ts_s = str(t_str)
+        if len(ts_s) < 13:
+            continue
+        d_part = ts_s[:10]
+        try:
+            hr_int = int(ts_s[11:13])
+        except (ValueError, IndexError):
+            continue
+        raw_t = h_temps[idx] if idx < len(h_temps) else None
+        raw_dp = h_dews[idx] if idx < len(h_dews) else None
+        try:
+            t_val = round(float(raw_t), 1) if raw_t is not None else None
+            if t_val is not None and not (-30.0 <= t_val <= 55.0):
+                t_val = None
+        except (TypeError, ValueError):
+            t_val = None
+        try:
+            dp_val = round(float(raw_dp), 1) if raw_dp is not None else None
+            if dp_val is not None and not (-30.0 <= dp_val <= 35.0):
+                dp_val = None
+        except (TypeError, ValueError):
+            dp_val = None
+        lookup[(d_part, hr_int)] = (t_val, dp_val)
+
+    updated = 0
+    for act in candidates:
+        vals = lookup.get((act.activity_date.isoformat(), run_hr))
+        if not vals:
+            continue
+        t_val, dp_val = vals
+        changed = False
+        if getattr(act, "temp_c", None) is None and t_val is not None:
+            act.temp_c = t_val
+            changed = True
+        if getattr(act, "dew_point_c", None) is None and dp_val is not None:
+            act.dew_point_c = dp_val
+            changed = True
+        if changed:
+            updated += 1
+    return updated

@@ -290,7 +290,8 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
     const wa = ad.weather_adjustment;
     const heatNote = wa.force_hr_fallback ? "HR Fallback" : (wa.pace_penalty_pct > 0 ? `Heat +${wa.pace_penalty_pct}%` : "Cool");
     const dampBit = wa.acclimation_dampening_pct > 0 ? `, -${Math.round(wa.acclimation_dampening_pct)}% HA dampened` : "";
-    metaItems.push(`<span class="hero-meta-item">Weather <strong>${wa.temp_c}&deg;C / Dew ${wa.dew_point_c}&deg;C</strong> (${heatNote}${dampBit})</span>`);
+    const wbgtBit = wa.wbgt_c != null ? ` &bull; WBGT ${wa.wbgt_c}&deg;C` : "";
+    metaItems.push(`<span class="hero-meta-item">Weather <strong>${wa.temp_c}&deg;C / Dew ${wa.dew_point_c}&deg;C</strong>${wbgtBit} (${heatNote}${dampBit})</span>`);
   }
   const condAdv = ad.condition_advisory || (weatherInfo && weatherInfo.condition_advisory) || null;
   if (condAdv && condAdv.is_strong_wind) {
@@ -375,8 +376,12 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
       ? `<span class="heat-aside-pill am" title="Best morning slot (05:00–10:00)">AM ${escHtml(hw.best_morning.hour_fmt)} (${hw.best_morning.temp_c}&deg;)</span>`
       : "";
     const barsHtml = keySlots.map((s, idx) => {
-      const lvl = String(s.level || "COOL").toUpperCase();
-      const lvlCls = lvl === "EXTREME" ? "extreme" : (lvl === "HOT" ? "hot" : (lvl === "WARM" ? "warm" : "cool"));
+      const lvl = String(s.level || "GREEN").toUpperCase();
+      const lvlCls = (lvl === "RED" || lvl === "BLACK" || lvl === "EXTREME")
+        ? "extreme"
+        : ((lvl === "YELLOW" || lvl === "HOT")
+          ? "hot"
+          : ((lvl === "MODERATE" || lvl === "WARM") ? "warm" : "cool"));
       const sumVal = Number(s.heat_sum_c || 0);
       const pct = Math.max(16, Math.min(100, Math.round(((sumVal - minSum) / span) * 100)));
       const isPref = s.hour === prefHr;
@@ -389,7 +394,8 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
         s.is_rainy ? `Rain ${s.precip_mm}mm (${Math.round(s.precip_prob || 0)}%)` : "",
         s.is_strong_wind ? `Wind ${Math.round(s.wind_kph || 0)} km/h` : "",
       ].filter(Boolean).join(" • ");
-      const tip = `${s.hour_fmt} • ${s.temp_c}°C / Dew ${s.dew_point_c}°C (Sum ${s.heat_sum_c}°C) • ${lvl}${s.pace_penalty_pct > 0 ? ` • +${s.pace_penalty_pct}% pace` : " • 0% penalty"}${extraCond ? ` • ${extraCond}` : ""}`;
+      const wbgtTip = s.wbgt_c != null ? ` • WBGT ${s.wbgt_c}°C` : "";
+      const tip = `${s.hour_fmt} • ${s.temp_c}°C / Dew ${s.dew_point_c}°C (Sum ${s.heat_sum_c}°C${wbgtTip}) • ${lvl}${s.pace_penalty_pct > 0 ? ` • +${s.pace_penalty_pct}% pace` : " • 0% penalty"}${extraCond ? ` • ${extraCond}` : ""}`;
       return `
         <div class="heat-bar-row${isPref ? " is-pref" : ""}" title="${escHtml(tip)}">
           <span class="heat-bar-hr mono">${String(s.hour).padStart(2, "0")}h</span>

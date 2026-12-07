@@ -155,7 +155,7 @@ export function renderRaceDayProjection(proj) {
   const xtNote = proj.carried_daily_cross_train_tss > 0 ? ` • Includes ${proj.carried_daily_cross_train_tss} TSS/d avg cross-training` : "";
   fitEl.className = "";
   fitEl.innerHTML = `
-    <div class="kpi-sub" style="margin-bottom:10px;">Forward Banister EWMA simulation to <strong>${escHtml(proj.race_date)}</strong> (${proj.days_to_race}d)${xtNote}. Pre-taper Peak CTL &amp; Peak 4-week volume drive race-day time projections.</div>
+    <div class="kpi-sub" style="margin-bottom:10px;">Forward Coggan PMC EWMA simulation to <strong>${escHtml(proj.race_date)}</strong> (${proj.days_to_race}d)${xtNote}. Pre-taper Peak CTL &amp; Peak 4-week volume drive race-day time projections.</div>
     <div class="grid-4" style="margin-bottom:0;">
       <div class="card" style="margin-bottom:0;"><div class="kpi-label">Current CTL / Form</div><div class="kpi-val">${proj.current_ctl} / ${proj.current_tsb >= 0 ? "+" : ""}${proj.current_tsb}</div><div class="kpi-sub">Today's baseline fitness &amp; TSB</div></div>
       <div class="card" style="margin-bottom:0;"><div class="kpi-label">85% Realistic Peak &rarr; Race CTL</div><div class="kpi-val">${s85.peak_ctl} &rarr; ${s85.race_day_ctl}</div><div class="kpi-sub">Build ${s85.ctl_build_delta >= 0 ? "+" : ""}${s85.ctl_build_delta} CTL &bull; Race TSB ${s85.race_day_tsb >= 0 ? "+" : ""}${s85.race_day_tsb}</div></div>
@@ -164,11 +164,12 @@ export function renderRaceDayProjection(proj) {
     </div>
   `;
 
+  const csPaceFmt = proj.current_cs_pace_fmt || s85.projected_cs_pace_fmt || s100.projected_cs_pace_fmt || "-";
   if (timesBadge) {
-    timesBadge.innerText = `CS Gain: +${s85.cs_gain_pct}% (85%) / +${s100.cs_gain_pct}% (100%, cap ${proj.cs_gain_cap_pct}%)`;
+    timesBadge.innerText = `Peak CTL ${s85.peak_ctl}/${s100.peak_ctl} • ${s85.peak_4wk_km}/${s100.peak_4wk_km} km/wk`;
   }
   if (timesMeta) {
-    timesMeta.innerHTML = `<strong>85% Realistic:</strong> Peak CTL ${s85.peak_ctl}, ${s85.peak_4wk_km} km/wk, CS <span class="mono">${escHtml(s85.projected_cs_pace_fmt)}</span> &bull; <strong>100% Ceiling:</strong> Peak CTL ${s100.peak_ctl}, ${s100.peak_4wk_km} km/wk, CS <span class="mono">${escHtml(s100.projected_cs_pace_fmt)}</span>`;
+    timesMeta.innerHTML = `Current CS <span class="mono">${escHtml(csPaceFmt)}</span> &bull; <strong>85% Realistic:</strong> Peak CTL ${s85.peak_ctl}, ${s85.peak_4wk_km} km/wk &bull; <strong>100% Ceiling:</strong> Peak CTL ${s100.peak_ctl}, ${s100.peak_4wk_km} km/wk`;
   }
   const rows = proj.comparison_rows || [];
   timesTbl.innerHTML = `

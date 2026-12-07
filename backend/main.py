@@ -26,7 +26,7 @@ from .database import (
     save_settings, load_settings, log_post_run_feedback, set_state_tag_atomic,
     seed_realistic_dataset, clear_all_training_data, replace_all_training_data,
     save_pace_curve_points, load_pace_curve_points, get_db_version, _bump_db_version,
-    create_sqlite_backup, create_rolling_backup, restore_sqlite_backup, has_only_seed_data
+    create_sqlite_backup, create_rolling_backup, restore_sqlite_backup, restore_sqlite_from_path, has_only_seed_data
 )
 from .sanitizer import sanitize_activity, detect_data_gaps
 from .physiology import (
@@ -137,6 +137,16 @@ class CalibrationRequest(BaseModel):
     max_ctl_ramp_per_week: float = 6.0
     starting_weekly_km_override: float = 0.0
     sleep_downgrade_hours: float = 5.5
+    macrocycle_ramp_pct: Optional[float] = None
+    vol_ramp_2w_pct: Optional[float] = None
+    vol_ramp_low_vol_floor_km: Optional[float] = None
+    single_session_spike_pct: Optional[float] = None
+    adaptive_deload_streak_days: Optional[int] = None
+    cardiac_cost_drift_ratio: Optional[float] = None
+    compliance_min_score_pct: Optional[float] = None
+    compliance_max_easy_creep_pct: Optional[float] = None
+    enable_heavy_strength_guard: Optional[bool] = None
+    assume_generic_strength_is_lower_body: Optional[bool] = None
 
 class WeeklyScheduleRequest(BaseModel):
     day_constraints: Optional[Dict[str, Dict[str, Any]]] = None
@@ -144,9 +154,9 @@ class WeeklyScheduleRequest(BaseModel):
     max_weekday_run_min: int = 75
 
 class ThresholdsRequest(BaseModel):
-    hrv_z_downgrade: float = -1.2
-    hrv_cv_alert: float = 10.0
-    rhr_z_alert: float = 1.5
+    hrv_z_downgrade: float = -0.75
+    hrv_cv_alert: float = 6.0
+    rhr_z_alert: float = 1.0
     acwr_caution: float = 1.35
 
 class SystemSettingsRequest(BaseModel):
@@ -158,12 +168,16 @@ class SystemSettingsRequest(BaseModel):
     weather_lat: Optional[float] = None
     weather_lon: Optional[float] = None
     heat_hr_fallback_threshold_c: Optional[float] = None
+    max_heat_dampening_pct: Optional[float] = None
+    heat_hr_fallback_wbgt_c: Optional[float] = None
     preferred_run_hour: Optional[int] = None
     push_horizon_days: Optional[int] = None
     sync_intervals_races: Optional[bool] = None
     enable_fueling_cues: Optional[bool] = None
     enable_shoe_alerts: Optional[bool] = None
     compliance_throttle_warn_only: Optional[bool] = None
+    enable_heavy_strength_guard: Optional[bool] = None
+    assume_generic_strength_is_lower_body: Optional[bool] = None
     shoe_alert_km: Optional[float] = None
     body_weight_kg: Optional[float] = None
     enable_weekly_digest_webhook: Optional[bool] = None
@@ -268,12 +282,18 @@ def _get_live_weather(cfg_snap: Optional[EngineConfig] = None) -> Optional[dict]
     snap = cfg_snap or snapshot_config(cfg)
     if not snap.weather_enabled:
         return None
-    return fetch_open_meteo_weather(
-        snap.weather_lat,
-        snap.weather_lon,
-        preferred_run_hour=snap.preferred_run_hour,
-        hr_fallback_threshold_c=snap.heat_hr_fallback_threshold_c,
-    )
+    import inspect
+    kwargs = {
+        "preferred_run_hour": snap.preferred_run_hour,
+        "hr_fallback_threshold_c": snap.heat_hr_fallback_threshold_c,
+    }
+    try:
+        params = inspect.signature(fetch_open_meteo_weather).parameters
+        if "hr_fallback_wbgt_c" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kwargs["hr_fallback_wbgt_c"] = snap.heat_hr_fallback_wbgt_c
+    except (TypeError, ValueError):
+        pass
+    return fetch_open_meteo_weather(snap.weather_lat, snap.weather_lon, **kwargs)
 
 _compute_weekly_time_budget_km = compute_weekly_time_budget_km
 
@@ -297,6 +317,8 @@ def _build_today_adaptation_bundle(
     adherence = compute_adherence_profile(
         metrics_upto_today, sanitized, prescriptions, zones, ref_date=today,
         warn_only=cfg_snap.compliance_throttle_warn_only,
+        min_compliance_pct=cfg_snap.compliance_min_score_pct,
+        max_easy_creep_pct=cfg_snap.compliance_max_easy_creep_pct,
     )
     weather_info = _get_live_weather(cfg_snap)
     assembled = assemble_adaptation_bundle(
@@ -548,6 +570,16 @@ def get_dashboard(
             "max_ctl_ramp_per_week": cfg_snap.max_ctl_ramp_per_week,
             "starting_weekly_km_override": cfg_snap.starting_weekly_km_override,
             "sleep_downgrade_hours": cfg_snap.sleep_downgrade_hours,
+            "macrocycle_ramp_pct": cfg_snap.macrocycle_ramp_pct,
+            "vol_ramp_2w_pct": cfg_snap.vol_ramp_2w_pct,
+            "vol_ramp_low_vol_floor_km": cfg_snap.vol_ramp_low_vol_floor_km,
+            "single_session_spike_pct": cfg_snap.single_session_spike_pct,
+            "adaptive_deload_streak_days": cfg_snap.adaptive_deload_streak_days,
+            "cardiac_cost_drift_ratio": cfg_snap.cardiac_cost_drift_ratio,
+            "compliance_min_score_pct": cfg_snap.compliance_min_score_pct,
+            "compliance_max_easy_creep_pct": cfg_snap.compliance_max_easy_creep_pct,
+            "enable_heavy_strength_guard": cfg_snap.enable_heavy_strength_guard,
+            "assume_generic_strength_is_lower_body": cfg_snap.assume_generic_strength_is_lower_body,
         },
         "thresholds": {
             "hrv_z_downgrade": cfg_snap.hrv_z_downgrade,
@@ -564,12 +596,16 @@ def get_dashboard(
             "weather_lat": cfg_snap.weather_lat,
             "weather_lon": cfg_snap.weather_lon,
             "heat_hr_fallback_threshold_c": cfg_snap.heat_hr_fallback_threshold_c,
+            "max_heat_dampening_pct": cfg_snap.max_heat_dampening_pct,
+            "heat_hr_fallback_wbgt_c": cfg_snap.heat_hr_fallback_wbgt_c,
             "preferred_run_hour": cfg_snap.preferred_run_hour,
             "push_horizon_days": cfg_snap.push_horizon_days,
             "sync_intervals_races": cfg_snap.sync_intervals_races,
             "enable_fueling_cues": cfg_snap.enable_fueling_cues,
             "enable_shoe_alerts": cfg_snap.enable_shoe_alerts,
             "compliance_throttle_warn_only": cfg_snap.compliance_throttle_warn_only,
+            "enable_heavy_strength_guard": cfg_snap.enable_heavy_strength_guard,
+            "assume_generic_strength_is_lower_body": cfg_snap.assume_generic_strength_is_lower_body,
             "shoe_alert_km": cfg_snap.shoe_alert_km,
             "shoe_roles": cfg_snap.shoe_roles,
             "body_weight_kg": cfg_snap.body_weight_kg,
@@ -829,6 +865,10 @@ def update_system_settings(req: SystemSettingsRequest):
             cfg.weather_lon = max(-180.0, min(180.0, float(req.weather_lon)))
         if req.heat_hr_fallback_threshold_c is not None:
             cfg.heat_hr_fallback_threshold_c = max(30.0, min(65.0, float(req.heat_hr_fallback_threshold_c)))
+        if req.max_heat_dampening_pct is not None:
+            cfg.max_heat_dampening_pct = round(max(0.0, min(75.0, float(req.max_heat_dampening_pct))), 1)
+        if req.heat_hr_fallback_wbgt_c is not None:
+            cfg.heat_hr_fallback_wbgt_c = round(max(18.0, min(35.0, float(req.heat_hr_fallback_wbgt_c))), 1)
         if req.preferred_run_hour is not None:
             cfg.preferred_run_hour = max(0, min(23, int(req.preferred_run_hour)))
         if req.push_horizon_days is not None:
@@ -842,6 +882,10 @@ def update_system_settings(req: SystemSettingsRequest):
             cfg.enable_shoe_alerts = bool(req.enable_shoe_alerts)
         if req.compliance_throttle_warn_only is not None:
             cfg.compliance_throttle_warn_only = bool(req.compliance_throttle_warn_only)
+        if req.enable_heavy_strength_guard is not None:
+            cfg.enable_heavy_strength_guard = bool(req.enable_heavy_strength_guard)
+        if req.assume_generic_strength_is_lower_body is not None:
+            cfg.assume_generic_strength_is_lower_body = bool(req.assume_generic_strength_is_lower_body)
         if req.shoe_alert_km is not None:
             cfg.shoe_alert_km = round(max(150.0, min(2000.0, float(req.shoe_alert_km))), 1)
         if req.body_weight_kg is not None:
@@ -864,12 +908,16 @@ def update_system_settings(req: SystemSettingsRequest):
             "weather_lat": cfg.weather_lat,
             "weather_lon": cfg.weather_lon,
             "heat_hr_fallback_threshold_c": cfg.heat_hr_fallback_threshold_c,
+            "max_heat_dampening_pct": cfg.max_heat_dampening_pct,
+            "heat_hr_fallback_wbgt_c": cfg.heat_hr_fallback_wbgt_c,
             "preferred_run_hour": cfg.preferred_run_hour,
             "push_horizon_days": cfg.push_horizon_days,
             "sync_intervals_races": cfg.sync_intervals_races,
             "enable_fueling_cues": cfg.enable_fueling_cues,
             "enable_shoe_alerts": cfg.enable_shoe_alerts,
             "compliance_throttle_warn_only": cfg.compliance_throttle_warn_only,
+            "enable_heavy_strength_guard": cfg.enable_heavy_strength_guard,
+            "assume_generic_strength_is_lower_body": cfg.assume_generic_strength_is_lower_body,
             "shoe_alert_km": cfg.shoe_alert_km,
             "body_weight_kg": cfg.body_weight_kg,
             "enable_weekly_digest_webhook": cfg.enable_weekly_digest_webhook,
@@ -905,17 +953,11 @@ def trigger_rolling_backup_now():
         add_system_log("INFO", "backup", f"Created manual rolling SQLite backup: {fname}")
     return {"status": "CREATED", "filename": fname, "backup_status": get_backup_status(DB_PATH)}
 
-@app.post("/api/system/restore-backup")
-def restore_rolling_backup(req: RestoreBackupRequest):
-    backup_dir = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)) or ".", "backups")
-    try:
-        res = restore_sqlite_backup(req.filename, backup_dir=backup_dir, db_path=DB_PATH)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Restore failed: {exc}")
+MAX_DB_UPLOAD_BYTES = 200 * 1024 * 1024
+_ALLOWED_DB_EXTENSIONS = (".db", ".sqlite", ".sqlite3")
+
+
+def _finalize_db_restore(res: dict, log_verb: str = "Restored") -> dict:
     # Reload persisted settings into live EngineConfig (resetting stale keys first)
     persisted = load_settings(DB_PATH)
     with CFG_LOCK:
@@ -931,9 +973,67 @@ def restore_rolling_backup(req: RestoreBackupRequest):
     update_scheduler_hour(sync_h)
     add_system_log(
         "INFO", "backup",
-        f"Restored SQLite database from '{res['restored_from']}' (safety snapshot: {res.get('safety_backup') or 'none'})."
+        f"{log_verb} SQLite database from '{res['restored_from']}' (safety snapshot: {res.get('safety_backup') or 'none'})."
     )
     return {"status": "RESTORED", **res, "backup_status": get_backup_status(DB_PATH)}
+
+
+@app.post("/api/system/restore-backup")
+def restore_rolling_backup(req: RestoreBackupRequest):
+    backup_dir = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)) or ".", "backups")
+    try:
+        res = restore_sqlite_backup(req.filename, backup_dir=backup_dir, db_path=DB_PATH)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Restore failed: {exc}")
+    return _finalize_db_restore(res, log_verb="Restored")
+
+
+@app.post("/api/system/import-backup")
+async def import_db_backup(file: UploadFile = File(...)):
+    clean_name = os.path.basename((file.filename or "").strip().replace("\\", "/")) or "uploaded-backup.db"
+    if not clean_name.lower().endswith(_ALLOWED_DB_EXTENSIONS):
+        await file.close()
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file type. Upload an AdaptRun SQLite backup (.db, .sqlite, or .sqlite3).",
+        )
+    fd, tmp_path = tempfile.mkstemp(prefix="adaptrun-import-", suffix=".db")
+    os.close(fd)
+    try:
+        total_bytes = 0
+        with open(tmp_path, "wb") as out_fh:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_DB_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="Database backup exceeds 200 MB limit.")
+                out_fh.write(chunk)
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="Uploaded database file is empty.")
+        backup_dir = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)) or ".", "backups")
+        res = restore_sqlite_from_path(
+            tmp_path,
+            backup_dir=backup_dir,
+            db_path=DB_PATH,
+            source_label=clean_name,
+        )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        add_system_log("ERROR", "backup", f"Database import failed for '{clean_name}': {exc}")
+        raise HTTPException(status_code=500, detail=f"Import failed: {exc}")
+    finally:
+        await file.close()
+        _cleanup_temp_file(tmp_path)
+    return _finalize_db_restore(res, log_verb="Imported")
 
 @app.post("/api/system/test-webhook")
 def test_notification_webhook(req: Optional[WebhookTestRequest] = None):
@@ -1024,7 +1124,11 @@ def simulate_today(req: SimulationRequest):
     today = date.today()
     races = load_races()
     prescriptions = load_prescriptions()
-    adherence = compute_adherence_profile(metrics, sanitized, prescriptions, zones, ref_date=today)
+    adherence = compute_adherence_profile(
+        metrics, sanitized, prescriptions, zones, ref_date=today,
+        min_compliance_pct=cfg_snap.compliance_min_score_pct,
+        max_easy_creep_pct=cfg_snap.compliance_max_easy_creep_pct,
+    )
     periodization = build_periodization_plan(
         races,
         horizon_weeks=52,
@@ -1054,6 +1158,7 @@ def simulate_today(req: SimulationRequest):
         "heavy_strength_yesterday": req.heavy_strength_yesterday,
         "prev_strength_nm_load": 42.0 if req.heavy_strength_yesterday else 0.0,
         "ctl": req.current_ctl if req.current_ctl is not None else sim_metrics["ctl"],
+        "run_ctl": req.current_ctl if req.current_ctl is not None else sim_metrics.get("run_ctl", sim_metrics["ctl"]),
         "state_tag": req.state_tag.upper(),
     })
     recent = list(metrics[-7:-1]) + [sim_metrics]
@@ -1102,8 +1207,8 @@ def simulate_today(req: SimulationRequest):
         start_day=today,
         periodization=periodization,
         races=races,
-        weather_info=weather_info,
-        indoor_treadmill=indoor_treadmill,
+        weather_info=sim_weather,
+        indoor_treadmill=bool(req.indoor_treadmill),
     )
     return {"adaptation": adaptation, "schedule_14d": schedule_14d}
 
@@ -1129,6 +1234,26 @@ def update_calibration(req: CalibrationRequest):
         raw_start_ov = float(req.starting_weekly_km_override or 0.0)
         cfg.starting_weekly_km_override = round(max(15.0, min(150.0, raw_start_ov)), 1) if raw_start_ov > 0 else 0.0
         cfg.sleep_downgrade_hours = max(4.0, min(8.0, req.sleep_downgrade_hours))
+        if req.macrocycle_ramp_pct is not None:
+            cfg.macrocycle_ramp_pct = round(max(0.02, min(0.20, float(req.macrocycle_ramp_pct))), 3)
+        if req.vol_ramp_2w_pct is not None:
+            cfg.vol_ramp_2w_pct = round(max(0.05, min(0.60, float(req.vol_ramp_2w_pct))), 3)
+        if req.vol_ramp_low_vol_floor_km is not None:
+            cfg.vol_ramp_low_vol_floor_km = round(max(0.0, min(50.0, float(req.vol_ramp_low_vol_floor_km))), 1)
+        if req.single_session_spike_pct is not None:
+            cfg.single_session_spike_pct = round(max(0.05, min(0.50, float(req.single_session_spike_pct))), 3)
+        if req.adaptive_deload_streak_days is not None:
+            cfg.adaptive_deload_streak_days = max(2, min(10, int(req.adaptive_deload_streak_days)))
+        if req.cardiac_cost_drift_ratio is not None:
+            cfg.cardiac_cost_drift_ratio = round(max(1.05, min(1.60, float(req.cardiac_cost_drift_ratio))), 2)
+        if req.compliance_min_score_pct is not None:
+            cfg.compliance_min_score_pct = round(max(40.0, min(95.0, float(req.compliance_min_score_pct))), 1)
+        if req.compliance_max_easy_creep_pct is not None:
+            cfg.compliance_max_easy_creep_pct = round(max(5.0, min(50.0, float(req.compliance_max_easy_creep_pct))), 1)
+        if req.enable_heavy_strength_guard is not None:
+            cfg.enable_heavy_strength_guard = bool(req.enable_heavy_strength_guard)
+        if req.assume_generic_strength_is_lower_body is not None:
+            cfg.assume_generic_strength_is_lower_body = bool(req.assume_generic_strength_is_lower_body)
         persisted_dump = cfg.export_persisted()
         cal_out = {
             "tau1_fitness": cfg.tau1_fitness,
@@ -1142,6 +1267,16 @@ def update_calibration(req: CalibrationRequest):
             "max_ctl_ramp_per_week": cfg.max_ctl_ramp_per_week,
             "starting_weekly_km_override": cfg.starting_weekly_km_override,
             "sleep_downgrade_hours": cfg.sleep_downgrade_hours,
+            "macrocycle_ramp_pct": cfg.macrocycle_ramp_pct,
+            "vol_ramp_2w_pct": cfg.vol_ramp_2w_pct,
+            "vol_ramp_low_vol_floor_km": cfg.vol_ramp_low_vol_floor_km,
+            "single_session_spike_pct": cfg.single_session_spike_pct,
+            "adaptive_deload_streak_days": cfg.adaptive_deload_streak_days,
+            "cardiac_cost_drift_ratio": cfg.cardiac_cost_drift_ratio,
+            "compliance_min_score_pct": cfg.compliance_min_score_pct,
+            "compliance_max_easy_creep_pct": cfg.compliance_max_easy_creep_pct,
+            "enable_heavy_strength_guard": cfg.enable_heavy_strength_guard,
+            "assume_generic_strength_is_lower_body": cfg.assume_generic_strength_is_lower_body,
         }
     save_settings(persisted_dump)
     add_system_log(
@@ -1490,6 +1625,17 @@ def sync_from_intervals(req: IntervalsSyncRequest):
         newest = date.today()
         oldest = newest - timedelta(days=req.lookback_days)
         acts, well = client.fetch_multi_year(oldest, newest)
+        if cfg.weather_enabled and (cfg.weather_lat != 0.0 or cfg.weather_lon != 0.0) and acts:
+            try:
+                from .weather import backfill_activities_ambient_weather
+                backfill_activities_ambient_weather(
+                    acts,
+                    cfg.weather_lat,
+                    cfg.weather_lon,
+                    default_hour=cfg.preferred_run_hour,
+                )
+            except Exception:
+                pass
         if req.replace_existing and (acts or well):
             backup_dir = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)) or ".", "backups")
             bak_path = create_rolling_backup(backup_dir, keep=4, prefix="pre-wipe", db_path=DB_PATH)

@@ -15,30 +15,40 @@ from .models import (
     strip_phase_tag,
 )
 from .config import EngineConfig, normalize_next_quality_tss_modifier
-from .weather import compute_heat_adjustment
+from .weather import compute_heat_adjustment, compute_wbgt_shade_c
 
 MEDICAL_BREAK_TAGS = {"INJURY", "ILLNESS"}
 HEAVY_STRENGTH_NM_THRESHOLD = 30.0  # Lower-body strength NM load threshold (~35m moderate or 25m hard)
 
 
-def _heat_adjust_ef(ef_val: float, temp_c: Optional[float] = 16.0, dew_point_c: Optional[float] = 10.0) -> float:
-    """Adjusts aerobic Efficiency Factor (EF) upward for heat/humidity slowdown so warm runs stay comparable to cool runs."""
-    t = 16.0 if temp_c is None else float(temp_c)
-    dp = 10.0 if dew_point_c is None else float(dew_point_c)
-    pen_pct = float(compute_heat_adjustment(t, dp).get("pace_penalty_pct") or 0.0)
+def _heat_adjust_ef(ef_val: float, temp_c: Optional[float] = None, dew_point_c: Optional[float] = None) -> float:
+    """
+    Adjusts aerobic Efficiency Factor (EF) upward for heat/humidity slowdown so warm runs stay comparable to cool runs.
+    Returns `ef_val` unadjusted when `temp_c` or `dew_point_c` is missing (`None`) rather than imputing defaults.
+    """
+    if temp_c is None or dew_point_c is None:
+        return round(float(ef_val), 3)
+    pen_pct = float(compute_heat_adjustment(float(temp_c), float(dew_point_c)).get("pace_penalty_pct") or 0.0)
     return round(float(ef_val) * (1.0 + pen_pct / 100.0), 3)
 
 
-def compute_dynamic_strength_nm_threshold(prior_lower_nm_loads: List[float], fallback: float = HEAVY_STRENGTH_NM_THRESHOLD) -> float:
+def compute_dynamic_strength_nm_threshold(
+    prior_lower_nm_loads: List[float],
+    fallback: float = HEAVY_STRENGTH_NM_THRESHOLD,
+    multiplier: float = 0.85,
+) -> float:
     """
-    Computes an athlete-relative 90-day heavy lower-body strength threshold:
-    0.85 * median(prior 90d lower-body strength NM loads), clamped to [18.0, 75.0].
-    Falls back to 30.0 when fewer than 3 lower-body strength sessions exist in the 90-day window.
+    Heuristic athlete-relative 90-day heavy lower-body strength threshold:
+    `multiplier * median(prior 90d lower-body strength NM loads)` (default 0.85x),
+    clamped to [18.0, 75.0].
+    Falls back to `fallback` (default 30.0) when fewer than 3 lower-body strength
+    sessions exist in the 90-day window. Unvalidated musculoskeletal heuristic.
     """
     valid = [float(x) for x in prior_lower_nm_loads if x is not None and float(x) > 0.0]
     if len(valid) < 3:
         return round(float(fallback), 1)
-    return round(max(18.0, min(75.0, 0.85 * statistics.median(valid))), 1)
+    mult = 0.85 if multiplier is None else float(multiplier)
+    return round(max(18.0, min(75.0, mult * statistics.median(valid))), 1)
 
 def _fmt_pace(sec: float) -> str:
     m = int(sec // 60)
@@ -339,12 +349,18 @@ def compute_daily_metrics(
 ) -> List[dict]:
     """
     Computes daily time-series combining:
-    - Multi-Sport Systemic/Metabolic Load (CTL, ATL, TSB with dynamic EWMA seeding & floored ACWR)
-    - Mechanical/Neuromuscular Load (running impact + weighted lower-body strength; uncoupled 7d/21d ACWR with floor)
+    - Multi-Sport Systemic/Metabolic Coggan PMC Load (42d CTL, 7d ATL, pre-workout TSB;
+      Hellard 2006 / Busso 2003 note individual Banister time constants are poorly identifiable
+      and time-varying; 14d initial seed is a cold-start numerical initialization heuristic)
+      plus running-only `run_ctl` and floored ACWR heuristics
+    - Mechanical/Neuromuscular Load (running impact + weighted lower-body strength; uncoupled 7d/21d ACWR
+      with heuristic mechanical/vertical chronic floors)
+    - 2-week rolling volume ramp guard + low-volume floor + Frandsen (2025) single-session long-run spike guard
     - Heavy lower-body strength yesterday flag (protects high-intensity running sessions)
-    - Statistically valid HRV Z-score (7d rolling mean vs 60d SD of 7d rolling means) & 7d HRV CV%
+    - Log-transformed HRV (`ln(RMSSD)`) 7d CV% (Flatt & Esco 2015, 2016) & Z-score vs 60d daily SD
+      (Plews et al. 2013; Buchheit 2014), plus RHR Z-score vs 60d daily SD
     - Validated Steady-State Aerobic Decoupling (Pa:Hr)
-    - Progressive Return-to-Run Gate state after INJURY / ILLNESS blocks (7d for 1-6d break, 14d for >=7d break)
+    - Deliberate safety-margin Return-to-Run Gate (7d/14d) & Post-Race Recovery Gate (7d/10d/14d)
     - Automated Workout Compliance scoring & auto-flagged workout failures feeding the Backtester (v2.0)
     """
     if not wellness and not activities:
@@ -368,7 +384,8 @@ def compute_daily_metrics(
     rx_by_day: Dict[date, PrescriptionRecord] = {p.day: p for p in (prescriptions or [])}
     race_dates_40k = [r.race_date for r in (races or []) if float(r.distance_km or 0.0) >= 40.0]
 
-    # Dynamic EWMA seeding from initial data window (first 14 days, safe fallback to 0.0 if empty/resting)
+    # Coggan PMC EWMA seeding (42d/7d; Hellard 2006 / Busso 2003 note Banister time constants are
+    # poorly identifiable and time-varying; 14d initial seed is a cold-start numerical initialization heuristic).
     seed_window = min(14, len(all_dates))
     init_tss_values = [
         sum(a.sanitized_tss for a in acts_by_day.get(d, []))
@@ -378,6 +395,12 @@ def compute_daily_metrics(
     ctl = initial_seed
     atl = initial_seed
 
+    init_run_tss_values = [
+        sum(a.sanitized_tss for a in acts_by_day.get(d, []) if a.sport_type in VALID_RUN_SPORTS)
+        for d in all_dates[:seed_window]
+    ]
+    run_ctl = round(sum(init_run_tss_values) / seed_window, 2) if seed_window > 0 else 0.0
+
     alpha_ctl = 1.0 - math.exp(-1.0 / cfg.tau1_fitness)
     alpha_atl = 1.0 - math.exp(-1.0 / cfg.tau2_fatigue)
 
@@ -386,13 +409,13 @@ def compute_daily_metrics(
     vert_history: List[float] = []
     loss_history: List[float] = []
     run_km_history: List[float] = []
+    max_run_km_history: List[float] = []
     ctl_history: List[float] = []
     post_race_days_remaining = 0
     post_race_total_days = 0
     hrv_history: List[Optional[float]] = []
-    hrv_7d_mean_history: List[Optional[float]] = []
+    ln_hrv_history: List[Optional[float]] = []
     rhr_history: List[Optional[float]] = []
-    rhr_7d_mean_history: List[Optional[float]] = []
     strength_90d_deque: deque = deque()  # O(N) rolling (activity_date, nm_load) window
 
     current_break_days = 0
@@ -527,7 +550,7 @@ def compute_daily_metrics(
                     raw_ef_i = ((1000.0 / float(pace_ef)) * 60.0) / float(a.avg_hr)
             if raw_ef_i is not None and raw_ef_i > 0:
                 ef_vals.append(raw_ef_i)
-                heat_adj_ef_vals.append(_heat_adjust_ef(raw_ef_i, getattr(a, "temp_c", 16.0), getattr(a, "dew_point_c", 10.0)))
+                heat_adj_ef_vals.append(_heat_adjust_ef(raw_ef_i, getattr(a, "temp_c", None), getattr(a, "dew_point_c", None)))
         avg_ef_today = round(statistics.mean(ef_vals), 3) if ef_vals else None
         avg_heat_adj_ef_today = round(statistics.mean(heat_adj_ef_vals), 3) if heat_adj_ef_vals else None
 
@@ -537,31 +560,45 @@ def compute_daily_metrics(
         cutoff_str = d - timedelta(days=90)
         while strength_90d_deque and strength_90d_deque[0][0] < cutoff_str:
             strength_90d_deque.popleft()
-        dyn_str_thresh = compute_dynamic_strength_nm_threshold([nm for _, nm in strength_90d_deque])
+        dyn_str_thresh = compute_dynamic_strength_nm_threshold(
+            [nm for _, nm in strength_90d_deque],
+            fallback=float(getattr(cfg, "strength_nm_fallback_threshold", HEAVY_STRENGTH_NM_THRESHOLD)),
+            multiplier=float(getattr(cfg, "strength_nm_threshold_multiplier", 0.85)),
+        )
         prev_day_iso = (d - timedelta(days=1)).isoformat()
         heavy_strength_yesterday = (prev_strength_nm >= dyn_str_thresh) or (prev_day_iso in strength_done_dates)
         for a in day_acts:
             if a.is_lower_body_strength and a.neuromuscular_load > 0:
                 strength_90d_deque.append((d, float(a.neuromuscular_load)))
 
+        # Coggan PMC convention: TSB (pre-workout freshness) is computed BEFORE applying today's load
+        tsb = ctl - atl
         ctl = ctl + alpha_ctl * (systemic_tss - ctl)
         atl = atl + alpha_atl * (systemic_tss - atl)
-        tsb = ctl - atl
+        run_ctl = run_ctl + alpha_ctl * (run_tss - run_ctl)
 
+        today_max_run_km = max(
+            (float(a.distance_km or 0.0) for a in day_acts if a.sport_type in VALID_RUN_SPORTS),
+            default=0.0,
+        )
         ctl_history.append(ctl)
         mech_history.append(mech_load)
         vert_history.append(elev_gain_m)
         loss_history.append(elev_loss_m)
         run_km_history.append(run_km)
+        max_run_km_history.append(today_max_run_km)
         hrv_history.append(w.hrv_rmssd)
+        ln_hrv_history.append(
+            math.log(w.hrv_rmssd) if (w.hrv_rmssd is not None and w.hrv_rmssd > 0) else None
+        )
         rhr_history.append(w.rhr)
 
-        # 1. Systemic ACWR WITH CHRONIC FLOOR
+        # 1. Systemic ACWR WITH CHRONIC FLOOR (heuristic floor prevents low-volume false positives)
         eff_chronic_sys = max(ctl, cfg.metabolic_chronic_floor)
         sys_acwr = round(atl / eff_chronic_sys, 2)
         sys_floor_active = ctl < cfg.metabolic_chronic_floor
 
-        # 2. Uncoupled Mechanical ACWR (acute 7d vs prior 21d excluding current 7d) WITH CHRONIC FLOOR
+        # 2. Uncoupled Mechanical ACWR (acute 7d vs prior 21d excluding current 7d) WITH HEURISTIC CHRONIC FLOOR
         acute_slice = mech_history[max(0, idx - 6): idx + 1]
         mech_acute_7d = sum(acute_slice) / len(acute_slice)
 
@@ -574,30 +611,41 @@ def compute_daily_metrics(
         mech_acwr = round(mech_acute_7d / eff_chronic_mech, 2)
         mech_floor_active = mech_chronic_uncoupled < cfg.mechanical_chronic_floor
 
+        # Heuristic musculoskeletal vertical/eccentric chronic floors (m/day)
+        vert_floor = float(getattr(cfg, "vert_chronic_floor_m_day", 35.7))
         vert_7d_m = round(sum(vert_history[max(0, idx - 6): idx + 1]), 1)
         loss_7d_m = round(sum(loss_history[max(0, idx - 6): idx + 1]), 1)
         vert_acute_daily = vert_7d_m / len(acute_slice)
         vert_chronic_slice = vert_history[prior_start:prior_end]
         vert_chronic_daily = (sum(vert_chronic_slice) / len(vert_chronic_slice)) if vert_chronic_slice else 0.0
-        vert_acwr = round(vert_acute_daily / max(vert_chronic_daily, 35.7), 2)
+        vert_acwr = round(vert_acute_daily / max(vert_chronic_daily, vert_floor), 2)
         loss_acute_daily = loss_7d_m / len(acute_slice)
         loss_chronic_slice = loss_history[prior_start:prior_end]
         loss_chronic_daily = (sum(loss_chronic_slice) / len(loss_chronic_slice)) if loss_chronic_slice else 0.0
-        loss_acwr = round(loss_acute_daily / max(loss_chronic_daily, 35.7), 2)
+        loss_acwr = round(loss_acute_daily / max(loss_chronic_daily, vert_floor), 2)
 
-        # 3. Absolute Ramp Caps
+        # 3. Absolute Ramp Caps (2-week rolling volume ramp + low-volume floor + Frandsen 2025 single-session spike guard)
         ctl_7d_ago = ctl_history[idx - 7] if idx >= 7 else ctl_history[0]
         ctl_ramp_7d = round(ctl - ctl_7d_ago, 2)
         ctl_ramp_exceeded = ctl_ramp_7d > cfg.max_ctl_ramp_per_week
 
         vol_this_7d = sum(run_km_history[max(0, idx - 6): idx + 1])
         vol_prev_7d = sum(run_km_history[max(0, idx - 13): max(0, idx - 6)]) if idx >= 7 else vol_this_7d
+        vol_this_14d = sum(run_km_history[max(0, idx - 13): idx + 1])
+        if idx >= 27:
+            vol_prev_14d = sum(run_km_history[idx - 27: idx - 13])
+        elif idx >= 14:
+            prev_slice = run_km_history[0: idx - 13]
+            vol_prev_14d = (sum(prev_slice) * (14.0 / len(prev_slice))) if prev_slice else vol_this_14d
+        else:
+            vol_prev_14d = vol_this_14d
+
         # Grant rebound exemption only after a genuine planned cutback/deload or 2-week qualifier
         # mini-taper + recovery (never after a 0-km layoff or a single-week outlier spike).
         # Using the 2nd-highest of the prior 3-4 weeks defeats single-week outlier spikes while
         # surviving both 1-week deloads and 2-week qualifier cutbacks.
-        vol_ref_7d = vol_prev_7d
-        if idx >= 21:
+        vol_ref_14d = vol_prev_14d
+        if idx >= 28:
             prev_wks: List[float] = []
             for w_back in range(1, 5):
                 w_end = idx - 7 * w_back + 1
@@ -614,49 +662,48 @@ def compute_daily_metrics(
                     and vol_prev_7d >= 0.45 * cand_ref
                     and min(prev_wks) >= 0.35 * cand_ref
                 ):
-                    vol_ref_7d = max(vol_prev_7d, cand_ref)
-        allowed_vol = max(vol_ref_7d * (1.0 + cfg.max_volume_ramp_pct), vol_ref_7d + cfg.min_volume_ramp_km)
-        vol_ramp_exceeded = (idx >= 14) and (vol_this_7d > allowed_vol)
+                    vol_ref_14d = max(vol_prev_14d, 2.0 * cand_ref)
+        low_vol_floor = float(getattr(cfg, "vol_ramp_low_vol_floor_km", 20.0))
+        ramp_2w_pct = float(getattr(cfg, "vol_ramp_2w_pct", 0.25))
+        allowed_14d = max(vol_ref_14d * (1.0 + ramp_2w_pct), vol_ref_14d + 2.0 * cfg.min_volume_ramp_km)
+        vol_ramp_exceeded = (idx >= 14) and (vol_this_7d > low_vol_floor) and (vol_this_14d > allowed_14d)
 
-        # 4. Statistically Valid HRV Z-Score & HRV CV%
-        hrv_60 = [x for x in hrv_history[max(0, idx - 59): idx + 1] if x is not None]
+        # Single-session long-run spike guard (Frandsen et al. 2025)
+        prior_30d_max_run_km = max(max_run_km_history[max(0, idx - 30): idx], default=0.0)
+        spike_pct = float(getattr(cfg, "single_session_spike_pct", 0.15))
+        spike_min_km = float(getattr(cfg, "single_session_spike_min_km", 10.0))
+        long_run_spike_exceeded = (
+            (prior_30d_max_run_km > 0.0)
+            and (today_max_run_km >= spike_min_km)
+            and (today_max_run_km > prior_30d_max_run_km * (1.0 + spike_pct))
+        )
+        long_run_spike_recent = long_run_spike_exceeded or (idx > 0 and bool(rows[-1].get("long_run_spike_exceeded", False)))
+
+        # 4. Log-transformed HRV (ln(RMSSD)) CV% & 60d daily-SD Z-score, plus RHR 60d daily-SD Z-score
         hrv_7 = [x for x in hrv_history[max(0, idx - 6): idx + 1] if x is not None]
-        rhr_60 = [x for x in rhr_history[max(0, idx - 59): idx + 1] if x is not None]
-        rhr_7 = [x for x in rhr_history[max(0, idx - 6): idx + 1] if x is not None]
-
         mean7_hrv = statistics.mean(hrv_7) if len(hrv_7) >= 3 else None
-        hrv_7d_mean_history.append(mean7_hrv)
 
+        ln_hrv_60 = [x for x in ln_hrv_history[max(0, idx - 59): idx + 1] if x is not None]
+        ln_hrv_7 = [x for x in ln_hrv_history[max(0, idx - 6): idx + 1] if x is not None]
         hrv_z = 0.0
         hrv_cv = 0.0
-        if mean7_hrv is not None and len(hrv_60) >= 14:
-            hrv_cv = round((statistics.stdev(hrv_7) / mean7_hrv) * 100.0, 1) if mean7_hrv > 0 else 0.0
-            rolling_means_60 = [x for x in hrv_7d_mean_history[max(0, idx - 59): idx + 1] if x is not None]
-            if len(rolling_means_60) >= 14:
-                baseline_mean = statistics.mean(rolling_means_60)
-                baseline_sd = max(statistics.stdev(rolling_means_60), 1.5)
-            else:
-                baseline_mean = statistics.mean(hrv_60)
-                daily_sd = statistics.stdev(hrv_60)
-                baseline_sd = max(daily_sd / math.sqrt(len(hrv_7)), 1.5)
-            hrv_z = round((mean7_hrv - baseline_mean) / baseline_sd, 2)
+        if len(ln_hrv_7) >= 3 and len(ln_hrv_60) >= 14:
+            mean7_ln = statistics.mean(ln_hrv_7)
+            hrv_cv = round((statistics.stdev(ln_hrv_7) / mean7_ln) * 100.0, 2) if mean7_ln > 0 else 0.0
+            baseline_mean_ln = statistics.mean(ln_hrv_60)
+            baseline_sd_ln = max(statistics.stdev(ln_hrv_60), 0.05)  # 60d daily SD (Plews et al. 2013; Buchheit 2014)
+            hrv_z = round((mean7_ln - baseline_mean_ln) / baseline_sd_ln, 2)
 
-        mean7_rhr = statistics.mean(rhr_7) if len(rhr_7) >= 3 else None
-        rhr_7d_mean_history.append(mean7_rhr)
-
+        rhr_60 = [x for x in rhr_history[max(0, idx - 59): idx + 1] if x is not None]
+        rhr_7 = [x for x in rhr_history[max(0, idx - 6): idx + 1] if x is not None]
         rhr_z = 0.0
-        if mean7_rhr is not None and len(rhr_60) >= 14:
-            rolling_rhr_60 = [x for x in rhr_7d_mean_history[max(0, idx - 59): idx + 1] if x is not None]
-            if len(rolling_rhr_60) >= 14:
-                base_rhr_mean = statistics.mean(rolling_rhr_60)
-                base_rhr_sd = max(statistics.stdev(rolling_rhr_60), 0.8)
-            else:
-                base_rhr_mean = statistics.mean(rhr_60)
-                daily_rhr_sd = statistics.stdev(rhr_60)
-                base_rhr_sd = max(daily_rhr_sd / math.sqrt(len(rhr_7)), 0.8)
+        if len(rhr_7) >= 3 and len(rhr_60) >= 14:
+            mean7_rhr = statistics.mean(rhr_7)
+            base_rhr_mean = statistics.mean(rhr_60)
+            base_rhr_sd = max(statistics.stdev(rhr_60), 1.0)
             rhr_z = round((mean7_rhr - base_rhr_mean) / base_rhr_sd, 2)
 
-        # 5. Progressive Return-to-Run Gate Tracking
+        # 5. Progressive Return-to-Run Gate Tracking (deliberate conservative safety margin after medical breaks)
         tag_upper = w.state_tag.upper()
         rtr_gate_active = False
         rtr_day = 0
@@ -696,7 +743,8 @@ def compute_daily_metrics(
                 rtr_volume_cap_pct = 0.50 if rtr_day <= midpoint else 0.75
                 rtr_days_remaining -= 1
 
-        # 5b. Verified Post-Marathon / Post-Ultra Recovery Gate (progressive musculoskeletal protection)
+        # 5b. Verified Post-Marathon / Post-Ultra Recovery Gate
+        # Deliberate conservative musculoskeletal safety margin (7d/10d/14d progressive cap after >=40k/50k/66k race).
         post_race_recovery_active = False
         post_race_day = 0
         post_race_volume_cap_pct = 1.0
@@ -763,7 +811,9 @@ def compute_daily_metrics(
         failed_workout = any(a.failed_workout for a in day_acts) or auto_failed_workout
         injury_event = any(a.injury_flag for a in day_acts) or (tag_upper == "INJURY")
 
-        # Internal/External Cardiac Cost Drift (hr_load / pace_load >= 1.22x 60d median on >=10 baseline runs)
+        # Internal/External Cardiac Cost Drift (hr_load / pace_load >= cc_ratio_thresh * 60d median on >=10 baseline runs).
+        # Note: Heart-rate-based internal/external load drift is confounded by Heat Stress (thermal cardiac drift).
+        cc_ratio_thresh = float(getattr(cfg, "cardiac_cost_drift_ratio", 1.22))
         cutoff_cc = d - timedelta(days=60)
         while cardiac_cost_60d_deque and cardiac_cost_60d_deque[0][0] < cutoff_cc:
             cardiac_cost_60d_deque.popleft()
@@ -781,7 +831,7 @@ def compute_daily_metrics(
         cardiac_cost_elevated = False
         if today_cc_ratios and pa_hr_today is None and len(cardiac_cost_60d_deque) >= 10:
             base_cc_med = statistics.median(val for _, val in cardiac_cost_60d_deque)
-            if base_cc_med > 0 and max(today_cc_ratios) >= 1.22 * base_cc_med:
+            if base_cc_med > 0 and max(today_cc_ratios) >= cc_ratio_thresh * base_cc_med:
                 cardiac_cost_elevated = True
         for r_val in today_cc_ratios:
             cardiac_cost_60d_deque.append((d, r_val))
@@ -812,7 +862,13 @@ def compute_daily_metrics(
             "post_race_total_days": post_race_total_days if post_race_recovery_active else 0,
             "post_race_volume_cap_pct": post_race_volume_cap_pct if post_race_recovery_active else 1.0,
             "vol_7d_km": round(vol_this_7d, 1),
+            "vol_14d_km": round(vol_this_14d, 1),
+            "prior_30d_max_run_km": round(prior_30d_max_run_km, 2),
+            "today_max_run_km": round(today_max_run_km, 2),
+            "long_run_spike_exceeded": long_run_spike_exceeded,
+            "long_run_spike_recent": long_run_spike_recent,
             "ctl": round(ctl, 1),
+            "run_ctl": round(run_ctl, 1),
             "atl": round(atl, 1),
             "tsb": round(tsb, 1),
             "ewma_seed_tss": initial_seed,
@@ -871,8 +927,16 @@ def fit_critical_speed_model(
     """
     2-Parameter Hyperbolic Critical Speed (CS & D') model:
         D(t) = CS * t + D'
-    Fits best sustained running efforts across short (3-5m), optional medium (6-14m),
-    and long (15-30m) windows with recency decay beyond 90 days and safe sparse fallback.
+    Evaluates two consistent recency pools across 6 narrow duration bands
+    (short: 2.5–4m, 4–6.5m; medium: 6.5–10m, 10–15m; long: 15–22m, 22–35m):
+      1. Pool 90d (recent <=90d activities with uniform 1.0x weight + <=90d pace-curve anchors)
+      2. Pool 365d (all activities within max_lookback_days + >90d pace-curve anchors)
+    Numerical fitting guardrails (heuristics):
+      - Recency decay beyond 90d: `0.0003/d` floored at `0.88`
+      - Plausible short/long speed drop-off ratio <= `1.28x`
+      - 2-point D' cap `260m`, general D' bounds `[30m, 500m]`, fallback `D'=180m`
+      - >=3-point OLS goodness-of-fit gate `R^2 >= 0.98`
+      - Sparse long-effort fallback CS = `max(0.98 * best_long, 0.85 * best_short)`
     """
     default_cs_pace = 255.0
     default_cs_ms = round(1000.0 / default_cs_pace, 3)
@@ -900,7 +964,55 @@ def fit_critical_speed_model(
     if not recent_runs:
         recent_runs = valid_runs
 
-    buckets: Dict[str, List[dict]] = {"short": [], "medium": [], "long": []}
+    NARROW_BANDS = [
+        (2.5, 4.0, "short"),
+        (4.0, 6.5, "short"),
+        (6.5, 10.0, "medium"),
+        (10.0, 15.0, "medium"),
+        (15.0, 22.0, "long"),
+        (22.0, 35.0, "long"),
+    ]
+
+    def _band_info(dur_min: float) -> Optional[tuple]:
+        for b_idx, (lo, hi, bname) in enumerate(NARROW_BANDS):
+            if b_idx < len(NARROW_BANDS) - 1:
+                if lo <= dur_min < hi:
+                    return b_idx, bname
+            else:
+                if lo <= dur_min <= hi:
+                    return b_idx, bname
+        return None
+
+    def _make_pt(
+        act_id: str,
+        dt_str: str,
+        age_days: int,
+        dur_min: float,
+        t_sec: float,
+        raw_speed_ms: float,
+        decay_factor: float,
+    ) -> Optional[dict]:
+        b_info = _band_info(dur_min)
+        if b_info is None:
+            return None
+        b_idx, bname = b_info
+        eff_speed_ms = raw_speed_ms * decay_factor
+        return {
+            "activity_id": act_id,
+            "date": dt_str,
+            "age_days": age_days,
+            "duration_min": round(dur_min, 1),
+            "t_sec": t_sec,
+            "eff_speed_ms": round(eff_speed_ms, 3),
+            "eff_dist_m": eff_speed_ms * t_sec,
+            "decay_factor": round(decay_factor, 3),
+            "eff_pace_fmt": _fmt_pace(1000.0 / eff_speed_ms),
+            "bucket": bname,
+            "_band_idx": b_idx,
+        }
+
+    pool_90_pts: List[dict] = []
+    pool_365_pts: List[dict] = []
 
     for a in recent_runs:
         t_sec = a.duration_min * 60.0
@@ -911,31 +1023,14 @@ def fit_critical_speed_model(
             raw_speed_ms = (a.distance_km * 1000.0) / t_sec
 
         age_days = max(0, (ref_date - a.activity_date).days)
-        decay_factor = 1.0 if age_days <= 90 else max(0.88, 1.0 - 0.0003 * (age_days - 90))
-        eff_speed_ms = raw_speed_ms * decay_factor
-        eff_dist_m = eff_speed_ms * t_sec
+        decay_365 = 1.0 if age_days <= 90 else max(0.88, 1.0 - 0.0003 * (age_days - 90))
+        dt_iso = a.activity_date.isoformat()
 
-        point = {
-            "activity_id": a.activity_id,
-            "date": a.activity_date.isoformat(),
-            "age_days": age_days,
-            "duration_min": round(a.duration_min, 1),
-            "t_sec": t_sec,
-            "eff_speed_ms": round(eff_speed_ms, 3),
-            "eff_dist_m": eff_dist_m,
-            "decay_factor": round(decay_factor, 3),
-            "eff_pace_fmt": _fmt_pace(1000.0 / eff_speed_ms),
-        }
-
-        if 2.5 <= a.duration_min <= 6.0:
-            point["bucket"] = "short"
-            buckets["short"].append(point)
-        elif 6.0 < a.duration_min < 15.0:
-            point["bucket"] = "medium"
-            buckets["medium"].append(point)
-        elif 15.0 <= a.duration_min <= 35.0:
-            point["bucket"] = "long"
-            buckets["long"].append(point)
+        pt_365 = _make_pt(a.activity_id, dt_iso, age_days, a.duration_min, t_sec, raw_speed_ms, decay_365)
+        if pt_365 is not None:
+            pool_365_pts.append(pt_365)
+            if age_days <= 90:
+                pool_90_pts.append(pt_365)
 
         # Also inspect embedded Intervals.icu best-effort pace curves / work intervals
         for eff in (getattr(a, "best_efforts", None) or []):
@@ -949,30 +1044,14 @@ def fit_critical_speed_model(
             e_raw_speed = e_dist_m / e_t_sec
             if not (1.8 <= e_raw_speed <= 7.5):
                 continue
-            e_eff_speed = e_raw_speed * decay_factor
             e_dur_min = e_t_sec / 60.0
-            e_pt = {
-                "activity_id": a.activity_id,
-                "date": a.activity_date.isoformat(),
-                "age_days": age_days,
-                "duration_min": round(e_dur_min, 1),
-                "t_sec": e_t_sec,
-                "eff_speed_ms": round(e_eff_speed, 3),
-                "eff_dist_m": e_eff_speed * e_t_sec,
-                "decay_factor": round(decay_factor, 3),
-                "eff_pace_fmt": _fmt_pace(1000.0 / e_eff_speed),
-            }
-            if 2.5 <= e_dur_min <= 6.0:
-                e_pt["bucket"] = "short"
-                buckets["short"].append(e_pt)
-            elif 6.0 < e_dur_min < 15.0:
-                e_pt["bucket"] = "medium"
-                buckets["medium"].append(e_pt)
-            elif 15.0 <= e_dur_min <= 35.0:
-                e_pt["bucket"] = "long"
-                buckets["long"].append(e_pt)
+            e_pt_365 = _make_pt(a.activity_id, dt_iso, age_days, e_dur_min, e_t_sec, e_raw_speed, decay_365)
+            if e_pt_365 is not None:
+                pool_365_pts.append(e_pt_365)
+                if age_days <= 90:
+                    pool_90_pts.append(e_pt_365)
 
-    # Also incorporate persisted Intervals.icu athlete pace-curve anchors (90d / 365d)
+    # Incorporate persisted Intervals.icu athlete pace-curve anchors (90d into Pool 90d, >90d into Pool 365d)
     for pc in (pace_curve_points or []):
         try:
             p_t_sec = float(pc.get("duration_sec", 0.0))
@@ -992,51 +1071,40 @@ def fit_critical_speed_model(
                 fetch_lag = max(0, (ref_date - date.fromisoformat(fetched_str)).days)
             except ValueError:
                 fetch_lag = 0
-        p_age = fetch_lag + (45 if p_win <= 90 else 180)
-        p_decay = 1.0 if p_age <= 90 else max(0.88, 1.0 - 0.0003 * (p_age - 90))
-        p_eff_speed = p_raw_speed * p_decay
         p_dur_min = p_t_sec / 60.0
-        p_pt = {
-            "activity_id": f"pace_curve_{p_win}d",
-            "date": fetched_str or ref_date.isoformat(),
-            "age_days": p_age,
-            "duration_min": round(p_dur_min, 1),
-            "t_sec": p_t_sec,
-            "eff_speed_ms": round(p_eff_speed, 3),
-            "eff_dist_m": p_eff_speed * p_t_sec,
-            "decay_factor": round(p_decay, 3),
-            "eff_pace_fmt": _fmt_pace(1000.0 / p_eff_speed),
-        }
-        if 2.5 <= p_dur_min <= 6.0:
-            p_pt["bucket"] = "short"
-            buckets["short"].append(p_pt)
-        elif 6.0 < p_dur_min < 15.0:
-            p_pt["bucket"] = "medium"
-            buckets["medium"].append(p_pt)
-        elif 15.0 <= p_dur_min <= 35.0:
-            p_pt["bucket"] = "long"
-            buckets["long"].append(p_pt)
-
-    raw_anchors: List[dict] = []
-    for bname in ("short", "medium", "long"):
-        if buckets[bname]:
-            best = max(buckets[bname], key=lambda p: p["eff_speed_ms"])
-            raw_anchors.append(best)
-
-    # Enforce monotonic Pareto speed frontier (shorter efforts must be strictly faster than longer efforts)
-    raw_anchors.sort(key=lambda p: p["t_sec"])
-    anchors: List[dict] = []
-    for idx_a, pt in enumerate(raw_anchors):
-        longer_pts = raw_anchors[idx_a + 1:]
-        if longer_pts and pt["eff_speed_ms"] <= max(lp["eff_speed_ms"] for lp in longer_pts):
-            continue
-        anchors.append(pt)
+        if p_win <= 90:
+            p_decay_90 = 1.0 if fetch_lag <= 90 else max(0.88, 1.0 - 0.0003 * (fetch_lag - 90))
+            p_pt = _make_pt(
+                f"pace_curve_{p_win}d",
+                fetched_str or ref_date.isoformat(),
+                fetch_lag,
+                p_dur_min,
+                p_t_sec,
+                p_raw_speed,
+                p_decay_90,
+            )
+            if p_pt is not None:
+                pool_90_pts.append(p_pt)
+        else:
+            p_age = fetch_lag + 180
+            p_decay_365 = 1.0 if p_age <= 90 else max(0.88, 1.0 - 0.0003 * (p_age - 90))
+            p_pt = _make_pt(
+                f"pace_curve_{p_win}d",
+                fetched_str or ref_date.isoformat(),
+                p_age,
+                p_dur_min,
+                p_t_sec,
+                p_raw_speed,
+                p_decay_365,
+            )
+            if p_pt is not None:
+                pool_365_pts.append(p_pt)
 
     def _try_ols_fit(pts: List[dict]) -> Optional[dict]:
         if len(pts) < 2:
             return None
         pts_s = sorted(pts, key=lambda p: p["t_sec"])
-        # Strictly decreasing speed & plausible physiological drop-off (<= 1.28x)
+        # Heuristic: strictly decreasing speed & plausible physiological drop-off (<= 1.28x)
         for j in range(len(pts_s) - 1):
             if pts_s[j]["eff_speed_ms"] <= pts_s[j + 1]["eff_speed_ms"]:
                 return None
@@ -1055,7 +1123,7 @@ def fit_critical_speed_model(
             return None
         cs_ms = sum((t - t_mean) * (d - d_mean) for t, d in zip(ts, ds)) / denom
         d_prime_m = d_mean - cs_ms * t_mean
-        # Guard against an improved short effort tilting 2-point OLS downward when the long effort is stale:
+        # Heuristic guardrail against improved short effort tilting 2-point OLS downward when long effort is stale:
         # cap D' to physiological endurance range [30, 260]m and re-anchor CS to the sustained long effort.
         if d_prime_m > 260.0 and len(pts_s) == 2:
             d_prime_m = 260.0
@@ -1081,19 +1149,58 @@ def fit_critical_speed_model(
             ],
         }
 
-    fit_res = _try_ols_fit(anchors)
-    if fit_res is None and len(anchors) >= 3:
-        short_l = [p for p in anchors if p["bucket"] in ("short", "long")]
-        if len(short_l) == 2:
-            fit_res = _try_ols_fit(short_l)
+    def _fit_pool(pool_pts: List[dict]) -> Optional[dict]:
+        band_buckets: Dict[int, List[dict]] = {i: [] for i in range(len(NARROW_BANDS))}
+        for pt in pool_pts:
+            b_idx = pt.get("_band_idx")
+            if b_idx is not None:
+                band_buckets[b_idx].append(pt)
+
+        raw_anchors: List[dict] = []
+        for b_idx, (lo, hi, _) in enumerate(NARROW_BANDS):
+            pts_in_band = band_buckets[b_idx]
+            if pts_in_band:
+                band_mid = (lo + hi) / 2.0
+                best = max(
+                    pts_in_band,
+                    key=lambda p: (p["eff_speed_ms"], -abs(p["duration_min"] - band_mid)),
+                )
+                raw_anchors.append(best)
+
+        # Enforce monotonic Pareto speed frontier (shorter efforts must be strictly faster than longer efforts)
+        raw_anchors.sort(key=lambda p: p["t_sec"])
+        anchors: List[dict] = []
+        for idx_a, pt in enumerate(raw_anchors):
+            longer_pts = raw_anchors[idx_a + 1:]
+            if longer_pts and pt["eff_speed_ms"] <= max(lp["eff_speed_ms"] for lp in longer_pts):
+                continue
+            anchors.append(pt)
+
+        fit_res = _try_ols_fit(anchors)
+        if fit_res is None and len(anchors) >= 3:
+            short_pts = [p for p in anchors if p["bucket"] == "short"]
+            long_pts = [p for p in anchors if p["bucket"] == "long"]
+            if short_pts and long_pts:
+                short_fastest = max(short_pts, key=lambda p: p["eff_speed_ms"])
+                long_fastest = max(long_pts, key=lambda p: p["eff_speed_ms"])
+                fit_res = _try_ols_fit([short_fastest, long_fastest])
+        return fit_res
+
+    fit_res = _fit_pool(pool_90_pts)
+    if fit_res is None:
+        fit_res = _fit_pool(pool_365_pts)
     if fit_res is not None:
         return fit_res
 
-    if buckets["long"]:
-        best_l = max(buckets["long"], key=lambda p: p["eff_speed_ms"])
+    all_pts = pool_90_pts + pool_365_pts
+    all_long_pts = [p for p in all_pts if p["bucket"] == "long"]
+    all_short_pts = [p for p in all_pts if p["bucket"] == "short"]
+
+    if all_long_pts:
+        best_l = max(all_long_pts, key=lambda p: p["eff_speed_ms"])
         short_floor_ms = 0.0
-        if buckets["short"]:
-            best_short_ms = max(p["eff_speed_ms"] for p in buckets["short"])
+        if all_short_pts:
+            best_short_ms = max(p["eff_speed_ms"] for p in all_short_pts)
             short_floor_ms = best_short_ms * 0.85
         cs_ms = max(2.2, min(6.5, max(best_l["eff_speed_ms"] * 0.98, short_floor_ms)))
         cs_pace = round(1000.0 / cs_ms, 1)
@@ -1132,8 +1239,8 @@ def fit_critical_speed_model(
         if best_eff_speed > 0:
             # Avoid letting an easy 20m jog drag CS far below a proven fast short effort (3-6m)
             short_floor_ms = 0.0
-            if buckets["short"]:
-                best_short_ms = max(p["eff_speed_ms"] for p in buckets["short"])
+            if all_short_pts:
+                best_short_ms = max(p["eff_speed_ms"] for p in all_short_pts)
                 short_floor_ms = best_short_ms * 0.85
             cs_ms = max(2.2, min(6.5, max(best_eff_speed * 0.98, short_floor_ms)))
             cs_pace = round(1000.0 / cs_ms, 1)
@@ -1207,13 +1314,14 @@ def estimate_lthr_and_zones(
     """
     LTHR & 5-Zone HR/Pace Engine (v2.0.3):
     - Uses locked LTHR override (manual or synced from Intervals.icu sportSettings) when cfg.lthr_override_bpm > 0.
-    - Otherwise blends:
+    - Otherwise uses heuristic Auto-LTHR blend weights:
         1. Peak sustained whole-run avg_hr (>=20 min, NO double-penalizing 0.95 discount) [45%]
         2. Top-15% fastest steady runs (>=20 min) median avg_hr [25%]
         3. Karvonen 88% HRR physiological anchor [30%]
-      with a floor of 80% HRR so easy base blocks don't artificially collapse LTHR.
+      with a heuristic floor of 80% HRR so easy base blocks don't artificially collapse LTHR.
     - Supports 3 HR zone models: FRIEL_LTHR (Joe Friel %LTHR), KARVONEN_HRR (%HRR), PCT_MAX_HR (%MaxHR).
-    - Pairs HR zones with 2-Parameter Hyperbolic Critical Speed pace zones.
+    - Pairs HR zones with 2-Parameter Hyperbolic Critical Speed pace zones using heuristic CS pace multipliers
+      (Z4 fast boundary anchored at 1.00x CS; Z5 strictly faster than CS).
     """
     rhrs = [w.rhr for w in wellness[-60:] if w.rhr is not None]
     rhr_base = statistics.mean(rhrs) if rhrs else float(cfg.resting_hr_default)
@@ -1312,7 +1420,8 @@ def estimate_lthr_and_zones(
     cs_fit = fit_critical_speed_model(activities, pace_curve_points=pace_curve_points)
     cs_pace = cs_fit["cs_pace_sec_km"]
 
-    pace_multipliers = [(1.28, 1.45), (1.15, 1.27), (1.06, 1.14), (0.98, 1.05), (0.86, 0.97)]
+    # Heuristic CS pace zone multipliers (Z4 upper/fast boundary anchored at 1.00x CS; Z5 strictly faster than CS)
+    pace_multipliers = [(1.29, 1.45), (1.16, 1.28), (1.08, 1.15), (1.00, 1.07), (0.86, 0.99)]
     for z, (lo, hi) in zip(hr_zones, pace_multipliers):
         z["pace_fast_sec"] = round(cs_pace * lo, 1)
         z["pace_slow_sec"] = round(cs_pace * hi, 1)
@@ -1337,28 +1446,29 @@ def estimate_lthr_and_zones(
 
 def compute_adaptive_deload_status(daily_metrics: List[dict], cfg: EngineConfig) -> dict:
     """
-    Detects sustained multi-day autonomic/load strain (4+ consecutive days) and recommends
-    an Adaptive Deload Week overriding the fixed 3:1 build/deload cycle.
+    Detects sustained multi-day autonomic/sleep strain (`adaptive_deload_streak_days`, default 4+ consecutive days)
+    and recommends an Adaptive Deload Week overriding the fixed 3:1 build/deload cycle.
     """
     if not daily_metrics:
         return {"recommended": False, "consecutive_strain_days": 0, "reasons": []}
+
+    hrv_thresh = float(getattr(cfg, "hrv_z_downgrade", -0.75))
+    rhr_thresh = float(getattr(cfg, "rhr_z_alert", 1.0))
+    min_streak = max(2, int(getattr(cfg, "adaptive_deload_streak_days", 4)))
 
     streak = 0
     reasons = set()
     for m in reversed(daily_metrics[-14:]):
         day_strained = False
-        if m["hrv_z"] <= -0.8:
+        if m["hrv_z"] <= hrv_thresh:
             day_strained = True
-            reasons.add("Suppressed HRV trend (Z <= -0.8)")
-        if m["rhr_z"] >= 0.8:
+            reasons.add(f"Suppressed HRV trend (Z <= {hrv_thresh:g})")
+        if m["rhr_z"] >= rhr_thresh:
             day_strained = True
-            reasons.add("Elevated RHR trend (Z >= +0.8)")
+            reasons.add(f"Elevated RHR trend (Z >= +{rhr_thresh:g})")
         if m["hrv_cv"] >= cfg.hrv_cv_alert and m["hrv_z"] < 0:
             day_strained = True
             reasons.add(f"High HRV volatility (CV >= {cfg.hrv_cv_alert}%)")
-        if m["sys_acwr"] >= cfg.acwr_caution or m["mech_acwr"] >= cfg.acwr_caution:
-            day_strained = True
-            reasons.add(f"Sustained ACWR >= {cfg.acwr_caution}")
         if m.get("sleep_hours") is not None and m["sleep_hours"] < cfg.sleep_downgrade_hours:
             day_strained = True
             reasons.add(f"Sleep debt (< {cfg.sleep_downgrade_hours}h)")
@@ -1369,9 +1479,9 @@ def compute_adaptive_deload_status(daily_metrics: List[dict], cfg: EngineConfig)
             break
 
     return {
-        "recommended": streak >= 4,
+        "recommended": streak >= min_streak,
         "consecutive_strain_days": streak,
-        "reasons": sorted(reasons) if streak >= 4 else [],
+        "reasons": sorted(reasons) if streak >= min_streak else [],
     }
 
 
@@ -1382,6 +1492,8 @@ def compute_adherence_profile(
     zones_info: Optional[dict] = None,
     ref_date: Optional[date] = None,
     warn_only: bool = False,
+    min_compliance_pct: float = 75.0,
+    max_easy_creep_pct: float = 15.0,
 ) -> dict:
     """
     Computes a 14-day closed-loop adherence profile (v5.0 + v5.9.2 warn-only option):
@@ -1389,8 +1501,8 @@ def compute_adherence_profile(
     - `scored_count_14d`: count of scored prescriptions in last 14 days.
     - `easy_creep_pct_14d`: average Z3-Z5 percentage on completed Easy runs (`EASY_AEROBIC`,
       `EASY_STRIDES`, or easy-named runs) over the last 14 days.
-    - `compliance_warning`: True when `scored_count_14d >= 3` and (`avg_compliance_14d < 75.0`
-      or `easy_creep_pct_14d > 15.0`).
+    - `compliance_warning`: True when `scored_count_14d >= 3` and (`avg_compliance_14d < min_compliance_pct`
+      or `easy_creep_pct_14d > max_easy_creep_pct`; default 75% / 15% are coaching heuristics).
     - `compliance_throttle`: True when `compliance_warning` is active and `warn_only` is False.
     """
     anchor = ref_date or (date.fromisoformat(daily_metrics[-1]["date"]) if daily_metrics else date.today())
@@ -1443,11 +1555,13 @@ def compute_adherence_profile(
 
     easy_creep_pct = round(sum(creep_samples) / len(creep_samples), 1) if creep_samples else 0.0
 
+    min_comp = float(min_compliance_pct)
+    max_creep = float(max_easy_creep_pct)
     throttle_reasons = []
     if scored_cnt >= 3:
-        if avg_comp is not None and avg_comp < 75.0:
+        if avg_comp is not None and avg_comp < min_comp:
             throttle_reasons.append(f"14d adherence {avg_comp:.0f}%")
-        if easy_creep_pct > 15.0:
+        if easy_creep_pct > max_creep:
             throttle_reasons.append(f"easy-day Z3–Z5 creep {easy_creep_pct:.0f}%")
 
     compliance_warning = bool(throttle_reasons)
@@ -1551,6 +1665,8 @@ def compute_aerobic_efficiency_trend(
     """
     Compares early-half vs recent-half median Zone-2 Aerobic Efficiency Factor (EF) over `lookback_days`.
     Uses Intervals.icu `efficiency_factor` when present, or derives `speed (m/min) / avg_hr` from steady Z2 runs.
+    Display heuristics: duration `>= 25 min`, HR gated to `[Z2_min - 5, Z2_max + 3]`, minimum `>= 3` runs
+    in both halves, and `±1.5%` delta classification bands (`IMPROVING` / `DECLINING` / `STABLE`).
     """
     span = max(30, int(lookback_days))
     half = span // 2
@@ -1603,7 +1719,7 @@ def compute_aerobic_efficiency_trend(
         if ef_val is None or ef_val <= 0:
             continue
 
-        heat_ef = _heat_adjust_ef(ef_val, getattr(a, "temp_c", 16.0), getattr(a, "dew_point_c", 10.0))
+        heat_ef = _heat_adjust_ef(ef_val, getattr(a, "temp_c", None), getattr(a, "dew_point_c", None))
         if a.activity_date <= mid_d:
             early_efs.append(ef_val)
             early_heat_efs.append(heat_ef)
@@ -2056,7 +2172,7 @@ def compute_long_run_durability_log(
             "pace_fmt": _fmt_p(pace),
             "avg_hr": int(round(float(a.avg_hr))) if a.avg_hr else None,
             "ef": round(float(ef_val), 3) if ef_val else None,
-            "heat_adj_ef": _heat_adjust_ef(float(ef_val), getattr(a, "temp_c", 16.0), getattr(a, "dew_point_c", 10.0)) if ef_val else None,
+            "heat_adj_ef": _heat_adjust_ef(float(ef_val), getattr(a, "temp_c", None), getattr(a, "dew_point_c", None)) if ef_val else None,
             "pa_hr_pct": pahr,
             "drift_status": drift_status,
             "elev_gain_m": int(round(float(a.elevation_gain_m or 0.0))),
@@ -2189,14 +2305,19 @@ def compute_weekly_review(
 def compute_heat_acclimation(
     activities: List[SanitizedActivity],
     ref_day: Optional[date] = None,
+    max_dampening_pct: float = 45.0,
 ) -> dict:
     """
     Computes rolling Heat Acclimation (0-100%) over a 45-day window using empirical
     thermophysiology kinetics (Daanen et al. 2018; Tyler et al. 2016; Racinais et al. 2015):
-      - Qualifying outdoor Heat Exposure: duration >= 30m (excludes VirtualRun/treadmill)
-        in heat_sum_c >= 34°C (or temp_c >= 22°C with heat_sum_c >= 32°C).
-      - Induction: +10% * clamp(dur/60, 0.5, 1.25) * heat_factor (0.6 WARM, 1.0 HOT, 1.15 EXTREME).
+      - Qualifying outdoor Heat Exposure: duration >= 30m (excludes VirtualRun/treadmill),
+        requires non-null `temp_c` & `dew_point_c`, anchored to ACSM WBGT_shade >= 18.3°C
+        (Moderate+ thermal stress band).
+      - Heuristic induction parameterization matching the Racinais (2015) / Tyler (2016) /
+        Daanen (2018) ~7–14 day acclimation timescale:
+        +10% * clamp(dur/60, 0.5, 1.25) * heat_factor (0.6 at >=18.3°C, 1.0 at >=20.0°C, 1.15 at >=22.3°C).
       - Decay: 3-day plasma-volume grace period after last exposure, then -2.5%/day thereafter.
+      - Pace penalty dampening scales linearly up to `max_dampening_pct` (default 45.0%).
     """
     target_d = ref_day or date.today()
     start_d = target_d - timedelta(days=44)
@@ -2216,13 +2337,13 @@ def compute_heat_acclimation(
         nm_l = (a.name or "").lower()
         if any(tok in nm_l for tok in ("treadmill", "indoor", "zwift")):
             continue
-        t_c = 16.0 if a.temp_c is None else float(a.temp_c)
-        dp_c = 10.0 if a.dew_point_c is None else float(a.dew_point_c)
-        h_sum = t_c + dp_c
-        if not (h_sum >= 34.0 or (t_c >= 22.0 and h_sum >= 32.0)):
+        if a.temp_c is None or a.dew_point_c is None:
+            continue
+        wbgt_c = compute_wbgt_shade_c(float(a.temp_c), float(a.dew_point_c))
+        if wbgt_c < 18.3:
             continue
         dur_factor = max(0.5, min(1.25, dur_m / 60.0))
-        heat_factor = 1.15 if h_sum > 47.0 else (1.0 if h_sum >= 39.0 else 0.6)
+        heat_factor = 1.15 if wbgt_c >= 22.3 else (1.0 if wbgt_c >= 20.0 else 0.6)
         gain = 10.0 * dur_factor * heat_factor
         by_day[a.activity_date] = min(15.0, by_day.get(a.activity_date, 0.0) + gain)
 
@@ -2254,7 +2375,8 @@ def compute_heat_acclimation(
     else:
         status = "UNACCLIMATED"
 
-    damp_pct = round(0.45 * ha_r, 1)
+    max_damp = max(0.0, min(75.0, float(max_dampening_pct)))
+    damp_pct = round((max_damp / 100.0) * ha_r, 1)
     days_ago_out = (target_d - last_exp_date).days if last_exp_date is not None else None
     if last_exp_date is None:
         summary = "No qualifying outdoor heat exposures in the last 45 days."

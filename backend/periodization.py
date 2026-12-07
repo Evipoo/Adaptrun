@@ -225,7 +225,7 @@ def assemble_adaptation_bundle(
         races,
         horizon_weeks=horizon_weeks,
         daily_metrics=metrics,
-        max_volume_ramp_pct=min(0.08, cfg_snap.max_volume_ramp_pct),
+        max_volume_ramp_pct=float(getattr(cfg_snap, "macrocycle_ramp_pct", 0.08)),
         compliance_throttle=adherence["compliance_throttle"],
         max_ctl_ramp_per_week=cfg_snap.max_ctl_ramp_per_week,
         weekly_time_budget_km=compute_weekly_time_budget_km(cfg_snap, zones),
@@ -392,64 +392,55 @@ def predict_race_times(
     gpx_course: Optional[dict] = None,
 ) -> List[dict]:
     """
-    Durability- & Trail/GAP-Adjusted Race-Time Predictor (v5.0):
-    - Predicts 5 km, 10 km, 21.1 km (Half), and 42.2 km (Marathon) using CS, D', CTL,
-      90-day median Pa:Hr decoupling, and 28-day weekly volume.
-    - When an upcoming A-race is provided (e.g., 50 km/56 km/80 km Ultra or hilly Trail race),
-      appends a tailored projection using GAP-equivalent distance:
-        $$d_{\\text{eff}} = d_{\\text{km}} + (\\text{elevation\\_gain\\_m} / 100.0) \\times 0.8$$
-      and ultra durability scaling.
+    Course- & Volume-Adjusted Race-Time Predictor (v6.0):
+    - 5 km & 10 km: 2-parameter hyperbolic CS/D' model: t(D) = (D - D') / CS.
+    - Half Marathon (21.1 km): standard Riegel 1.06 scaling from 10 km.
+    - Marathon (42.2 km): Vickers & Vertosick (2016, 10.1186/s13102-016-0052-y, Additional File 1)
+      1-race + weekly mileage velocity equation.
+    - Upcoming A-race: uses Minetti et al. (2002) integrated GPX equivalent distance when a GPX course
+      is supplied, or Scarf (2007) 0.8 km/100m equivalence otherwise, plus coaching heuristics for
+      asymmetric road descents, trail penalty, and ultra exponent scaling.
     """
     cs_s = max(180.0, min(480.0, float(cs_pace_sec_km or 255.0)))
     cs_ms = 1000.0 / cs_s
     d_prime = max(30.0, min(500.0, float(d_prime_m or 180.0)))
-    ctl_adj = max(-0.03, min(0.03, (float(ctl) - 50.0) * 0.0005))
 
-    pahr_delta = 0.0
-    if median_pahr_90d is not None:
-        pahr_delta = max(-0.025, min(0.045, (float(median_pahr_90d) - 4.0) * 0.009))
-
-    vol_delta = 0.0
-    if weekly_km_28d is not None and float(weekly_km_28d) > 0:
-        vol_delta = max(-0.025, min(0.035, (55.0 - float(weekly_km_28d)) * 0.0008))
-
-    durability_delta = pahr_delta + vol_delta
-
-    # 2-parameter hyperbolic anchor for <= 10 km: t(D) = (D - D') / CS with mild CTL scaling
+    # 2-parameter hyperbolic anchor for <= 10 km: t(D) = (D - D') / CS
     def _hyperbolic_pace_s(dist_km_val: float) -> float:
         d_m = max(1000.0, float(dist_km_val) * 1000.0)
         t_hyp = max(1.0, (d_m - d_prime) / cs_ms)
-        raw_pace = t_hyp / (d_m / 1000.0)
-        # Mild aerobic CTL adjustment keeping 5 km strictly faster than CS
-        ctl_scale = 1.0 - (ctl_adj * 0.20)
-        pace_out = raw_pace * ctl_scale
+        pace_out = t_hyp / (d_m / 1000.0)
         if dist_km_val <= 5.5:
             pace_out = min(pace_out, cs_s * 0.992)
         return pace_out
 
-    anchor_10k_pace_s = _hyperbolic_pace_s(10.0)
+    t_5k = _hyperbolic_pace_s(5.0) * 5.0
+    t_10k = _hyperbolic_pace_s(10.0) * 10.0
+    t_hm = t_10k * ((21.0975 / 10.0) ** 1.06)
 
-    def _endurance_pace_s(d_eff_km: float, base_exp: float, dur_w: float, terrain_pen: float = 1.0) -> float:
-        if d_eff_km <= 10.0:
-            return _hyperbolic_pace_s(d_eff_km) * terrain_pen
-        eff_exp = max(1.02, min(1.30, base_exp + dur_w * durability_delta))
-        return anchor_10k_pace_s * ((d_eff_km / 10.0) ** (eff_exp - 1.0)) * terrain_pen
+    # Vickers & Vertosick (2016, Additional File 1) 1-race + weekly mileage marathon velocity equation
+    t_riegel_m = t_10k * ((42.195 / 10.0) ** 1.06)
+    v_riegel_m = 42195.0 / t_riegel_m
+    weekly_miles = (float(weekly_km_28d) / 1.609344) if (weekly_km_28d is not None and float(weekly_km_28d) > 0) else 30.0
+    v_vv = max(1.0, 0.16018617 + 0.83076202 * v_riegel_m + 0.06423826 * (weekly_miles / 10.0))
+    t_vv_m = 42195.0 / v_vv
+    k_vv = max(1.04, min(1.22, math.log(t_vv_m / t_10k) / math.log(42.195 / 10.0)))
 
     std_specs = [
-        ("5 km", 5.0, 0.0, 0.0, 0.0),
-        ("10 km", 10.0, 0.0, 0.0, 0.0),
-        ("21.1 km (Half)", 21.0975, 1.07 - ctl_adj, 0.5, 0.0),
-        ("42.2 km (Marathon)", 42.195, 1.11 - ctl_adj * 1.4, 1.0, 0.0),
+        ("5 km", 5.0, t_5k, 0.0, 0.0),
+        ("10 km", 10.0, t_10k, 0.0, 0.0),
+        ("21.1 km (Half)", 21.0975, t_hm, 0.0, 0.0),
+        ("42.2 km (Marathon)", 42.195, t_vv_m, round(k_vv - 1.06, 4), 0.0),
     ]
 
     preds = []
     prev_pace = 0.0
-    for label, dist_km, base_exp, dur_w, elev_m in std_specs:
-        pace_s = _endurance_pace_s(dist_km, base_exp, dur_w)
+    for label, dist_km, total_sec, dur_exp, elev_m in std_specs:
+        pace_s = total_sec / dist_km
         if prev_pace > 0 and pace_s <= prev_pace:
             pace_s = prev_pace + 0.5
+            total_sec = pace_s * dist_km
         prev_pace = pace_s
-        total_sec = pace_s * dist_km
         preds.append({
             "event": label,
             "distance_km": round(dist_km, 2),
@@ -457,7 +448,7 @@ def predict_race_times(
             "predicted_time": _fmt_duration(total_sec),
             "predicted_pace": f"{_fmt_duration(pace_s)}/km",
             "pace_sec_km": round(pace_s, 1),
-            "durability_adj_exp": round(dur_w * durability_delta, 4),
+            "durability_adj_exp": dur_exp,
             "is_target_race": False,
         })
 
@@ -475,35 +466,44 @@ def predict_race_times(
             or all(abs(d_km - std) > 1.5 for std in (5.0, 10.0, 21.1, 42.2))
         )
         if is_nonstandard:
-            if terrain == "ROAD" and (abs(loss_m - elev_m) >= 50.0 or (d_km >= 45.0 and loss_m >= 800.0)):
-                # Asymmetric road elevation model: uphill cost + modest net-downhill metabolic credit + eccentric quad-fade penalty
-                net_excess_down = max(0.0, loss_m - elev_m)
-                down_credit_km = (net_excess_down / 100.0) * 0.25
-                eccentric_km = ((loss_m - 600.0) / 100.0) * 0.35 if (d_km >= 45.0 and loss_m >= 800.0) else 0.0
-                d_eff = max(d_km * 0.96, d_km + (elev_m / 100.0) * 0.8 - down_credit_km + eccentric_km)
-            else:
-                d_eff = d_km + (elev_m / 100.0) * 0.8
+            use_gpx_minetti = False
             if gpx_course is not None:
                 from .gpx_pacing import compute_gpx_course_difficulty
                 gpx_diff = compute_gpx_course_difficulty(gpx_course)
-                d_eff += float(gpx_diff.get("steep_climb_extra_km") or 0.0)
-            if d_eff <= 10.0:
-                base_exp = 1.0
-                dur_w = 0.0
-            elif d_eff <= 25.0:
-                base_exp = 1.07 - ctl_adj
-                dur_w = 0.50
-            elif d_eff <= 45.0:
-                base_exp = 1.11 - ctl_adj * 1.4
-                dur_w = 1.00
-            else:
-                # Ultra durability scaling beyond marathon distance
-                ultra_extra = min(0.075, ((d_eff - 42.2) / 50.0) * 0.045)
-                base_exp = 1.12 + ultra_extra - ctl_adj * 1.5
-                dur_w = 1.25
+                if gpx_diff.get("minetti_equiv_km", 0.0) > 0:
+                    use_gpx_minetti = True
+                    gpx_dist = float(gpx_course.get("distance_km") or d_km)
+                    minetti_scaled = float(gpx_diff["minetti_equiv_km"]) * (d_km / max(0.5, gpx_dist))
+                    # Unvalidated coaching heuristic: eccentric quad-fade penalty (0.35 km/100m > 600m loss) for long road descents
+                    eccentric_km = ((loss_m - 600.0) / 100.0) * 0.35 if (terrain == "ROAD" and d_km >= 45.0 and loss_m >= 800.0) else 0.0
+                    d_eff = max(d_km * 0.96, minetti_scaled + eccentric_km)
+            if not use_gpx_minetti:
+                if terrain == "ROAD" and (abs(loss_m - elev_m) >= 50.0 or (d_km >= 45.0 and loss_m >= 800.0)):
+                    # Scarf (2007) 0.8 km/100m uphill equivalence + unvalidated coaching heuristics for
+                    # net-downhill credit (0.25 km/100m) and eccentric quad-fade penalty (0.35 km/100m > 600m loss)
+                    net_excess_down = max(0.0, loss_m - elev_m)
+                    down_credit_km = (net_excess_down / 100.0) * 0.25
+                    eccentric_km = ((loss_m - 600.0) / 100.0) * 0.35 if (d_km >= 45.0 and loss_m >= 800.0) else 0.0
+                    d_eff = max(d_km * 0.96, d_km + (elev_m / 100.0) * 0.8 - down_credit_km + eccentric_km)
+                else:
+                    # Scarf (2007) uphill equivalence (0.8 km per 100 m gain)
+                    d_eff = d_km + (elev_m / 100.0) * 0.8
+
+            # Unvalidated coaching heuristic: flat 1.04x trail surface/technicality multiplier
             terrain_pen = 1.04 if terrain == "TRAIL" else 1.0
-            eq_pace_s = _endurance_pace_s(d_eff, base_exp, dur_w, terrain_pen=terrain_pen)
-            total_sec = eq_pace_s * d_eff
+            if d_eff <= 10.0:
+                total_sec = _hyperbolic_pace_s(d_eff) * d_eff * terrain_pen
+            elif d_eff <= 21.0975:
+                total_sec = t_10k * ((d_eff / 10.0) ** 1.06) * terrain_pen
+            elif d_eff <= 42.195:
+                frac = (d_eff - 21.0975) / (42.195 - 21.0975)
+                exp_i = 1.06 + frac * (k_vv - 1.06)
+                total_sec = t_10k * ((d_eff / 10.0) ** exp_i) * terrain_pen
+            else:
+                # Unvalidated coaching heuristic: progressive ultra exponent beyond marathon distance
+                ultra_exp = max(k_vv, 1.12) + min(0.075, ((d_eff - 42.195) / 50.0) * 0.045)
+                total_sec = t_vv_m * ((d_eff / 42.195) ** ultra_exp) * terrain_pen
+
             actual_pace_s = total_sec / d_km
             vert_lbl = f", +{int(round(elev_m))}m/-{int(round(loss_m))}m" if (abs(loss_m - elev_m) >= 50.0 and (elev_m > 0 or loss_m > 0)) else (f", +{int(round(elev_m))}m" if elev_m > 0 else "")
             preds.append({
@@ -517,7 +517,7 @@ def predict_race_times(
                 "predicted_time": _fmt_duration(total_sec),
                 "predicted_pace": f"{_fmt_duration(actual_pace_s)}/km",
                 "pace_sec_km": round(actual_pace_s, 1),
-                "durability_adj_exp": round(dur_w * durability_delta, 4),
+                "durability_adj_exp": round(k_vv - 1.06, 4) if d_eff > 25.0 else 0.0,
                 "is_target_race": True,
             })
 
@@ -562,7 +562,7 @@ def build_race_pacing_plan(
         avg_pace_s = cs_s * mult
     total_sec = avg_pace_s * d_km
 
-    # Base HR ceiling by race distance
+    # Unvalidated coaching heuristic: base HR ceilings and half-split pace/HR offsets by race distance & profile
     if d_km >= 66.0:
         base_hr = z2_max
     elif d_km >= 48.0:
@@ -622,7 +622,7 @@ def build_race_pacing_plan(
             f"Second half: build smoothly toward {_fmt_duration(h2_pace_s)}/km after 65% distance while respecting HR ceiling <= {h2_hr_cap} bpm.",
         ]
 
-    # GPX half-by-half climb asymmetry adjustment (when uploaded GPX course is heavily front- or back-loaded)
+    # Unvalidated coaching heuristic: GPX half-by-half climb asymmetry shift (+/-1.5% split adjustment)
     if gpx_course is not None:
         from .gpx_pacing import compute_gpx_course_difficulty
         gpx_diff = compute_gpx_course_difficulty(gpx_course)
@@ -972,13 +972,13 @@ def project_race_day_fitness_and_times(
     today: Optional[date] = None,
 ) -> Optional[dict]:
     """
-    Forward-simulates daily Banister EWMA (CTL/ATL/TSB) to the morning of the primary upcoming A-race
+    Forward-simulates daily Coggan PMC EWMA (CTL/ATL/TSB) to the morning of the primary upcoming A-race
     and projects Race-Day finish times under both 100% Compliance (Upper-Bound Ceiling) and
     85% Realistic Compliance scenarios (v5.6.2).
     - Carries forward 28-day average daily cross-training TSS (scaled 50% in Taper, 25% in Race Week).
     - Uses pre-taper Peak CTL and Peak 4-week rolling running volume so tapering sheds fatigue without
       falsely penalizing endurance durability.
-    - Applies a strictly capped Critical Speed gain (<= 1.5%) scaled conservatively by positive Peak CTL growth.
+    - Holds Critical Speed and Pa:Hr at current baseline (no speculative CTL -> CS/Pa:Hr gain projections).
     """
     if upcoming_a_race is None or not daily_metrics or not periodization or not periodization.get("weeks"):
         return None
@@ -1096,17 +1096,10 @@ def project_race_day_fitness_and_times(
         else:
             eff_peak_wk_km = round(cur_wk_km, 1)
 
-        # Strictly capped Critical Speed gain (<= 1.5%) scaled conservatively from positive Peak CTL build
-        pos_ctl_gain = max(0.0, peak_ctl_r - cur_ctl)
-        cs_gain_pct = round(min(1.5, pos_ctl_gain * 0.075 * compliance_ratio), 2)
-        proj_cs_s = round(cs_s * (1.0 - cs_gain_pct / 100.0), 2)
-
-        # Modest aerobic durability (Pa:Hr) improvement when building CTL (capped at -0.8% drift, floor 2.0%)
-        if cur_pahr is not None:
-            pahr_imp = min(0.8, pos_ctl_gain * 0.03 * compliance_ratio)
-            proj_pahr = round(max(2.0, float(cur_pahr) - pahr_imp), 2)
-        else:
-            proj_pahr = None
+        # Hold Critical Speed and Pa:Hr at current baseline (no speculative CTL -> CS/Pa:Hr gain projections)
+        cs_gain_pct = 0.0
+        proj_cs_s = round(cs_s, 2)
+        proj_pahr = round(float(cur_pahr), 2) if cur_pahr is not None else None
 
         if 10.0 <= race_tsb <= 25.0:
             taper_status = "OPTIMAL_FRESH"
@@ -1185,7 +1178,7 @@ def project_race_day_fitness_and_times(
         "current_atl": round(cur_atl, 1),
         "current_tsb": cur_tsb,
         "carried_daily_cross_train_tss": round(avg_xt_tss, 1),
-        "cs_gain_cap_pct": 1.5,
+        "cs_gain_cap_pct": 0.0,
         "realistic_85": scen_85,
         "ceiling_100": scen_100,
         "comparison_rows": comparison_rows,
@@ -1321,8 +1314,8 @@ def _completed_weeks(daily_metrics: Optional[List[dict]], current_monday: date, 
 
 
 def _is_deload_week(weeks_km: List[float], i: int) -> bool:
-    """A completed week is a planned deload when it sits in 45%–85% of the mean of the two weeks before it
-    (excluding 0 km / <45% full layoff weeks so missed weeks never trigger a deload rebound)."""
+    """Planning heuristic: a completed week is treated as a planned deload when it sits in 45%–85%
+    of the mean of the two weeks before it (excluding 0 km / <45% full layoff weeks)."""
     if i < 2 or weeks_km[i] < 0 or weeks_km[i - 1] < 0 or weeks_km[i - 2] < 0:
         return False
     ref = (weeks_km[i - 1] + weeks_km[i - 2]) / 2.0
@@ -1593,8 +1586,8 @@ def build_periodization_plan(
     )
     historical_peak_km = estimate_historical_peak_weekly_km(daily_metrics)
     ctl_ramp_scale = max(0.65, min(1.45, float(max_ctl_ramp_per_week or 6.0) / 6.0))
-    base_ramp = max(0.05, min(0.085, float(max_volume_ramp_pct)))
-    ramp_cap = round(max(0.045, min(0.115, base_ramp * ctl_ramp_scale)), 4)
+    base_ramp = max(0.03, min(0.25, float(max_volume_ramp_pct)))
+    ramp_cap = round(max(0.03, min(0.25, base_ramp * ctl_ramp_scale)), 4)
     abs_step_cap = round(max(2.2, min(6.5, 3.8 * ctl_ramp_scale)), 2)
 
     start_km = initial_km
@@ -1727,6 +1720,8 @@ def build_periodization_plan(
                     post_qual_match = (qw, w - qw, q_rec_len, q_race)
                     break
 
+            # Planning heuristics: B-race / qualifier mini-taper and recovery volume multipliers
+            # (0.72, 0.78 mini-tapers; 0.45, 0.55, 0.62, 0.68 recovery steps; 0.92 post-qualifier base handoff)
             if same_week_past_q:
                 q_race = qualifier_b_map[0]
                 is_deload = True

@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **Superseded by [ADR-0003](0003-true-hadley-wbgt-heat-model.md).**
+
 # ADR-0001: Heat Acclimation Kinetics and Pace-Penalty Dampening
 
 **Heat Acclimation** (`0–100%`) is modeled using evidence-based decay kinetics (Daanen, Racinais & Périard 2018; Tyler et al. 2016): qualifying outdoor runs (`>= 30 min`, excluding `VirtualRun`/treadmill) in elevated **Heat Stress** (`heat_sum_c >= 34°C`, or `temp_c >= 22°C` with `heat_sum_c >= 32°C`) add `+10% × duration_factor × heat_factor` per exposure day, retain adaptation over a 3-day plasma-volume grace period, and decay by `-2.5` percentage points per non-exposure day thereafter.

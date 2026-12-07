@@ -85,9 +85,9 @@ def test_v14_statistically_valid_hrv_zscore():
         well.append(WellnessDay(day=base + timedelta(days=i), hrv_rmssd=val, rhr=48.0, sleep_hours=7.5))
     metrics = compute_daily_metrics(well, [], cfg)
     last = metrics[-1]
-    # On day 66, the 7-day window spans days 60..66: day 60 is 60.0 and days 61..66 are 60.0 -> mean is 60.0
+    # On day 66, the 7-day window spans days 60..66 -> mean is 60.0; against 60d daily ln(RMSSD) SD, Z < -0.75 SWC downgrade
     assert last["hrv_7d_mean"] == 60.0
-    assert last["hrv_z"] <= -1.5
+    assert last["hrv_z"] <= -0.75
 
 
 def test_v14_uncoupled_mechanical_acwr_and_dynamic_ewma_seed():
@@ -798,17 +798,16 @@ def test_v550_rhr_z_parity_gapless_friel_loss_acwr_and_ef_trend():
     cfg = EngineConfig()
     base = date(2026, 1, 1)
 
-    # 1. RHR Z-score uses 60d SD of 7d rolling means (SD floor 0.8), yielding stronger Z-signal on sustained +2 bpm rise
+    # 1. RHR Z-score uses 60d daily SD (Plews/Buchheit parity) rather than shrunk 7d-mean SD
     well = []
     for i in range(67):
         if i < 60:
-            rhr_val = 48.0 + (2.0 if i % 2 == 0 else -2.0)  # daily SD ~2.0, 7d rolling mean SD ~0.3 -> floored at 0.8
+            rhr_val = 48.0 + (2.0 if i % 2 == 0 else -2.0)  # daily SD ~2.0
         else:
-            rhr_val = 50.0  # +2.0 bpm sustained rise over 7 days
+            rhr_val = 51.0  # +3.0 bpm sustained rise over 7 days
         well.append(WellnessDay(day=base + timedelta(days=i), hrv_rmssd=65.0, rhr=rhr_val, sleep_hours=7.5))
     metrics = compute_daily_metrics(well, [], cfg)
-    # Previously (daily SD ~2.0, floor 1.5): (50-48)/2.0 = +1.0; now with 7d-mean SD (floor 0.8): >= +1.8
-    assert metrics[-1]["rhr_z"] >= 1.8
+    assert metrics[-1]["rhr_z"] >= 1.2
     assert "loss_acwr" in metrics[-1] and "mech_acute_7d" in metrics[-1]
 
     # 2. Zero dead gaps in FRIEL_LTHR zones across diverse LTHR values

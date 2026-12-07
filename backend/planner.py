@@ -176,6 +176,7 @@ def evaluate_daily_adaptation(
     """
     requested_modality = (modality_override or cfg.training_modality or "HYBRID").upper()
     triggers: List[str] = []
+    # Heuristic strain-point aggregation (severity 1 at >= 1 pt, escalated to REST_OVERRIDE at >= 3 pts)
     strain_points = 0
     red_override = False
 
@@ -205,7 +206,7 @@ def evaluate_daily_adaptation(
         strain_points += 1
         triggers.append(f"[+1 pt] Resting HR elevated (Z = +{rhr_z} >= +{cfg.rhr_z_alert}).")
 
-    # 3. Sleep duration
+    # 3. Sleep duration (conservative coaching safety margins, not clinical diagnostic cutoffs)
     sleep_h = today_metrics.get("sleep_hours")
     if sleep_h is not None:
         if sleep_h <= cfg.sleep_rest_hours:
@@ -215,25 +216,33 @@ def evaluate_daily_adaptation(
             strain_points += 1
             triggers.append(f"[+1 pt] Insufficient sleep ({sleep_h:.1f}h < {cfg.sleep_downgrade_hours}h). Downgrading intensity.")
 
-    # 4 & 5. Floored Multi-Sport Systemic / Uncoupled Mechanical ACWR + Ramp Caps (capped at 2 pts)
+    # 4 & 5. Floored Multi-Sport Systemic / Uncoupled Mechanical ACWR + Ramp Caps (capped at 2 pts).
+    # Systemic ACWR is demoted from hard Red override to at most +1 load caution point
+    # (Lolli 2019 / Impellizzeri 2020 / Frandsen 2025: coupled ratio lacks standalone injury specificity).
     load_caution_pts = 0
     if today_metrics["sys_acwr"] >= cfg.acwr_danger:
-        red_override = True
-        triggers.append(f"Systemic ACWR danger ({today_metrics['sys_acwr']} >= {cfg.acwr_danger}).")
+        load_caution_pts += 1
+        triggers.append(f"Systemic ACWR elevated ({today_metrics['sys_acwr']} >= {cfg.acwr_danger}; caution only, Lolli 2019 / Impellizzeri 2020 / Frandsen 2025).")
     elif today_metrics["sys_acwr"] >= cfg.acwr_caution:
         load_caution_pts += 1
         triggers.append(f"Systemic ACWR caution ({today_metrics['sys_acwr']} >= {cfg.acwr_caution}).")
 
-    if today_metrics["mech_acwr"] >= cfg.acwr_danger:
+    mech_caut = float(getattr(cfg, "mech_acwr_caution", cfg.acwr_danger))
+    if today_metrics["mech_acwr"] >= mech_caut:
         load_caution_pts += 1
-        triggers.append(f"Uncoupled Mechanical ACWR spike ({today_metrics['mech_acwr']} >= {cfg.acwr_danger}). Swap impact for easy/cross-train.")
+        triggers.append(f"Uncoupled Mechanical ACWR spike ({today_metrics['mech_acwr']} >= {mech_caut}). Swap impact for easy/cross-train.")
 
     if today_metrics["ctl_ramp_exceeded"]:
         load_caution_pts += 1
         triggers.append(f"7d CTL ramp cap exceeded (+{today_metrics['ctl_ramp_7d']} > +{cfg.max_ctl_ramp_per_week}).")
     if today_metrics["vol_ramp_exceeded"]:
         load_caution_pts += 1
-        triggers.append("Weekly running volume ramp cap exceeded (>+12% / +5km floor).")
+        vol_pct = int(round(float(getattr(cfg, "vol_ramp_2w_pct", 0.25)) * 100))
+        vol_floor = int(round(float(getattr(cfg, "vol_ramp_low_vol_floor_km", 20.0))))
+        triggers.append(f"2-week running volume ramp cap exceeded (>+{vol_pct}% 2w / >{vol_floor}km floor).")
+    if today_metrics.get("long_run_spike_exceeded") or today_metrics.get("long_run_spike_recent"):
+        load_caution_pts += 1
+        triggers.append("Single-session long-run spike (>15% above 30d longest run, Frandsen 2025).")
 
     capped_load_pts = min(2, load_caution_pts)
     strain_points += capped_load_pts
@@ -241,7 +250,7 @@ def evaluate_daily_adaptation(
         triggers.append(f"(Capped load-ramp strain points at {capped_load_pts}/2 from {load_caution_pts} load flags to avoid collinearity.)")
 
     # 6. Heavy Lower-Body Strength Yesterday Guard (Neuromuscular Interference)
-    heavy_strength_yest = bool(today_metrics.get("heavy_strength_yesterday", False))
+    heavy_strength_yest = bool(today_metrics.get("heavy_strength_yesterday", False)) and bool(getattr(cfg, "enable_heavy_strength_guard", True))
     quality_types = {"THRESHOLD", "VO2MAX", "HILL_REPS", "TEMPO_Z3", "RACE_PACE_LONG", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING"}
     downgradable_types = quality_types | {"LONG_RUN"}
 
@@ -259,8 +268,9 @@ def evaluate_daily_adaptation(
         strain_points += 1
         triggers.append(f"[+1 pt] Validated steady-state Pa:Hr decoupling {max(recent_pahr)}% > {cfg.pa_hr_decoupling_alert}% (hidden aerobic fatigue).")
     elif not recent_pahr and today_metrics.get("cardiac_cost_elevated"):
+        cc_ratio = float(getattr(cfg, "cardiac_cost_drift_ratio", 1.22))
         strain_points += 1
-        triggers.append("[+1 pt] Elevated internal/external cardiac cost (HR load / Pace load >= 1.22x 60d baseline).")
+        triggers.append(f"[+1 pt] Elevated internal/external cardiac cost (HR load / Pace load >= {cc_ratio:.2f}x 60d baseline).")
 
     # 7b. Subjective Wellness Distress (Intervals.icu 1-4 scale where 4 = severe; capped at +1 pt)
     subj_flags = []
@@ -276,7 +286,7 @@ def evaluate_daily_adaptation(
         strain_points += 1
         triggers.append(f"[+1 pt] Severe subjective wellness distress ({', '.join(subj_flags)}).")
 
-    # Additive severity resolution
+    # Additive severity resolution (heuristic equal-weight strain-point aggregation rule)
     if red_override:
         severity = 2
     elif strain_points >= 3:
@@ -362,6 +372,8 @@ def evaluate_daily_adaptation(
     effective_modality = requested_modality
     heat_adj = None
     cond_adv = None
+    effective_heat_penalty = 0.0
+    interval_heat_scale = 0.5 if adapted_type in ("THRESHOLD", "VO2MAX", "HILL_REPS", "EASY_STRIDES") else 1.0
     if indoor_treadmill:
         triggers.append("Indoor / Treadmill mode active: outdoor heat/humidity pace adjustment skipped; hill grades mapped to treadmill incline.")
     elif weather_info:
@@ -371,22 +383,28 @@ def evaluate_daily_adaptation(
                 weather_info["dew_point_c"],
                 hr_fallback_threshold_c=cfg.heat_hr_fallback_threshold_c,
                 heat_acclimation_pct=heat_acclimation_pct,
+                max_dampening_pct=float(getattr(cfg, "max_heat_dampening_pct", 45.0)),
+                hr_fallback_wbgt_c=float(getattr(cfg, "heat_hr_fallback_wbgt_c", 25.6)),
             )
             heat_adj["source"] = weather_info.get("source", "manual")
+            effective_heat_penalty = round(float(heat_adj["pace_penalty_pct"]) * interval_heat_scale, 2)
             if heat_adj["force_hr_fallback"] and effective_modality in ("HYBRID", "PACE_ONLY"):
                 prev_mod = effective_modality
                 effective_modality = "HR_ONLY"
                 triggers.append(
                     f"Heat/humidity guard (Temp {heat_adj['temp_c']}°C + Dew {heat_adj['dew_point_c']}°C = "
-                    f"{heat_adj['heat_sum_c']}°C > {heat_adj['threshold_c']}°C): auto-switched modality from {prev_mod} to HR_ONLY."
+                    f"{heat_adj['heat_sum_c']}°C > {heat_adj['threshold_c']}°C; "
+                    f"WBGT {heat_adj.get('wbgt_c', '?')}°C ({heat_adj.get('level', '')})): "
+                    f"auto-switched modality from {prev_mod} to HR_ONLY."
                 )
-            elif heat_adj["pace_penalty_pct"] > 0 and effective_modality in ("HYBRID", "PACE_ONLY"):
+            elif effective_heat_penalty > 0 and effective_modality in ("HYBRID", "PACE_ONLY"):
                 damp_note = ""
                 if float(heat_adj.get("raw_pace_penalty_pct", 0.0)) > float(heat_adj["pace_penalty_pct"]):
                     damp_note = f", dampened from +{heat_adj['raw_pace_penalty_pct']}% via {heat_adj['acclimation_pct']:.0f}% Heat Acclimation"
+                interval_note = ", 50% interval heat factor" if interval_heat_scale < 1.0 else ""
                 triggers.append(
-                    f"Heat pace adjustment (+{heat_adj['pace_penalty_pct']}% to Z4–Z5 targets for "
-                    f"{heat_adj['temp_c']}°C / Dew {heat_adj['dew_point_c']}°C{damp_note})."
+                    f"Heat pace adjustment (+{effective_heat_penalty}% to Z4–Z5 targets for "
+                    f"{heat_adj['temp_c']}°C / Dew {heat_adj['dew_point_c']}°C{damp_note}{interval_note})."
                 )
         raw_adv = weather_info.get("condition_advisory")
         if isinstance(raw_adv, dict):
@@ -410,7 +428,7 @@ def evaluate_daily_adaptation(
         if (max_duration_cap_min is not None and max_duration_cap_min > 0)
         else (int(cfg.max_weekday_run_min) if is_weekday else default_max_cap)
     )
-    current_ctl = float(today_metrics.get("ctl", 50.0))
+    current_ctl = float(today_metrics["run_ctl"]) if today_metrics.get("run_ctl") is not None else float(today_metrics.get("ctl", 50.0))
     workout = build_structured_workout(
         workout_type=adapted_type,
         zones_info=zones_info,
@@ -419,7 +437,7 @@ def evaluate_daily_adaptation(
         current_ctl=current_ctl,
         target_race_distance_km=target_race_distance_km,
         macrocycle_phase=macrocycle_phase,
-        heat_pace_penalty_pct=0.0 if indoor_treadmill else (heat_adj["pace_penalty_pct"] if heat_adj else 0.0),
+        heat_pace_penalty_pct=0.0 if indoor_treadmill else effective_heat_penalty,
         max_duration_cap_min=max_dur,
         week_target_km=week_target_km,
         day_target_km=day_target_km,
@@ -433,6 +451,10 @@ def evaluate_daily_adaptation(
         race_elevation_gain_m=race_elevation_gain_m,
         indoor_treadmill=indoor_treadmill,
         quality_tss_scale=quality_tss_scale,
+        ctl_scale_min=float(getattr(cfg, "ctl_scale_min", 20.0)),
+        ctl_scale_max=float(getattr(cfg, "ctl_scale_max", 95.0)),
+        ctl_factor_min=float(getattr(cfg, "ctl_factor_min", 0.72)),
+        ctl_factor_max=float(getattr(cfg, "ctl_factor_max", 1.32)),
     )
     if (workout.get("scaling") or {}).get("quality_tss_applied"):
         pct_red = int(round((1.0 - float((workout["scaling"].get("quality_tss_scale") or 1.0))) * 100.0))
@@ -501,15 +523,18 @@ def build_cross_train_substitute(
     rtr_active = bool(today_metrics.get("rtr_gate_active", False))
     post_race = bool(today_metrics.get("post_race_recovery_active", False))
 
-    # Do not suggest cardio replacement if autonomic/systemic fatigue is in critical red
-    if hrv_z <= cfg.hrv_z_rest or (sleep_h is not None and float(sleep_h) <= cfg.sleep_rest_hours) or sys_acwr >= cfg.acwr_danger:
+    # Do not suggest cardio replacement if autonomic/sleep fatigue is in critical red
+    if hrv_z <= cfg.hrv_z_rest or (sleep_h is not None and float(sleep_h) <= cfg.sleep_rest_hours):
         return None
 
+    mech_caut = float(getattr(cfg, "mech_acwr_caution", cfg.acwr_danger))
+    vert_block = float(getattr(cfg, "vert_acwr_block", 1.45))
+    loss_block = float(getattr(cfg, "loss_acwr_block", 1.35))
     is_mech_reason = (
         state_tag == "INJURY"
-        or mech_acwr >= cfg.acwr_danger
-        or loss_acwr >= 1.45
-        or vert_acwr >= 1.45
+        or mech_acwr >= mech_caut
+        or loss_acwr >= loss_block
+        or vert_acwr >= vert_block
         or rtr_active
         or post_race
     )
@@ -575,6 +600,10 @@ def build_structured_workout(
     race_elevation_gain_m: float = 0.0,
     indoor_treadmill: bool = False,
     quality_tss_scale: float = 1.0,
+    ctl_scale_min: float = 20.0,
+    ctl_scale_max: float = 95.0,
+    ctl_factor_min: float = 0.72,
+    ctl_factor_max: float = 1.32,
 ) -> dict:
     wo = _build_structured_workout_core(
         workout_type=workout_type,
@@ -598,6 +627,10 @@ def build_structured_workout(
         race_elevation_gain_m=race_elevation_gain_m,
         indoor_treadmill=indoor_treadmill,
         quality_tss_scale=quality_tss_scale,
+        ctl_scale_min=ctl_scale_min,
+        ctl_scale_max=ctl_scale_max,
+        ctl_factor_min=ctl_factor_min,
+        ctl_factor_max=ctl_factor_max,
     )
     if indoor_treadmill and (workout_type or "").upper() != "REST":
         wtype_u = (workout_type or "").upper()
@@ -643,6 +676,10 @@ def _build_structured_workout_core(
     race_elevation_gain_m: float = 0.0,
     indoor_treadmill: bool = False,
     quality_tss_scale: float = 1.0,
+    ctl_scale_min: float = 20.0,
+    ctl_scale_max: float = 95.0,
+    ctl_factor_min: float = 0.72,
+    ctl_factor_max: float = 1.32,
 ) -> dict:
     """
     CTL-, Macrocycle-Volume-, Race-Distance-, Phase-, and Heat-Scaled Dynamic Workout Generator (v4.2).
@@ -655,8 +692,13 @@ def _build_structured_workout_core(
     z = {item["zone"]: item for item in zones_info["zones"]}
     phase_bucket, is_deload = normalize_phase(macrocycle_phase)
 
-    ctl_clamped = max(20.0, min(95.0, float(current_ctl)))
-    ctl_factor = 0.72 + ((ctl_clamped - 20.0) / 75.0) * 0.60
+    # Heuristic running-CTL volume scaling (linear ramp ctl_scale_min..ctl_scale_max -> ctl_factor_min..ctl_factor_max)
+    # and heuristic CTL step cutoffs (50, 55, 60) below that tier rep/stride counts across fitness bands.
+    ctl_span = max(1.0, float(ctl_scale_max) - float(ctl_scale_min))
+    ctl_clamped = max(float(ctl_scale_min), min(float(ctl_scale_max), float(current_ctl)))
+    ctl_factor = float(ctl_factor_min) + ((ctl_clamped - float(ctl_scale_min)) / ctl_span) * (
+        float(ctl_factor_max) - float(ctl_factor_min)
+    )
 
     phase_mult_map = {
         "BASE": 0.90,

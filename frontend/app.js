@@ -32,7 +32,7 @@ import {
   saveCalibration, applySuggestedFloors, applyRecommendedThresholds, initLabListeners,
 } from "./js/lab.js";
 import {
-  renderShoeMileage, updateShoeRole, renderBackupStatus, restoreBackup,
+  renderShoeMileage, updateShoeRole, renderBackupStatus, restoreBackup, importDbBackup,
   refreshSystemLogs, saveSystemSettings, testWebhook, testWeeklyDigest, runSyncNow, triggerBackupNow,
   testIntervals, syncIntervals, uploadPatchCsv, uploadActivitiesCsv,
   dismissGap, dismissAllGaps,
@@ -569,6 +569,7 @@ Object.assign(window, {
   runSyncNow,
   triggerBackupNow,
   restoreBackup,
+  importDbBackup,
   testIntervals,
   syncIntervals,
   uploadPatchCsv,

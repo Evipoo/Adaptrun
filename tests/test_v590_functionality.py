@@ -178,17 +178,19 @@ def test_v590_rank4_gpx_difficulty_and_pacing_split_shift():
     }
     d_steep = compute_gpx_course_difficulty(steep_gpx)
     d_gentle = compute_gpx_course_difficulty(gentle_gpx)
-    assert d_steep["steep_climb_extra_km"] > d_gentle["steep_climb_extra_km"]
+    assert d_steep["steep_climb_extra_km"] == 0.0
+    assert d_steep["minetti_extra_km"] > d_gentle["minetti_extra_km"]
+    assert d_steep["minetti_equiv_km"] > d_gentle["minetti_equiv_km"]
     assert d_steep["h1_gain_share"] >= 0.9
 
-    pred_none = predict_race_times(255.0, upcoming_a_race=race, gpx_course=None)
+    pred_gentle = predict_race_times(255.0, upcoming_a_race=race, gpx_course=gentle_gpx)
     pred_steep = predict_race_times(255.0, upcoming_a_race=race, gpx_course=steep_gpx)
-    t_none = next(p for p in pred_none if p["is_target_race"])
+    t_gentle = next(p for p in pred_gentle if p["is_target_race"])
     t_steep = next(p for p in pred_steep if p["is_target_race"])
-    assert t_steep["effective_gap_km"] > t_none["effective_gap_km"]
+    assert t_steep["effective_gap_km"] > t_gentle["effective_gap_km"]
 
-    pace_none = build_race_pacing_plan(race, t_none, zones, gpx_course=None)
-    pace_steep = build_race_pacing_plan(race, t_none, zones, gpx_course=steep_gpx)
+    pace_none = build_race_pacing_plan(race, t_gentle, zones, gpx_course=None)
+    pace_steep = build_race_pacing_plan(race, t_gentle, zones, gpx_course=steep_gpx)
     assert pace_steep["first_half"]["target_pace_sec_km"] > pace_none["first_half"]["target_pace_sec_km"]
 
 
@@ -203,9 +205,9 @@ def test_v590_rank5_heat_adjusted_ef_and_profile_sync():
 
     a_def = parse_intervals_activity({
         "id": "c1", "start_date_local": "2026-07-02T06:00:00", "type": "Run", "name": "Easy Cool Run",
-        "moving_time": 3000, "distance": 9000, "average_heartrate": 148,
+        "moving_time": 3000, "distance": 9000, "average_heartrate": 148, "average_temp": 26.0,
     })
-    assert a_def is not None and a_def.temp_c == 16.0 and a_def.dew_point_c == 10.0
+    assert a_def is not None and a_def.temp_c is None and a_def.dew_point_c is None
 
     # 2. parse_athlete_hr_profile extracts resting_hr & weight_kg; EngineConfig persists resting_hr_default
     prof = parse_athlete_hr_profile({"icu_resting_hr": 44, "icu_weight": 68.5, "max_hr": 192})
@@ -217,13 +219,13 @@ def test_v590_rank5_heat_adjusted_ef_and_profile_sync():
     cfg2.apply_persisted(dumped)
     assert cfg2.resting_hr_default == 44
 
-    # 3. Durability log & EF trend compute heat_adj_ef > raw ef in heat, and heat_adj_ef == raw ef in cool weather
+    # 3. Durability log & EF trend compute heat_adj_ef > raw ef in heat, and heat_adj_ef == raw ef when weather is missing
     san_hot = sanitize_activity(a_hot, cfg)
     san_cool = sanitize_activity(a_def, cfg)
     dur_log = compute_long_run_durability_log([san_hot, san_cool], limit=10)
     by_temp = {r["temp_c"]: r for r in dur_log}
     assert by_temp[29.0]["heat_adj_ef"] > by_temp[29.0]["ef"]
-    assert by_temp[16.0]["heat_adj_ef"] == by_temp[16.0]["ef"]
+    assert by_temp[None]["heat_adj_ef"] == by_temp[None]["ef"]
 
 
 def test_v590_version_and_frontend_wiring():

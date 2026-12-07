@@ -138,16 +138,29 @@ function dayTypeClass(d) {
   return "type-easy";
 }
 
+function heatBandMeta(level) {
+  const lvl = String(level || "GREEN").toUpperCase();
+  const severe = lvl === "RED" || lvl === "BLACK" || lvl === "HOT" || lvl === "EXTREME";
+  const moderate = lvl === "MODERATE" || lvl === "YELLOW" || lvl === "WARM";
+  return {
+    lvl,
+    severe,
+    moderate,
+    chipCls: severe ? "hot" : (moderate ? "warm" : ""),
+    badgeCls: severe ? "red" : (moderate ? "amber" : "green"),
+  };
+}
+
 function weatherFlag(w) {
   if (!w) return null;
-  const lvl = String(w.level || "").toUpperCase();
+  const hb = heatBandMeta(w.level);
   const parts = [];
   if (w.is_heavy_rain_or_storm) parts.push("Storm/rain");
   else if (w.is_rainy) parts.push(`Rain ${Math.round(w.precip_prob || 0)}%`);
   if (w.is_strong_wind) parts.push(`Wind ${Math.round(w.wind_kph || 0)} km/h`);
-  if (lvl === "WARM" || lvl === "HOT" || lvl === "EXTREME") parts.push(`${lvl[0]}${lvl.slice(1).toLowerCase()} ${w.temp_c}°C`);
+  if (hb.moderate || hb.severe) parts.push(`${hb.lvl[0]}${hb.lvl.slice(1).toLowerCase()} ${w.temp_c}°C`);
   if (!parts.length) return null;
-  const severe = !!w.is_heavy_rain_or_storm || lvl === "HOT" || lvl === "EXTREME";
+  const severe = !!w.is_heavy_rain_or_storm || hb.severe;
   return { label: parts.join(", "), severe };
 }
 
@@ -385,9 +398,10 @@ export function renderWeatherForecastStrip(days) {
   el.innerHTML = `
     <div class="weather-strip-5d" aria-label="5-day run-hour weather forecast">
       ${days.map(d => {
-        const lvl = String(d.level || "COOL").toUpperCase();
-        const cls = (lvl === "HOT" || lvl === "EXTREME") ? "hot" : (lvl === "WARM" ? "warm" : "");
-        const bCls = (lvl === "HOT" || lvl === "EXTREME") ? "red" : (lvl === "WARM" ? "amber" : "green");
+        const hb = heatBandMeta(d.level);
+        const lvl = hb.lvl;
+        const cls = hb.chipCls;
+        const bCls = hb.badgeCls;
         const penTxt = d.force_hr_fallback ? "HR Fallback" : (d.pace_penalty_pct > 0 ? `+${d.pace_penalty_pct}% pace` : "Cool");
         const condTags = [];
         if (d.is_heavy_rain_or_storm) condTags.push(`<span class="badge red" style="font-size:0.64rem;padding:1px 5px;">Storm/Rain</span>`);

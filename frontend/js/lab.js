@@ -142,10 +142,10 @@ export function applyPreset(name) {
       state.latestActual.mech_acwr,
       state.latestActual.pa_hr_valid_pct ?? 2.5
     );
-  } else if (name === "hrv_crash") syncSliders(-2.1, 14.5, 1.9, 6.0, 1.10, 1.05, 4.0);
-  else if (name === "overload") syncSliders(-0.6, 8.0, 0.5, 7.2, 1.42, 1.58, 3.5);
-  else if (name === "sleep_debt") syncSliders(-0.4, 7.0, 0.6, 4.0, 1.05, 1.00, 3.0);
-  else if (name === "decoupling") syncSliders(0.1, 5.5, 0.2, 7.5, 1.05, 1.00, 6.8);
+  } else if (name === "hrv_crash") syncSliders(-2.1, 9.5, 1.9, 6.0, 1.10, 1.05, 4.0);
+  else if (name === "overload") syncSliders(-0.6, 4.5, 0.5, 7.2, 1.42, 1.58, 3.5);
+  else if (name === "sleep_debt") syncSliders(-0.4, 4.0, 0.6, 4.0, 1.05, 1.00, 3.0);
+  else if (name === "decoupling") syncSliders(0.1, 3.0, 0.2, 7.5, 1.05, 1.00, 6.8);
   runSimulation();
 }
 
@@ -267,10 +267,13 @@ export function initLabListeners() {
       resEl.className = "";
       resEl.innerHTML = `<div class="skeleton skeleton-line tall"></div><div class="skeleton skeleton-line"></div>`;
       const btRhrEl = document.getElementById("btRhrZ");
+      const btHrvZVal = parseFloat(document.getElementById("btHrvZ").value);
+      const btHrvCvVal = parseFloat(document.getElementById("btHrvCv").value);
+      const btRhrVal = btRhrEl ? parseFloat(btRhrEl.value) : NaN;
       const payload = {
-        hrv_z_downgrade: parseFloat(document.getElementById("btHrvZ").value),
-        hrv_cv_alert: parseFloat(document.getElementById("btHrvCv").value),
-        rhr_z_alert: btRhrEl ? (parseFloat(btRhrEl.value) || 1.5) : 1.5,
+        hrv_z_downgrade: Number.isFinite(btHrvZVal) ? btHrvZVal : -0.75,
+        hrv_cv_alert: Number.isFinite(btHrvCvVal) ? btHrvCvVal : 6.0,
+        rhr_z_alert: Number.isFinite(btRhrVal) ? btRhrVal : 1.0,
         acwr_caution: parseFloat(document.getElementById("btAcwr").value),
         lead_window_days: parseInt(document.getElementById("btLead").value, 10) || 3,
         train_window_days: parseInt(document.getElementById("btTrainDays").value, 10) || 180,

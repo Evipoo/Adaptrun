@@ -49,7 +49,7 @@ def test_rebound_after_deload_is_not_a_volume_spike():
 def test_genuine_volume_spike_is_still_flagged():
     cfg = EngineConfig()
     start = date(2026, 1, 5)
-    weekly = [40, 40, 40, 40, 60]           # +50% jump with no preceding deload
+    weekly = [40, 40, 40, 40, 65]           # +31% 2-week jump (105 vs 80 km) with no preceding deload
     acts, well = [], []
     for w, km in enumerate(weekly):
         for d in range(7):
@@ -264,11 +264,11 @@ def test_volume_ramp_blocks_layoffs_and_outliers_but_allows_qualifier_rebound():
         rows = compute_daily_metrics(well, [sanitize_activity(a, cfg) for a in acts], cfg)
         return [any(r["vol_ramp_exceeded"] for r in rows[w * 7:(w + 1) * 7]) for w in range(len(weekly))]
 
-    # Layoff -> jump must still be flagged
-    assert _flags([80, 80, 80, 0, 58])[-1] is True
-    assert _flags([80, 80, 80, 0, 0, 30])[-1] is True
-    # Single outlier spike 3 weeks ago must not disable protection
-    assert _flags([40, 40, 80, 40, 40, 59])[-1] is True
+    # Multi-week layoff -> jump must still be flagged
+    assert _flags([80, 80, 80, 0, 0, 0, 58])[-1] is True
+    assert _flags([80, 80, 80, 0, 0, 0, 30])[-1] is True
+    # Single outlier spike 4 weeks ago must not disable protection
+    assert _flags([40, 80, 40, 40, 40, 65])[-1] is True
     # Qualifier B-race mini-taper (72%) + 1wk recovery (55%) -> 92% handoff must NOT false-flag
     assert _flags([80, 80, 80, 57.6, 44.0, 73.6])[-1] is False
 
@@ -398,11 +398,11 @@ def test_intervals_rest_delete_zero_zones_csv_zeros_and_strength_keywords(tmp_pa
     # 3. Intervals.icu feel=5 preserved
     assert parse_intervals_wellness_row({"id": "2026-03-01", "feel": 5}).feel == 5
 
-    # 4. CSV preserves 0.0 descent and 0.0C temp, and handles short 150m track rep
-    csv_txt = "date,activity type,title,time,distance,total ascent,total descent,avg temp\n2026-03-01,Running,Uphill,3:00:00,30.0,1500,0,0\n2026-03-02,Running,150m Stride,0:30,150,0,0,10\n"
+    # 4. CSV preserves 0.0 descent, ignores wrist `avg temp`, parses explicit `ambient_temp_c=0.0`, and handles short 150m track rep
+    csv_txt = "date,activity type,title,time,distance,total ascent,total descent,avg temp,ambient_temp_c\n2026-03-01,Running,Uphill,3:00:00,30.0,1500,0,22,0\n2026-03-02,Running,150m Stride,0:30,150,0,0,10,\n"
     acts_c = parse_activities_csv(csv_txt)
     assert acts_c[0].elevation_loss_m == 0.0 and acts_c[0].temp_c == 0.0
-    assert acts_c[1].distance_km == 0.15
+    assert acts_c[1].distance_km == 0.15 and acts_c[1].temp_c is None
 
     # 5. Strength warmup / comeback names not misclassified as upper-only
     for nm in ("Hamstring & Glute Warmup", "Kettlebell Warmup", "Comeback Strength"):
