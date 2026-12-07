@@ -1026,6 +1026,27 @@ def estimate_candidate_lt2(
     }
 
 
+def _filter_lt1_drift_outliers(stable: List[dict], drift: List[dict], diag: dict) -> List[dict]:
+    """
+    Drops isolated fatigued/dehydrated drift runs contradicted by a stronger cluster of verified
+    `< 5%` stable runs at or above the same HR: a drift run at HR h is an outlier when
+    `stable_at_or_above(h) >= max(3, 2 * drift_at_or_below(h))`. Outliers are counted in
+    `diag["excluded_drift_outliers"]` rather than pulling the LT1 bracket down.
+    """
+    stable_hrs = [r["steady_hr"] for r in stable]
+    drift_hrs = [r["steady_hr"] for r in drift]
+    kept: List[dict] = []
+    for r in drift:
+        h = r["steady_hr"]
+        stable_at_or_above = sum(1 for s in stable_hrs if s >= h)
+        drift_at_or_below = sum(1 for d in drift_hrs if d <= h)
+        if stable_at_or_above >= max(3, 2 * drift_at_or_below):
+            diag["excluded_drift_outliers"] = diag.get("excluded_drift_outliers", 0) + 1
+        else:
+            kept.append(r)
+    return kept
+
+
 def estimate_candidate_lt1(
     activities: List[SanitizedActivity],
     activity_streams: Optional[Dict[str, dict]],
@@ -1042,10 +1063,12 @@ def estimate_candidate_lt1(
         remain valid lower-bound proof; outdoor `>= 5%` drift runs require verified WBGT < 22.3°C
         (unless acclimated; unknown weather is excluded), while indoor drift runs remain eligible.
       - Tiered fallbacks when < 3 strict 180d cool runs qualify:
-        (a) Heat-acclimated (>= 80%) YELLOW WBGT (22.3–25.7°C) drift runs at MEDIUM confidence;
+        (a) Heat-acclimated YELLOW WBGT (22.3–25.7°C) drift runs at MEDIUM confidence, with acclimation
+            (>= 80%) evaluated on each run's historical date unless `heat_acclimation_pct` is injected;
         (b) 365-day seasonal lookback at MEDIUM confidence.
       - Hill cap relaxes from 25 m/km to 40 m/km when a cached grade/GAP stream is present.
-    Clamped to [0.78, 0.90] * LT2.
+      - Isolated drift runs contradicted by a stronger stable cluster at/above their HR are dropped as outliers.
+    `lt2_bpm` should be the active LT2 anchor (see `evaluate_hr_zones_full`). Clamped to [0.78, 0.90] * LT2.
     """
     from .physiology import compute_heat_acclimation
 
@@ -1055,7 +1078,8 @@ def estimate_candidate_lt1(
     hi_guard = min(lt2_i - 6, int(round(0.90 * lt2_i)))
 
     max_damp = float(getattr(cfg, "max_heat_dampening_pct", 45.0))
-    if heat_acclimation_pct is not None:
+    ha_injected = heat_acclimation_pct is not None
+    if ha_injected:
         cur_ha = round(max(0.0, min(100.0, float(heat_acclimation_pct))), 1)
     else:
         cur_ha = float(compute_heat_acclimation(activities, ref_day=today, max_dampening_pct=max_damp).get("acclimation_pct", 0.0))
@@ -1079,6 +1103,7 @@ def estimate_candidate_lt1(
         "excluded_extreme_heat": 0,
         "excluded_progressive": 0,
         "excluded_no_pahr": 0,
+        "excluded_drift_outliers": 0,
     }
 
     # 1. Check recent formal Lab or 60m AeT Drift test (<= 180d)
@@ -1259,14 +1284,18 @@ def estimate_candidate_lt1(
             elif wbgt_c < 25.7:
                 if is_180d:
                     diag["excluded_hot_drift"] += 1
-                    run_ha = cur_ha
-                    if run_ha < 80.0:
+                    # Heat Acclimation is judged on the run's own historical date: current mid-summer
+                    # acclimation must not retroactively excuse an unacclimated spring heat-shock run.
+                    # An explicit caller-injected acclimation still overrides (unit-test seam).
+                    if ha_injected and cur_ha >= 80.0:
+                        run_ha = cur_ha
+                    else:
                         if a.activity_date not in ha_day_cache:
                             ha_day_cache[a.activity_date] = float(
                                 compute_heat_acclimation(activities, ref_day=a.activity_date, max_dampening_pct=max_damp).get("acclimation_pct", 0.0)
                             )
                         run_ha = ha_day_cache[a.activity_date]
-                    if max(cur_ha, run_ha) >= 80.0:
+                    if run_ha >= 80.0:
                         acclimated_yellow_drift_180d.append(entry)
             else:
                 if is_180d:
@@ -1333,7 +1362,9 @@ def estimate_candidate_lt1(
         }
 
     stable = [r for r in qualifying if r["pa_hr_pct"] < 5.0]
-    drift = [r for r in qualifying if r["pa_hr_pct"] >= 5.0]
+    drift = _filter_lt1_drift_outliers(
+        stable, [r for r in qualifying if r["pa_hr_pct"] >= 5.0], diag
+    )
     stable_hrs = sorted(r["steady_hr"] for r in stable)
 
     if stable_hrs:
@@ -1536,15 +1567,6 @@ def evaluate_hr_zones_full(
         auto_detected_tests=detected_tests,
         ref_date=today,
     )
-    cand_lt1 = estimate_candidate_lt1(
-        activities=activities,
-        activity_streams=activity_streams,
-        lt2_bpm=cand_lt2["lt2_bpm"],
-        cfg=cfg,
-        auto_detected_tests=detected_tests,
-        ref_date=today,
-        heat_acclimation_pct=heat_acclimation_pct,
-    )
 
     lt2_override = int(getattr(cfg, "lthr_override_bpm", 0) or 0)
     lt1_override = int(getattr(cfg, "lt1_override_bpm", 0) or 0)
@@ -1552,6 +1574,8 @@ def evaluate_hr_zones_full(
     conf_lt1 = int(getattr(cfg, "confirmed_lt1_bpm", 0) or 0)
     conf_max = int(getattr(cfg, "confirmed_max_hr_bpm", 0) or 0)
 
+    # Resolve active LT2 (override > confirmed > candidate) BEFORE estimating LT1 so LT1 guardrails clamp
+    # against the LT2 the athlete actually trains with, not an unused cold-start candidate.
     if lt2_override > 0:
         active_lt2 = lt2_override
         lt2_source = cfg.lthr_source if cfg.lthr_source in ("MANUAL", "LAB_TEST", "FIELD_TEST") else "MANUAL"
@@ -1565,6 +1589,24 @@ def evaluate_hr_zones_full(
         lt2_source = cand_lt2["source"]
         lt2_locked = False
 
+    # A credible unlocked LT2 shift (which will be proposed) anchors LT1 so LT1+LT2 are proposed together;
+    # otherwise (locked, or low-confidence / cold-start candidate) the active LT2 anchors LT1.
+    cand_lt2_credible = cand_lt2["confidence"] in ("HIGH", "MEDIUM") or bool(cand_lt2.get("is_formal_test", False))
+    if (not lt2_locked) and cand_lt2_credible and abs(cand_lt2["lt2_bpm"] - active_lt2) >= 2:
+        lt1_anchor_lt2 = cand_lt2["lt2_bpm"]
+    else:
+        lt1_anchor_lt2 = active_lt2
+
+    cand_lt1 = estimate_candidate_lt1(
+        activities=activities,
+        activity_streams=activity_streams,
+        lt2_bpm=lt1_anchor_lt2,
+        cfg=cfg,
+        auto_detected_tests=detected_tests,
+        ref_date=today,
+        heat_acclimation_pct=heat_acclimation_pct,
+    )
+
     if lt1_override > 0:
         active_lt1 = lt1_override
         lt1_source = cfg.lt1_source if cfg.lt1_source in ("MANUAL", "LAB_TEST", "FIELD_TEST") else "MANUAL"
@@ -1575,7 +1617,7 @@ def evaluate_hr_zones_full(
         lt1_locked = False
     else:
         # When LT2 is manually locked or confirmed without a confirmed LT1, ensure cold-start LT1 relates cleanly
-        if cand_lt1["status"] == "COLD_START" and active_lt2 != cand_lt2["lt2_bpm"]:
+        if cand_lt1["status"] == "COLD_START" and active_lt2 != lt1_anchor_lt2:
             active_lt1 = max(int(round(0.78 * active_lt2)), min(active_lt2 - 6, int(round(0.89 * active_lt2))))
         else:
             active_lt1 = cand_lt1["lt1_bpm"]
