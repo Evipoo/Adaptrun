@@ -338,8 +338,11 @@ export async function syncIntervals() {
           replace_existing: replaceExisting,
         }),
       });
-      status.innerText = `Synced ${json.activities_saved} activities & ${json.wellness_days_saved} wellness days.${json.replaced_existing ? " (Replaced existing data)" : ""}`;
-      showToast(`Synced ${json.activities_saved} activities & ${json.wellness_days_saved} wellness days.`);
+      const hrNote = (json.hr_curve_points_saved != null || json.streams_fetched != null)
+        ? ` HR curves: ${json.hr_curve_points_saved ?? 0}, streams: +${json.streams_fetched ?? 0}${json.streams_remaining ? ` (${json.streams_remaining} left)` : ""}.`
+        : "";
+      status.innerText = `Synced ${json.activities_saved} activities & ${json.wellness_days_saved} wellness days.${json.replaced_existing ? " (Replaced existing data)" : ""}${hrNote}`;
+      showToast(`Synced ${json.activities_saved} activities & ${json.wellness_days_saved} wellness days.${hrNote}`);
       state.onRefreshDashboard();
       if (state.lastCalendarData) state.onRefreshCalendar();
       refreshSystemLogs();

@@ -804,11 +804,14 @@ def load_activity_streams(cutoff_date: Optional[date] = None, db_path: Optional[
     return out
 
 
-def load_cached_stream_ids(db_path: Optional[str] = None) -> set:
-    """Returns all activity IDs already cached (both OK and UNAVAILABLE) so unavailable runs are not re-fetched."""
+def load_cached_stream_ids(db_path: Optional[str] = None, include_unavailable: bool = True) -> set:
+    """Returns activity IDs already cached (optionally filtering out UNAVAILABLE negative markers)."""
     conn = get_conn(DB_PATH if db_path is None else db_path)
     try:
-        rows = conn.execute("SELECT activity_id FROM activity_streams").fetchall()
+        if include_unavailable:
+            rows = conn.execute("SELECT activity_id FROM activity_streams").fetchall()
+        else:
+            rows = conn.execute("SELECT activity_id FROM activity_streams WHERE status = 'OK'").fetchall()
     except sqlite3.OperationalError:
         return set()
     finally:

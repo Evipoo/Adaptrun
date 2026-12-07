@@ -837,3 +837,147 @@ def test_lt1_asymmetric_heat_gating_acclimated_seasonal_and_hill_relaxation():
     hr_js = open(os.path.join(base_dir, "frontend", "js", "hr_zones.js"), encoding="utf-8").read()
     for token in ("lt1_filter_diagnostics", "WARM_STABLE", "ACCLIMATED_YELLOW", "SEASONAL_365D"):
         assert token in hr_js
+
+
+def test_stream_hr_curve_fallbacks_priority_and_focus_backfill(tmp_path):
+    from datetime import datetime
+    import backend.scheduler as sched_mod
+
+    # 1. parse_activity_streams_response: nested {"data": [...]} dict, fixed_heartrate, heart_rate, ga_velocity
+    parsed_nested = parse_activity_streams_response({
+        "time": {"data": list(range(60))},
+        "fixed_heartrate": {"data": [148.0] * 60},
+        "velocity_smooth": {"data": [3.1] * 60},
+        "ga_velocity": {"data": [3.2] * 60},
+    })
+    assert parsed_nested is not None
+    assert parsed_nested["heartrate"][0] == pytest.approx(148.0)
+    assert parsed_nested["gap"][0] == pytest.approx(3.2)
+
+    parsed_hr_alias = parse_activity_streams_response([
+        {"type": "time", "data": list(range(45))},
+        {"type": "heart_rate", "data": [151.0] * 45},
+    ])
+    assert parsed_hr_alias is not None and parsed_hr_alias["heartrate"][0] == pytest.approx(151.0)
+
+    # 2. fetch_activity_streams falls back from 400/422 on types= to unfiltered /streams.json
+    client = IntervalsClient("i1", "tok")
+    tried_stream_paths = []
+
+    def _mock_req_streams(method, path, body=None, max_retries=2):
+        tried_stream_paths.append(path)
+        if "types=" in path:
+            raise IntervalsAPIError("Unknown stream type", status_code=400)
+        return [
+            {"type": "time", "data": list(range(60))},
+            {"type": "heartrate", "data": [146.0] * 60},
+            {"type": "velocity_smooth", "data": [3.0] * 60},
+        ]
+
+    client._request = _mock_req_streams  # type: ignore[method-assign]
+    s_ok = client.fetch_activity_streams("act_fb_1")
+    assert s_ok is not None
+    assert len(tried_stream_paths) == 3
+    assert tried_stream_paths[-1] == "/activity/act_fb_1/streams.json"
+
+    # 3. fetch_run_hr_curves falls back to /activity-hr-curves when /hr-curves fails
+    tried_hc_paths = []
+
+    def _mock_req_hc(method, path, body=None, max_retries=2):
+        tried_hc_paths.append(path)
+        if "/activity-hr-curves" not in path:
+            raise IntervalsAPIError("Not found", status_code=404)
+        return {"list": [{"id": "90d", "secs": [1200], "values": [184]}]}
+
+    client._request = _mock_req_hc  # type: ignore[method-assign]
+    hc_pts = client.fetch_run_hr_curves()
+    assert len(hc_pts) == 1 and hc_pts[0]["bpm"] == pytest.approx(184.0)
+    assert any("/activity-hr-curves" in p for p in tried_hc_paths)
+
+    # 4. backfill_activity_streams prioritizes >=45m steady runs ahead of newer short/interval runs
+    db_file = str(tmp_path / "prio.db")
+    DB.init_db(db_file)
+    today = date(2026, 7, 20)
+    acts_prio = [
+        ActivityIn(activity_id="short_new", activity_date=today, sport_type="Run", name="Shakeout", duration_min=25.0, distance_km=4.5, raw_tss=22.0),
+        ActivityIn(activity_id="interval_new", activity_date=today - timedelta(days=1), sport_type="Run", name="Track Intervals", duration_min=55.0, distance_km=11.0, raw_tss=75.0, is_interval_or_race=True),
+        ActivityIn(activity_id="steady_45_old", activity_date=today - timedelta(days=15), sport_type="Run", name="Steady Easy", duration_min=52.0, distance_km=9.5, raw_tss=50.0),
+    ]
+    fetched_order = []
+
+    class _PrioClient:
+        def fetch_activity_streams(self, aid):
+            fetched_order.append(aid)
+            if aid == "short_new":
+                return None
+            return {"sample_step_sec": 5, "time": [0, 5, 10], "heartrate": [145.0, 145.0, 145.0]}
+
+    pc = _PrioClient()
+    r_p1 = backfill_activity_streams(pc, acts_prio, db_path=db_file, max_per_sync=1, window_days=180, sleep_sec=0.0, today_ref=today)
+    assert fetched_order == ["steady_45_old"]
+    assert r_p1["fetched_ok"] == 1
+
+    # Verify retry_unavailable_if_empty=True retries previous UNAVAILABLE row when zero OK streams exist
+    db_retry = str(tmp_path / "retry_unavail.db")
+    DB.init_db(db_retry)
+    DB.save_activity_streams([{
+        "activity_id": "steady_45_old",
+        "activity_date": (today - timedelta(days=15)).isoformat(),
+        "status": "UNAVAILABLE",
+        "sample_step_sec": 1,
+        "payload": {},
+        "fetched_date": today.isoformat(),
+    }], db_path=db_retry)
+    fetched_order.clear()
+    r_retry = backfill_activity_streams(pc, [acts_prio[2]], db_path=db_retry, max_per_sync=5, window_days=180, sleep_sec=0.0, today_ref=today, retry_unavailable_if_empty=True)
+    assert fetched_order == ["steady_45_old"]
+    assert r_retry["fetched_ok"] == 1
+    assert "steady_45_old" in DB.load_activity_streams(db_path=db_retry)
+
+    # 5. run_focus_delta_sync backfills older missing streams & empty hr_curves even when recent 3d has 0 acts
+    db_focus = str(tmp_path / "focus_hist.db")
+    DB.init_db(db_focus)
+    hist_day = today - timedelta(days=25)
+    DB.save_activities([
+        ActivityIn(activity_id="hist_steady", activity_date=hist_day, sport_type="Run", name="Steady Base", duration_min=55.0, distance_km=10.0, avg_hr=148.0, raw_tss=52.0)
+    ], db_path=db_focus)
+
+    orig_client_cls = sched_mod.IntervalsClient
+    try:
+        class _FocusHistClient:
+            def __init__(self, aid, key):
+                pass
+
+            def fetch_multi_year(self, oldest, newest):
+                return ([], [])
+
+            def fetch_run_hr_curves(self):
+                return [{"window_days": 90, "duration_sec": 1200, "bpm": 182.0, "fetched_date": today.isoformat()}]
+
+            def fetch_activity_streams(self, aid):
+                if aid == "hist_steady":
+                    return {"sample_step_sec": 5, "time": list(range(0, 3000, 5)), "heartrate": [148.0] * 600, "velocity_smooth": [3.0] * 600}
+                return None
+
+        sched_mod.IntervalsClient = _FocusHistClient
+        with sched_mod._SCHEDULER_LOCK:
+            sched_mod._last_focus_sync_ts = None
+            sched_mod._focus_sync_in_progress = False
+        f_res = sched_mod.run_focus_delta_sync(
+            EngineConfig(intervals_athlete_id="i1", intervals_api_key="secret"),
+            lookback_days=3,
+            min_interval_sec=300,
+            now=datetime(2026, 7, 20, 9, 0, 0),
+            db_path=db_focus,
+        )
+        assert f_res["status"] == "SYNCED"
+        assert f_res["changed"] is True
+        assert f_res["streams_fetched"] == 1
+        assert f_res["hr_curves_saved"] == 1
+        assert "hist_steady" in DB.load_activity_streams(db_path=db_focus)
+        assert len(DB.load_hr_curve_points(db_path=db_focus)) == 1
+    finally:
+        sched_mod.IntervalsClient = orig_client_cls
+        with sched_mod._SCHEDULER_LOCK:
+            sched_mod._last_focus_sync_ts = None
+            sched_mod._focus_sync_in_progress = False

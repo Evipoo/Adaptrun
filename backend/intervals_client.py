@@ -647,10 +647,17 @@ def parse_activity_streams_response(payload) -> Optional[dict]:
         for k, v in payload.items():
             if isinstance(v, list):
                 raw_map[str(k).strip().lower()] = v
+            elif isinstance(v, dict) and isinstance(v.get("data"), list):
+                raw_map[str(k).strip().lower()] = v["data"]
     else:
         return None
 
-    hr_raw = raw_map.get("heartrate") or raw_map.get("hr")
+    hr_raw = (
+        raw_map.get("heartrate")
+        or raw_map.get("fixed_heartrate")
+        or raw_map.get("heart_rate")
+        or raw_map.get("hr")
+    )
     if not isinstance(hr_raw, list) or not hr_raw:
         return None
 
@@ -691,7 +698,7 @@ def parse_activity_streams_response(payload) -> Optional[dict]:
             out.append(round(v, ndigits) if v is not None else None)
         return out
 
-    hr_arr = _clean_arr(("heartrate", "hr"), lo=30.0, hi=240.0, ndigits=1)
+    hr_arr = _clean_arr(("heartrate", "fixed_heartrate", "heart_rate", "hr"), lo=30.0, hi=240.0, ndigits=1)
     vel_arr = _clean_arr(("velocity_smooth", "velocity"), lo=0.0, hi=12.0, ndigits=2)
     grade_arr = _clean_arr(("grade_smooth", "grade"), lo=-45.0, hi=45.0, ndigits=1)
     cad_arr = _clean_arr(("cadence",), lo=0.0, hi=260.0, ndigits=1)
@@ -904,28 +911,48 @@ class IntervalsClient:
             return []
 
     def fetch_run_hr_curves(self) -> List[dict]:
-        """Fetches 90-day and 365-day running HR curves from Intervals.icu; fails gracefully if unavailable."""
-        try:
-            payload = self._request("GET", f"/athlete/{self.athlete_id}/hr-curves?type=Run&curves=90d,365d")
-            return parse_hr_curve_response(payload)
-        except Exception:
-            return []
+        """
+        Fetches 90-day and 1-year/365-day running HR curves from Intervals.icu, trying known
+        endpoint/range variants and failing gracefully if unavailable.
+        """
+        paths = (
+            f"/athlete/{self.athlete_id}/hr-curves?type=Run&curves=90d,1y",
+            f"/athlete/{self.athlete_id}/activity-hr-curves?type=Run&curves=90d,1y",
+            f"/athlete/{self.athlete_id}/hr-curves?type=Run&curves=90d,365d",
+        )
+        for path in paths:
+            try:
+                payload = self._request("GET", path)
+                pts = parse_hr_curve_response(payload)
+                if pts:
+                    return pts
+            except Exception:
+                continue
+        return []
 
     def fetch_activity_streams(self, activity_id: str) -> Optional[dict]:
         """
-        Fetches time, heartrate, velocity_smooth, grade_smooth, cadence, and gap streams
+        Fetches time, heartrate, velocity_smooth, grade_smooth, cadence, and GA velocity streams
         for a single Intervals.icu activity and returns a compact stream payload.
-        Returns None on HTTP 404 or missing HR stream; re-raises IntervalsAPIError on 429/5xx/network errors.
+        Falls back cleanly on HTTP 400/422 if a specific stream type parameter is unsupported.
+        Returns None on HTTP 404 or missing/short HR stream; re-raises on 429/401/403/5xx/network errors.
         """
-        try:
-            payload = self._request(
-                "GET",
-                f"/activity/{activity_id}/streams.json?types=time,heartrate,velocity_smooth,grade_smooth,cadence,gap",
-            )
-        except IntervalsAPIError as exc:
-            if exc.status_code == 404:
-                return None
-            raise
+        paths = (
+            f"/activity/{activity_id}/streams.json?types=time,heartrate,fixed_heartrate,velocity_smooth,grade_smooth,cadence,ga_velocity",
+            f"/activity/{activity_id}/streams.json?types=time,heartrate,velocity_smooth,grade_smooth,cadence",
+            f"/activity/{activity_id}/streams.json",
+        )
+        payload = None
+        for idx, path in enumerate(paths):
+            try:
+                payload = self._request("GET", path)
+                break
+            except IntervalsAPIError as exc:
+                if exc.status_code == 404:
+                    return None
+                if exc.status_code in (400, 422) and idx + 1 < len(paths):
+                    continue
+                raise
         parsed = parse_activity_streams_response(payload)
         if parsed is None:
             return None
@@ -1467,17 +1494,24 @@ def backfill_activity_streams(
     window_days: int = 180,
     sleep_sec: float = 0.15,
     today_ref: Optional[date] = None,
+    retry_unavailable_if_empty: bool = False,
 ) -> dict:
     """
     Incrementally backfills missing per-activity telemetry streams over the last `window_days`
     into SQLite `activity_streams`, capping requests per sync and stopping gracefully on HTTP 429.
-    Negative/unavailable markers are cached for 404/empty-HR runs so they are never re-fetched.
+    Prioritizes >= 45m steady runs (newest first) ahead of shorter runs.
+    Negative/unavailable markers are cached for 404/empty-HR runs so they are never re-fetched
+    unless `retry_unavailable_if_empty=True` and zero OK streams are cached yet.
     """
     from .database import load_cached_stream_ids, save_activity_streams, prune_old_activity_streams
 
     ref_d = today_ref or date.today()
     cutoff = ref_d - timedelta(days=max(30, int(window_days)))
-    cached_ids = load_cached_stream_ids(db_path)
+    if retry_unavailable_if_empty:
+        ok_ids = load_cached_stream_ids(db_path, include_unavailable=False)
+        cached_ids = set() if len(ok_ids) == 0 else load_cached_stream_ids(db_path, include_unavailable=True)
+    else:
+        cached_ids = load_cached_stream_ids(db_path, include_unavailable=True)
 
     candidates = [
         a for a in (activities or [])
@@ -1487,7 +1521,15 @@ def backfill_activity_streams(
         and not str(a.activity_id or "").startswith(("csv_", "rpe_"))
         and str(a.activity_id) not in cached_ids
     ]
-    candidates.sort(key=lambda a: (a.activity_date, str(a.activity_id)), reverse=True)
+    candidates.sort(
+        key=lambda a: (
+            0 if (float(a.duration_min or 0.0) >= 45.0 and not a.is_interval_or_race) else (
+                1 if float(a.duration_min or 0.0) >= 20.0 else 2
+            ),
+            -a.activity_date.toordinal(),
+            str(a.activity_id),
+        )
+    )
 
     limit = max(0, int(max_per_sync))
     batch = candidates[:limit]
@@ -1496,6 +1538,7 @@ def backfill_activity_streams(
     marked_unavailable = 0
     errors = 0
     rate_limited = False
+    last_error: Optional[str] = None
     processed = 0
 
     for idx, act in enumerate(batch):
@@ -1524,13 +1567,15 @@ def backfill_activity_streams(
                 marked_unavailable += 1
         except IntervalsAPIError as exc:
             errors += 1
+            last_error = str(exc)
             if exc.status_code == 429:
                 rate_limited = True
                 break
             if exc.status_code in (401, 403):
                 break
-        except Exception:
+        except Exception as exc:
             errors += 1
+            last_error = str(exc)
         if sleep_sec > 0 and idx + 1 < len(batch):
             time.sleep(sleep_sec)
 
@@ -1543,5 +1588,6 @@ def backfill_activity_streams(
         "marked_unavailable": marked_unavailable,
         "errors": errors,
         "rate_limited": rate_limited,
+        "last_error": last_error,
         "remaining_candidates": max(0, len(candidates) - processed),
     }

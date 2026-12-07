@@ -1763,16 +1763,37 @@ def sync_from_intervals(req: IntervalsSyncRequest):
             hc_pts = client.fetch_run_hr_curves()
             if hc_pts:
                 n_hc = save_hr_curve_points(hc_pts, db_path=DB_PATH)
-        except Exception:
-            pass
-        stream_res = {"fetched_ok": 0, "marked_unavailable": 0, "errors": 0, "rate_limited": False, "remaining_candidates": 0}
+        except Exception as exc:
+            add_system_log("WARN", "intervals", f"HR curve fetch failed: {exc}")
+        stream_res = {
+            "fetched_ok": 0,
+            "marked_unavailable": 0,
+            "errors": 0,
+            "rate_limited": False,
+            "last_error": None,
+            "remaining_candidates": 0,
+        }
         try:
             all_stored_acts = load_activities()
             stream_res = backfill_activity_streams(
-                client, all_stored_acts, db_path=DB_PATH, max_per_sync=15, window_days=180, sleep_sec=0.15, today_ref=newest
+                client,
+                all_stored_acts,
+                db_path=DB_PATH,
+                max_per_sync=30,
+                window_days=180,
+                sleep_sec=0.15,
+                today_ref=newest,
+                retry_unavailable_if_empty=True,
             )
-        except Exception:
-            pass
+            if stream_res.get("errors", 0) > 0:
+                add_system_log(
+                    "WARN",
+                    "intervals",
+                    f"Activity stream backfill hit {stream_res['errors']} error(s)"
+                    + (f": {stream_res['last_error']}" if stream_res.get("last_error") else "."),
+                )
+        except Exception as exc:
+            add_system_log("WARN", "intervals", f"Activity stream backfill failed: {exc}")
         n_races = 0
         if cfg.sync_intervals_races:
             try:
@@ -1826,7 +1847,13 @@ def sync_from_intervals(req: IntervalsSyncRequest):
                 persisted_key_dump = cfg.export_persisted()
         if persisted_key_dump is not None:
             save_settings(persisted_key_dump)
-        add_system_log("INFO", "intervals", f"Manual sync pulled {n_a} activities & {n_w} wellness days ({req.lookback_days}d, replace={req.replace_existing}, HR curves={n_hc}, streams={stream_res['fetched_ok']}){hr_synced_note}.")
+        add_system_log(
+            "INFO",
+            "intervals",
+            f"Manual sync pulled {n_a} activities & {n_w} wellness days ({req.lookback_days}d, replace={req.replace_existing}, "
+            f"HR curves={n_hc}, streams={stream_res['fetched_ok']} ok/{stream_res.get('marked_unavailable', 0)} unavail/"
+            f"{stream_res.get('remaining_candidates', 0)} left){hr_synced_note}.",
+        )
         return {
             "status": "SYNCED",
             "activities_saved": n_a,
@@ -1834,7 +1861,10 @@ def sync_from_intervals(req: IntervalsSyncRequest):
             "pace_curve_points_saved": n_pc,
             "hr_curve_points_saved": n_hc,
             "streams_fetched": stream_res["fetched_ok"],
+            "streams_unavailable": stream_res.get("marked_unavailable", 0),
+            "streams_errors": stream_res.get("errors", 0),
             "streams_rate_limited": stream_res["rate_limited"],
+            "streams_last_error": stream_res.get("last_error"),
             "streams_remaining": stream_res["remaining_candidates"],
             "races_imported": n_races,
             "replaced_existing": req.replace_existing,

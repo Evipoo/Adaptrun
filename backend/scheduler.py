@@ -348,14 +348,28 @@ def run_focus_delta_sync(
         acts, well = client.fetch_multi_year(oldest, today)
         if acts:
             save_activities(acts, db_path=db_path)
-            try:
-                backfill_activity_streams(
-                    client, acts, db_path=db_path, max_per_sync=4, window_days=180, sleep_sec=0.1, today_ref=today
-                )
-            except Exception:
-                pass
         if well:
             save_wellness(well, db_path=db_path)
+
+        streams_fetched = 0
+        if hasattr(client, "fetch_activity_streams"):
+            try:
+                all_stored_acts = load_activities(db_path)
+                bf_res = backfill_activity_streams(
+                    client,
+                    all_stored_acts,
+                    db_path=db_path,
+                    max_per_sync=10,
+                    window_days=180,
+                    sleep_sec=0.1,
+                    today_ref=today,
+                    retry_unavailable_if_empty=True,
+                )
+                streams_fetched = int(bf_res.get("fetched_ok", 0) or 0)
+                if bf_res.get("errors", 0) > 0 and bf_res.get("last_error"):
+                    add_system_log("WARN", "focus-sync", f"Stream backfill error: {bf_res['last_error']}")
+            except Exception as exc:
+                add_system_log("WARN", "focus-sync", f"Stream backfill error: {exc}")
 
         after_acts = {
             a.activity_id: a.model_dump_json()
@@ -369,16 +383,18 @@ def run_focus_delta_sync(
         }
 
         new_act_count = len(set(after_acts.keys()) - set(before_acts.keys()))
-        if new_act_count > 0:
+        hc_saved = 0
+        need_hc = new_act_count > 0 or len(load_hr_curve_points(db_path=db_path)) == 0
+        if need_hc and hasattr(client, "fetch_run_hr_curves"):
             try:
                 hc_pts = client.fetch_run_hr_curves()
                 if hc_pts:
-                    save_hr_curve_points(hc_pts, db_path=db_path)
+                    hc_saved = save_hr_curve_points(hc_pts, db_path=db_path)
             except Exception:
                 pass
         acts_changed = before_acts != after_acts
         well_changed = before_well != after_well
-        changed = bool(acts_changed or well_changed)
+        changed = bool(acts_changed or well_changed or streams_fetched > 0 or hc_saved > 0)
 
         ts_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
         with _SCHEDULER_LOCK:
@@ -389,7 +405,8 @@ def run_focus_delta_sync(
             add_system_log(
                 "INFO",
                 "focus-sync",
-                f"Auto focus sync pulled {len(acts)} activities ({new_act_count} new) & {len(well)} wellness days ({days_back}d lookback, pull-only).",
+                f"Auto focus sync pulled {len(acts)} activities ({new_act_count} new) & {len(well)} wellness days "
+                f"({days_back}d lookback, HR curves={hc_saved}, streams={streams_fetched}, pull-only).",
             )
         return {
             "status": "SYNCED",
@@ -397,6 +414,8 @@ def run_focus_delta_sync(
             "new_activities": new_act_count,
             "activities_fetched": len(acts),
             "wellness_days_fetched": len(well),
+            "hr_curves_saved": hc_saved,
+            "streams_fetched": streams_fetched,
             "last_sync_at": ts_str,
             "cooldown_sec": cooldown,
         }
@@ -454,12 +473,20 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
                 pass
 
         raw_all = load_activities()
-        try:
-            backfill_activity_streams(
-                client, raw_all, db_path=DB_PATH, max_per_sync=6, window_days=180, sleep_sec=0.1, today_ref=today
-            )
-        except Exception:
-            pass
+        if hasattr(client, "fetch_activity_streams"):
+            try:
+                backfill_activity_streams(
+                    client,
+                    raw_all,
+                    db_path=DB_PATH,
+                    max_per_sync=15,
+                    window_days=180,
+                    sleep_sec=0.1,
+                    today_ref=today,
+                    retry_unavailable_if_empty=True,
+                )
+            except Exception as exc:
+                add_system_log("WARN", "scheduler", f"Morning stream backfill error: {exc}")
         pace_curves = load_pace_curve_points()
         hr_curves = load_hr_curve_points(db_path=DB_PATH)
         act_streams = load_activity_streams(cutoff_date=today - timedelta(days=185), db_path=DB_PATH)

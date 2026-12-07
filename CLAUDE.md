@@ -1,13 +1,1 @@
-## Agent skills
-
-### Issue tracker
-
-Issues and specs live in GitHub Issues for evipoo/adaptrun. See `docs/agents/issue-tracker.md`.
-
-### Triage labels
-
-Default five-role vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
-
-### Domain docs
-
-Single-context: `GLOSSARY.md` (in place of `CONTEXT.md`) plus `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+@AGENTS.md
