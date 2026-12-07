@@ -16,7 +16,9 @@ from pydantic import BaseModel
 from .config import (
     EngineConfig, CFG_LOCK, normalize_day_constraints, migrate_weekly_schedule_to_constraints,
     snapshot_config, resolve_day_constraint, normalize_date_overrides, VALID_SHOE_ROLES,
-    normalize_next_quality_tss_modifier,
+    normalize_next_quality_tss_modifier, VALID_HR_ZONE_MODELS, VALID_HR_TEST_TYPES,
+    VALID_CALIBRATION_TEST_TYPES, normalize_hr_test_anchors, normalize_dismissed_zone_proposal,
+    normalize_scheduled_calibration_test, normalize_dismissed_calibration_prompts,
 )
 from .models import DailyOverride, BacktestRequest, WellnessDay, RaceGoal, VALID_STATE_TAGS
 from .database import (
@@ -25,10 +27,15 @@ from .database import (
     save_race_course, load_race_course, delete_race_course,
     save_settings, load_settings, log_post_run_feedback, set_state_tag_atomic,
     seed_realistic_dataset, clear_all_training_data, replace_all_training_data,
-    save_pace_curve_points, load_pace_curve_points, get_db_version, _bump_db_version,
+    save_pace_curve_points, load_pace_curve_points, save_hr_curve_points, load_hr_curve_points,
+    load_activity_streams, get_db_version, _bump_db_version,
     create_sqlite_backup, create_rolling_backup, restore_sqlite_backup, restore_sqlite_from_path, has_only_seed_data
 )
 from .sanitizer import sanitize_activity, detect_data_gaps
+from .hr_zones import (
+    enrich_activities_with_stream_pahr, apply_local_stream_time_in_zones,
+    evaluate_calibration_test_prompt,
+)
 from .physiology import (
     compute_daily_metrics, estimate_lthr_and_zones,
     compute_adaptive_deload_status, estimate_threshold_pace_prefit,
@@ -47,7 +54,10 @@ from .periodization import (
     get_primary_upcoming_race, get_target_race_distance_km, predict_race_times, compute_durability_profile
 )
 from .backtester import run_backtest
-from .intervals_client import IntervalsClient, IntervalsAPIError, parse_gap_patch_csv, parse_activities_csv
+from .intervals_client import (
+    IntervalsClient, IntervalsAPIError, parse_gap_patch_csv, parse_activities_csv,
+    backfill_activity_streams,
+)
 from .weather import fetch_weather_for_config, maybe_backfill_activities_weather
 from .scheduler import (
     start_background_scheduler, stop_background_scheduler, get_scheduler_status, update_scheduler_hour,
@@ -77,7 +87,7 @@ async def lifespan(app: FastAPI):
     finally:
         stop_background_scheduler()
 
-app = FastAPI(title="AdaptRun Engine v5.11.0", version="5.11.0", lifespan=lifespan)
+app = FastAPI(title="AdaptRun Engine v5.12.0", version="5.12.0", lifespan=lifespan)
 
 def _extract_request_token(request) -> str:
     auth = request.headers.get("authorization", "")
@@ -131,7 +141,8 @@ class CalibrationRequest(BaseModel):
     tau2_fatigue: float = 7.0
     max_hr_default: int = 190
     lthr_override_bpm: int = 0
-    hr_zone_model: str = "FRIEL_LTHR"
+    lt1_override_bpm: Optional[int] = None
+    hr_zone_model: str = "EMPIRICAL_LT1_LT2"
     metabolic_chronic_floor: float = 20.0
     mechanical_chronic_floor: float = 18.0
     max_ctl_ramp_per_week: float = 6.0
@@ -253,12 +264,45 @@ class IntervalsSyncRequest(BaseModel):
     replace_existing: bool = False
 
 
+class ZoneProposalApplyRequest(BaseModel):
+    sync_to_intervals: bool = False
+    lt1_bpm: Optional[int] = None
+    lt2_bpm: Optional[int] = None
+    max_hr_bpm: Optional[int] = None
+
+
+class ZoneProposalDismissRequest(BaseModel):
+    lt1_bpm: Optional[int] = None
+    lt2_bpm: Optional[int] = None
+
+
+class HrTestCreateRequest(BaseModel):
+    test_date: date
+    test_type: str = "LAB_LACTATE"
+    lt1_bpm: Optional[int] = None
+    lt2_bpm: Optional[int] = None
+    max_hr_bpm: Optional[int] = None
+    notes: str = ""
+
+
+class CalibrationTestScheduleRequest(BaseModel):
+    test_type: str
+    scheduled_date: date
+
+
+def _invalidate_state_cache() -> None:
+    with _STATE_CACHE_LOCK:
+        _STATE_CACHE["key"] = None
+        _STATE_CACHE["value"] = None
+
+
 
 _STATE_CACHE_LOCK = threading.RLock()
 _STATE_CACHE = {"key": None, "value": None}
 
 def _get_engine_state(cfg_snap: Optional[EngineConfig] = None):
-    cache_key = (get_db_version(), date.today().isoformat())
+    today = date.today()
+    cache_key = (get_db_version(), today.isoformat())
     with _STATE_CACHE_LOCK:
         if _STATE_CACHE["key"] == cache_key and _STATE_CACHE["value"] is not None:
             return _STATE_CACHE["value"]
@@ -268,11 +312,23 @@ def _get_engine_state(cfg_snap: Optional[EngineConfig] = None):
     prescriptions = load_prescriptions()
     races = load_races()
     pace_curves = load_pace_curve_points()
+    hr_curves = load_hr_curve_points(db_path=DB_PATH)
+    act_streams = load_activity_streams(cutoff_date=today - timedelta(days=185), db_path=DB_PATH)
     snap = cfg_snap or snapshot_config(cfg)
-    prefit_pace = estimate_threshold_pace_prefit(raw_acts, snap, pace_curve_points=pace_curves)
-    sanitized = [sanitize_activity(a, snap, threshold_pace_sec_km=prefit_pace) for a in raw_acts]
-    zones = estimate_lthr_and_zones(sanitized, wellness, snap, pace_curve_points=pace_curves)
-    today = date.today()
+    enriched_acts = enrich_activities_with_stream_pahr(raw_acts, act_streams)
+    prefit_pace = estimate_threshold_pace_prefit(enriched_acts, snap, pace_curve_points=pace_curves)
+    sanitized = [sanitize_activity(a, snap, threshold_pace_sec_km=prefit_pace) for a in enriched_acts]
+    zones = estimate_lthr_and_zones(
+        sanitized,
+        wellness,
+        snap,
+        pace_curve_points=pace_curves,
+        hr_curve_points=hr_curves,
+        activity_streams=act_streams,
+        prescriptions=prescriptions,
+        reference_date=today,
+    )
+    apply_local_stream_time_in_zones(sanitized, act_streams, zones)
     metrics = compute_daily_metrics(wellness, sanitized, snap, prescriptions=prescriptions, zones_info=zones, extend_to_today=True, races=races, today_ref=today)
     if not metrics:
         # Cold start on an empty DB: synthesize a single in-memory baseline row for today so
@@ -507,11 +563,22 @@ def get_dashboard(
     durability_log = compute_long_run_durability_log(sanitized, zones_info=zones, limit=15)
     cal_suggestions = compute_calibration_suggestions(metrics, cfg_snap)
     ef_trend = compute_aerobic_efficiency_trend(metrics, sanitized, zones, lookback_days=90)
+    calibration_prompt = evaluate_calibration_test_prompt(
+        zones_info=zones,
+        today_metrics=metrics[-1],
+        adaptation=adaptation,
+        periodization=periodization,
+        races=races,
+        cfg=cfg_snap,
+        activities=sanitized,
+        today=today,
+    )
 
     return {
         "latest": metrics[-1],
         "resolved_planned_type": adaptation["adapted_type"],
         "adaptation": adaptation,
+        "calibration_prompt": calibration_prompt,
         "daily_mobility": daily_mobility,
         "strength_prehab": strength_prehab,
         "weekly_review": weekly_review,
@@ -559,6 +626,14 @@ def get_dashboard(
             "max_hr_default": cfg_snap.max_hr_default,
             "lthr_override_bpm": cfg_snap.lthr_override_bpm,
             "lthr_source": cfg_snap.lthr_source,
+            "lt1_override_bpm": cfg_snap.lt1_override_bpm,
+            "lt1_source": cfg_snap.lt1_source,
+            "confirmed_lt1_bpm": cfg_snap.confirmed_lt1_bpm,
+            "confirmed_lt2_bpm": cfg_snap.confirmed_lt2_bpm,
+            "confirmed_max_hr_bpm": cfg_snap.confirmed_max_hr_bpm,
+            "confirmed_zones_updated_at": cfg_snap.confirmed_zones_updated_at,
+            "hr_test_anchors": cfg_snap.hr_test_anchors,
+            "scheduled_calibration_test": cfg_snap.scheduled_calibration_test,
             "hr_zone_model": cfg_snap.hr_zone_model,
             "metabolic_chronic_floor": cfg_snap.metabolic_chronic_floor,
             "mechanical_chronic_floor": cfg_snap.mechanical_chronic_floor,
@@ -1217,14 +1292,21 @@ def update_calibration(req: CalibrationRequest):
         cfg.max_hr_default = max(140, min(220, req.max_hr_default))
         if req.lthr_override_bpm and req.lthr_override_bpm > 0:
             clamped_lthr = max(110, min(215, int(req.lthr_override_bpm)))
-            if not (cfg.lthr_source == "INTERVALS_ICU" and clamped_lthr == cfg.lthr_override_bpm):
-                cfg.lthr_source = "MANUAL"
+            cfg.lthr_source = "MANUAL"
             cfg.lthr_override_bpm = clamped_lthr
         else:
             cfg.lthr_override_bpm = 0
-            cfg.lthr_source = "AUTO"
-        zm = (req.hr_zone_model or "FRIEL_LTHR").strip().upper()
-        cfg.hr_zone_model = zm if zm in ("FRIEL_LTHR", "KARVONEN_HRR", "PCT_MAX_HR") else "FRIEL_LTHR"
+            cfg.lthr_source = "CONFIRMED" if int(cfg.confirmed_lt2_bpm or 0) > 0 else "AUTO"
+        if req.lt1_override_bpm is not None:
+            if req.lt1_override_bpm > 0:
+                clamped_lt1 = max(90, min(195, int(req.lt1_override_bpm)))
+                cfg.lt1_override_bpm = clamped_lt1
+                cfg.lt1_source = "MANUAL"
+            else:
+                cfg.lt1_override_bpm = 0
+                cfg.lt1_source = "CONFIRMED" if int(cfg.confirmed_lt1_bpm or 0) > 0 else "AUTO"
+        zm = (req.hr_zone_model or "EMPIRICAL_LT1_LT2").strip().upper()
+        cfg.hr_zone_model = zm if zm in VALID_HR_ZONE_MODELS else "EMPIRICAL_LT1_LT2"
         cfg.metabolic_chronic_floor = max(5.0, min(50.0, req.metabolic_chronic_floor))
         cfg.mechanical_chronic_floor = max(5.0, min(50.0, req.mechanical_chronic_floor))
         cfg.max_ctl_ramp_per_week = round(max(2.5, min(10.0, float(req.max_ctl_ramp_per_week))), 1)
@@ -1280,6 +1362,10 @@ def update_calibration(req: CalibrationRequest):
             "max_hr_default": cfg.max_hr_default,
             "lthr_override_bpm": cfg.lthr_override_bpm,
             "lthr_source": cfg.lthr_source,
+            "lt1_override_bpm": cfg.lt1_override_bpm,
+            "lt1_source": cfg.lt1_source,
+            "confirmed_lt1_bpm": cfg.confirmed_lt1_bpm,
+            "confirmed_lt2_bpm": cfg.confirmed_lt2_bpm,
             "hr_zone_model": cfg.hr_zone_model,
             "metabolic_chronic_floor": cfg.metabolic_chronic_floor,
             "mechanical_chronic_floor": cfg.mechanical_chronic_floor,
@@ -1655,7 +1741,7 @@ def sync_from_intervals(req: IntervalsSyncRequest):
         newest = date.today()
         oldest = newest - timedelta(days=req.lookback_days)
         acts, well = client.fetch_multi_year(oldest, newest)
-        maybe_backfill_activities_weather(acts, snapshot_config(cfg))
+        maybe_backfill_activities_weather(acts, snapshot_config(cfg), lookback_days=180)
         if req.replace_existing and (acts or well):
             backup_dir = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)) or ".", "backups")
             bak_path = create_rolling_backup(backup_dir, keep=4, prefix="pre-wipe", db_path=DB_PATH)
@@ -1670,6 +1756,21 @@ def sync_from_intervals(req: IntervalsSyncRequest):
             pc_pts = client.fetch_run_pace_curves()
             if pc_pts:
                 n_pc = save_pace_curve_points(pc_pts)
+        except Exception:
+            pass
+        n_hc = 0
+        try:
+            hc_pts = client.fetch_run_hr_curves()
+            if hc_pts:
+                n_hc = save_hr_curve_points(hc_pts, db_path=DB_PATH)
+        except Exception:
+            pass
+        stream_res = {"fetched_ok": 0, "marked_unavailable": 0, "errors": 0, "rate_limited": False, "remaining_candidates": 0}
+        try:
+            all_stored_acts = load_activities()
+            stream_res = backfill_activity_streams(
+                client, all_stored_acts, db_path=DB_PATH, max_per_sync=15, window_days=180, sleep_sec=0.15, today_ref=newest
+            )
         except Exception:
             pass
         n_races = 0
@@ -1698,13 +1799,21 @@ def sync_from_intervals(req: IntervalsSyncRequest):
                 if hr_prof.get("weight_kg"):
                     cfg.body_weight_kg = round(max(40.0, min(130.0, float(hr_prof["weight_kg"]))), 1)
                     settings_changed = True
-                if hr_prof.get("lthr") and cfg.lthr_source != "MANUAL":
-                    cfg.lthr_override_bpm = int(hr_prof["lthr"])
-                    cfg.lthr_source = "INTERVALS_ICU"
-                    settings_changed = True
+                # Clear completed/expired opt-in calibration test schedule if date passed or test synced
+                sched_cal = getattr(cfg, "scheduled_calibration_test", None)
+                if isinstance(sched_cal, dict) and sched_cal.get("scheduled_date"):
+                    s_date = str(sched_cal["scheduled_date"])[:10]
+                    test_run_arrived = any(
+                        a.activity_date.isoformat() >= s_date
+                        and ("lthr" in (a.name or "").lower() or "aet" in (a.name or "").lower())
+                        for a in acts
+                    )
+                    if s_date < newest.isoformat() or test_run_arrived:
+                        cfg.scheduled_calibration_test = None
+                        settings_changed = True
                 if settings_changed:
                     persisted_dump = cfg.export_persisted()
-                    hr_synced_note = f" | Profile synced (LTHR={cfg.lthr_override_bpm or 'AUTO'}, MaxHR={cfg.max_hr_default}, RHR={cfg.resting_hr_default}, Wt={cfg.body_weight_kg}kg)"
+                    hr_synced_note = f" | Profile synced (MaxHR={cfg.max_hr_default}, RHR={cfg.resting_hr_default}, Wt={cfg.body_weight_kg}kg; AdaptRun owns LTHR)"
             if persisted_dump is not None:
                 save_settings(persisted_dump)
         except Exception:
@@ -1717,15 +1826,19 @@ def sync_from_intervals(req: IntervalsSyncRequest):
                 persisted_key_dump = cfg.export_persisted()
         if persisted_key_dump is not None:
             save_settings(persisted_key_dump)
-        add_system_log("INFO", "intervals", f"Manual sync pulled {n_a} activities & {n_w} wellness days ({req.lookback_days}d, replace={req.replace_existing}){hr_synced_note}.")
+        add_system_log("INFO", "intervals", f"Manual sync pulled {n_a} activities & {n_w} wellness days ({req.lookback_days}d, replace={req.replace_existing}, HR curves={n_hc}, streams={stream_res['fetched_ok']}){hr_synced_note}.")
         return {
             "status": "SYNCED",
             "activities_saved": n_a,
             "wellness_days_saved": n_w,
             "pace_curve_points_saved": n_pc,
+            "hr_curve_points_saved": n_hc,
+            "streams_fetched": stream_res["fetched_ok"],
+            "streams_rate_limited": stream_res["rate_limited"],
+            "streams_remaining": stream_res["remaining_candidates"],
             "races_imported": n_races,
             "replaced_existing": req.replace_existing,
-            "synced_lthr": cfg.lthr_override_bpm if cfg.lthr_source == "INTERVALS_ICU" else None,
+            "synced_lthr": None,
             "synced_max_hr": cfg.max_hr_default,
         }
     except IntervalsAPIError as exc:
@@ -1806,6 +1919,201 @@ def push_today_to_intervals(planned_type: str = "AUTO", modality: str = "HYBRID"
         raise HTTPException(status_code=exc.status_code or 502, detail=str(exc))
     add_system_log("INFO", "intervals", f"{action_lbl}: '{adaptation['workout']['title']}' ({adaptation['adapted_type']}) to Intervals.icu calendar.")
     return {"status": "PUSHED", "action": action_lbl, "event": resp, "workout": adaptation["workout"]}
+
+
+@app.post("/api/zones/apply-proposal")
+def apply_zone_proposal(req: Optional[ZoneProposalApplyRequest] = None):
+    payload = req or ZoneProposalApplyRequest()
+    _, _, _, cur_zones, _, _ = _get_engine_state()
+    prop = cur_zones.get("pending_proposal") or {}
+
+    raw_lt1 = payload.lt1_bpm if payload.lt1_bpm is not None else (prop.get("proposed_lt1_bpm") or cur_zones.get("candidate_lt1_bpm") or cur_zones.get("lt1_bpm"))
+    raw_lt2 = payload.lt2_bpm if payload.lt2_bpm is not None else (prop.get("proposed_lt2_bpm") or cur_zones.get("candidate_lt2_bpm") or cur_zones.get("lt2_bpm"))
+    raw_max = payload.max_hr_bpm if payload.max_hr_bpm is not None else (prop.get("proposed_max_hr_bpm") or cur_zones.get("sustained_max_hr_bpm") or cur_zones.get("max_hr_used"))
+
+    lt1_val = int(round(float(raw_lt1)))
+    lt2_val = int(round(float(raw_lt2)))
+    max_val = int(round(float(raw_max)))
+    if not (90 <= lt1_val <= 195) or not (110 <= lt2_val <= 215) or lt2_val <= lt1_val + 4:
+        raise HTTPException(status_code=400, detail="Invalid LT1/LT2 thresholds (require 90..195, 110..215, and LT2 > LT1 + 4).")
+
+    with CFG_LOCK:
+        cfg.confirmed_lt1_bpm = lt1_val
+        cfg.confirmed_lt2_bpm = lt2_val
+        cfg.confirmed_max_hr_bpm = max(cfg.max_hr_default, min(225, max_val))
+        cfg.confirmed_zones_updated_at = date.today().isoformat()
+        if int(cfg.lt1_override_bpm or 0) == 0:
+            cfg.lt1_source = "CONFIRMED"
+        if int(cfg.lthr_override_bpm or 0) == 0:
+            cfg.lthr_source = "CONFIRMED"
+        cfg.dismissed_zone_proposal = None
+        persisted_dump = cfg.export_persisted()
+        aid = cfg.intervals_athlete_id or "0"
+        api_key = cfg.intervals_api_key or ""
+    save_settings(persisted_dump)
+    _invalidate_state_cache()
+
+    _, _, _, updated_zones, _, _ = _get_engine_state(snapshot_config(cfg))
+    add_system_log("INFO", "zones", f"Confirmed empirical HR zones: LT1={updated_zones['lt1_bpm']} bpm, LT2={updated_zones['lt2_bpm']} bpm, MaxHR={updated_zones['max_hr_used']} bpm.")
+
+    intervals_sync = {"synced": False, "skipped": not bool(payload.sync_to_intervals)}
+    if payload.sync_to_intervals:
+        if not api_key:
+            intervals_sync = {"synced": False, "warning": "Local zones saved, but Intervals.icu API Key is not configured."}
+        else:
+            try:
+                client = IntervalsClient(aid, api_key)
+                put_res = client.update_run_hr_zones(
+                    lthr_bpm=updated_zones["lt2_bpm"],
+                    zones=updated_zones["zones"],
+                    max_hr=updated_zones["max_hr_used"],
+                )
+                intervals_sync = {"synced": True, **put_res}
+                add_system_log("INFO", "zones", f"Synced updated LT2 ({updated_zones['lt2_bpm']} bpm) & 5 HR zones to Intervals.icu sportSettings.")
+            except Exception as exc:
+                add_system_log("WARN", "zones", f"Confirmed local zones, but Intervals.icu sportSettings sync failed: {exc}")
+                intervals_sync = {"synced": False, "warning": f"Local zones saved, but Intervals.icu sync failed: {exc}"}
+
+    return {"status": "APPLIED", "zones": updated_zones, "intervals_sync": intervals_sync}
+
+
+@app.post("/api/zones/dismiss-proposal")
+def dismiss_zone_proposal(req: Optional[ZoneProposalDismissRequest] = None):
+    payload = req or ZoneProposalDismissRequest()
+    _, _, _, cur_zones, _, _ = _get_engine_state()
+    prop = cur_zones.get("pending_proposal") or {}
+    lt1_v = int(round(float(payload.lt1_bpm if payload.lt1_bpm is not None else (prop.get("proposed_lt1_bpm") or cur_zones.get("candidate_lt1_bpm") or 0))))
+    lt2_v = int(round(float(payload.lt2_bpm if payload.lt2_bpm is not None else (prop.get("proposed_lt2_bpm") or cur_zones.get("candidate_lt2_bpm") or 0))))
+    norm = normalize_dismissed_zone_proposal({
+        "lt1_bpm": lt1_v,
+        "lt2_bpm": lt2_v,
+        "dismissed_at": date.today().isoformat(),
+    })
+    with CFG_LOCK:
+        cfg.dismissed_zone_proposal = norm
+        persisted_dump = cfg.export_persisted()
+    save_settings(persisted_dump)
+    _invalidate_state_cache()
+    add_system_log("INFO", "zones", f"Dismissed proposed zone update (LT1={lt1_v}, LT2={lt2_v}) for 14 days.")
+    return {"status": "DISMISSED", "dismissed_zone_proposal": norm}
+
+
+@app.post("/api/zones/sync-intervals")
+def sync_zones_to_intervals():
+    cfg_snap = snapshot_config(cfg)
+    if not cfg_snap.intervals_api_key:
+        raise HTTPException(status_code=400, detail="Configure your Intervals.icu API Key in Settings & Logs first.")
+    _, _, _, cur_zones, _, _ = _get_engine_state(cfg_snap)
+    try:
+        client = IntervalsClient(cfg_snap.intervals_athlete_id or "0", cfg_snap.intervals_api_key)
+        res = client.update_run_hr_zones(
+            lthr_bpm=cur_zones["lt2_bpm"],
+            zones=cur_zones["zones"],
+            max_hr=cur_zones["max_hr_used"],
+        )
+        add_system_log("INFO", "zones", f"Synced active LT2 ({cur_zones['lt2_bpm']} bpm) & 5 HR zones to Intervals.icu sportSettings.")
+        return {"status": "SYNCED", "synced": True, **res}
+    except IntervalsAPIError as exc:
+        add_system_log("ERROR", "zones", f"Intervals.icu sportSettings zone sync failed: {exc}")
+        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc))
+    except Exception as exc:
+        add_system_log("ERROR", "zones", f"Intervals.icu sportSettings zone sync failed: {exc}")
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.post("/api/zones/tests")
+def log_hr_test_anchor(req: HrTestCreateRequest):
+    t_type = (req.test_type or "").strip().upper()
+    if t_type not in VALID_HR_TEST_TYPES:
+        raise HTTPException(status_code=400, detail=f"Invalid test_type '{t_type}'. Valid: {', '.join(sorted(VALID_HR_TEST_TYPES))}.")
+    if req.lt1_bpm is None and req.lt2_bpm is None:
+        raise HTTPException(status_code=400, detail="Provide at least one threshold value (LT1 bpm and/or LT2 bpm).")
+    if req.lt1_bpm is not None and not (90 <= int(req.lt1_bpm) <= 195):
+        raise HTTPException(status_code=400, detail="LT1 must be between 90 and 195 bpm.")
+    if req.lt2_bpm is not None and not (110 <= int(req.lt2_bpm) <= 215):
+        raise HTTPException(status_code=400, detail="LT2 must be between 110 and 215 bpm.")
+    if req.lt1_bpm is not None and req.lt2_bpm is not None and int(req.lt2_bpm) <= int(req.lt1_bpm) + 4:
+        raise HTTPException(status_code=400, detail="LT2 must be at least 5 bpm higher than LT1.")
+
+    entry = {
+        "id": f"test_{uuid.uuid4().hex[:8]}",
+        "test_date": req.test_date.isoformat(),
+        "test_type": t_type,
+        "lt1_bpm": int(req.lt1_bpm) if req.lt1_bpm is not None else None,
+        "lt2_bpm": int(req.lt2_bpm) if req.lt2_bpm is not None else None,
+        "max_hr_bpm": int(req.max_hr_bpm) if (req.max_hr_bpm is not None and 130 <= int(req.max_hr_bpm) <= 225) else None,
+        "source": "MANUAL",
+        "activity_id": None,
+        "notes": (req.notes or "").strip()[:200],
+    }
+    with CFG_LOCK:
+        anchors = list(cfg.hr_test_anchors or [])
+        anchors.insert(0, entry)
+        cfg.hr_test_anchors = normalize_hr_test_anchors(anchors)
+        cfg.dismissed_zone_proposal = None
+        persisted_dump = cfg.export_persisted()
+        out_anchors = list(cfg.hr_test_anchors)
+    save_settings(persisted_dump)
+    _invalidate_state_cache()
+    add_system_log("INFO", "zones", f"Logged {t_type} HR anchor on {entry['test_date']} (LT1={entry['lt1_bpm'] or '-'}, LT2={entry['lt2_bpm'] or '-'}).")
+    return {"status": "LOGGED", "test": entry, "hr_test_anchors": out_anchors}
+
+
+@app.delete("/api/zones/tests/{test_id}")
+def delete_hr_test_anchor(test_id: str):
+    tid = (test_id or "").strip()
+    with CFG_LOCK:
+        before = list(cfg.hr_test_anchors or [])
+        after = [t for t in before if str(t.get("id")) != tid]
+        if len(after) == len(before):
+            raise HTTPException(status_code=404, detail=f"Test anchor '{tid}' not found.")
+        cfg.hr_test_anchors = after
+        persisted_dump = cfg.export_persisted()
+    save_settings(persisted_dump)
+    _invalidate_state_cache()
+    add_system_log("INFO", "zones", f"Deleted HR test anchor '{tid}'.")
+    return {"status": "DELETED", "test_id": tid, "hr_test_anchors": after}
+
+
+@app.post("/api/zones/calibration-test/schedule")
+def schedule_calibration_test(req: CalibrationTestScheduleRequest):
+    t_type = (req.test_type or "").strip().upper()
+    if t_type not in VALID_CALIBRATION_TEST_TYPES:
+        raise HTTPException(status_code=400, detail=f"Invalid calibration test_type '{t_type}'.")
+    if req.scheduled_date < date.today():
+        raise HTTPException(status_code=400, detail="Scheduled calibration test date cannot be in the past.")
+    norm = normalize_scheduled_calibration_test({
+        "test_type": t_type,
+        "scheduled_date": req.scheduled_date.isoformat(),
+        "created_at": date.today().isoformat(),
+    })
+    with CFG_LOCK:
+        cfg.scheduled_calibration_test = norm
+        prompts = dict(cfg.dismissed_calibration_prompts or {})
+        prompts.pop(t_type, None)
+        cfg.dismissed_calibration_prompts = normalize_dismissed_calibration_prompts(prompts)
+        persisted_dump = cfg.export_persisted()
+    save_settings(persisted_dump)
+    _invalidate_state_cache()
+    add_system_log("INFO", "zones", f"Scheduled opt-in {t_type} calibration test on {norm['scheduled_date']}.")
+    return {"status": "SCHEDULED", "scheduled_calibration_test": norm}
+
+
+@app.delete("/api/zones/calibration-test")
+def cancel_or_dismiss_calibration_test(dismiss_type: Optional[str] = None):
+    with CFG_LOCK:
+        if dismiss_type:
+            dt_up = dismiss_type.strip().upper()
+            if dt_up in VALID_CALIBRATION_TEST_TYPES:
+                prompts = dict(cfg.dismissed_calibration_prompts or {})
+                prompts[dt_up] = date.today().isoformat()
+                cfg.dismissed_calibration_prompts = normalize_dismissed_calibration_prompts(prompts)
+        else:
+            cfg.scheduled_calibration_test = None
+        persisted_dump = cfg.export_persisted()
+    save_settings(persisted_dump)
+    _invalidate_state_cache()
+    return {"status": "UPDATED"}
 
 FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend")
 if os.path.isdir(FRONTEND_DIR):

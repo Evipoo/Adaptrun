@@ -7,7 +7,7 @@ import threading
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 import re
 from .models import ActivityIn, WellnessDay, RaceGoal, PrescriptionRecord, VALID_RUN_SPORTS
 
@@ -78,6 +78,26 @@ def init_db(db_path: str = DB_PATH) -> None:
                 window_days INTEGER NOT NULL,
                 duration_sec REAL NOT NULL,
                 distance_m REAL NOT NULL,
+                fetched_date TEXT NOT NULL
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS hr_curves (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                window_days INTEGER NOT NULL,
+                duration_sec REAL NOT NULL,
+                bpm REAL NOT NULL,
+                activity_id TEXT,
+                fetched_date TEXT NOT NULL
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS activity_streams (
+                activity_id TEXT PRIMARY KEY,
+                activity_date TEXT NOT NULL,
+                status TEXT NOT NULL,
+                sample_step_sec INTEGER NOT NULL DEFAULT 1,
+                payload TEXT NOT NULL,
                 fetched_date TEXT NOT NULL
             )
         """)
@@ -640,6 +660,184 @@ def load_pace_curve_points(db_path: str = DB_PATH) -> List[dict]:
         for r in rows
     ]
 
+
+def save_hr_curve_points(points: List[dict], db_path: Optional[str] = None) -> int:
+    """Replaces persisted Intervals.icu HR-curve anchor points in SQLite."""
+    conn = get_conn(DB_PATH if db_path is None else db_path)
+    saved = 0
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS hr_curves (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                window_days INTEGER NOT NULL,
+                duration_sec REAL NOT NULL,
+                bpm REAL NOT NULL,
+                activity_id TEXT,
+                fetched_date TEXT NOT NULL
+            )
+        """)
+        cur.execute("DELETE FROM hr_curves")
+        for pt in points:
+            try:
+                w_days = int(pt.get("window_days", 90))
+                dur_s = float(pt["duration_sec"])
+                bpm_v = float(pt["bpm"])
+                act_id = str(pt["activity_id"]).strip() if pt.get("activity_id") else None
+                f_date = str(pt.get("fetched_date") or date.today().isoformat())[:10]
+            except (KeyError, TypeError, ValueError):
+                continue
+            if dur_s <= 0 or not (60.0 <= bpm_v <= 230.0):
+                continue
+            cur.execute(
+                "INSERT INTO hr_curves (window_days, duration_sec, bpm, activity_id, fetched_date) VALUES (?, ?, ?, ?, ?)",
+                (w_days, round(dur_s, 1), round(bpm_v, 1), act_id, f_date),
+            )
+            saved += 1
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    _bump_db_version()
+    return saved
+
+
+def load_hr_curve_points(db_path: Optional[str] = None) -> List[dict]:
+    conn = get_conn(DB_PATH if db_path is None else db_path)
+    try:
+        rows = conn.execute(
+            "SELECT window_days, duration_sec, bpm, activity_id, fetched_date FROM hr_curves ORDER BY window_days ASC, duration_sec ASC"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        conn.close()
+    return [
+        {
+            "window_days": int(r["window_days"]),
+            "duration_sec": float(r["duration_sec"]),
+            "bpm": float(r["bpm"]),
+            "activity_id": str(r["activity_id"]) if r["activity_id"] else None,
+            "fetched_date": str(r["fetched_date"]),
+        }
+        for r in rows
+    ]
+
+
+def save_activity_streams(streams: List[dict], db_path: Optional[str] = None) -> int:
+    """Upserts cached per-activity telemetry streams (or UNAVAILABLE negative markers) in SQLite."""
+    if not streams:
+        return 0
+    conn = get_conn(DB_PATH if db_path is None else db_path)
+    saved = 0
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS activity_streams (
+                activity_id TEXT PRIMARY KEY,
+                activity_date TEXT NOT NULL,
+                status TEXT NOT NULL,
+                sample_step_sec INTEGER NOT NULL DEFAULT 1,
+                payload TEXT NOT NULL,
+                fetched_date TEXT NOT NULL
+            )
+        """)
+        for item in streams:
+            act_id = str(item.get("activity_id") or "").strip()
+            act_date = str(item.get("activity_date") or "")[:10]
+            status = str(item.get("status") or "OK").strip().upper()
+            if status not in ("OK", "UNAVAILABLE"):
+                status = "OK"
+            if not act_id or len(act_date) != 10:
+                continue
+            step_sec = max(1, int(item.get("sample_step_sec") or 1))
+            raw_payload = item.get("payload")
+            if isinstance(raw_payload, str):
+                payload_json = raw_payload
+            else:
+                payload_json = json.dumps(raw_payload if raw_payload is not None else {}, separators=(",", ":"))
+            f_date = str(item.get("fetched_date") or date.today().isoformat())[:10]
+            cur.execute(
+                "INSERT OR REPLACE INTO activity_streams (activity_id, activity_date, status, sample_step_sec, payload, fetched_date) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (act_id, act_date, status, step_sec, payload_json, f_date),
+            )
+            saved += 1
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    if saved > 0:
+        _bump_db_version()
+    return saved
+
+
+def load_activity_streams(cutoff_date: Optional[date] = None, db_path: Optional[str] = None) -> Dict[str, dict]:
+    """Returns `{activity_id: stream_payload_dict}` for cached status='OK' streams."""
+    conn = get_conn(DB_PATH if db_path is None else db_path)
+    try:
+        if cutoff_date is not None:
+            rows = conn.execute(
+                "SELECT activity_id, payload FROM activity_streams WHERE status = 'OK' AND activity_date >= ? ORDER BY activity_date ASC",
+                (cutoff_date.isoformat(),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT activity_id, payload FROM activity_streams WHERE status = 'OK' ORDER BY activity_date ASC"
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    finally:
+        conn.close()
+    out: Dict[str, dict] = {}
+    for r in rows:
+        try:
+            data = json.loads(r["payload"])
+            if isinstance(data, dict) and data.get("heartrate"):
+                out[str(r["activity_id"])] = data
+        except Exception:
+            continue
+    return out
+
+
+def load_cached_stream_ids(db_path: Optional[str] = None) -> set:
+    """Returns all activity IDs already cached (both OK and UNAVAILABLE) so unavailable runs are not re-fetched."""
+    conn = get_conn(DB_PATH if db_path is None else db_path)
+    try:
+        rows = conn.execute("SELECT activity_id FROM activity_streams").fetchall()
+    except sqlite3.OperationalError:
+        return set()
+    finally:
+        conn.close()
+    return {str(r["activity_id"]) for r in rows if r["activity_id"]}
+
+
+def prune_old_activity_streams(keep_days: int = 185, db_path: Optional[str] = None, today_ref: Optional[date] = None) -> int:
+    """Deletes cached streams older than `keep_days` to bound SQLite storage."""
+    ref_d = today_ref or date.today()
+    cutoff = (ref_d - timedelta(days=max(30, int(keep_days)))).isoformat()
+    conn = get_conn(DB_PATH if db_path is None else db_path)
+    deleted = 0
+    try:
+        cur = conn.execute("DELETE FROM activity_streams WHERE activity_date < ?", (cutoff,))
+        deleted = int(cur.rowcount or 0)
+        if deleted > 0:
+            conn.commit()
+    except sqlite3.OperationalError:
+        return 0
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    if deleted > 0:
+        _bump_db_version()
+    return deleted
+
 def create_sqlite_backup(dest_path: str, db_path: str = DB_PATH, scrub_secrets: bool = True) -> str:
     """
     Creates a WAL-safe atomic SQLite snapshot using sqlite3.Connection.backup().
@@ -876,6 +1074,11 @@ def clear_all_training_data(db_path: str = DB_PATH, clear_seed_races: bool = Fal
         cur.execute("DELETE FROM activities")
         cur.execute("DELETE FROM wellness")
         cur.execute("DELETE FROM pace_curves")
+        for opt_tbl in ("hr_curves", "activity_streams"):
+            try:
+                cur.execute(f"DELETE FROM {opt_tbl}")
+            except sqlite3.OperationalError:
+                pass
         if clear_seed_races:
             cur.execute("DELETE FROM races WHERE race_id IN ('r1', 'r2', 'r3')")
             cur.execute("DELETE FROM prescriptions")
@@ -901,6 +1104,11 @@ def replace_all_training_data(
         cur.execute("DELETE FROM activities")
         cur.execute("DELETE FROM wellness")
         cur.execute("DELETE FROM pace_curves")
+        for opt_tbl in ("hr_curves", "activity_streams"):
+            try:
+                cur.execute(f"DELETE FROM {opt_tbl}")
+            except sqlite3.OperationalError:
+                pass
         if clear_seed_races:
             cur.execute("DELETE FROM races WHERE race_id IN ('r1', 'r2', 'r3')")
             cur.execute("DELETE FROM prescriptions")

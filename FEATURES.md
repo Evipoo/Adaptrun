@@ -1,4 +1,4 @@
-# AdaptRun Engine — Canonical Feature Manifest (v5.11.0)
+# AdaptRun Engine — Canonical Feature Manifest (v5.12.0)
 
 Every release MUST preserve all items below and pass the modular regression test suite (`tests/`):
 
@@ -16,7 +16,7 @@ Every release MUST preserve all items below and pass the modular regression test
 - [x] Progressive Return-to-Run Gate (7d ramp-in after 1–6d `INJURY`/`ILLNESS` break; 14d ramp-in after $\ge 7$d break; caps sessions to reduced-volume `EASY_AEROBIC` at 50% $\rightarrow$ 75% volume) (v1.4)
 - [x] Adaptive Deload Detector (4+ consecutive strain days alert)
 - [x] **Dynamic 90-Day Athlete-Relative Baselines** (replaces static heavy-strength `30.0` NM and Long Run `75 min` cutoffs with `0.85 * median_90d_lower_strength_nm` and `max(65m, 1.35 * median_90d_run_duration_min)` with safe fallbacks) (v4.3)
-- [x] Accurate LTHR & Multi-Model HR Zones (auto-syncs Run LTHR & MaxHR from Intervals.icu `sportSettings`, manual LTHR override persisted in SQLite, 3 selectable zone models: Joe Friel `%LTHR`, Karvonen `%HRR`, `%MaxHR`, fixed non-discounted whole-run LTHR auto-estimator, and dynamic CS-fitted threshold pace passed into Sanitizer) (v2.0.3)
+- [x] Empirical LT1/LT2 & Multi-Model HR Zones (derives LT1 from steady flat cool runs' internal Minetti/GAP Pa:Hr decoupling <5%, LT2/LTHR from formal tests, 90d HR Curves/streams peak-effort math, and 365d fallback, plus sustained >=15s MaxHR; defaults to `EMPIRICAL_LT1_LT2` with Friel/Karvonen/%MaxHR fallbacks, propose-and-confirm governance, manual LT1/LT2 overrides, Lab/Field test anchors, opt-in calibration tests, and explicit push sync to Intervals.icu `sportSettings`) (v5.12.0)
 - [x] Global Modality Switcher (`HYBRID` / `HR_ONLY` / `PACE_ONLY`) + Non-Mutating Read/Simulation Endpoints (v2.2)
 
 ## Data Integrity, Compliance, Sync & Backtesting
@@ -155,3 +155,6 @@ Every release MUST preserve all items below and pass the modular regression test
 
 ## v5.11.0 — Mobile Calendar: Rolling View, Compact Block Weeks & Wrapping Header Chips
 - [x] **Mobile Calendar Rolling View & Block Toggle (`frontend/js/calendar.js`, `frontend/app.js`, `frontend/index.html`, `frontend/styles.css`)** (below 640px the Calendar opens on a Rolling list of yesterday, today and the next 7 days located from the server's `is_today`, one row per day with distance and duration once, `TODAY`/`DONE`/race/`SWAPPED`/weather markers and no TSS; tapping a row expands its full day detail inline (one at a time); one summary line replaces the four projection cards; Day Swap sits behind a `Swap days` button with an active-swap count and reset; a `Block` toggle shows one compact row per week with 2/4/8/12W presets; mode persists in `localStorage`; a `matchMedia` listener switches layouts without a reload; desktop grid, cards, weather strip and swap form unchanged; header status chips wrap instead of scrolling sideways; covered by Playwright browser tests in `tests/test_mobile_calendar_browser.py` via `requirements-dev.txt`) (v5.11.0)
+
+## v5.12.0 — Data-Driven LT1/LT2 & Personal HR Zones
+- [x] **Empirical `EMPIRICAL_LT1_LT2` Engine (`backend/hr_zones.py`, `backend/intervals_client.py`, `backend/database.py`, `frontend/js/hr_zones.js`)** (ingests Intervals.icu Run `hr-curves` and compacted 180-day per-activity telemetry streams into SQLite with 404 negative caching and 429 rate-limit backoff; derives sustained `>= 15s` MaxHR, 4-tier LT2 hierarchy, and LT1 ceiling via Minetti/GAP internal Pa:Hr decoupling gated by `<= 25 m/km` ascent and shade WBGT `< 22.3°C`; introduces propose-and-confirm governance with 14d dismissal, manual LT1/LT2 overrides, Lab/Field test log, opt-in GREEN calibration test prompts & post-sync detection, explicit PUT sync to Intervals.icu, and local stream Time-in-Zones recalculation) (v5.12.0)

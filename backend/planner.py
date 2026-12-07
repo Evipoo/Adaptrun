@@ -352,8 +352,8 @@ def evaluate_daily_adaptation(
 
     # 6. Heavy Lower-Body Strength Yesterday Guard (Neuromuscular Interference)
     heavy_strength_yest = bool(today_metrics.get("heavy_strength_yesterday", False)) and bool(getattr(cfg, "enable_heavy_strength_guard", True))
-    quality_types = {"THRESHOLD", "VO2MAX", "HILL_REPS", "TEMPO_Z3", "RACE_PACE_LONG", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING"}
-    downgradable_types = quality_types | {"LONG_RUN"}
+    quality_types = {"THRESHOLD", "VO2MAX", "HILL_REPS", "TEMPO_Z3", "RACE_PACE_LONG", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING", "CALIBRATION_LTHR_30M"}
+    downgradable_types = quality_types | {"LONG_RUN", "CALIBRATION_AET_60M"}
 
     if heavy_strength_yest and planned_type in quality_types:
         strain_points += 1
@@ -901,6 +901,58 @@ def _build_structured_workout_core(
             "scaling": scaling_meta,
         }
 
+    if wtype == "CALIBRATION_LTHR_30M":
+        wu_min, test_min, cd_min = 15, 30, 10
+        if dur_cap < 55:
+            cd_min = max(5, min(10, dur_cap - 40))
+            wu_min = max(5, min(15, dur_cap - test_min - cd_min))
+            if wu_min + test_min + cd_min > dur_cap:
+                test_min = max(20, dur_cap - wu_min - cd_min)
+        total_min = wu_min + test_min + cd_min
+        title = "30m LTHR Calibration Test"
+        return {
+            "title": title,
+            "duration_min": total_min,
+            "quality_min": float(test_min),
+            "summary": (
+                f"{wu_min}m WU @ {target_str('Z2')} | {test_min}m sustained max-even effort "
+                f"(last 20m avg HR = LT2; ignore pace) | {cd_min}m CD @ {target_str('Z1')}"
+            ),
+            "intervals_icu_syntax": with_header_notes(
+                f"Warmup\n- {wu_min}m Z2 HR\n\n"
+                f"30m LTHR Calibration Test\n- {test_min}m Z4 HR (Max even effort; final 20m avg HR = LTHR)\n\n"
+                f"Cooldown\n- {cd_min}m Z1 HR",
+                "Protocol: Run evenly all-out for 30 min; AdaptRun extracts final 20m avg HR as LT2",
+            ),
+            "scaling": scaling_meta,
+        }
+
+    if wtype == "CALIBRATION_AET_60M":
+        lt1_target = int(round(float(zones_info.get("lt1_bpm") or (z["Z2"]["hr_max"] if "Z2" in z else 150))))
+        wu_min, test_min, cd_min = 15, 60, 5
+        if dur_cap < 80:
+            wu_min = max(10, min(15, dur_cap - test_min - cd_min))
+            if wu_min + test_min + cd_min > dur_cap:
+                test_min = max(45, dur_cap - wu_min - cd_min)
+        total_min = wu_min + test_min + cd_min
+        title = "60m AeT Drift Test"
+        return {
+            "title": title,
+            "duration_min": total_min,
+            "quality_min": 0.0,
+            "summary": (
+                f"{wu_min}m WU @ {target_str('Z1')} | {test_min}m flat steady effort pinned near "
+                f"{lt1_target} bpm (Pa:Hr < 5% verifies LT1) | {cd_min}m CD @ {target_str('Z1')}"
+            ),
+            "intervals_icu_syntax": with_header_notes(
+                f"Warmup\n- {wu_min}m Z1 HR\n\n"
+                f"60m AeT Drift Test\n- {test_min}m Z2 HR (Steady flat effort near {lt1_target} bpm)\n\n"
+                f"Cooldown\n- {cd_min}m Z1 HR",
+                f"Protocol: Choose flat cool route; hold steady HR near {lt1_target} bpm for Pa:Hr drift test",
+            ),
+            "scaling": scaling_meta,
+        }
+
     if wtype == "REST":
         return {
             "title": "Rest & Autonomic Recovery",
@@ -1311,13 +1363,68 @@ def build_prescription_record(adaptation: dict, zones_info: dict) -> Prescriptio
     explicit_q = wo.get("quality_min")
 
     scaling_d = float((wo.get("scaling") or {}).get("target_race_distance_km") or 21.1)
+    if wtype == "CALIBRATION_LTHR_30M":
+        wu_min, test_min, cd_min = 15, 30, 10
+        if dur_cap < 55:
+            cd_min = max(5, min(10, dur_cap - 40))
+            wu_min = max(5, min(15, dur_cap - test_min - cd_min))
+            if wu_min + test_min + cd_min > dur_cap:
+                test_min = max(20, dur_cap - wu_min - cd_min)
+        total_min = wu_min + test_min + cd_min
+        title = "30m LTHR Calibration Test"
+        return {
+            "title": title,
+            "duration_min": total_min,
+            "quality_min": float(test_min),
+            "summary": (
+                f"{wu_min}m WU @ {target_str('Z2')} | {test_min}m sustained max-even effort "
+                f"(last 20m avg HR = LT2; ignore pace) | {cd_min}m CD @ {target_str('Z1')}"
+            ),
+            "intervals_icu_syntax": with_header_notes(
+                f"Warmup\n- {wu_min}m Z2 HR\n\n"
+                f"30m LTHR Calibration Test\n- {test_min}m Z4 HR (Max even effort; final 20m avg HR = LTHR)\n\n"
+                f"Cooldown\n- {cd_min}m Z1 HR",
+                "Protocol: Run evenly all-out for 30 min; AdaptRun extracts final 20m avg HR as LT2",
+            ),
+            "scaling": scaling_meta,
+        }
+
+    if wtype == "CALIBRATION_AET_60M":
+        lt1_target = int(round(float(zones_info.get("lt1_bpm") or (z["Z2"]["hr_max"] if "Z2" in z else 150))))
+        wu_min, test_min, cd_min = 15, 60, 5
+        if dur_cap < 80:
+            wu_min = max(10, min(15, dur_cap - test_min - cd_min))
+            if wu_min + test_min + cd_min > dur_cap:
+                test_min = max(45, dur_cap - wu_min - cd_min)
+        total_min = wu_min + test_min + cd_min
+        title = "60m AeT Drift Test"
+        return {
+            "title": title,
+            "duration_min": total_min,
+            "quality_min": 0.0,
+            "summary": (
+                f"{wu_min}m WU @ {target_str('Z1')} | {test_min}m flat steady effort pinned near "
+                f"{lt1_target} bpm (Pa:Hr < 5% verifies LT1) | {cd_min}m CD @ {target_str('Z1')}"
+            ),
+            "intervals_icu_syntax": with_header_notes(
+                f"Warmup\n- {wu_min}m Z1 HR\n\n"
+                f"60m AeT Drift Test\n- {test_min}m Z2 HR (Steady flat effort near {lt1_target} bpm)\n\n"
+                f"Cooldown\n- {cd_min}m Z1 HR",
+                f"Protocol: Choose flat cool route; hold steady HR near {lt1_target} bpm for Pa:Hr drift test",
+            ),
+            "scaling": scaling_meta,
+        }
+
     if wtype == "REST":
         target_z, q_min = "Z1", 0.0
     elif wtype == "RACE_EXECUTION":
         target_z = "Z4" if scaling_d <= 21.5 else ("Z3" if scaling_d <= 45.0 else "Z2")
         q_min = float(explicit_q) if explicit_q is not None else float(wo.get("duration_min", 60)) * 0.60
-    elif wtype in ("EASY_AEROBIC", "EASY_STRIDES", "LONG_RUN", "B2B_FATIGUE_RUN", "DOWNHILL_CONDITIONING"):
+    elif wtype in ("EASY_AEROBIC", "EASY_STRIDES", "LONG_RUN", "B2B_FATIGUE_RUN", "DOWNHILL_CONDITIONING", "CALIBRATION_AET_60M"):
         target_z, q_min = "Z2", 0.0
+    elif wtype == "CALIBRATION_LTHR_30M":
+        target_z = "Z4"
+        q_min = float(explicit_q) if explicit_q is not None else 25.0
     elif wtype == "RACE_PACE_LONG":
         target_z = "Z4" if scaling_d <= 25.0 else "Z3"
         q_min = float(explicit_q) if explicit_q is not None else max(12.0, float(wo.get("duration_min", 60)) * 0.25)

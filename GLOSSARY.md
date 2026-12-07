@@ -33,3 +33,11 @@ _Avoid_: Interval score, rep compliance
 **Quality Load Adjustment**:
 A one-shot, reversible target-TSS scaling modifier applied to the athlete's next quality workout at their explicit request from a **Rep-Split Debrief**; it scales main-set work volume without downgrading the workout archetype and expires after the next quality run or 10 days.
 _Avoid_: Quality downgrade, auto-stepdown
+
+
+## Lactate Threshold & Empirical Heart Rate Zones
+
+- **LT1 (First Lactate / Aerobic Threshold)**: The upper heart-rate boundary of steady aerobic metabolism (Zone 2 ceiling). Estimated empirically from flat (`<= 25 m/km` ascent), cool (`WBGT < 22.3°C`), steady non-interval runs (`>= 45 min`) whose internal **Pa:Hr Decoupling** remains below `5%`. When all qualifying runs stay under `5%`, the highest sustained HR observed is marked as a **Lower Bound Verified** (`LOWER_BOUND`) anchor.
+- **LT2 (Second Lactate Threshold / LTHR)**: Maximal Lactate Steady State / lactate turnpoint separating tempo endurance from supra-threshold work (Zone 4 ceiling). Derived via a 4-tier hierarchy: recent formal lab/field test (`<= 90d`) > sustained `90d` peak HR (`max(0.95*20m, 0.98*30m, 1.00*60m)`) > `365d` stale fallback > `88%` Heart Rate Reserve cold start.
+- **HR Curve**: Best sustained average heart-rate duration profile ingested from Intervals.icu (`/athlete/{id}/hr-curves`) and cross-checked with compacted local stream rolling windows (`15s`, `30s`, `20m`, `30m`, `60m`).
+- **Pa:Hr Decoupling**: Ratio comparing second-half vs first-half aerobic efficiency (`GAP m/s` divided by heart rate) after trimming the first `10 min` warmup and skipping stationary samples (`< 1.0 m/s`), used to gate endurance durability and pinpoint `LT1`.

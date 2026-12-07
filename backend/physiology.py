@@ -156,7 +156,7 @@ def evaluate_workout_compliance(
         reasons.append(f"Excessive over-distance ({total_dur:.0f}m vs {target_dur:.0f}m target).")
 
     # B. Easy / Long Run intensity discipline check
-    if wtype in ("EASY_AEROBIC", "LONG_RUN", "B2B_FATIGUE_RUN"):
+    if wtype in ("EASY_AEROBIC", "LONG_RUN", "B2B_FATIGUE_RUN", "CALIBRATION_AET_60M"):
         if tiz_total >= 15.0 and not act.cadence_lock_flagged:
             high_z_min = tiz.get("Z4", 0.0) + tiz.get("Z5", 0.0)
             high_pct = high_z_min / tiz_total
@@ -280,13 +280,13 @@ def evaluate_workout_compliance(
                 score -= 25.0
                 reasons.append(f"Low vert gain ({elev_gain:.0f}m) and low HR engagement for HILL_REPS.")
 
-    # F. Quality session (THRESHOLD / VO2MAX) execution check
-    elif wtype in ("THRESHOLD", "VO2MAX"):
-        target_z = "Z4" if wtype == "THRESHOLD" else "Z5"
-        expected_q_min = float(prescription.target_quality_min or (24.0 if wtype == "THRESHOLD" else 15.0))
+    # F. Quality session (THRESHOLD / VO2MAX / CALIBRATION_LTHR_30M) execution check
+    elif wtype in ("THRESHOLD", "VO2MAX", "CALIBRATION_LTHR_30M"):
+        target_z = "Z4" if wtype in ("THRESHOLD", "CALIBRATION_LTHR_30M") else "Z5"
+        expected_q_min = float(prescription.target_quality_min or (25.0 if wtype == "CALIBRATION_LTHR_30M" else (24.0 if wtype == "THRESHOLD" else 15.0)))
 
         if tiz_total >= 15.0:
-            achieved_q_min = tiz.get("Z4", 0.0) + tiz.get("Z5", 0.0) if wtype == "THRESHOLD" else tiz.get("Z5", 0.0)
+            achieved_q_min = tiz.get("Z4", 0.0) + tiz.get("Z5", 0.0) if target_z == "Z4" else tiz.get("Z5", 0.0)
             q_ratio = achieved_q_min / max(5.0, expected_q_min)
             if q_ratio < 0.50:
                 score -= 40.0
@@ -1347,138 +1347,57 @@ def estimate_lthr_and_zones(
     cfg: EngineConfig,
     lookback_days: int = 90,
     pace_curve_points: Optional[List[dict]] = None,
+    hr_curve_points: Optional[List[dict]] = None,
+    activity_streams: Optional[Dict[str, dict]] = None,
+    prescriptions: Optional[List[PrescriptionRecord]] = None,
+    reference_date: Optional[date] = None,
 ) -> dict:
     """
-    LTHR & 5-Zone HR/Pace Engine (v2.0.3):
-    - Uses locked LTHR override (manual or synced from Intervals.icu sportSettings) when cfg.lthr_override_bpm > 0.
-    - Otherwise uses heuristic Auto-LTHR blend weights:
-        1. Peak sustained whole-run avg_hr (>=20 min, NO double-penalizing 0.95 discount) [45%]
-        2. Top-15% fastest steady runs (>=20 min) median avg_hr [25%]
-        3. Karvonen 88% HRR physiological anchor [30%]
-      with a heuristic floor of 80% HRR so easy base blocks don't artificially collapse LTHR.
-    - Supports 3 HR zone models: FRIEL_LTHR (Joe Friel %LTHR), KARVONEN_HRR (%HRR), PCT_MAX_HR (%MaxHR).
+    Empirical Two-Threshold HR & 5-Zone Engine (EMPIRICAL_LT1_LT2 + legacy models):
+    - Evaluates personal LT1 (Z2 ceiling via Pa:Hr Decoupling) and LT2 (LTHR via 4-tier sustained-effort hierarchy)
+      alongside sustained >= 15s Max HR from HR Curves and cached telemetry streams.
+    - Supports EMPIRICAL_LT1_LT2 (default narrow-Z4 model), FRIEL_LTHR, KARVONEN_HRR, and PCT_MAX_HR.
     - Pairs HR zones with 2-Parameter Hyperbolic Critical Speed pace zones using heuristic CS pace multipliers
       (Z4 fast boundary anchored at 1.00x CS; Z5 strictly faster than CS).
     """
-    rhrs = [w.rhr for w in wellness[-60:] if w.rhr is not None]
-    rhr_base = statistics.mean(rhrs) if rhrs else float(cfg.resting_hr_default)
+    from .hr_zones import evaluate_hr_zones_full
 
-    valid_runs = []
-    if activities:
-        latest_date = max(a.activity_date for a in activities)
-        cutoff = latest_date - timedelta(days=lookback_days)
-        valid_runs = [
-            a for a in activities
-            if a.sport_type in VALID_RUN_SPORTS
-            and a.activity_date >= cutoff
-            and not a.cadence_lock_flagged
-            and not a.gps_spike_flagged
-            and a.avg_hr is not None
-        ]
+    hr_res = evaluate_hr_zones_full(
+        activities=activities,
+        wellness=wellness,
+        cfg=cfg,
+        hr_curve_points=hr_curve_points,
+        activity_streams=activity_streams,
+        prescriptions=prescriptions,
+        reference_date=reference_date,
+    )
 
-    observed_max = max([a.max_hr for a in valid_runs if a.max_hr] + [float(cfg.max_hr_default)])
-    max_hr_used = int(round(observed_max))
-
-    if cfg.lthr_override_bpm and cfg.lthr_override_bpm > 0:
-        lthr = int(round(cfg.lthr_override_bpm))
-        lthr_source = cfg.lthr_source if cfg.lthr_source in ("MANUAL", "INTERVALS_ICU") else "MANUAL"
-        confidence = "LOCKED"
-    elif not valid_runs:
-        lthr = int(round(rhr_base + 0.88 * (observed_max - rhr_base)))
-        lthr_source = "AUTO"
-        confidence = "LOW"
-    else:
-        # 1. Peak sustained >=20m whole-session avg_hr (no 0.95 discount since avg_hr already includes WU/CD/rests)
-        sustained = [a.avg_hr for a in valid_runs if a.duration_min >= 20.0]
-        est_peak20 = round(max(sustained), 1) if sustained else None
-
-        # 2. Fastest 15% of runs >=20m (avoids Zone 2 aerobic dilution)
-        timed = [a for a in valid_runs if a.duration_min >= 20.0 and (a.gap_sec_km or a.avg_pace_sec_km)]
-        timed.sort(key=lambda a: a.gap_sec_km or a.avg_pace_sec_km)
-        top_n = max(1, int(math.ceil(len(timed) * 0.15)))
-        top_efforts = timed[:top_n]
-        est_inflection = round(statistics.median([a.avg_hr for a in top_efforts]), 1) if top_efforts else None
-
-        # 3. Karvonen 88% HRR physiological anchor
-        est_karvonen = round(rhr_base + 0.88 * (observed_max - rhr_base), 1)
-
-        parts = []
-        if est_peak20:
-            parts.append((est_peak20, 0.45))
-        if est_inflection:
-            parts.append((est_inflection, 0.25))
-        parts.append((est_karvonen, 0.30))
-
-        total_w = sum(w for _, w in parts)
-        blended = sum(v * w for v, w in parts) / total_w
-        # Physiological floor: 80% HRR prevents easy-only base phases from collapsing LTHR
-        lthr_floor = rhr_base + 0.80 * (observed_max - rhr_base)
-        lthr = int(round(max(blended, lthr_floor)))
-        lthr_source = "AUTO"
-        confidence = "HIGH" if (est_peak20 and est_inflection and len(valid_runs) >= 15) else "MEDIUM"
-
-    # Build 5-Zone HR Model
-    model = (cfg.hr_zone_model or "FRIEL_LTHR").upper()
-    if model == "KARVONEN_HRR":
-        hrr = max(40.0, observed_max - rhr_base)
-        def khr(pct: float) -> int:
-            return int(round(rhr_base + pct * hrr))
-        hr_zones = [
-            {"zone": "Z1", "name": "Recovery", "hr_min": 0, "hr_max": khr(0.60), "hybrid_metric": "HR"},
-            {"zone": "Z2", "name": "Aerobic Base", "hr_min": khr(0.60) + 1, "hr_max": khr(0.70), "hybrid_metric": "HR"},
-            {"zone": "Z3", "name": "Tempo / Aerobic Power", "hr_min": khr(0.70) + 1, "hr_max": khr(0.80), "hybrid_metric": "HR"},
-            {"zone": "Z4", "name": "Lactate Threshold", "hr_min": khr(0.80) + 1, "hr_max": khr(0.90), "hybrid_metric": "PACE"},
-            {"zone": "Z5", "name": "VO2max / Speed", "hr_min": khr(0.90) + 1, "hr_max": max_hr_used, "hybrid_metric": "PACE"},
-        ]
-    elif model == "PCT_MAX_HR":
-        def mhr(pct: float) -> int:
-            return int(round(pct * observed_max))
-        hr_zones = [
-            {"zone": "Z1", "name": "Recovery", "hr_min": 0, "hr_max": mhr(0.60), "hybrid_metric": "HR"},
-            {"zone": "Z2", "name": "Aerobic Base", "hr_min": mhr(0.60) + 1, "hr_max": mhr(0.70), "hybrid_metric": "HR"},
-            {"zone": "Z3", "name": "Tempo / Aerobic Power", "hr_min": mhr(0.70) + 1, "hr_max": mhr(0.80), "hybrid_metric": "HR"},
-            {"zone": "Z4", "name": "Lactate Threshold", "hr_min": mhr(0.80) + 1, "hr_max": mhr(0.90), "hybrid_metric": "PACE"},
-            {"zone": "Z5", "name": "VO2max / Speed", "hr_min": mhr(0.90) + 1, "hr_max": max_hr_used, "hybrid_metric": "PACE"},
-        ]
-    else:
-        model = "FRIEL_LTHR"
-        z1_max = int(round(lthr * 0.84))
-        z2_max = max(z1_max + 2, int(round(lthr * 0.89)))
-        z3_max = max(z2_max + 2, int(round(lthr * 0.94)))
-        z4_max = max(z3_max + 2, lthr - 1)
-        hr_zones = [
-            {"zone": "Z1", "name": "Recovery", "hr_min": 0, "hr_max": z1_max, "hybrid_metric": "HR"},
-            {"zone": "Z2", "name": "Aerobic Base", "hr_min": z1_max + 1, "hr_max": z2_max, "hybrid_metric": "HR"},
-            {"zone": "Z3", "name": "Tempo / Aerobic Power", "hr_min": z2_max + 1, "hr_max": z3_max, "hybrid_metric": "HR"},
-            {"zone": "Z4", "name": "Lactate Threshold", "hr_min": z3_max + 1, "hr_max": z4_max, "hybrid_metric": "PACE"},
-            {"zone": "Z5", "name": "VO2max / Speed", "hr_min": z4_max + 1, "hr_max": max(max_hr_used, z4_max + 5), "hybrid_metric": "PACE"},
-        ]
-
-    cs_fit = fit_critical_speed_model(activities, pace_curve_points=pace_curve_points)
+    cs_fit = fit_critical_speed_model(activities, pace_curve_points=pace_curve_points, reference_date=reference_date)
     cs_pace = cs_fit["cs_pace_sec_km"]
 
     # Heuristic CS pace zone multipliers (Z4 upper/fast boundary anchored at 1.00x CS; Z5 strictly faster than CS)
     pace_multipliers = [(1.29, 1.45), (1.16, 1.28), (1.08, 1.15), (1.00, 1.07), (0.86, 0.99)]
-    for z, (lo, hi) in zip(hr_zones, pace_multipliers):
-        z["pace_fast_sec"] = round(cs_pace * lo, 1)
-        z["pace_slow_sec"] = round(cs_pace * hi, 1)
-        z["pace_fast"] = _fmt_pace(z["pace_fast_sec"])
-        z["pace_slow"] = _fmt_pace(z["pace_slow_sec"])
+
+    def _attach_paces(z_list: List[dict]) -> None:
+        for z, (lo, hi) in zip(z_list, pace_multipliers):
+            z["pace_fast_sec"] = round(cs_pace * lo, 1)
+            z["pace_slow_sec"] = round(cs_pace * hi, 1)
+            z["pace_fast"] = _fmt_pace(z["pace_fast_sec"])
+            z["pace_slow"] = _fmt_pace(z["pace_slow_sec"])
+
+    _attach_paces(hr_res["zones"])
+    prop = hr_res.get("pending_proposal")
+    if isinstance(prop, dict) and prop.get("has_proposal") and isinstance(prop.get("proposed_zones"), list):
+        _attach_paces(prop["proposed_zones"])
 
     return {
-        "lthr_bpm": lthr,
-        "lthr_source": lthr_source,
-        "hr_zone_model": model,
-        "max_hr_used": max_hr_used,
-        "rhr_base": round(rhr_base, 1),
+        **hr_res,
         "cs_speed_ms": cs_fit["cs_speed_ms"],
         "cs_pace_sec_km": cs_pace,
         "cs_pace_fmt": cs_fit["cs_pace_fmt"],
         "d_prime_m": cs_fit["d_prime_m"],
         "cs_model": cs_fit["cs_model"],
         "cs_points_used": cs_fit["cs_points_used"],
-        "confidence": confidence,
-        "zones": hr_zones,
     }
 
 def compute_adaptive_deload_status(daily_metrics: List[dict], cfg: EngineConfig) -> dict:

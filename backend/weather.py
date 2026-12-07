@@ -1,3 +1,4 @@
+import inspect
 import json
 import math
 import threading
@@ -535,10 +536,11 @@ def backfill_activities_ambient_weather(
     lon: float,
     default_hour: int = 6,
     timeout: int = 10,
+    lookback_days: int = 90,
 ) -> int:
     """
     Backfills missing `temp_c` / `dew_point_c` on outdoor running activities within the last
-    90 days using Open-Meteo's Historical Weather Archive API at `default_hour`.
+    `lookback_days` (default 90; 180 when backfilling LT1 WBGT gates) using Open-Meteo's Historical Weather Archive API at `default_hour`.
     Returns the number of activities updated; swallows network/HTTP failures gracefully.
     """
     try:
@@ -550,7 +552,7 @@ def backfill_activities_ambient_weather(
         return 0
 
     today = date.today()
-    cutoff = today - timedelta(days=90)
+    cutoff = today - timedelta(days=max(1, int(lookback_days)))
     candidates = []
     for act in activities or []:
         if getattr(act, "sport_type", None) not in ("Run", "TrailRun"):
@@ -648,7 +650,7 @@ def fetch_weather_for_config(cfg_snap) -> Optional[dict]:
     )
 
 
-def maybe_backfill_activities_weather(activities: list, cfg_snap) -> int:
+def maybe_backfill_activities_weather(activities: list, cfg_snap, lookback_days: int = 180) -> int:
     """Safely backfills ambient temp/dew point on imported activities when weather coordinates are configured."""
     if not (
         getattr(cfg_snap, "weather_enabled", False)
@@ -657,11 +659,15 @@ def maybe_backfill_activities_weather(activities: list, cfg_snap) -> int:
     ):
         return 0
     try:
+        params = inspect.signature(backfill_activities_ambient_weather).parameters
+        kwargs = {"default_hour": cfg_snap.preferred_run_hour}
+        if "lookback_days" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kwargs["lookback_days"] = lookback_days
         return backfill_activities_ambient_weather(
             activities,
             cfg_snap.weather_lat,
             cfg_snap.weather_lon,
-            default_hour=cfg_snap.preferred_run_hour,
+            **kwargs,
         )
     except Exception:
         return 0

@@ -13,10 +13,12 @@ from .config import EngineConfig, CFG_LOCK, snapshot_config
 from .database import (
     DB_PATH, load_activities, load_wellness, load_races, load_prescriptions,
     save_activities, save_wellness, save_races, prune_missing_icu_races, save_prescriptions, save_settings,
-    save_pace_curve_points, load_pace_curve_points, create_rolling_backup, inspect_sqlite_counts
+    save_pace_curve_points, load_pace_curve_points, save_hr_curve_points, load_hr_curve_points,
+    load_activity_streams, create_rolling_backup, inspect_sqlite_counts
 )
 from .periodization import assemble_adaptation_bundle, build_14day_schedule
-from .intervals_client import IntervalsClient
+from .intervals_client import IntervalsClient, backfill_activity_streams
+from .hr_zones import enrich_activities_with_stream_pahr, apply_local_stream_time_in_zones
 from .sanitizer import sanitize_activity
 from .physiology import (
     compute_daily_metrics, estimate_lthr_and_zones, estimate_threshold_pace_prefit,
@@ -346,6 +348,12 @@ def run_focus_delta_sync(
         acts, well = client.fetch_multi_year(oldest, today)
         if acts:
             save_activities(acts, db_path=db_path)
+            try:
+                backfill_activity_streams(
+                    client, acts, db_path=db_path, max_per_sync=4, window_days=180, sleep_sec=0.1, today_ref=today
+                )
+            except Exception:
+                pass
         if well:
             save_wellness(well, db_path=db_path)
 
@@ -361,6 +369,13 @@ def run_focus_delta_sync(
         }
 
         new_act_count = len(set(after_acts.keys()) - set(before_acts.keys()))
+        if new_act_count > 0:
+            try:
+                hc_pts = client.fetch_run_hr_curves()
+                if hc_pts:
+                    save_hr_curve_points(hc_pts, db_path=db_path)
+            except Exception:
+                pass
         acts_changed = before_acts != after_acts
         well_changed = before_well != after_well
         changed = bool(acts_changed or well_changed)
@@ -413,13 +428,19 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
     try:
         client = IntervalsClient(cfg_snap.intervals_athlete_id or "0", cfg_snap.intervals_api_key)
         acts, well = client.fetch_multi_year(today - timedelta(days=7), today)
-        maybe_backfill_activities_weather(acts, cfg_snap)
+        maybe_backfill_activities_weather(acts, cfg_snap, lookback_days=180)
         save_activities(acts)
         save_wellness(well)
         try:
             pc_pts = client.fetch_run_pace_curves()
             if pc_pts:
                 save_pace_curve_points(pc_pts)
+        except Exception:
+            pass
+        try:
+            hc_pts = client.fetch_run_hr_curves()
+            if hc_pts:
+                save_hr_curve_points(hc_pts, db_path=DB_PATH)
         except Exception:
             pass
         if cfg_snap.sync_intervals_races:
@@ -433,17 +454,46 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
                 pass
 
         raw_all = load_activities()
+        try:
+            backfill_activity_streams(
+                client, raw_all, db_path=DB_PATH, max_per_sync=6, window_days=180, sleep_sec=0.1, today_ref=today
+            )
+        except Exception:
+            pass
         pace_curves = load_pace_curve_points()
-        prefit_pace = estimate_threshold_pace_prefit(raw_all, cfg_snap, pace_curve_points=pace_curves)
-        all_acts = [sanitize_activity(a, cfg_snap, threshold_pace_sec_km=prefit_pace) for a in raw_all]
+        hr_curves = load_hr_curve_points(db_path=DB_PATH)
+        act_streams = load_activity_streams(cutoff_date=today - timedelta(days=185), db_path=DB_PATH)
+        raw_enriched = enrich_activities_with_stream_pahr(raw_all, act_streams)
+        prefit_pace = estimate_threshold_pace_prefit(raw_enriched, cfg_snap, pace_curve_points=pace_curves)
+        all_acts = [sanitize_activity(a, cfg_snap, threshold_pace_sec_km=prefit_pace) for a in raw_enriched]
         all_well = load_wellness()
 
         today_w = next((w for w in all_well if w.day == today), None)
         biometrics_missing = (today_w is None) or (today_w.hrv_rmssd is None) or (today_w.sleep_hours is None)
 
         races_pre = load_races()
-        zones = estimate_lthr_and_zones(all_acts, all_well, cfg_snap, pace_curve_points=pace_curves)
-        metrics = compute_daily_metrics(all_well, all_acts, cfg_snap, prescriptions=load_prescriptions(), zones_info=zones, extend_to_today=True, races=races_pre, today_ref=today)
+        prescriptions_pre = load_prescriptions()
+        zones = estimate_lthr_and_zones(
+            all_acts,
+            all_well,
+            cfg_snap,
+            pace_curve_points=pace_curves,
+            hr_curve_points=hr_curves,
+            activity_streams=act_streams,
+            prescriptions=prescriptions_pre,
+            reference_date=today,
+        )
+        apply_local_stream_time_in_zones(all_acts, act_streams, zones)
+        metrics = compute_daily_metrics(
+            all_well,
+            all_acts,
+            cfg_snap,
+            prescriptions=prescriptions_pre,
+            zones_info=zones,
+            extend_to_today=True,
+            races=races_pre,
+            today_ref=today,
+        )
         if not metrics:
             with _SCHEDULER_LOCK:
                 _scheduler_state["last_run_date"] = today_str

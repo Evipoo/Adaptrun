@@ -604,6 +604,49 @@ def select_optimal_workout(
         }
         return adaptation
 
+    # Opt-in scheduled HR/AeT calibration test swap (strictly gated to GREEN readiness outside Taper/Deload/Recovery)
+    sched_cal = getattr(cfg, "scheduled_calibration_test", None)
+    deferred_cal_note = None
+    if isinstance(sched_cal, dict) and sched_cal.get("scheduled_date") == target_day.isoformat():
+        t_type = str(sched_cal.get("test_type") or "").upper()
+        cal_wt = "CALIBRATION_LTHR_30M" if t_type == "LTHR_30M" else ("CALIBRATION_AET_60M" if t_type == "AET_DRIFT_60M" else None)
+        post_race_on = bool(today_metrics.get("post_race_recovery_active", False))
+        blocked_cal_phase = phase_bucket in ("TAPER", "RECOVERY") or is_deload
+        if cal_wt:
+            if readiness_sev == 0 and day_role != "UNAVAILABLE" and max_dur_min >= 40 and not rtr_active and not post_race_on and not blocked_cal_phase:
+                adaptation = evaluate_daily_adaptation(
+                    today_metrics,
+                    recent_metrics,
+                    cal_wt,
+                    zones_info,
+                    cfg,
+                    target_race_distance_km=dist_km,
+                    macrocycle_phase=macrocycle_phase,
+                    weather_info=weather_info,
+                    modality_override=modality_override,
+                    max_duration_cap_min=max(max_dur_min, 80 if cal_wt == "CALIBRATION_AET_60M" else 55),
+                    week_target_km=week_target_km,
+                    indoor_treadmill=indoor_treadmill,
+                    heat_acclimation_pct=heat_acclimation_pct,
+                )
+                adaptation["tid_7d"] = tid_7d
+                adaptation["week_progress"] = state_vector.get("week_progress")
+                adaptation["selection_rationale"] = {
+                    "selected_type": adaptation["adapted_type"],
+                    "day_role": day_role,
+                    "max_duration_min": max_dur_min,
+                    "pin_honored": True,
+                    "pin_override_reason": None,
+                    "tid_guard_active": False,
+                    "summary": f"Scheduled opt-in calibration test ({adaptation['workout']['title']}) — readiness GREEN.",
+                    "score_breakdown": [{"workout_type": cal_wt, "score": 98.0, "reasons": ["Scheduled opt-in calibration test"]}],
+                    "top_alternative": None,
+                    "tid_7d": tid_7d,
+                    "stimulus_recency": rec,
+                }
+                return adaptation
+            deferred_cal_note = f"Scheduled calibration test ({t_type}) deferred due to readiness/phase safety gate."
+
     # Hard gates per candidate
     blocked: Dict[str, str] = {}
     pin_override_reason: Optional[str] = None
@@ -993,6 +1036,8 @@ def select_optimal_workout(
 
     if pin_override_reason and pin_override_reason not in adaptation["triggers"]:
         adaptation["triggers"].insert(0, pin_override_reason)
+    if deferred_cal_note and deferred_cal_note not in adaptation["triggers"]:
+        adaptation["triggers"].append(deferred_cal_note)
     if adherence_profile and (adherence_profile.get("compliance_throttle") or adherence_profile.get("compliance_warning")) and adherence_profile.get("coaching_cue"):
         cue = adherence_profile["coaching_cue"]
         if cue not in adaptation["triggers"]:
@@ -1046,6 +1091,10 @@ def estimate_workout_load_and_tid(workout_type: str, duration_min: float) -> Tup
         return round(dur * 1.32, 1), round(dur * 1.22, 1), (round(dur * 0.52, 1), round(dur * 0.10, 1), round(dur * 0.38, 1))
     if wt == "VO2MAX":
         return round(dur * 1.38, 1), round(dur * 1.30, 1), (round(dur * 0.58, 1), round(dur * 0.08, 1), round(dur * 0.34, 1))
+    if wt == "CALIBRATION_LTHR_30M":
+        return round(dur * 1.35, 1), round(dur * 1.25, 1), (round(dur * 0.45, 1), round(dur * 0.05, 1), round(dur * 0.50, 1))
+    if wt == "CALIBRATION_AET_60M":
+        return round(dur * 0.90, 1), round(dur * 0.90, 1), (round(dur * 0.94, 1), round(dur * 0.06, 1), 0.0)
     if wt == "RACE_PACE_LONG":
         return round(dur * 1.05, 1), round(dur * 1.05, 1), (round(dur * 0.72, 1), round(dur * 0.22, 1), round(dur * 0.06, 1))
     # LONG_RUN

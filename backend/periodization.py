@@ -1912,11 +1912,11 @@ def _advance_recency(rec: dict, executed_type: str) -> dict:
     wt = (executed_type or "REST").upper()
     if wt == "REST":
         nxt["days_since_rest"] = 1
-    if wt in LONG_TYPES or wt in ("RACE_EXECUTION", "B2B_FATIGUE_RUN"):
+    if wt in LONG_TYPES or wt in ("RACE_EXECUTION", "B2B_FATIGUE_RUN", "CALIBRATION_AET_60M"):
         nxt["days_since_long_run"] = 1
-    if wt in HIGH_INTENSITY_TYPES or wt in ("TEMPO_Z3", "RACE_EXECUTION", "DOWNHILL_CONDITIONING"):
+    if wt in HIGH_INTENSITY_TYPES or wt in ("TEMPO_Z3", "RACE_EXECUTION", "DOWNHILL_CONDITIONING", "CALIBRATION_LTHR_30M"):
         nxt["days_since_high_intensity"] = 1
-    if wt == "THRESHOLD":
+    if wt in ("THRESHOLD", "CALIBRATION_LTHR_30M"):
         nxt["days_since_threshold"] = 1
     elif wt == "VO2MAX":
         nxt["days_since_vo2max"] = 1
@@ -2357,7 +2357,7 @@ def _estimate_workout_distance_km(
     z3_s = (float(z_map["Z3"]["pace_fast_sec"]) + float(z_map["Z3"]["pace_slow_sec"])) / 2.0 if "Z3" in z_map else 290.0
     z4_s = (float(z_map["Z4"]["pace_fast_sec"]) + float(z_map["Z4"]["pace_slow_sec"])) / 2.0 if "Z4" in z_map else 260.0
 
-    if wt in ("THRESHOLD", "VO2MAX", "HILL_REPS"):
+    if wt in ("THRESHOLD", "VO2MAX", "HILL_REPS", "CALIBRATION_LTHR_30M"):
         eff_pace = z2_s * 0.55 + z4_s * 0.45
     elif wt in ("TEMPO_Z3", "RACE_PACE_LONG"):
         eff_pace = z2_s * 0.65 + z3_s * 0.35

@@ -46,7 +46,9 @@ def test_v591_js_markup_and_version_bump():
     sw = _read_fe("sw.js")
 
     assert "const keySlots = slots.filter(" in today_js
-    assert '<h3><span>LTHR: ${z.lthr_bpm} bpm</span><span' in app_js
+    hr_zones_js = _read_fe("js", "hr_zones.js")
+    assert "<span>LT1: ${escHtml(lt1Bpm)} bpm &middot; LT2 (LTHR): ${escHtml(lt2Bpm)} bpm</span>" in hr_zones_js
+    assert 'display:inline-flex;gap:6px;flex-wrap:wrap' in hr_zones_js
     assert 'style="color:var(--text-soft);font-weight:600;"' in app_js
     assert 'style="font-size:0.74rem;color:var(--text-soft);font-weight:700;margin-bottom:6px;"' in cal_js
     assert 'id="raceGpxInput" accept=".gpx,application/gpx+xml" style="max-width:220px;"' in plan_js

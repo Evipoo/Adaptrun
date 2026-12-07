@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="AdaptRun" />
-  <title>AdaptRun Engine v5.11.0</title>
+  <title>AdaptRun Engine v5.12.0</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="stylesheet" href="/static/styles.css" />
@@ -17,7 +17,7 @@
   <header class="topbar">
     <div class="brand">
       <img src="/static/icon.svg" class="brand-mark" alt="" aria-hidden="true" />
-      <h1>AdaptRun <span class="ver">v5.11.0</span></h1>
+      <h1>AdaptRun <span class="ver">v5.12.0</span></h1>
     </div>
 
     <nav class="tabs" aria-label="Primary Navigation">
@@ -101,6 +101,8 @@
                   <option value="LONG_RUN">Override: Long Run</option>
                   <option value="RACE_PACE_LONG">Override: Race-Pace Long</option>
                   <option value="EASY_AEROBIC">Override: Easy Aerobic</option>
+                  <option value="CALIBRATION_LTHR_30M">Override: 30m LTHR Calibration Test</option>
+                  <option value="CALIBRATION_AET_60M">Override: 60m AeT Drift Test</option>
                   <option value="REST">Override: Rest</option>
                 </select>
               </div>
@@ -113,6 +115,7 @@
         </div>
       </div>
 
+      <div id="calibrationPromptBannerToday" style="display:none;"></div>
       <div id="lastExecutionStrip" style="display:none;"></div>
       <div id="weeklyReviewCard" style="display:none;"></div>
       <div id="todayWeekProgress"></div>
@@ -387,8 +390,11 @@
     <section id="lab" class="tab-panel">
       <div class="card">
         <div id="lthrSummary"></div>
+        <div id="zoneProposalCard" style="display:none;"></div>
+        <div id="calibrationPromptBannerLab" style="display:none;"></div>
         <div id="dynamicBaselinesBox" class="kpi-sub" style="margin-bottom:10px;"></div>
         <div class="table-wrap"><table id="zonesTable"></table></div>
+        <div id="hrEvidenceDrawer" style="margin-top:10px;"></div>
       </div>
 
       <div class="card">
@@ -422,9 +428,11 @@
             <div class="cal-group-title">Heart Rate &amp; Zones</div>
             <div class="slider-row"><span>Max HR (bpm)</span><input id="calMaxHr" type="range" min="155" max="215" step="1" value="190"><strong id="calMaxHrVal">190</strong></div>
             <div class="form-row" style="margin-bottom:4px;">
-              <div class="form-group"><label>LTHR Override (0 = Auto)</label><input id="calLthrOverride" type="number" min="0" max="215" step="1" value="0" style="width:125px"/></div>
+              <div class="form-group"><label>LT1 Override (0 = Auto)</label><input id="calLt1Override" type="number" min="0" max="215" step="1" value="0" style="width:115px"/></div>
+              <div class="form-group"><label>LTHR (LT2) Override (0 = Auto)</label><input id="calLthrOverride" type="number" min="0" max="215" step="1" value="0" style="width:125px"/></div>
               <div class="form-group" style="flex:1;"><label>HR Zone Model</label>
                 <select id="calHrZoneModel">
+                  <option value="EMPIRICAL_LT1_LT2">Empirical LT1 + LT2 (Personal Data)</option>
                   <option value="FRIEL_LTHR">Joe Friel (% LTHR)</option>
                   <option value="KARVONEN_HRR">Karvonen (% HR Reserve)</option>
                   <option value="PCT_MAX_HR">% Max HR (Standard 5-Zone)</option>

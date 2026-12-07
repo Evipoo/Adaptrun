@@ -175,6 +175,7 @@ export async function saveCalibration() {
       tau1_fitness: parseFloat(document.getElementById("calTau1").value),
       tau2_fatigue: parseFloat(document.getElementById("calTau2").value),
       max_hr_default: parseInt(document.getElementById("calMaxHr").value, 10),
+      lt1_override_bpm: parseInt((document.getElementById("calLt1Override") || {}).value, 10) || 0,
       lthr_override_bpm: parseInt(document.getElementById("calLthrOverride").value, 10) || 0,
       hr_zone_model: document.getElementById("calHrZoneModel").value,
       metabolic_chronic_floor: parseFloat(document.getElementById("calSysFloor").value),

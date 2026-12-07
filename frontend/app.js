@@ -1,4 +1,4 @@
-// AdaptRun Engine v5.11.0 — ES Module Entrypoint & Coordinator
+// AdaptRun Engine v5.12.0 — ES Module Entrypoint & Coordinator
 import {
   state, FOCUS_SYNC_COOLDOWN_MS, localIsoDate, escHtml, showToast,
   updateActivePreset, updateOverridePill, suggestExpectedRpe,
@@ -31,6 +31,12 @@ import {
   renderSandboxAdaptation, renderDurabilityLog, renderNigglePatterns, syncSliders, runSimulation, applyPreset,
   saveCalibration, applySuggestedFloors, applyRecommendedThresholds, initLabListeners,
 } from "./js/lab.js";
+import {
+  renderLabHrZonesSection, renderCalibrationPromptBanner,
+  applyZoneProposal, dismissZoneProposal, syncZonesToIntervals,
+  logHrTestAnchor, deleteHrTestAnchor,
+  scheduleCalibrationTest, cancelCalibrationTest, dismissCalibrationPrompt,
+} from "./js/hr_zones.js";
 import {
   renderShoeMileage, updateShoeRole, renderBackupStatus, restoreBackup, importDbBackup,
   refreshSystemLogs, saveSystemSettings, testWebhook, testWeeklyDigest, runSyncNow, triggerBackupNow,
@@ -295,6 +301,7 @@ async function refreshDashboard() {
 
   renderOnboardingBanner(data.system, data.races, data.weekly_config && data.weekly_config.day_constraints);
   renderRaceWeekCountdown(data.race_week_countdown);
+  renderCalibrationPromptBanner(data.calibration_prompt);
   renderHeroToday(data.adaptation, data.scheduler, data.system, data.shoe_mileage, data.recommended_shoe, data.weather, data.heat_acclimation, data.active_quality_tss_modifier);
   renderLastExecutionStrip(data.last_execution, data.active_quality_tss_modifier);
   renderWeeklyReview(data.weekly_review);
@@ -378,8 +385,10 @@ async function refreshDashboard() {
   document.getElementById("calTau1").value = c.tau1_fitness; document.getElementById("calTau1Val").innerText = `${c.tau1_fitness}d`;
   document.getElementById("calTau2").value = c.tau2_fatigue; document.getElementById("calTau2Val").innerText = `${c.tau2_fatigue}d`;
   document.getElementById("calMaxHr").value = c.max_hr_default; document.getElementById("calMaxHrVal").innerText = c.max_hr_default;
+  const lt1OverEl = document.getElementById("calLt1Override");
+  if (lt1OverEl) lt1OverEl.value = c.lt1_override_bpm ?? 0;
   document.getElementById("calLthrOverride").value = c.lthr_override_bpm ?? 0;
-  document.getElementById("calHrZoneModel").value = c.hr_zone_model || "FRIEL_LTHR";
+  document.getElementById("calHrZoneModel").value = c.hr_zone_model || "EMPIRICAL_LT1_LT2";
   document.getElementById("calSysFloor").value = c.metabolic_chronic_floor; document.getElementById("calSysFloorVal").innerText = c.metabolic_chronic_floor;
   document.getElementById("calMechFloor").value = c.mechanical_chronic_floor ?? 18; document.getElementById("calMechFloorVal").innerText = c.mechanical_chronic_floor ?? 18;
   const ctlRampVal = c.max_ctl_ramp_per_week ?? 6.0;
@@ -418,25 +427,7 @@ async function refreshDashboard() {
     }
   }
 
-  const z = data.zones;
-  document.getElementById("lthrSummary").innerHTML = `
-    <h3><span>LTHR: ${z.lthr_bpm} bpm</span><span style="display:inline-flex;gap:6px;flex-wrap:wrap;"><span class="badge green">${z.lthr_source || "AUTO"} (${z.confidence})</span><span class="badge blue">${z.hr_zone_model || "FRIEL_LTHR"}</span><span class="badge purple">MaxHR: ${z.max_hr_used ?? "-"} bpm</span></span></h3>
-    <p class="kpi-sub" style="margin-top:0;">Critical Speed: <strong class="mono">${z.cs_pace_fmt}</strong> (${z.cs_speed_ms ?? "-"} m/s) &bull; D': <strong>${z.d_prime_m ?? "-"} m</strong> &bull; Model: <span class="badge blue">${z.cs_model ?? "HYPERBOLIC_2P"}</span></p>
-  `;
-  const dbBox = document.getElementById("dynamicBaselinesBox");
-  if (dbBox) {
-    const csPts = (z.cs_points_used || []).map(p => `${p.bucket}: ${p.duration_min}m @ ${p.eff_pace_fmt} (${p.date})`).join(" | ") || "Default fallback";
-    const lrThresh = data.state_vector && data.state_vector.stimulus_recency ? data.state_vector.stimulus_recency.long_run_threshold_min : 75;
-    const strThresh = l.strength_nm_threshold ?? 30;
-    dbBox.innerHTML = `<strong>CS Anchors:</strong> ${escHtml(csPts)} &bull; <strong>90d Dynamic Baselines:</strong> Long Run &ge; ${lrThresh}m | Heavy Strength &ge; ${strThresh} NM`;
-  }
-  document.getElementById("zonesTable").innerHTML = `
-    <tr><th>Zone</th><th>Name</th><th>HR Target (${z.hr_zone_model || "FRIEL_LTHR"})</th><th>CS Pace</th><th>Active Target (${modality})</th></tr>
-    ${z.zones.map(row => {
-      const active = modality === "HR_ONLY" ? "HR" : modality === "PACE_ONLY" ? "PACE" : row.hybrid_metric;
-      return `<tr><td><strong>${row.zone}</strong></td><td>${row.name}</td><td class="mono">${row.hr_min}-${row.hr_max}</td><td class="mono">${row.pace_fast} - ${row.pace_slow}</td><td><span class="badge ${active === "HR" ? "green" : "amber"}">${active}</span></td></tr>`;
-    }).join("")}
-  `;
+  renderLabHrZonesSection(data.zones, modality, data.state_vector, l, data.system);
 
   document.getElementById("gapsContainer").innerHTML = data.gaps.length
     ? `
@@ -558,10 +549,19 @@ Object.assign(window, {
   toggleStretchAlt,
   toggleMobilityCompletedToday,
   toggleStrengthCompletedToday,
+  refreshDashboard,
   applyPreset,
   saveCalibration,
   applySuggestedFloors,
   applyRecommendedThresholds,
+  applyZoneProposal,
+  dismissZoneProposal,
+  syncZonesToIntervals,
+  logHrTestAnchor,
+  deleteHrTestAnchor,
+  scheduleCalibrationTest,
+  cancelCalibrationTest,
+  dismissCalibrationPrompt,
   refreshSystemLogs,
   saveSystemSettings,
   testWebhook,

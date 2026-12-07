@@ -1,4 +1,4 @@
-/* AdaptRun Engine v5.11.0 — Dark Olive, Sage & Cream Athletic Telemetry Theme */
+/* AdaptRun Engine v5.12.0 — Dark Olive, Sage & Cream Athletic Telemetry Theme */
 @font-face {
   font-family: 'Barlow Condensed';
   font-style: normal;
@@ -2579,4 +2579,123 @@ a.btn:active {
 
 @media (max-width: 640px) {
   .topbar-status { grid-column: 1 / -1; justify-content: flex-start; }
+}
+
+/* Empirical HR Zones, Proposal Governance & Calibration Prompts */
+.zone-proposal-card {
+  margin: 10px 0 12px;
+  padding: 12px 14px;
+  background: var(--card-elevated);
+  border: 1px solid var(--green);
+  border-radius: var(--r-md);
+}
+.zone-proposal-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.zone-proposal-actions, .cal-prompt-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.hr-diff-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+.hr-diff-cell {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.hr-diff-label {
+  font-size: 0.72rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  font-weight: 700;
+}
+.hr-zone-diffs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.hr-zone-diff-chip {
+  font-size: 0.76rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  padding: 3px 8px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.cal-prompt-banner {
+  margin: 10px 0;
+  padding: 12px 14px;
+  background: var(--surface);
+  border: 1px solid var(--amber);
+  border-left: 4px solid var(--amber);
+  border-radius: var(--r-md);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.cal-prompt-banner.scheduled {
+  border-color: var(--blue);
+  border-left-color: var(--blue);
+}
+.hr-evidence-drawer {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  padding: 8px 12px;
+}
+.hr-evidence-drawer summary {
+  cursor: pointer;
+  font-weight: 700;
+  color: var(--cream);
+  font-size: 0.88rem;
+}
+.hr-evidence-body {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.hr-evidence-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+}
+.hr-evidence-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 0.82rem;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.hr-test-log-box {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.hr-test-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 0;
+  border-bottom: 1px dashed var(--border);
+  font-size: 0.84rem;
 }

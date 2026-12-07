@@ -23,6 +23,16 @@ PERSISTED_KEYS = {
     "resting_hr_default",
     "lthr_override_bpm",
     "lthr_source",
+    "lt1_override_bpm",
+    "lt1_source",
+    "confirmed_lt1_bpm",
+    "confirmed_lt2_bpm",
+    "confirmed_max_hr_bpm",
+    "confirmed_zones_updated_at",
+    "dismissed_zone_proposal",
+    "hr_test_anchors",
+    "scheduled_calibration_test",
+    "dismissed_calibration_prompts",
     "hr_zone_model",
     "metabolic_chronic_floor",
     "mechanical_chronic_floor",
@@ -90,6 +100,120 @@ PERSISTED_KEYS = {
 }
 
 VALID_SHOE_ROLES = {"DAILY", "TEMPO", "LONG_RACE", "TRAIL"}
+VALID_HR_ZONE_MODELS = {"EMPIRICAL_LT1_LT2", "FRIEL_LTHR", "KARVONEN_HRR", "PCT_MAX_HR"}
+VALID_HR_TEST_TYPES = {"LAB_LACTATE", "LTHR_30M", "AET_DRIFT_60M"}
+VALID_CALIBRATION_TEST_TYPES = {"LTHR_30M", "AET_DRIFT_60M"}
+
+
+def _valid_iso_date(raw) -> str:
+    s = str(raw or "").strip()[:10]
+    if len(s) != 10 or s[4] != "-" or s[7] != "-":
+        return ""
+    try:
+        int(s[:4]); int(s[5:7]); int(s[8:10])
+    except ValueError:
+        return ""
+    return s
+
+
+def normalize_hr_test_anchors(raw) -> list:
+    """Normalizes structured lab/field HR test anchors (sorted newest-first, capped at 20)."""
+    if not isinstance(raw, list):
+        return []
+    cleaned = []
+    seen_ids = set()
+    seen_keys = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        t_date = _valid_iso_date(item.get("test_date"))
+        t_type = str(item.get("test_type") or "").strip().upper()
+        if not t_date or t_type not in VALID_HR_TEST_TYPES:
+            continue
+
+        def _opt_bpm(val, lo: int, hi: int) -> "int | None":
+            if val is None or val == "":
+                return None
+            try:
+                iv = int(round(float(val)))
+            except (TypeError, ValueError):
+                return None
+            return iv if lo <= iv <= hi else None
+
+        lt1 = _opt_bpm(item.get("lt1_bpm"), 90, 195)
+        lt2 = _opt_bpm(item.get("lt2_bpm"), 110, 215)
+        max_hr = _opt_bpm(item.get("max_hr_bpm"), 130, 225)
+        if lt1 is None and lt2 is None:
+            continue
+        if lt1 is not None and lt2 is not None and lt2 <= lt1:
+            continue
+        src = str(item.get("source") or "MANUAL").strip().upper()
+        if src not in ("MANUAL", "AUTO_DETECTED"):
+            src = "MANUAL"
+        act_id = str(item.get("activity_id") or "").strip() or None
+        raw_id = str(item.get("id") or "").strip()
+        if not raw_id:
+            raw_id = f"test_{t_date}_{t_type}_{act_id or 'manual'}"
+        dedup_key = (t_date, t_type, act_id or raw_id)
+        if raw_id in seen_ids or dedup_key in seen_keys:
+            continue
+        seen_ids.add(raw_id)
+        seen_keys.add(dedup_key)
+        cleaned.append({
+            "id": raw_id[:64],
+            "test_date": t_date,
+            "test_type": t_type,
+            "lt1_bpm": lt1,
+            "lt2_bpm": lt2,
+            "max_hr_bpm": max_hr,
+            "source": src,
+            "activity_id": act_id,
+            "notes": str(item.get("notes") or "").strip()[:200],
+        })
+    cleaned.sort(key=lambda x: (x["test_date"], x["id"]), reverse=True)
+    return cleaned[:20]
+
+
+def normalize_dismissed_zone_proposal(raw) -> "dict | None":
+    """Normalizes persisted dismissed LT1/LT2 zone proposal marker."""
+    if not isinstance(raw, dict):
+        return None
+    d_at = _valid_iso_date(raw.get("dismissed_at"))
+    if not d_at:
+        return None
+    try:
+        lt1 = int(round(float(raw.get("lt1_bpm", 0) or 0)))
+        lt2 = int(round(float(raw.get("lt2_bpm", 0) or 0)))
+    except (TypeError, ValueError):
+        return None
+    if lt1 <= 0 and lt2 <= 0:
+        return None
+    return {"lt1_bpm": max(0, lt1), "lt2_bpm": max(0, lt2), "dismissed_at": d_at}
+
+
+def normalize_scheduled_calibration_test(raw) -> "dict | None":
+    """Normalizes an active opt-in scheduled calibration test swap."""
+    if not isinstance(raw, dict):
+        return None
+    t_type = str(raw.get("test_type") or "").strip().upper()
+    s_date = _valid_iso_date(raw.get("scheduled_date"))
+    if t_type not in VALID_CALIBRATION_TEST_TYPES or not s_date:
+        return None
+    c_at = _valid_iso_date(raw.get("created_at")) or s_date
+    return {"test_type": t_type, "scheduled_date": s_date, "created_at": c_at}
+
+
+def normalize_dismissed_calibration_prompts(raw) -> dict:
+    """Normalizes snoozed calibration prompt dates keyed by LTHR_30M | AET_DRIFT_60M."""
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k, v in raw.items():
+        tk = str(k or "").strip().upper()
+        ds = _valid_iso_date(v)
+        if tk in VALID_CALIBRATION_TEST_TYPES and ds:
+            out[tk] = ds
+    return out
 
 
 def normalize_date_overrides(raw: dict) -> dict:
@@ -273,9 +397,19 @@ class EngineConfig:
     # HR & Sanitizer thresholds
     max_hr_default: int = 190
     resting_hr_default: int = 48
-    lthr_override_bpm: int = 0              # 0 = auto-detect; >0 = locked manual or Intervals.icu LTHR
-    lthr_source: str = "AUTO"               # AUTO | INTERVALS_ICU | MANUAL
-    hr_zone_model: str = "FRIEL_LTHR"       # FRIEL_LTHR | KARVONEN_HRR | PCT_MAX_HR
+    lthr_override_bpm: int = 0              # 0 = auto-detect/confirmed; >0 = locked manual LTHR (LT2)
+    lthr_source: str = "AUTO"               # AUTO | CONFIRMED | MANUAL | LAB_TEST | FIELD_TEST | INTERVALS_ICU
+    lt1_override_bpm: int = 0               # 0 = auto-detect/confirmed; >0 = locked manual LT1 (Z2 ceiling)
+    lt1_source: str = "AUTO"                # AUTO | CONFIRMED | MANUAL | LAB_TEST | FIELD_TEST
+    confirmed_lt1_bpm: int = 0              # Last explicitly confirmed active LT1 (propose-and-confirm)
+    confirmed_lt2_bpm: int = 0              # Last explicitly confirmed active LT2 (propose-and-confirm)
+    confirmed_max_hr_bpm: int = 0           # Last confirmed sustained Max HR
+    confirmed_zones_updated_at: str = ""    # ISO date when active zones were last confirmed
+    dismissed_zone_proposal: dict = None    # {"lt1_bpm", "lt2_bpm", "dismissed_at"}
+    hr_test_anchors: list = None            # Logged/detected lab & field HR tests
+    scheduled_calibration_test: dict = None # Opt-in scheduled calibration test swap
+    dismissed_calibration_prompts: dict = None  # {"LTHR_30M": "YYYY-MM-DD", "AET_DRIFT_60M": "YYYY-MM-DD"}
+    hr_zone_model: str = "EMPIRICAL_LT1_LT2"  # EMPIRICAL_LT1_LT2 | FRIEL_LTHR | KARVONEN_HRR | PCT_MAX_HR
     cadence_lock_hr_pct: float = 0.92       # >92% MaxHR during easy GAP triggers flag
     max_plausible_speed_ms: float = 7.5     # GPS spike guard (2:13/km)
     pa_hr_min_duration_min: float = 45.0    # steady-state gate
@@ -339,6 +473,12 @@ class EngineConfig:
         self.date_overrides = normalize_date_overrides(self.date_overrides or {})
         self.shoe_roles = normalize_shoe_roles(self.shoe_roles or {})
         self.next_quality_tss_modifier = normalize_next_quality_tss_modifier(self.next_quality_tss_modifier)
+        self.dismissed_zone_proposal = normalize_dismissed_zone_proposal(self.dismissed_zone_proposal)
+        self.hr_test_anchors = normalize_hr_test_anchors(self.hr_test_anchors)
+        self.scheduled_calibration_test = normalize_scheduled_calibration_test(self.scheduled_calibration_test)
+        self.dismissed_calibration_prompts = normalize_dismissed_calibration_prompts(self.dismissed_calibration_prompts)
+        zm = str(self.hr_zone_model or "EMPIRICAL_LT1_LT2").strip().upper()
+        self.hr_zone_model = zm if zm in VALID_HR_ZONE_MODELS else "EMPIRICAL_LT1_LT2"
         self.mobility_completed_dates = sorted({str(d)[:10] for d in (self.mobility_completed_dates or []) if len(str(d)) >= 10})[-90:]
         self.strength_completed_dates = sorted({str(d)[:10] for d in (self.strength_completed_dates or []) if len(str(d)) >= 10})[-90:]
 
@@ -363,7 +503,14 @@ class EngineConfig:
         if not isinstance(data, dict):
             return
         for k, v in data.items():
-            if k in ("day_constraints", "next_quality_tss_modifier"):
+            if k in (
+                "day_constraints",
+                "next_quality_tss_modifier",
+                "dismissed_zone_proposal",
+                "hr_test_anchors",
+                "scheduled_calibration_test",
+                "dismissed_calibration_prompts",
+            ):
                 continue
             if k in PERSISTED_KEYS and hasattr(self, k) and v is not None:
                 cur_val = getattr(self, k)
@@ -396,6 +543,25 @@ class EngineConfig:
             self.shoe_roles = normalize_shoe_roles(data["shoe_roles"])
         if "next_quality_tss_modifier" in data:
             self.next_quality_tss_modifier = normalize_next_quality_tss_modifier(data.get("next_quality_tss_modifier"))
+        if "dismissed_zone_proposal" in data:
+            self.dismissed_zone_proposal = normalize_dismissed_zone_proposal(data.get("dismissed_zone_proposal"))
+        if "hr_test_anchors" in data:
+            self.hr_test_anchors = normalize_hr_test_anchors(data.get("hr_test_anchors"))
+        if "scheduled_calibration_test" in data:
+            self.scheduled_calibration_test = normalize_scheduled_calibration_test(data.get("scheduled_calibration_test"))
+        if "dismissed_calibration_prompts" in data:
+            self.dismissed_calibration_prompts = normalize_dismissed_calibration_prompts(data.get("dismissed_calibration_prompts"))
+        zm = str(self.hr_zone_model or "EMPIRICAL_LT1_LT2").strip().upper()
+        self.hr_zone_model = zm if zm in VALID_HR_ZONE_MODELS else "EMPIRICAL_LT1_LT2"
+        # Migrate legacy Intervals.icu profile LTHR lock into confirmed baseline so sync no longer overwrites it
+        if (
+            str(self.lthr_source or "").upper() == "INTERVALS_ICU"
+            and int(self.lthr_override_bpm or 0) > 0
+            and int(self.confirmed_lt2_bpm or 0) == 0
+        ):
+            self.confirmed_lt2_bpm = int(self.lthr_override_bpm)
+            self.lthr_override_bpm = 0
+            self.lthr_source = "CONFIRMED"
         if isinstance(data.get("mobility_completed_dates"), list):
             self.mobility_completed_dates = sorted({
                 str(d)[:10] for d in data["mobility_completed_dates"] if len(str(d)) >= 10
@@ -420,6 +586,18 @@ def snapshot_config(cfg: EngineConfig) -> EngineConfig:
                 if isinstance(cfg.next_quality_tss_modifier, dict)
                 else None
             ),
+            dismissed_zone_proposal=(
+                dict(cfg.dismissed_zone_proposal)
+                if isinstance(cfg.dismissed_zone_proposal, dict)
+                else None
+            ),
+            hr_test_anchors=[dict(a) for a in (cfg.hr_test_anchors or [])],
+            scheduled_calibration_test=(
+                dict(cfg.scheduled_calibration_test)
+                if isinstance(cfg.scheduled_calibration_test, dict)
+                else None
+            ),
+            dismissed_calibration_prompts=dict(cfg.dismissed_calibration_prompts or {}),
             mobility_completed_dates=list(cfg.mobility_completed_dates or []),
             strength_completed_dates=list(cfg.strength_completed_dates or []),
         )

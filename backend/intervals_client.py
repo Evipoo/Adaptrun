@@ -9,8 +9,8 @@ import time
 import urllib.error
 import urllib.request
 from datetime import date, timedelta
-from typing import List, Optional, Tuple
-from .models import ActivityIn, WellnessDay, RaceGoal, name_has, EASY_NAME_TOKENS, STRICT_EASY_NAME_TOKENS, strip_phase_tag, VALID_STATE_TAGS
+from typing import Dict, List, Optional, Tuple
+from .models import ActivityIn, WellnessDay, RaceGoal, name_has, EASY_NAME_TOKENS, STRICT_EASY_NAME_TOKENS, strip_phase_tag, VALID_STATE_TAGS, VALID_RUN_SPORTS
 
 
 class IntervalsAPIError(Exception):
@@ -318,17 +318,26 @@ def parse_intervals_activity(a: dict) -> Optional[ActivityIn]:
 
 def parse_athlete_hr_profile(athlete_json: dict) -> dict:
     """
-    Extracts Run LTHR, Max HR, and Resting HR from Intervals.icu GET /athlete/{id}.
+    Extracts Run LTHR, Max HR, Resting HR, weight, and Run sportSettings ID from Intervals.icu GET /athlete/{id}.
     Inspects sportSettings entries matching 'Run' first, falling back to generic/top-level values.
     """
     if not isinstance(athlete_json, dict):
-        return {"lthr": None, "max_hr": None, "resting_hr": None, "weight_kg": None}
+        return {
+            "lthr": None,
+            "max_hr": None,
+            "resting_hr": None,
+            "weight_kg": None,
+            "run_sport_settings_id": None,
+            "intervals_hr_zones": None,
+        }
 
     rhr = _safe_float(athlete_json.get("icu_resting_hr") or athlete_json.get("resting_hr"))
     wt_kg = _safe_float(athlete_json.get("icu_weight") or athlete_json.get("weight"))
     top_max = _safe_float(athlete_json.get("max_hr"))
     lthr = None
     max_hr = None
+    run_sport_settings_id = None
+    intervals_hr_zones = None
 
     settings_list = athlete_json.get("sportSettings") or athlete_json.get("sport_settings") or []
     if isinstance(settings_list, list):
@@ -344,6 +353,15 @@ def parse_athlete_hr_profile(athlete_json: dict) -> dict:
             if fallback_entry is None and entry.get("lthr"):
                 fallback_entry = entry
 
+        if run_entry is not None:
+            if run_entry.get("id") is not None:
+                run_sport_settings_id = str(run_entry.get("id"))
+            raw_hz = run_entry.get("hr_zones")
+            if isinstance(raw_hz, list) and raw_hz:
+                parsed_hz = [int(round(float(x))) for x in raw_hz if _safe_float(x) is not None]
+                if parsed_hz:
+                    intervals_hr_zones = parsed_hz
+
         chosen = run_entry or fallback_entry
         if chosen:
             lthr = _safe_float(chosen.get("lthr"))
@@ -357,6 +375,8 @@ def parse_athlete_hr_profile(athlete_json: dict) -> dict:
         "max_hr": int(round(max_hr)) if (max_hr and 130 <= max_hr <= 225) else None,
         "resting_hr": int(round(rhr)) if (rhr and 30 <= rhr <= 100) else None,
         "weight_kg": round(wt_kg, 1) if (wt_kg and 40.0 <= wt_kg <= 130.0) else None,
+        "run_sport_settings_id": run_sport_settings_id,
+        "intervals_hr_zones": intervals_hr_zones,
     }
 
 
@@ -539,6 +559,252 @@ def parse_pace_curve_response(payload, fetched_date: Optional[str] = None) -> Li
                 })
     return points
 
+
+def parse_hr_curve_response(payload, fetched_date: Optional[str] = None) -> List[dict]:
+    """
+    Parses Intervals.icu GET /athlete/{id}/hr-curves JSON into normalized HR Curve anchor points:
+      [{"window_days": 90|365, "duration_sec": ..., "bpm": ..., "activity_id": ..., "fetched_date": ...}]
+    Discards sub-12s optical HR spikes and constrains anchors to physiologically valid 80..230 bpm.
+    """
+    f_date = fetched_date or date.today().isoformat()
+    raw_curves = []
+    if isinstance(payload, dict):
+        raw_curves = payload.get("list") or payload.get("curves") or []
+    elif isinstance(payload, list):
+        raw_curves = payload
+
+    target_secs = (15, 30, 60, 180, 300, 600, 900, 1200, 1800, 2700, 3600)
+    points: List[dict] = []
+    seen = set()
+
+    for curve in raw_curves:
+        if not isinstance(curve, dict):
+            continue
+        cid = str(curve.get("id") or curve.get("label") or "90d").lower()
+        win_days = 365 if ("365" in cid or "1y" in cid or "year" in cid or "all" in cid) else 90
+
+        secs = curve.get("secs") or curve.get("times") or []
+        vals = curve.get("values") or curve.get("bpm") or curve.get("heartrate") or []
+        act_ids = curve.get("activity_id") or curve.get("activity_ids") or []
+        if not isinstance(secs, list) or not isinstance(vals, list) or not secs or not vals:
+            continue
+
+        n = min(len(secs), len(vals))
+        for idx in range(n):
+            dur_s = _safe_float(secs[idx])
+            if dur_s is None or dur_s < 12.0 or dur_s > 7200.0:
+                continue
+            raw_v = vals[idx]
+            act_id = None
+            if isinstance(raw_v, dict):
+                bpm_v = _safe_float(raw_v.get("value") or raw_v.get("bpm") or raw_v.get("hr"))
+                if raw_v.get("activity_id") is not None:
+                    act_id = str(raw_v.get("activity_id"))
+            else:
+                bpm_v = _safe_float(raw_v)
+            if bpm_v is None or not (80.0 <= bpm_v <= 230.0):
+                continue
+            if act_id is None:
+                if isinstance(act_ids, list) and idx < len(act_ids) and act_ids[idx] is not None:
+                    act_id = str(act_ids[idx])
+                elif isinstance(act_ids, dict):
+                    aid_map = act_ids.get(str(int(round(dur_s)))) or act_ids.get(idx)
+                    if aid_map is not None:
+                        act_id = str(aid_map)
+            key = (win_days, int(round(dur_s)))
+            if key in seen:
+                continue
+            if n > 30 and not any(abs(dur_s - ts) <= max(3.0, min(15.0, ts * 0.20)) for ts in target_secs):
+                continue
+            seen.add(key)
+            points.append({
+                "window_days": win_days,
+                "duration_sec": round(dur_s, 1),
+                "bpm": round(bpm_v, 1),
+                "activity_id": act_id,
+                "fetched_date": f_date,
+            })
+    return points
+
+
+def parse_activity_streams_response(payload) -> Optional[dict]:
+    """
+    Parses Intervals.icu GET /activity/{id}/streams.json into aligned numeric arrays:
+      {"time": [...], "heartrate": [...], "velocity_smooth": [...], "grade_smooth": [...], ...}
+    Supports both Intervals.icu list-of-objects (`[{"type": "heartrate", "data": [...]}]`)
+    and dict-of-arrays (`{"time": [...], "heartrate": [...]}`) schemas.
+    """
+    raw_map: Dict[str, list] = {}
+    if isinstance(payload, list):
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            stype = str(item.get("type") or item.get("name") or "").strip().lower()
+            sdata = item.get("data")
+            if stype and isinstance(sdata, list):
+                raw_map[stype] = sdata
+    elif isinstance(payload, dict):
+        for k, v in payload.items():
+            if isinstance(v, list):
+                raw_map[str(k).strip().lower()] = v
+    else:
+        return None
+
+    hr_raw = raw_map.get("heartrate") or raw_map.get("hr")
+    if not isinstance(hr_raw, list) or not hr_raw:
+        return None
+
+    valid_hr_count = sum(1 for x in hr_raw if (v := _safe_float(x)) is not None and 30.0 <= v <= 240.0)
+    if valid_hr_count < 30:
+        return None
+
+    t_raw = raw_map.get("time")
+    n = len(hr_raw)
+    if isinstance(t_raw, list) and t_raw:
+        n = min(n, len(t_raw))
+        time_arr = []
+        last_t = 0.0
+        for idx in range(n):
+            tv = _safe_float(t_raw[idx])
+            if tv is None or tv < 0:
+                tv = last_t + 1.0 if idx > 0 else 0.0
+            last_t = tv
+            time_arr.append(round(tv, 1))
+    else:
+        time_arr = [float(i) for i in range(n)]
+
+    def _clean_arr(key_aliases: tuple, lo: Optional[float] = None, hi: Optional[float] = None, ndigits: int = 2) -> Optional[list]:
+        src = None
+        for alias in key_aliases:
+            if isinstance(raw_map.get(alias), list):
+                src = raw_map[alias]
+                break
+        if src is None:
+            return None
+        out = []
+        for idx in range(n):
+            v = _safe_float(src[idx]) if idx < len(src) else None
+            if v is not None and lo is not None and v < lo:
+                v = None
+            if v is not None and hi is not None and v > hi:
+                v = None
+            out.append(round(v, ndigits) if v is not None else None)
+        return out
+
+    hr_arr = _clean_arr(("heartrate", "hr"), lo=30.0, hi=240.0, ndigits=1)
+    vel_arr = _clean_arr(("velocity_smooth", "velocity"), lo=0.0, hi=12.0, ndigits=2)
+    grade_arr = _clean_arr(("grade_smooth", "grade"), lo=-45.0, hi=45.0, ndigits=1)
+    cad_arr = _clean_arr(("cadence",), lo=0.0, hi=260.0, ndigits=1)
+    gap_arr = _clean_arr(("gap", "ga_velocity"), lo=0.0, hi=12.0, ndigits=2)
+
+    if cad_arr is not None:
+        pos_cad = [c for c in cad_arr if c is not None and c > 20.0]
+        if pos_cad:
+            pos_sorted = sorted(pos_cad)
+            med_cad = pos_sorted[len(pos_sorted) // 2]
+            if 0.0 < med_cad < 120.0:
+                cad_arr = [round(c * 2.0, 1) if (c is not None and c > 0.0) else c for c in cad_arr]
+
+    out = {"time": time_arr, "heartrate": hr_arr}
+    if vel_arr is not None:
+        out["velocity_smooth"] = vel_arr
+    if grade_arr is not None:
+        out["grade_smooth"] = grade_arr
+    if cad_arr is not None:
+        out["cadence"] = cad_arr
+    if gap_arr is not None:
+        out["gap"] = gap_arr
+    return out
+
+
+def compact_activity_stream(stream_dict: dict, target_step_sec: int = 5) -> dict:
+    """
+    Downsamples long 1 Hz streams (> 900 samples) into compact fixed-step buckets (default 5s)
+    so 180 days of SQLite stream storage remains tiny while preserving >= 15s sustained HR
+    and half-split Pa:Hr Decoupling precision.
+    """
+    time_arr = stream_dict.get("time") or []
+    hr_arr = stream_dict.get("heartrate") or []
+    n = min(len(time_arr), len(hr_arr))
+    if n == 0:
+        return dict(stream_dict)
+
+    if n <= 900 or target_step_sec <= 1:
+        step = 1
+        if n >= 2:
+            diffs = [time_arr[i] - time_arr[i - 1] for i in range(1, min(n, 30)) if time_arr[i] > time_arr[i - 1]]
+            if diffs:
+                diffs.sort()
+                step = max(1, int(round(diffs[len(diffs) // 2])))
+        out = {
+            "sample_step_sec": step,
+            "time": [int(round(t)) for t in time_arr[:n]],
+            "heartrate": [round(h, 1) if h is not None else None for h in hr_arr[:n]],
+        }
+        for k, digits in (("velocity_smooth", 2), ("grade_smooth", 1), ("cadence", 0), ("gap", 2)):
+            arr = stream_dict.get(k)
+            if isinstance(arr, list):
+                out[k] = [
+                    (int(round(arr[i])) if digits == 0 else round(arr[i], digits))
+                    if (i < len(arr) and arr[i] is not None) else None
+                    for i in range(n)
+                ]
+        return out
+
+    step = max(2, int(target_step_sec))
+    opt_keys = [k for k in ("velocity_smooth", "grade_smooth", "cadence", "gap") if isinstance(stream_dict.get(k), list)]
+    out_t: List[int] = []
+    out_hr: List[Optional[float]] = []
+    out_opt: Dict[str, List[Optional[float]]] = {k: [] for k in opt_keys}
+
+    cur_bucket = int(float(time_arr[0]) // step) * step
+    hr_sum = 0.0
+    hr_cnt = 0
+    opt_sums = {k: 0.0 for k in opt_keys}
+    opt_cnts = {k: 0 for k in opt_keys}
+
+    def _flush(b_t: int) -> None:
+        out_t.append(b_t)
+        out_hr.append(round(hr_sum / hr_cnt, 1) if hr_cnt > 0 else None)
+        for k in opt_keys:
+            if opt_cnts[k] > 0:
+                val = opt_sums[k] / opt_cnts[k]
+                if k == "cadence":
+                    out_opt[k].append(int(round(val)))
+                elif k == "grade_smooth":
+                    out_opt[k].append(round(val, 1))
+                else:
+                    out_opt[k].append(round(val, 2))
+            else:
+                out_opt[k].append(None)
+
+    for i in range(n):
+        t_val = float(time_arr[i])
+        b_idx = int(t_val // step) * step
+        if b_idx != cur_bucket:
+            _flush(cur_bucket)
+            cur_bucket = b_idx
+            hr_sum = 0.0
+            hr_cnt = 0
+            for k in opt_keys:
+                opt_sums[k] = 0.0
+                opt_cnts[k] = 0
+        hv = hr_arr[i]
+        if hv is not None:
+            hr_sum += float(hv)
+            hr_cnt += 1
+        for k in opt_keys:
+            arr = stream_dict[k]
+            if i < len(arr) and arr[i] is not None:
+                opt_sums[k] += float(arr[i])
+                opt_cnts[k] += 1
+    _flush(cur_bucket)
+
+    res = {"sample_step_sec": step, "time": out_t, "heartrate": out_hr}
+    for k in opt_keys:
+        res[k] = out_opt[k]
+    return res
+
 class IntervalsClient:
     """
     Chunked multi-year Intervals.icu API v1 client (GET activities & wellness)
@@ -636,6 +902,71 @@ class IntervalsClient:
             return parse_pace_curve_response(payload)
         except Exception:
             return []
+
+    def fetch_run_hr_curves(self) -> List[dict]:
+        """Fetches 90-day and 365-day running HR curves from Intervals.icu; fails gracefully if unavailable."""
+        try:
+            payload = self._request("GET", f"/athlete/{self.athlete_id}/hr-curves?type=Run&curves=90d,365d")
+            return parse_hr_curve_response(payload)
+        except Exception:
+            return []
+
+    def fetch_activity_streams(self, activity_id: str) -> Optional[dict]:
+        """
+        Fetches time, heartrate, velocity_smooth, grade_smooth, cadence, and gap streams
+        for a single Intervals.icu activity and returns a compact stream payload.
+        Returns None on HTTP 404 or missing HR stream; re-raises IntervalsAPIError on 429/5xx/network errors.
+        """
+        try:
+            payload = self._request(
+                "GET",
+                f"/activity/{activity_id}/streams.json?types=time,heartrate,velocity_smooth,grade_smooth,cadence,gap",
+            )
+        except IntervalsAPIError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        parsed = parse_activity_streams_response(payload)
+        if parsed is None:
+            return None
+        return compact_activity_stream(parsed, target_step_sec=5)
+
+    def update_run_hr_zones(self, lthr_bpm: int, zones: List[dict], max_hr: Optional[int] = None) -> dict:
+        """
+        Pushes confirmed LT2 (lthr) and custom 5-zone upper boundaries (hr_zones)
+        to the athlete's Run sportSettings entry on Intervals.icu.
+        """
+        info = self._request("GET", f"/athlete/{self.athlete_id}")
+        prof = parse_athlete_hr_profile(info)
+        target_id = prof.get("run_sport_settings_id") or "Run"
+
+        z_map = {str(z.get("zone") or "").upper(): z for z in (zones or []) if isinstance(z, dict)}
+        ordered_keys = ("Z1", "Z2", "Z3", "Z4", "Z5")
+        if not all(k in z_map for k in ordered_keys):
+            raise ValueError("Five HR zones (Z1..Z5) are required to update Intervals.icu sportSettings.")
+        bounds: List[int] = []
+        for zk in ordered_keys:
+            val = int(round(float(z_map[zk]["hr_max"])))
+            if bounds and val <= bounds[-1]:
+                val = bounds[-1] + 1
+            bounds.append(val)
+
+        payload = {
+            "lthr": int(round(float(lthr_bpm))),
+            "hr_zones": bounds,
+            "hr_zone_names": ["Recovery", "Aerobic Base", "Tempo", "Lactate Threshold", "VO2max"],
+        }
+        if max_hr is not None and 130 <= int(round(float(max_hr))) <= 225:
+            payload["max_hr"] = max(int(round(float(max_hr))), bounds[-1])
+
+        resp = self._request("PUT", f"/athlete/{self.athlete_id}/sport-settings/{target_id}", body=payload)
+        return {
+            "ok": True,
+            "sport_settings_id": target_id,
+            "lthr": payload["lthr"],
+            "hr_zones": bounds,
+            "response": resp,
+        }
 
     def fetch_multi_year(self, oldest: date, newest: date) -> Tuple[List[ActivityIn], List[WellnessDay]]:
         activities: List[ActivityIn] = []
@@ -1126,3 +1457,91 @@ def parse_activities_csv(csv_text: str) -> List[ActivityIn]:
             gear_name=(row.get("gear_name") or row.get("gear") or row.get("shoe") or row.get("shoes") or "").strip() or None,
         ))
     return out
+
+
+def backfill_activity_streams(
+    client: IntervalsClient,
+    activities: List[ActivityIn],
+    db_path: str,
+    max_per_sync: int = 15,
+    window_days: int = 180,
+    sleep_sec: float = 0.15,
+    today_ref: Optional[date] = None,
+) -> dict:
+    """
+    Incrementally backfills missing per-activity telemetry streams over the last `window_days`
+    into SQLite `activity_streams`, capping requests per sync and stopping gracefully on HTTP 429.
+    Negative/unavailable markers are cached for 404/empty-HR runs so they are never re-fetched.
+    """
+    from .database import load_cached_stream_ids, save_activity_streams, prune_old_activity_streams
+
+    ref_d = today_ref or date.today()
+    cutoff = ref_d - timedelta(days=max(30, int(window_days)))
+    cached_ids = load_cached_stream_ids(db_path)
+
+    candidates = [
+        a for a in (activities or [])
+        if a.sport_type in VALID_RUN_SPORTS
+        and float(a.duration_min or 0.0) >= 15.0
+        and a.activity_date >= cutoff
+        and not str(a.activity_id or "").startswith(("csv_", "rpe_"))
+        and str(a.activity_id) not in cached_ids
+    ]
+    candidates.sort(key=lambda a: (a.activity_date, str(a.activity_id)), reverse=True)
+
+    limit = max(0, int(max_per_sync))
+    batch = candidates[:limit]
+    to_save: List[dict] = []
+    fetched_ok = 0
+    marked_unavailable = 0
+    errors = 0
+    rate_limited = False
+    processed = 0
+
+    for idx, act in enumerate(batch):
+        processed += 1
+        try:
+            stream = client.fetch_activity_streams(act.activity_id)
+            if stream is not None:
+                to_save.append({
+                    "activity_id": act.activity_id,
+                    "activity_date": act.activity_date.isoformat(),
+                    "status": "OK",
+                    "sample_step_sec": int(stream.get("sample_step_sec", 1)),
+                    "payload": stream,
+                    "fetched_date": ref_d.isoformat(),
+                })
+                fetched_ok += 1
+            else:
+                to_save.append({
+                    "activity_id": act.activity_id,
+                    "activity_date": act.activity_date.isoformat(),
+                    "status": "UNAVAILABLE",
+                    "sample_step_sec": 1,
+                    "payload": {},
+                    "fetched_date": ref_d.isoformat(),
+                })
+                marked_unavailable += 1
+        except IntervalsAPIError as exc:
+            errors += 1
+            if exc.status_code == 429:
+                rate_limited = True
+                break
+            if exc.status_code in (401, 403):
+                break
+        except Exception:
+            errors += 1
+        if sleep_sec > 0 and idx + 1 < len(batch):
+            time.sleep(sleep_sec)
+
+    if to_save:
+        save_activity_streams(to_save, db_path=db_path)
+    prune_old_activity_streams(keep_days=int(window_days) + 5, db_path=db_path, today_ref=ref_d)
+
+    return {
+        "fetched_ok": fetched_ok,
+        "marked_unavailable": marked_unavailable,
+        "errors": errors,
+        "rate_limited": rate_limited,
+        "remaining_candidates": max(0, len(candidates) - processed),
+    }
