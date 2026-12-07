@@ -690,7 +690,9 @@ def test_api_zone_governance_sync_preservation_and_frontend_wiring(monkeypatch):
             res_sync = M.sync_from_intervals(M.IntervalsSyncRequest(lookback_days=30, replace_existing=False))
             assert res_sync["synced_lthr"] is None
             assert M.cfg.lthr_override_bpm == 177
-            assert M.cfg.max_hr_default == 200
+            # Issue #12: confirmed Max HR (set by apply above) is protected from Intervals.icu profile sync
+            assert M.cfg.confirmed_max_hr_bpm > 0
+            assert M.cfg.max_hr_default == 198
         finally:
             DB.DB_PATH = orig_db
             M.DB_PATH = orig_main_db

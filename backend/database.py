@@ -508,8 +508,10 @@ def delete_race_course(race_id: str, db_path: str = DB_PATH) -> None:
     _bump_db_version()
 
 def save_settings(settings_dict: dict, db_path: str = DB_PATH) -> None:
+    """Persists all settings keys atomically inside one BEGIN IMMEDIATE write transaction."""
     conn = get_conn(db_path)
     try:
+        conn.execute("BEGIN IMMEDIATE")
         cur = conn.cursor()
         for k, v in settings_dict.items():
             cur.execute(

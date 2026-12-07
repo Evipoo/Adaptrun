@@ -184,11 +184,15 @@ def normalize_dismissed_zone_proposal(raw) -> "dict | None":
     try:
         lt1 = int(round(float(raw.get("lt1_bpm", 0) or 0)))
         lt2 = int(round(float(raw.get("lt2_bpm", 0) or 0)))
+        mx = int(round(float(raw.get("max_hr_bpm", 0) or 0)))
     except (TypeError, ValueError):
         return None
     if lt1 <= 0 and lt2 <= 0:
         return None
-    return {"lt1_bpm": max(0, lt1), "lt2_bpm": max(0, lt2), "dismissed_at": d_at}
+    out = {"lt1_bpm": max(0, lt1), "lt2_bpm": max(0, lt2), "dismissed_at": d_at}
+    if mx > 0:
+        out["max_hr_bpm"] = mx
+    return out
 
 
 def normalize_scheduled_calibration_test(raw) -> "dict | None":

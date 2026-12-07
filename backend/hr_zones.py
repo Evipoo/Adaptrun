@@ -427,11 +427,23 @@ def compute_sustained_max_hr(
         if best_curve_peak is None or bpm_v > best_curve_peak:
             best_curve_peak = bpm_v
 
+    # Logged lab/field test anchors with an observed Max HR are trusted sustained peaks
+    best_anchor_peak: Optional[float] = None
+    for anc in (getattr(cfg, "hr_test_anchors", None) or []):
+        try:
+            mx = float(anc.get("max_hr_bpm") or 0.0)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if 130.0 <= mx <= 225.0 and (best_anchor_peak is None or mx > best_anchor_peak):
+            best_anchor_peak = mx
+
     candidates: List[Tuple[float, str]] = []
     if best_stream_peak is not None:
         candidates.append((best_stream_peak, "15S_STREAM_PEAK"))
     if best_curve_peak is not None:
         candidates.append((best_curve_peak, "15S_HR_CURVE"))
+    if best_anchor_peak is not None:
+        candidates.append((best_anchor_peak, "TEST_ANCHOR"))
 
     if candidates:
         top_val, top_src = max(candidates, key=lambda x: x[0])
@@ -1711,12 +1723,24 @@ def evaluate_hr_zones_full(
         and (cand_lt1["confidence"] in ("HIGH", "MEDIUM") or cand_lt1.get("is_formal_test", False))
     )
 
+    # FRIEL_LTHR zones are carved from LT2 alone, so LT2 shifts still propose (LT1 is derived from Z2)
+    if model_name == "FRIEL_LTHR":
+        lt1_qualifies = False
+    elif model_name != "EMPIRICAL_LT1_LT2":
+        lt1_qualifies = lt2_qualifies = False
+    # Genuine sustained Max HR rise (clean streams / HR Curves / test anchors) above the active Max HR
+    max_delta = int(sustained_max_hr) - int(active_max_hr)
+    max_qualifies = max_delta >= 2
+
     pending_proposal = {"has_proposal": False}
-    if (lt2_qualifies or lt1_qualifies) and model_name == "EMPIRICAL_LT1_LT2":
+    if lt2_qualifies or lt1_qualifies or max_qualifies:
         prop_lt2 = cand_lt2["lt2_bpm"] if lt2_qualifies else active_lt2
         prop_lt1 = cand_lt1["lt1_bpm"] if lt1_qualifies else active_lt1
         prop_lt1 = min(prop_lt2 - 7, prop_lt1)
         prop_max = max(active_max_hr, sustained_max_hr)
+        if model_name != "EMPIRICAL_LT1_LT2" and not lt1_locked:
+            _, derived_zones = build_zones_for_model(model_name, prop_lt1, prop_lt2, prop_max, rhr_base)
+            prop_lt1 = min(prop_lt2 - 7, int(derived_zones[1]["hr_max"]))
 
         dismissed = getattr(cfg, "dismissed_zone_proposal", None)
         is_suppressed = False
@@ -1734,12 +1758,13 @@ def evaluate_hr_zones_full(
                     and not new_test_since
                     and int(dismissed.get("lt1_bpm", 0)) == prop_lt1
                     and int(dismissed.get("lt2_bpm", 0)) == prop_lt2
+                    and int(dismissed.get("max_hr_bpm", 0) or prop_max) == prop_max
                 ):
                     is_suppressed = True
             except ValueError:
                 pass
 
-        if not is_suppressed and (prop_lt1 != active_lt1 or prop_lt2 != active_lt2):
+        if not is_suppressed and (prop_lt1 != active_lt1 or prop_lt2 != active_lt2 or prop_max != active_max_hr):
             _, prop_zones = build_zones_for_model(model_name, prop_lt1, prop_lt2, prop_max, rhr_base)
             zone_diffs = [
                 {
@@ -1757,6 +1782,8 @@ def evaluate_hr_zones_full(
                 reasons.append(f"LT1 {active_lt1} -> {prop_lt1} bpm ({lt1_delta:+d}): {cand_lt1['provenance']}")
             if lt2_qualifies:
                 reasons.append(f"LT2 {active_lt2} -> {prop_lt2} bpm ({lt2_delta:+d}): {cand_lt2['provenance']}")
+            if max_qualifies:
+                reasons.append(f"Max HR {active_max_hr} -> {prop_max} bpm ({max_delta:+d}): sustained >= 15s peak ({max_hr_source})")
             pending_proposal = {
                 "has_proposal": True,
                 "current_lt1_bpm": active_lt1,
@@ -1765,7 +1792,9 @@ def evaluate_hr_zones_full(
                 "current_lt2_bpm": active_lt2,
                 "proposed_lt2_bpm": prop_lt2,
                 "lt2_delta_bpm": prop_lt2 - active_lt2,
+                "current_max_hr_bpm": active_max_hr,
                 "proposed_max_hr_bpm": prop_max,
+                "max_hr_delta_bpm": prop_max - active_max_hr,
                 "lt1_confidence": cand_lt1["confidence"],
                 "lt2_confidence": cand_lt2["confidence"],
                 "reasons": reasons,

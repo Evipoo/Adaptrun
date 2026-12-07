@@ -312,15 +312,12 @@ def clear_completed_calibration_schedule(cfg: EngineConfig, activities, today: d
     Clears and persists a completed (matching test synced) or expired (date passed) opt-in calibration
     test schedule. Shared by morning sync and focus-sync; manual sync applies the same rule.
     """
-    persisted_dump = None
     with CFG_LOCK:
         sched = getattr(cfg, "scheduled_calibration_test", None)
-        if should_clear_scheduled_calibration_test(sched, activities, today):
-            cfg.scheduled_calibration_test = None
-            persisted_dump = cfg.export_persisted()
-    if persisted_dump is None:
-        return False
-    save_settings(persisted_dump, db_path=db_path)
+        if not should_clear_scheduled_calibration_test(sched, activities, today):
+            return False
+        cfg.scheduled_calibration_test = None
+        save_settings(cfg.export_persisted(), db_path=db_path)
     add_system_log("INFO", "calibration", f"Cleared completed/expired scheduled calibration test ({sched.get('test_type')}).")
     return True
 
@@ -696,8 +693,7 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
                         send_weekly_digest_webhook(cfg_snap.notification_webhook_url, wk_rev)
                         with CFG_LOCK:
                             cfg.last_weekly_digest_date = today_str
-                            persisted_wd = cfg.export_persisted()
-                        save_settings(persisted_wd)
+                            save_settings(cfg.export_persisted())
                         add_system_log("INFO", "webhook", f"Sent weekly training review digest ({wk_rev['week_start']} to {wk_rev['week_end']}).")
                 except Exception as wd_exc:
                     add_system_log("WARN", "webhook", f"Weekly digest webhook failed: {wd_exc}")

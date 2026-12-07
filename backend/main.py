@@ -143,6 +143,7 @@ class CalibrationRequest(BaseModel):
     max_hr_default: int = 190
     lthr_override_bpm: int = 0
     lt1_override_bpm: Optional[int] = None
+    reset_zones_to_auto: bool = False
     hr_zone_model: str = "EMPIRICAL_LT1_LT2"
     metabolic_chronic_floor: float = 20.0
     mechanical_chronic_floor: float = 18.0
@@ -270,11 +271,50 @@ class ZoneProposalApplyRequest(BaseModel):
     lt1_bpm: Optional[int] = None
     lt2_bpm: Optional[int] = None
     max_hr_bpm: Optional[int] = None
+    clear_overrides: bool = False
 
 
 class ZoneProposalDismissRequest(BaseModel):
     lt1_bpm: Optional[int] = None
     lt2_bpm: Optional[int] = None
+    max_hr_bpm: Optional[int] = None
+
+
+class ZoneResetRequest(BaseModel):
+    lt1: bool = True
+    lt2: bool = True
+    max_hr: bool = True
+
+
+MIN_LT1_LT2_GAP_BPM = 7
+
+
+def _validate_lt1_lt2_pair(lt1: Optional[int], lt2: Optional[int]) -> None:
+    """Unified LT1/LT2 guardrail for calibration, proposal apply, and HR test logging (HTTP 400)."""
+    if lt1 is None or lt2 is None or int(lt1) <= 0 or int(lt2) <= 0:
+        return
+    if int(lt2) < int(lt1) + MIN_LT1_LT2_GAP_BPM:
+        raise HTTPException(
+            status_code=400,
+            detail=f"LT2 ({int(lt2)} bpm) must be at least {MIN_LT1_LT2_GAP_BPM} bpm higher than LT1 ({int(lt1)} bpm).",
+        )
+
+
+def _reset_zone_baselines_locked(lt1: bool = True, lt2: bool = True, max_hr: bool = True) -> None:
+    """Clears confirmed/overridden baselines back to AUTO. Caller must hold CFG_LOCK."""
+    if lt1:
+        cfg.lt1_override_bpm = 0
+        cfg.confirmed_lt1_bpm = 0
+        cfg.lt1_source = "AUTO"
+    if lt2:
+        cfg.lthr_override_bpm = 0
+        cfg.confirmed_lt2_bpm = 0
+        cfg.lthr_source = "AUTO"
+    if max_hr:
+        cfg.confirmed_max_hr_bpm = 0
+    if int(cfg.confirmed_lt1_bpm or 0) == 0 and int(cfg.confirmed_lt2_bpm or 0) == 0 and int(cfg.confirmed_max_hr_bpm or 0) == 0:
+        cfg.confirmed_zones_updated_at = ""
+    cfg.dismissed_zone_proposal = None
 
 
 class HrTestCreateRequest(BaseModel):
@@ -737,9 +777,8 @@ def mark_mobility_complete(req: Optional[MobilityCompleteRequest] = None):
         else:
             cur.discard(iso)
         cfg.mobility_completed_dates = sorted(cur)[-90:]
-        persisted_dump = cfg.export_persisted()
+        save_settings(cfg.export_persisted())
         dates_snap = list(cfg.mobility_completed_dates)
-    save_settings(persisted_dump)
     streak = compute_mobility_streak(dates_snap, today=date.today())
     add_system_log("INFO", "mobility", f"{'Completed' if payload.completed else 'Unmarked'} daily running mobility routine for {iso} (streak: {streak['streak_days']}d).")
     return {"status": "UPDATED", "day": iso, "completed": payload.completed, "streak": streak}
@@ -771,8 +810,7 @@ def mark_strength_complete(req: Optional[MobilityCompleteRequest] = None):
         else:
             cur.discard(iso)
         cfg.strength_completed_dates = sorted(cur)[-90:]
-        persisted_dump = cfg.export_persisted()
-    save_settings(persisted_dump)
+        save_settings(cfg.export_persisted())
     add_system_log("INFO", "strength", f"{'Completed' if payload.completed else 'Unmarked'} runner strength/prehab session for {iso}.")
     return {"status": "UPDATED", "day": iso, "completed": payload.completed, "strength_prehab": get_strength_prehab()}
 
@@ -836,8 +874,7 @@ def update_weekly_schedule(req: WeeklyScheduleRequest):
         elif req.weekly_schedule:
             cfg.max_weekday_run_min = max(25, min(150, int(req.max_weekday_run_min)))
             cfg.day_constraints = migrate_weekly_schedule_to_constraints(req.weekly_schedule, cfg.max_weekday_run_min)
-        persisted_dump = cfg.export_persisted()
-    save_settings(persisted_dump)
+        save_settings(cfg.export_persisted())
     add_system_log("INFO", "schedule", "Updated v4.0 flexible day constraints & per-day duration caps.")
     return {
         "status": "PERSISTED",
@@ -862,9 +899,8 @@ def swap_schedule_days(req: DaySwapRequest):
         pruned[req.date_a.isoformat()] = {"role": eff_b["role"], "max_duration_min": int(eff_b["max_duration_min"])}
         pruned[req.date_b.isoformat()] = {"role": eff_a["role"], "max_duration_min": int(eff_a["max_duration_min"])}
         cfg.date_overrides = normalize_date_overrides(pruned)
-        persisted_dump = cfg.export_persisted()
+        save_settings(cfg.export_persisted())
         out_ov = dict(cfg.date_overrides)
-    save_settings(persisted_dump)
     add_system_log(
         "INFO", "schedule",
         f"Swapped single-week schedule roles: {req.date_a.isoformat()} ({eff_b['role']}) <-> {req.date_b.isoformat()} ({eff_a['role']})."
@@ -880,9 +916,8 @@ def clear_schedule_date_overrides(day: Optional[date] = None):
             cfg.date_overrides = normalize_date_overrides(cur)
         else:
             cfg.date_overrides = {}
-        persisted_dump = cfg.export_persisted()
+        save_settings(cfg.export_persisted())
         out_ov = dict(cfg.date_overrides)
-    save_settings(persisted_dump)
     add_system_log("INFO", "schedule", f"Cleared ad-hoc schedule swap override(s){f' for {day.isoformat()}' if day else ''}.")
     return {"status": "CLEARED", "date_overrides": out_ov}
 
@@ -898,9 +933,8 @@ def set_shoe_role(req: ShoeRoleRequest):
         roles = dict(cfg.shoe_roles or {})
         roles[gid] = role
         cfg.shoe_roles = roles
-        persisted_dump = cfg.export_persisted()
+        save_settings(cfg.export_persisted())
         out_roles = dict(cfg.shoe_roles)
-    save_settings(persisted_dump)
     add_system_log("INFO", "shoes", f"Assigned shoe '{gid}' role -> {role}.")
     return {"status": "PERSISTED", "gear_id": gid, "role": role, "shoe_roles": out_roles}
 
@@ -974,7 +1008,7 @@ def update_system_settings(req: SystemSettingsRequest):
             cfg.notification_webhook_url = ""
         elif wh_url_validated is not None:
             cfg.notification_webhook_url = wh_url_validated
-        persisted_dump = cfg.export_persisted()
+        save_settings(cfg.export_persisted())
         sync_hr = cfg.auto_sync_hour
         out_resp = {
             "status": "PERSISTED",
@@ -1000,7 +1034,6 @@ def update_system_settings(req: SystemSettingsRequest):
             "notification_webhook_set": bool(cfg.notification_webhook_url),
         }
     update_scheduler_hour(sync_hr)
-    save_settings(persisted_dump)
     add_system_log(
         "INFO", "settings",
         f"Updated system settings (Auto-Sync: {sync_hr:02d}:00, Modality: {out_resp['training_modality']}, Push: {out_resp['push_horizon_days']}d, Import Races: {'ON' if out_resp['sync_intervals_races'] else 'OFF'}, Run Hour: {out_resp['preferred_run_hour']:02d}:00)."
@@ -1291,24 +1324,40 @@ def simulate_today(req: SimulationRequest):
 @app.post("/api/calibration")
 def update_calibration(req: CalibrationRequest):
     with CFG_LOCK:
+        new_max_hr = max(140, min(220, int(req.max_hr_default)))
+        max_hr_changed = new_max_hr != int(cfg.max_hr_default)
+        if req.reset_zones_to_auto:
+            _reset_zone_baselines_locked()
+        else:
+            new_lt2_ov = max(110, min(215, int(req.lthr_override_bpm))) if (req.lthr_override_bpm and req.lthr_override_bpm > 0) else 0
+            if req.lt1_override_bpm is None:
+                new_lt1_ov = int(cfg.lt1_override_bpm or 0)
+            else:
+                new_lt1_ov = max(90, min(195, int(req.lt1_override_bpm))) if req.lt1_override_bpm > 0 else 0
+            if new_lt1_ov > 0 or new_lt2_ov > 0:
+                _validate_lt1_lt2_pair(
+                    new_lt1_ov or int(cfg.confirmed_lt1_bpm or 0),
+                    new_lt2_ov or int(cfg.confirmed_lt2_bpm or 0),
+                )
+            if new_lt2_ov > 0:
+                cfg.lthr_source = "MANUAL"
+                cfg.lthr_override_bpm = new_lt2_ov
+            else:
+                cfg.lthr_override_bpm = 0
+                cfg.lthr_source = "CONFIRMED" if int(cfg.confirmed_lt2_bpm or 0) > 0 else "AUTO"
+            if req.lt1_override_bpm is not None:
+                cfg.lt1_override_bpm = new_lt1_ov
+                if new_lt1_ov > 0:
+                    cfg.lt1_source = "MANUAL"
+                else:
+                    cfg.lt1_source = "CONFIRMED" if int(cfg.confirmed_lt1_bpm or 0) > 0 else "AUTO"
         cfg.tau1_fitness = max(15.0, min(65.0, req.tau1_fitness))
         cfg.tau2_fatigue = max(3.0, min(18.0, req.tau2_fatigue))
-        cfg.max_hr_default = max(140, min(220, req.max_hr_default))
-        if req.lthr_override_bpm and req.lthr_override_bpm > 0:
-            clamped_lthr = max(110, min(215, int(req.lthr_override_bpm)))
-            cfg.lthr_source = "MANUAL"
-            cfg.lthr_override_bpm = clamped_lthr
-        else:
-            cfg.lthr_override_bpm = 0
-            cfg.lthr_source = "CONFIRMED" if int(cfg.confirmed_lt2_bpm or 0) > 0 else "AUTO"
-        if req.lt1_override_bpm is not None:
-            if req.lt1_override_bpm > 0:
-                clamped_lt1 = max(90, min(195, int(req.lt1_override_bpm)))
-                cfg.lt1_override_bpm = clamped_lt1
-                cfg.lt1_source = "MANUAL"
-            else:
-                cfg.lt1_override_bpm = 0
-                cfg.lt1_source = "CONFIRMED" if int(cfg.confirmed_lt1_bpm or 0) > 0 else "AUTO"
+        cfg.max_hr_default = new_max_hr
+        # An explicit Lab Calibration Max HR edit replaces the confirmed Max HR so lowering a bad optical
+        # Max HR immediately updates active zones (confirmed Max HR otherwise wins via max(confirmed, default)).
+        if max_hr_changed and (int(cfg.confirmed_lt1_bpm or 0) > 0 or int(cfg.confirmed_lt2_bpm or 0) > 0):
+            cfg.confirmed_max_hr_bpm = new_max_hr
         zm = (req.hr_zone_model or "EMPIRICAL_LT1_LT2").strip().upper()
         cfg.hr_zone_model = zm if zm in VALID_HR_ZONE_MODELS else "EMPIRICAL_LT1_LT2"
         cfg.metabolic_chronic_floor = max(5.0, min(50.0, req.metabolic_chronic_floor))
@@ -1359,7 +1408,7 @@ def update_calibration(req: CalibrationRequest):
             cfg.enable_heavy_strength_guard = bool(req.enable_heavy_strength_guard)
         if req.assume_generic_strength_is_lower_body is not None:
             cfg.assume_generic_strength_is_lower_body = bool(req.assume_generic_strength_is_lower_body)
-        persisted_dump = cfg.export_persisted()
+        save_settings(cfg.export_persisted())
         cal_out = {
             "tau1_fitness": cfg.tau1_fitness,
             "tau2_fatigue": cfg.tau2_fatigue,
@@ -1370,6 +1419,7 @@ def update_calibration(req: CalibrationRequest):
             "lt1_source": cfg.lt1_source,
             "confirmed_lt1_bpm": cfg.confirmed_lt1_bpm,
             "confirmed_lt2_bpm": cfg.confirmed_lt2_bpm,
+            "confirmed_max_hr_bpm": cfg.confirmed_max_hr_bpm,
             "hr_zone_model": cfg.hr_zone_model,
             "metabolic_chronic_floor": cfg.metabolic_chronic_floor,
             "mechanical_chronic_floor": cfg.mechanical_chronic_floor,
@@ -1397,7 +1447,6 @@ def update_calibration(req: CalibrationRequest):
             "enable_heavy_strength_guard": cfg.enable_heavy_strength_guard,
             "assume_generic_strength_is_lower_body": cfg.assume_generic_strength_is_lower_body,
         }
-    save_settings(persisted_dump)
     add_system_log(
         "INFO", "calibration",
         f"Saved calibration (tau1={cal_out['tau1_fitness']}, tau2={cal_out['tau2_fatigue']}, LTHR={cal_out['lthr_override_bpm'] or 'AUTO'}, model={cal_out['hr_zone_model']}, floors={cal_out['metabolic_chronic_floor']}/{cal_out['mechanical_chronic_floor']}, ctl_ramp={cal_out['max_ctl_ramp_per_week']})."
@@ -1413,7 +1462,7 @@ def apply_thresholds(req: ThresholdsRequest):
         cfg.rhr_z_alert = float(req.rhr_z_alert)
         cfg.acwr_caution = float(req.acwr_caution)
         cfg.acwr_danger = max(cfg.acwr_danger, round(cfg.acwr_caution + 0.15, 2))
-        persisted_dump = cfg.export_persisted()
+        save_settings(cfg.export_persisted())
         out_th = {
             "hrv_z_downgrade": cfg.hrv_z_downgrade,
             "hrv_z_rest": cfg.hrv_z_rest,
@@ -1422,7 +1471,6 @@ def apply_thresholds(req: ThresholdsRequest):
             "acwr_caution": cfg.acwr_caution,
             "acwr_danger": cfg.acwr_danger,
         }
-    save_settings(persisted_dump)
     add_system_log("INFO", "backtester", f"Applied backtester thresholds (HRV Z={out_th['hrv_z_downgrade']}, CV={out_th['hrv_cv_alert']}%, ACWR={out_th['acwr_caution']}/{out_th['acwr_danger']}).")
     return {"status": "PERSISTED", "thresholds": out_th}
 
@@ -1619,9 +1667,8 @@ def clear_rtr_gate(req: Optional[ClearRtrGateRequest] = None):
             clear_d = payload.clear_date or date.today()
             cfg.rtr_cleared_date = clear_d.isoformat()
             status_lbl = "CLEARED"
-        persisted_dump = cfg.export_persisted()
+        save_settings(cfg.export_persisted())
         cleared_val = cfg.rtr_cleared_date
-    save_settings(persisted_dump)
     if status_lbl == "CLEARED":
         add_system_log("INFO", "rtr-gate", f"Manually ended Return-to-Run Gate early (effective {cleared_val}).")
     else:
@@ -1640,8 +1687,7 @@ def set_quality_tss_modifier(req: QualityTssModifierRequest):
         raise HTTPException(status_code=400, detail="Invalid Quality TSS scale (expected 0.65..0.95).")
     with CFG_LOCK:
         cfg.next_quality_tss_modifier = normalized
-        persisted_dump = cfg.export_persisted()
-    save_settings(persisted_dump)
+        save_settings(cfg.export_persisted())
     with _STATE_CACHE_LOCK:
         _STATE_CACHE["key"] = None
         _STATE_CACHE["value"] = None
@@ -1653,8 +1699,7 @@ def set_quality_tss_modifier(req: QualityTssModifierRequest):
 def clear_quality_tss_modifier():
     with CFG_LOCK:
         cfg.next_quality_tss_modifier = None
-        persisted_dump = cfg.export_persisted()
-    save_settings(persisted_dump)
+        save_settings(cfg.export_persisted())
     with _STATE_CACHE_LOCK:
         _STATE_CACHE["key"] = None
         _STATE_CACHE["value"] = None
@@ -1814,10 +1859,10 @@ def sync_from_intervals(req: IntervalsSyncRequest):
         hr_synced_note = ""
         try:
             hr_prof = client.fetch_athlete_hr_profile()
-            persisted_dump = None
             with CFG_LOCK:
                 settings_changed = False
-                if hr_prof.get("max_hr"):
+                # Intervals.icu Max HR only seeds onboarding; confirmed/calibrated Max HR is AdaptRun-owned
+                if hr_prof.get("max_hr") and int(cfg.confirmed_max_hr_bpm or 0) == 0:
                     cfg.max_hr_default = int(hr_prof["max_hr"])
                     settings_changed = True
                 if hr_prof.get("resting_hr"):
@@ -1831,20 +1876,15 @@ def sync_from_intervals(req: IntervalsSyncRequest):
                     cfg.scheduled_calibration_test = None
                     settings_changed = True
                 if settings_changed:
-                    persisted_dump = cfg.export_persisted()
+                    save_settings(cfg.export_persisted())
                     hr_synced_note = f" | Profile synced (MaxHR={cfg.max_hr_default}, RHR={cfg.resting_hr_default}, Wt={cfg.body_weight_kg}kg; AdaptRun owns LTHR)"
-            if persisted_dump is not None:
-                save_settings(persisted_dump)
         except Exception:
             pass
-        persisted_key_dump = None
         with CFG_LOCK:
             if req.api_key and not cfg.intervals_api_key:
                 cfg.intervals_athlete_id = aid
                 cfg.intervals_api_key = key
-                persisted_key_dump = cfg.export_persisted()
-        if persisted_key_dump is not None:
-            save_settings(persisted_key_dump)
+                save_settings(cfg.export_persisted())
         add_system_log(
             "INFO",
             "intervals",
@@ -1962,23 +2002,42 @@ def apply_zone_proposal(req: Optional[ZoneProposalApplyRequest] = None):
     lt1_val = int(round(float(raw_lt1)))
     lt2_val = int(round(float(raw_lt2)))
     max_val = int(round(float(raw_max)))
-    if not (90 <= lt1_val <= 195) or not (110 <= lt2_val <= 215) or lt2_val <= lt1_val + 4:
-        raise HTTPException(status_code=400, detail="Invalid LT1/LT2 thresholds (require 90..195, 110..215, and LT2 > LT1 + 4).")
+    if not (90 <= lt1_val <= 195) or not (110 <= lt2_val <= 215):
+        raise HTTPException(status_code=400, detail="Invalid LT1/LT2 thresholds (require LT1 90..195 and LT2 110..215 bpm).")
+    _validate_lt1_lt2_pair(lt1_val, lt2_val)
 
     with CFG_LOCK:
+        lt1_ov = int(cfg.lt1_override_bpm or 0)
+        lt2_ov = int(cfg.lthr_override_bpm or 0)
+        locked = []
+        if lt1_ov > 0 and lt1_val != lt1_ov:
+            locked.append(f"LT1 (manual override {lt1_ov} bpm)")
+        if lt2_ov > 0 and lt2_val != lt2_ov:
+            locked.append(f"LT2 (manual override {lt2_ov} bpm)")
+        if locked and not payload.clear_overrides:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Proposal would not change active zones: {', '.join(locked)} locks the target threshold. "
+                       "Clear the manual override or resend with clear_overrides=true.",
+            )
+        if payload.clear_overrides:
+            lt1_ov = lt2_ov = 0
+            cfg.lt1_override_bpm = 0
+            cfg.lthr_override_bpm = 0
+        # Remaining (matching) overrides stay active, so validate the effective pair too
+        _validate_lt1_lt2_pair(lt1_ov or lt1_val, lt2_ov or lt2_val)
         cfg.confirmed_lt1_bpm = lt1_val
         cfg.confirmed_lt2_bpm = lt2_val
         cfg.confirmed_max_hr_bpm = max(cfg.max_hr_default, min(225, max_val))
         cfg.confirmed_zones_updated_at = date.today().isoformat()
-        if int(cfg.lt1_override_bpm or 0) == 0:
+        if lt1_ov == 0:
             cfg.lt1_source = "CONFIRMED"
-        if int(cfg.lthr_override_bpm or 0) == 0:
+        if lt2_ov == 0:
             cfg.lthr_source = "CONFIRMED"
         cfg.dismissed_zone_proposal = None
-        persisted_dump = cfg.export_persisted()
+        save_settings(cfg.export_persisted())
         aid = cfg.intervals_athlete_id or "0"
         api_key = cfg.intervals_api_key or ""
-    save_settings(persisted_dump)
     _invalidate_state_cache()
 
     _, _, _, updated_zones, _, _ = _get_engine_state(snapshot_config(cfg))
@@ -2012,18 +2071,32 @@ def dismiss_zone_proposal(req: Optional[ZoneProposalDismissRequest] = None):
     prop = cur_zones.get("pending_proposal") or {}
     lt1_v = int(round(float(payload.lt1_bpm if payload.lt1_bpm is not None else (prop.get("proposed_lt1_bpm") or cur_zones.get("candidate_lt1_bpm") or 0))))
     lt2_v = int(round(float(payload.lt2_bpm if payload.lt2_bpm is not None else (prop.get("proposed_lt2_bpm") or cur_zones.get("candidate_lt2_bpm") or 0))))
+    max_raw = payload.max_hr_bpm if payload.max_hr_bpm is not None else prop.get("proposed_max_hr_bpm")
     norm = normalize_dismissed_zone_proposal({
         "lt1_bpm": lt1_v,
         "lt2_bpm": lt2_v,
+        "max_hr_bpm": int(round(float(max_raw))) if max_raw else 0,
         "dismissed_at": date.today().isoformat(),
     })
     with CFG_LOCK:
         cfg.dismissed_zone_proposal = norm
-        persisted_dump = cfg.export_persisted()
-    save_settings(persisted_dump)
+        save_settings(cfg.export_persisted())
     _invalidate_state_cache()
     add_system_log("INFO", "zones", f"Dismissed proposed zone update (LT1={lt1_v}, LT2={lt2_v}) for 14 days.")
     return {"status": "DISMISSED", "dismissed_zone_proposal": norm}
+
+
+@app.post("/api/zones/reset-to-auto")
+def reset_zones_to_auto(req: Optional[ZoneResetRequest] = None):
+    payload = req or ZoneResetRequest()
+    with CFG_LOCK:
+        _reset_zone_baselines_locked(lt1=payload.lt1, lt2=payload.lt2, max_hr=payload.max_hr)
+        save_settings(cfg.export_persisted())
+    _invalidate_state_cache()
+    _, _, _, updated_zones, _, _ = _get_engine_state(snapshot_config(cfg))
+    cleared = [n for n, on in (("LT1", payload.lt1), ("LT2", payload.lt2), ("Max HR", payload.max_hr)) if on]
+    add_system_log("INFO", "zones", f"Reset {', '.join(cleared) or 'no'} baselines to AUTO.")
+    return {"status": "RESET", "cleared": cleared, "zones": updated_zones}
 
 
 @app.post("/api/zones/sync-intervals")
@@ -2060,8 +2133,7 @@ def log_hr_test_anchor(req: HrTestCreateRequest):
         raise HTTPException(status_code=400, detail="LT1 must be between 90 and 195 bpm.")
     if req.lt2_bpm is not None and not (110 <= int(req.lt2_bpm) <= 215):
         raise HTTPException(status_code=400, detail="LT2 must be between 110 and 215 bpm.")
-    if req.lt1_bpm is not None and req.lt2_bpm is not None and int(req.lt2_bpm) <= int(req.lt1_bpm) + 4:
-        raise HTTPException(status_code=400, detail="LT2 must be at least 5 bpm higher than LT1.")
+    _validate_lt1_lt2_pair(req.lt1_bpm, req.lt2_bpm)
 
     entry = {
         "id": f"test_{uuid.uuid4().hex[:8]}",
@@ -2079,9 +2151,8 @@ def log_hr_test_anchor(req: HrTestCreateRequest):
         anchors.insert(0, entry)
         cfg.hr_test_anchors = normalize_hr_test_anchors(anchors)
         cfg.dismissed_zone_proposal = None
-        persisted_dump = cfg.export_persisted()
+        save_settings(cfg.export_persisted())
         out_anchors = list(cfg.hr_test_anchors)
-    save_settings(persisted_dump)
     _invalidate_state_cache()
     add_system_log("INFO", "zones", f"Logged {t_type} HR anchor on {entry['test_date']} (LT1={entry['lt1_bpm'] or '-'}, LT2={entry['lt2_bpm'] or '-'}).")
     return {"status": "LOGGED", "test": entry, "hr_test_anchors": out_anchors}
@@ -2096,8 +2167,7 @@ def delete_hr_test_anchor(test_id: str):
         if len(after) == len(before):
             raise HTTPException(status_code=404, detail=f"Test anchor '{tid}' not found.")
         cfg.hr_test_anchors = after
-        persisted_dump = cfg.export_persisted()
-    save_settings(persisted_dump)
+        save_settings(cfg.export_persisted())
     _invalidate_state_cache()
     add_system_log("INFO", "zones", f"Deleted HR test anchor '{tid}'.")
     return {"status": "DELETED", "test_id": tid, "hr_test_anchors": after}
@@ -2120,8 +2190,7 @@ def schedule_calibration_test(req: CalibrationTestScheduleRequest):
         prompts = dict(cfg.dismissed_calibration_prompts or {})
         prompts.pop(t_type, None)
         cfg.dismissed_calibration_prompts = normalize_dismissed_calibration_prompts(prompts)
-        persisted_dump = cfg.export_persisted()
-    save_settings(persisted_dump)
+        save_settings(cfg.export_persisted())
     _invalidate_state_cache()
     add_system_log("INFO", "zones", f"Scheduled opt-in {t_type} calibration test on {norm['scheduled_date']}.")
     return {"status": "SCHEDULED", "scheduled_calibration_test": norm}
@@ -2138,8 +2207,7 @@ def cancel_or_dismiss_calibration_test(dismiss_type: Optional[str] = None):
                 cfg.dismissed_calibration_prompts = normalize_dismissed_calibration_prompts(prompts)
         else:
             cfg.scheduled_calibration_test = None
-        persisted_dump = cfg.export_persisted()
-    save_settings(persisted_dump)
+        save_settings(cfg.export_persisted())
     _invalidate_state_cache()
     return {"status": "UPDATED"}
 
