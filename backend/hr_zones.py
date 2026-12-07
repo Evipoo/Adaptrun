@@ -403,6 +403,7 @@ def compute_sustained_max_hr(
             if best_stream_peak is None or pk > best_stream_peak:
                 best_stream_peak = pk
 
+    stream_ids = {str(k) for k in (activity_streams or {})}
     best_curve_peak: Optional[float] = None
     for pt in (hr_curve_points or []):
         try:
@@ -413,8 +414,13 @@ def compute_sustained_max_hr(
         if not (15.0 <= dur_s <= 30.0) or not (120.0 <= bpm_v <= 225.0):
             continue
         aid = pt.get("activity_id")
-        if aid and str(aid) in cadence_locked_ids:
-            continue
+        if aid:
+            if str(aid) in cadence_locked_ids or str(aid) in stream_ids:
+                # Locally scrubbed streams are authoritative over raw HR Curve peaks for that activity
+                continue
+            linked = act_map.get(str(aid))
+            if linked is not None and (linked.sport_type not in VALID_RUN_SPORTS or linked.gps_spike_flagged):
+                continue
         if best_curve_peak is None or bpm_v > best_curve_peak:
             best_curve_peak = bpm_v
 
@@ -853,54 +859,72 @@ def estimate_candidate_lt2(
     cutoff_90 = today - timedelta(days=90)
     cutoff_365 = today - timedelta(days=365)
 
-    def _collect_window_candidates(win_days: int) -> List[dict]:
+    stream_ids = {str(k) for k in (activity_streams or {})}
+
+    def _parse_iso(val) -> Optional[date]:
+        try:
+            return date.fromisoformat(str(val)[:10])
+        except (TypeError, ValueError):
+            return None
+
+    # Stream-computed sustained peaks (scrubbed of optical spikes & cadence lock). Each stream inside
+    # the 365-day window is scanned exactly once; 90-day candidates are a partition of the result.
+    stream_cands: List[dict] = []
+    for act_id, stream in (activity_streams or {}).items():
+        if str(act_id) in cadence_locked_ids:
+            continue
+        act = act_map.get(str(act_id))
+        if act is None:
+            continue
+        if act.sport_type not in VALID_RUN_SPORTS or act.gps_spike_flagged:
+            continue
+        if not (cutoff_365 <= act.activity_date <= today) or float(act.duration_min or 0.0) < 20.0:
+            continue
+        peaks = compute_stream_peak_hrs(stream, windows_sec=(1200, 1800, 3600))
+        for sec, mult, w_lbl in window_mults:
+            pk = peaks.get(sec)
+            if pk is not None and 80.0 <= pk <= 225.0:
+                stream_cands.append({
+                    "date": act.activity_date.isoformat(),
+                    "name": act.name,
+                    "window": w_lbl,
+                    "duration_sec": sec,
+                    "peak_hr": round(pk, 1),
+                    "implied_lt2": int(round(pk * mult)),
+                    "source": "STREAM",
+                    "activity_id": str(act_id),
+                    "age_days": (today - act.activity_date).days,
+                })
+
+    def _curve_candidates(win_days: int) -> List[dict]:
+        """Intervals.icu HR Curve anchors for `win_days`, with linkage, window and staleness checks."""
         win_cutoff = cutoff_90 if win_days == 90 else cutoff_365
+        max_fetch_age = 45 if win_days == 90 else 365
         items: List[dict] = []
-
-        # Stream-computed sustained peaks (scrubbed of optical spikes & cadence lock)
-        for act_id, stream in (activity_streams or {}).items():
-            if str(act_id) in cadence_locked_ids:
-                continue
-            act = act_map.get(str(act_id))
-            if act is None:
-                continue
-            if act.sport_type not in VALID_RUN_SPORTS or act.gps_spike_flagged:
-                continue
-            if not (win_cutoff <= act.activity_date <= today) or float(act.duration_min or 0.0) < 20.0:
-                continue
-            peaks = compute_stream_peak_hrs(stream, windows_sec=(1200, 1800, 3600))
-            for sec, mult, w_lbl in window_mults:
-                pk = peaks.get(sec)
-                if pk is not None and 80.0 <= pk <= 225.0:
-                    items.append({
-                        "date": act.activity_date.isoformat(),
-                        "name": act.name,
-                        "window": w_lbl,
-                        "duration_sec": sec,
-                        "peak_hr": round(pk, 1),
-                        "implied_lt2": int(round(pk * mult)),
-                        "source": "STREAM",
-                        "activity_id": str(act_id),
-                        "age_days": (today - act.activity_date).days,
-                    })
-
-        # Intervals.icu HR Curve anchors matching target window_days
         for pt in (hr_curve_points or []):
-            if int(pt.get("window_days", 90)) != win_days:
-                continue
-            aid = pt.get("activity_id")
-            if aid and str(aid) in cadence_locked_ids:
-                continue
             try:
+                if int(pt.get("window_days", 90)) != win_days:
+                    continue
                 dur_s = float(pt["duration_sec"])
                 bpm_v = float(pt["bpm"])
             except (KeyError, TypeError, ValueError):
                 continue
             if not (80.0 <= bpm_v <= 225.0):
                 continue
-            matched_act = act_map.get(str(aid)) if aid else None
-            if matched_act is not None and (matched_act.gps_spike_flagged or matched_act.sport_type not in VALID_RUN_SPORTS):
+            aid = pt.get("activity_id")
+            if aid and (str(aid) in cadence_locked_ids or str(aid) in stream_ids):
+                # Locally scrubbed streams are authoritative over raw HR Curve peaks for that activity
                 continue
+            matched_act = act_map.get(str(aid)) if aid else None
+            if matched_act is not None:
+                if matched_act.gps_spike_flagged or matched_act.sport_type not in VALID_RUN_SPORTS:
+                    continue
+                if not (win_cutoff <= matched_act.activity_date <= today):
+                    continue
+            else:
+                f_date = _parse_iso(pt.get("fetched_date"))
+                if f_date is not None and (today - f_date).days > max_fetch_age:
+                    continue
             for sec, mult, w_lbl in window_mults:
                 if abs(dur_s - sec) <= 20.0:
                     a_date = matched_act.activity_date.isoformat() if matched_act else str(pt.get("fetched_date") or today.isoformat())
@@ -918,21 +942,37 @@ def estimate_candidate_lt2(
                         "age_days": age_d,
                     })
                     break
-
-        items.sort(key=lambda x: (-x["implied_lt2"], -x["peak_hr"], 0 if x["source"] == "STREAM" else 1))
         return items
 
-    cands_90 = _collect_window_candidates(90)
-    cands_365 = _collect_window_candidates(365)
+    def _rank(items: List[dict]) -> List[dict]:
+        return sorted(items, key=lambda x: (-x["implied_lt2"], -x["peak_hr"], 0 if x["source"] == "STREAM" else 1))
+
+    curve_90 = _curve_candidates(90)
+    curve_365 = _curve_candidates(365)
+    cands_90 = _rank([c for c in stream_cands if c["age_days"] <= 90] + curve_90)
+    cands_365 = _rank(stream_cands + curve_365)
 
     hard_floor_85 = 0.85 * float(max_hr_used)
     mod_floor_80 = 0.80 * float(max_hr_used)
 
+    def _is_genuinely_older(c: dict) -> bool:
+        """True when a 365d anchor demonstrably predates the 90-day window."""
+        if c.get("age_days") is not None:
+            return c["age_days"] > 90
+        # Unmatched 1y curve row: older only if it beats every 90d candidate at the same duration
+        same_dur_90 = [x["peak_hr"] for x in cands_90 if x["duration_sec"] == c["duration_sec"]]
+        return not same_dur_90 or c["peak_hr"] > max(same_dur_90)
+
     # Tier 2: 90-day qualifying effort
     if cands_90:
         top_90 = cands_90[0]
-        is_hard_90 = top_90["peak_hr"] >= hard_floor_85
-        has_hard_365 = any(c["peak_hr"] >= hard_floor_85 for c in cands_365)
+        # Any >= 85% MaxHR sustained effort in 90d proves a fresh hard threshold stimulus; a stronger
+        # 60m/30m anchor slightly below 85% must not be demoted by the runner's own 20m peak.
+        is_hard_90 = any(c["peak_hr"] >= hard_floor_85 for c in cands_90)
+        has_hard_365 = any(
+            c["peak_hr"] >= hard_floor_85 and c["implied_lt2"] > top_90["implied_lt2"] and _is_genuinely_older(c)
+            for c in cands_365
+        )
         if is_hard_90 or (top_90["peak_hr"] >= mod_floor_80 and not has_hard_365):
             conf = "HIGH" if is_hard_90 else "MEDIUM"
             lt2_val = max(110, min(215, top_90["implied_lt2"]))

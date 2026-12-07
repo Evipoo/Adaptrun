@@ -69,6 +69,19 @@ def get_system_logs() -> List[dict]:
     with _SCHEDULER_LOCK:
         return list(_system_logs)
 
+
+def fetch_hr_curves_logged(client, source: str) -> List[dict]:
+    """Fetches Intervals.icu HR Curves, surfacing endpoint failures as a WARN system log entry."""
+    try:
+        pts = client.fetch_run_hr_curves()
+    except Exception as exc:
+        add_system_log("WARN", source, f"HR curve fetch failed: {exc}")
+        return []
+    err = getattr(client, "last_hr_curve_error", None)
+    if not pts and err:
+        add_system_log("WARN", source, f"HR curve fetch failed on all endpoints: {err}")
+    return pts or []
+
 def update_scheduler_hour(hour: int) -> None:
     with _SCHEDULER_LOCK:
         _scheduler_state["auto_sync_hour"] = max(0, min(23, int(hour)))
@@ -401,11 +414,11 @@ def run_focus_delta_sync(
         need_hc = new_act_count > 0 or len(load_hr_curve_points(db_path=db_path)) == 0
         if need_hc and hasattr(client, "fetch_run_hr_curves"):
             try:
-                hc_pts = client.fetch_run_hr_curves()
+                hc_pts = fetch_hr_curves_logged(client, "focus-sync")
                 if hc_pts:
                     hc_saved = save_hr_curve_points(hc_pts, db_path=db_path)
-            except Exception:
-                pass
+            except Exception as exc:
+                add_system_log("WARN", "focus-sync", f"HR curve save failed: {exc}")
         acts_changed = before_acts != after_acts
         well_changed = before_well != after_well
         changed = bool(acts_changed or well_changed or streams_fetched > 0 or hc_saved > 0)
@@ -471,11 +484,11 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
         except Exception:
             pass
         try:
-            hc_pts = client.fetch_run_hr_curves()
+            hc_pts = fetch_hr_curves_logged(client, "scheduler")
             if hc_pts:
                 save_hr_curve_points(hc_pts, db_path=DB_PATH)
-        except Exception:
-            pass
+        except Exception as exc:
+            add_system_log("WARN", "scheduler", f"HR curve save failed: {exc}")
         if cfg_snap.sync_intervals_races:
             try:
                 race_end = today + timedelta(days=365)

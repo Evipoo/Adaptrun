@@ -61,7 +61,7 @@ from .intervals_client import (
 from .weather import fetch_weather_for_config, maybe_backfill_activities_weather
 from .scheduler import (
     start_background_scheduler, stop_background_scheduler, get_scheduler_status, update_scheduler_hour,
-    run_morning_sync_and_push, run_focus_delta_sync, add_system_log, get_system_logs, get_backup_status,
+    run_morning_sync_and_push, run_focus_delta_sync, add_system_log, fetch_hr_curves_logged, get_system_logs, get_backup_status,
     send_morning_digest_webhook, send_weekly_digest_webhook, _SYNC_PUSH_LOCK
 )
 
@@ -1763,7 +1763,7 @@ def sync_from_intervals(req: IntervalsSyncRequest):
             pass
         n_hc = 0
         try:
-            hc_pts = client.fetch_run_hr_curves()
+            hc_pts = fetch_hr_curves_logged(client, "intervals")
             if hc_pts:
                 n_hc = save_hr_curve_points(hc_pts, db_path=DB_PATH)
         except Exception as exc:

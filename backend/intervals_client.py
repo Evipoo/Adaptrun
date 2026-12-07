@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import io
 import json
+import logging
 import math
 import time
 import urllib.error
@@ -11,6 +12,8 @@ import urllib.request
 from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
 from .models import ActivityIn, WellnessDay, RaceGoal, name_has, EASY_NAME_TOKENS, STRICT_EASY_NAME_TOKENS, strip_phase_tag, VALID_STATE_TAGS, VALID_RUN_SPORTS
+
+logger = logging.getLogger("adaptrun.intervals")
 
 
 class IntervalsAPIError(Exception):
@@ -934,14 +937,20 @@ class IntervalsClient:
             f"/athlete/{self.athlete_id}/activity-hr-curves?type=Run&curves=90d,1y",
             f"/athlete/{self.athlete_id}/hr-curves?type=Run&curves=90d,365d",
         )
+        self.last_hr_curve_error: Optional[str] = None
+        errors: List[str] = []
         for path in paths:
             try:
                 payload = self._request("GET", path)
                 pts = parse_hr_curve_response(payload)
                 if pts:
                     return pts
-            except Exception:
+            except Exception as exc:
+                errors.append(f"{path.split('?')[0].rsplit('/', 1)[-1]}: {exc}")
                 continue
+        if errors:
+            self.last_hr_curve_error = "; ".join(errors)
+            logger.warning("HR curve fetch failed on %d endpoint(s): %s", len(errors), self.last_hr_curve_error)
         return []
 
     def fetch_activity_streams(self, activity_id: str) -> Optional[dict]:
