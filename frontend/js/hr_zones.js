@@ -120,10 +120,11 @@ export function renderLabHrZonesSection(z, modality, stateVector, latestMetrics,
     const lrThresh = stateVector && stateVector.stimulus_recency ? stateVector.stimulus_recency.long_run_threshold_min : 75;
     const strThresh = latestMetrics && latestMetrics.strength_nm_threshold != null ? latestMetrics.strength_nm_threshold : 30;
     const ev = z.evidence || {};
+    const lt1WinDays = (ev.lt1_filter_diagnostics && ev.lt1_filter_diagnostics.window_days) || 180;
     dbBox.innerHTML = `
       <strong>CS Anchors:</strong> ${escHtml(csPts)} &bull;
       <strong>90d Dynamic Baselines:</strong> Long Run &ge; ${escHtml(lrThresh)}m | Heavy Strength &ge; ${escHtml(strThresh)} NM &bull;
-      <strong>HR Evidence:</strong> ${escHtml(ev.cached_streams_count ?? 0)} streams | ${escHtml(ev.hr_curve_points_count ?? 0)} curve pts | ${escHtml(ev.qualifying_steady_count_180d ?? 0)} steady runs (180d)
+      <strong>HR Evidence:</strong> ${escHtml(ev.cached_streams_count ?? 0)} streams | ${escHtml(ev.hr_curve_points_count ?? 0)} curve pts | ${escHtml(ev.qualifying_steady_count_180d ?? 0)} steady runs (${escHtml(lt1WinDays)}d)
     `;
   }
 
@@ -154,6 +155,41 @@ export function renderLabHrZonesSection(z, modality, stateVector, latestMetrics,
         `).join("")
       : `<li class="kpi-sub">No qualifying sustained peak anchors (&ge;20m) in lookback window.</li>`;
 
+    const lt1Diag = ev.lt1_filter_diagnostics || {};
+    const lt1WinDays = lt1Diag.window_days || 180;
+    const inclParts = [];
+    if (lt1Diag.warm_stable_included) inclParts.push(`+${escHtml(lt1Diag.warm_stable_included)} warm &lt;5% stable`);
+    if (lt1Diag.acclimated_yellow_included) inclParts.push(`+${escHtml(lt1Diag.acclimated_yellow_included)} acclimated YELLOW`);
+    if (lt1Diag.seasonal_365d_included) inclParts.push(`+${escHtml(lt1Diag.seasonal_365d_included)} seasonal 365d`);
+    const exclPairs = [
+      ["&lt;45m", lt1Diag.excluded_short],
+      ["interval/flag", lt1Diag.excluded_interval_or_flag],
+      ["hilly", lt1Diag.excluded_hilly],
+      ["hot drift", lt1Diag.excluded_hot_drift],
+      ["BLACK &ge;27.8&deg;C", lt1Diag.excluded_extreme_heat],
+      ["progressive &gt;12%", lt1Diag.excluded_progressive],
+      ["no Pa:Hr", lt1Diag.excluded_no_pahr],
+    ].filter(([, cnt]) => Number(cnt) > 0);
+    const totalExcl = exclPairs.reduce((acc, [, cnt]) => acc + Number(cnt), 0);
+    const exclText = exclPairs.length
+      ? `${totalExcl} excluded (180d): ${exclPairs.map(([lbl, cnt]) => `${escHtml(cnt)} ${lbl}`).join(", ")}`
+      : (lt1Diag.total_runs_180d ? "0 excluded (180d)" : "");
+    const lt1DiagHtml = lt1Diag.tier_used
+      ? `<p class="kpi-sub" style="margin:4px 0 6px;">
+          Pool: <strong>${escHtml(lt1Diag.tier_used)}</strong> (${escHtml(lt1WinDays)}d) &bull;
+          Heat Acclim: <strong>${escHtml(lt1Diag.heat_acclimation_pct ?? 0)}%</strong>
+          ${inclParts.length ? ` &bull; ${inclParts.join(", ")}` : ""}
+          ${exclText ? ` &bull; ${exclText}` : ""}
+        </p>`
+      : "";
+
+    const _inclTagBadge = (tag) => {
+      if (tag === "WARM_STABLE") return `<span class="badge amber" title="Stable &lt;5% Pa:Hr in warm WBGT (&ge;22.3&deg;C)">Warm &lt;5%</span>`;
+      if (tag === "ACCLIMATED_YELLOW") return `<span class="badge blue" title="Heat-acclimated (&ge;80%) YELLOW WBGT run">Acclimated YELLOW</span>`;
+      if (tag === "SEASONAL_365D") return `<span class="badge purple" title="Included via 365d seasonal fallback">365d Seasonal</span>`;
+      return "";
+    };
+
     const lt1Html = lt1Runs.length
       ? lt1Runs.slice(0, 8).map(r => {
           const isGood = r.role === "STABLE" || r.role === "FORMAL_TEST" || r.role === "LOWER_BOUND";
@@ -165,11 +201,13 @@ export function renderLabHrZonesSection(z, modality, stateVector, latestMetrics,
               <strong>${escHtml(r.date || "-")}</strong> &bull; ${escHtml(r.name || "Run")} &bull; ${escHtml(r.duration_min ?? "-")}m @ <strong>${escHtml(r.steady_hr ?? "-")} bpm</strong>
               &bull; GAP Drift: <strong>${r.pa_hr_pct != null ? `${escHtml(r.pa_hr_pct)}%` : "n/a"}</strong>
               &bull; WBGT: ${r.wbgt_c != null ? `${escHtml(r.wbgt_c)}&deg;C (${escHtml(r.wbgt_band || "")})` : escHtml(r.wbgt_band || "n/a")}
+              ${r.elev_per_km != null && Number(r.elev_per_km) > 0 ? `&bull; ${escHtml(r.elev_per_km)} m/km` : ""}
               <span class="badge ${isGood ? "green" : "amber"}">${roleLabel}</span>
+              ${_inclTagBadge(r.inclusion_tag)}
             </li>
           `;
         }).join("")
-      : `<li class="kpi-sub">No qualifying steady runs (&ge;45m, shade WBGT &lt; 22.3&deg;C, &le;25 m/km) yet.</li>`;
+      : `<li class="kpi-sub">No qualifying steady runs (&ge;45m, cool or warm &lt;5% stable, &le;40 m/km w/ stream) yet.</li>`;
 
     const testsHtml = tests.length
       ? tests.map(t => `
@@ -197,7 +235,8 @@ export function renderLabHrZonesSection(z, modality, stateVector, latestMetrics,
               <ul class="hr-evidence-list">${lt2Html}</ul>
             </div>
             <div>
-              <strong>LT1 Steady Aerobic Runs (Shade WBGT &lt; 22.3&deg;C)</strong>
+              <strong>LT1 Steady Aerobic Runs (Cool + Warm &lt;5% Stable; &le;40 m/km w/ stream)</strong>
+              ${lt1DiagHtml}
               <ul class="hr-evidence-list">${lt1Html}</ul>
             </div>
           </div>

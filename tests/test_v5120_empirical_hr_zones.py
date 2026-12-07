@@ -725,3 +725,115 @@ def test_api_zone_governance_sync_preservation_and_frontend_wiring(monkeypatch):
 
     for dom_id in ("calLt1Override", "zoneProposalCard", "calibrationPromptBannerToday", "calibrationPromptBannerLab", "hrEvidenceDrawer"):
         assert f'id="{dom_id}"' in html
+
+
+def test_lt1_asymmetric_heat_gating_acclimated_seasonal_and_hill_relaxation():
+    today = date(2026, 7, 15)
+    cfg = EngineConfig(max_hr_default=198, resting_hr_default=48)
+
+    # Verify WBGT test temperatures match ACSM bands
+    wbgt_yellow = compute_wbgt_shade_c(26.0, 19.0)
+    wbgt_red = compute_wbgt_shade_c(28.0, 24.0)
+    wbgt_black = compute_wbgt_shade_c(31.0, 26.0)
+    assert 22.3 <= wbgt_yellow < 25.7
+    assert 25.7 <= wbgt_red < 27.8
+    assert wbgt_black >= 27.8
+
+    # 1. Asymmetric heat gating: warm <5% stable runs included; unacclimated YELLOW drift & BLACK excluded
+    warm_stable = [
+        _san_run(f"ws{i}", today - timedelta(days=5 + i * 7), avg_hr=149.0 + i, pa_hr=2.8, temp_c=26.0, dew_point_c=19.0)
+        for i in range(3)
+    ]
+    black_stable = _san_run("blk1", today - timedelta(days=3), avg_hr=155.0, pa_hr=3.0, temp_c=31.0, dew_point_c=26.0)
+    yellow_drift_1 = _san_run("yd1", today - timedelta(days=6), avg_hr=157.0, pa_hr=6.4, temp_c=26.0, dew_point_c=19.0)
+
+    res_asym = estimate_candidate_lt1(
+        warm_stable + [black_stable, yellow_drift_1],
+        {},
+        lt2_bpm=178,
+        cfg=cfg,
+        ref_date=today,
+        heat_acclimation_pct=20.0,
+    )
+    assert res_asym["status"] == "LOWER_BOUND"
+    assert res_asym["lt1_tier"] == "WARM_STABLE_180D"
+    d_asym = res_asym["filter_diagnostics"]
+    assert d_asym["warm_stable_included"] == 3
+    assert d_asym["excluded_extreme_heat"] == 1
+    assert d_asym["excluded_hot_drift"] == 1
+    assert d_asym["acclimated_yellow_included"] == 0
+
+    # 2. Heat-acclimated YELLOW fallback (>= 80%): promotes YELLOW drift, keeps RED drift excluded, caps confidence at MEDIUM
+    yellow_drift_2 = _san_run("yd2", today - timedelta(days=14), avg_hr=159.0, pa_hr=6.8, temp_c=26.0, dew_point_c=19.0)
+    red_drift = _san_run("rd1", today - timedelta(days=8), avg_hr=144.0, pa_hr=7.5, temp_c=28.0, dew_point_c=24.0)
+
+    res_accl = estimate_candidate_lt1(
+        warm_stable + [yellow_drift_1, yellow_drift_2, red_drift],
+        {},
+        lt2_bpm=178,
+        cfg=cfg,
+        ref_date=today,
+        heat_acclimation_pct=85.0,
+    )
+    assert res_accl["status"] == "BRACKETED"
+    assert res_accl["lt1_tier"] == "HEAT_ACCLIMATED_180D"
+    assert res_accl["confidence"] == "MEDIUM"
+    assert 148 <= res_accl["lt1_bpm"] <= 153
+    d_accl = res_accl["filter_diagnostics"]
+    assert d_accl["acclimated_yellow_included"] == 2
+    assert d_accl["excluded_hot_drift"] == 1  # red_drift stayed excluded
+
+    # 3. Seasonal 365d fallback: 1 run in 180d + 3 cool runs at 210..240d rescues from COLD_START at MEDIUM confidence
+    season_runs = [
+        _san_run("rec1", today - timedelta(days=10), avg_hr=150.0, pa_hr=2.5),
+        _san_run("old1", today - timedelta(days=210), avg_hr=149.0, pa_hr=2.2),
+        _san_run("old2", today - timedelta(days=225), avg_hr=151.0, pa_hr=2.4),
+        _san_run("old3", today - timedelta(days=240), avg_hr=155.0, pa_hr=6.0),
+    ]
+    res_season = estimate_candidate_lt1(season_runs, {}, lt2_bpm=178, cfg=cfg, ref_date=today, heat_acclimation_pct=0.0)
+    assert res_season["status"] == "BRACKETED"
+    assert res_season["lt1_tier"] == "SEASONAL_365D"
+    assert res_season["confidence"] == "MEDIUM"
+    assert res_season["filter_diagnostics"]["window_days"] == 365
+    assert res_season["filter_diagnostics"]["seasonal_365d_included"] == 3
+
+    # 4. Stream-backed hill relaxation: 35 m/km WITH grade stream qualifies; 35 m/km WITHOUT stream & 45 m/km WITH stream excluded
+    t_hill = list(range(0, 3000, 5))
+    hr_hill = [132.0 if idx < 120 else 150.0 for idx in range(len(t_hill))]
+    vel_hill = [2.9] * len(t_hill)
+    grade_hill = [3.5] * len(t_hill)
+    stream_hill = {"time": t_hill, "heartrate": hr_hill, "velocity_smooth": vel_hill, "grade_smooth": grade_hill}
+
+    hilly_ok = [_san_run(f"h_ok_{i}", today - timedelta(days=10 + i * 7), elev_gain=350.0, distance_km=10.0) for i in range(3)]
+    hilly_no_stream = _san_run("h_nostream", today - timedelta(days=4), elev_gain=350.0, distance_km=10.0, pa_hr=6.5)
+    hilly_too_steep = _san_run("h_steep", today - timedelta(days=5), elev_gain=450.0, distance_km=10.0)
+    streams_map = {**{r.activity_id: stream_hill for r in hilly_ok}, "h_steep": stream_hill}
+
+    res_hill = estimate_candidate_lt1(
+        hilly_ok + [hilly_no_stream, hilly_too_steep],
+        streams_map,
+        lt2_bpm=178,
+        cfg=cfg,
+        ref_date=today,
+        heat_acclimation_pct=0.0,
+    )
+    assert res_hill["status"] == "LOWER_BOUND"
+    assert res_hill["qualifying_run_count"] == 3
+    assert res_hill["filter_diagnostics"]["excluded_hilly"] == 2
+
+    # 5. evaluate_hr_zones_full exposes lt1_tier + evidence.lt1_filter_diagnostics, and frontend renders them
+    full = evaluate_hr_zones_full(
+        warm_stable + [black_stable, _san_run("short_1", today - timedelta(days=2), duration_min=30.0)],
+        [WellnessDay(day=today, rhr=48.0, hrv_rmssd=65.0, sleep_hours=7.5)],
+        cfg,
+        reference_date=today,
+        heat_acclimation_pct=25.0,
+    )
+    assert full["lt1_tier"] == "WARM_STABLE_180D"
+    assert full["evidence"]["lt1_filter_diagnostics"]["excluded_short"] == 1
+    assert full["evidence"]["lt1_filter_diagnostics"]["excluded_extreme_heat"] == 1
+
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    hr_js = open(os.path.join(base_dir, "frontend", "js", "hr_zones.js"), encoding="utf-8").read()
+    for token in ("lt1_filter_diagnostics", "WARM_STABLE", "ACCLIMATED_YELLOW", "SEASONAL_365D"):
+        assert token in hr_js

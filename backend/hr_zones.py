@@ -928,16 +928,51 @@ def estimate_candidate_lt1(
     cfg: EngineConfig,
     auto_detected_tests: Optional[List[dict]] = None,
     ref_date: Optional[date] = None,
+    heat_acclimation_pct: Optional[float] = None,
 ) -> dict:
     """
     Estimates candidate LT1 (Z2 ceiling) via internal Pa:Hr Decoupling (< 5.0%) across
-    qualifying steady >= 45m cool/moderate runs (WBGT < 22.3°C, ascent <= 25 m/km) in last 180d,
-    or a recent formal LAB_LACTATE / AET_DRIFT_60M test. Clamped to [0.78, 0.90] * LT2.
+    qualifying steady >= 45m runs, or a recent formal LAB_LACTATE / AET_DRIFT_60M test:
+      - Asymmetric heat gating: `< 5%` stable runs in GREEN/MODERATE/YELLOW/RED heat (< 27.8°C WBGT)
+        remain valid lower-bound proof; `>= 5%` drift runs require WBGT < 22.3°C (unless acclimated).
+      - Tiered fallbacks when < 3 strict 180d cool runs qualify:
+        (a) Heat-acclimated (>= 80%) YELLOW WBGT (22.3–25.7°C) drift runs at MEDIUM confidence;
+        (b) 365-day seasonal lookback at MEDIUM confidence.
+      - Hill cap relaxes from 25 m/km to 40 m/km when a cached grade/GAP stream is present.
+    Clamped to [0.78, 0.90] * LT2.
     """
+    from .physiology import compute_heat_acclimation
+
     today = ref_date or (max((a.activity_date for a in activities), default=None) or date.today())
     lt2_i = max(120, int(round(lt2_bpm)))
     lo_guard = int(round(0.78 * lt2_i))
     hi_guard = min(lt2_i - 6, int(round(0.90 * lt2_i)))
+
+    max_damp = float(getattr(cfg, "max_heat_dampening_pct", 45.0))
+    if heat_acclimation_pct is not None:
+        cur_ha = round(max(0.0, min(100.0, float(heat_acclimation_pct))), 1)
+    else:
+        cur_ha = float(compute_heat_acclimation(activities, ref_day=today, max_dampening_pct=max_damp).get("acclimation_pct", 0.0))
+
+    diag = {
+        "window_days": 180,
+        "tier_used": "PRIMARY_180D",
+        "heat_acclimation_pct": cur_ha,
+        "elev_cap_stream_m_per_km": 40.0,
+        "elev_cap_no_stream_m_per_km": 25.0,
+        "total_runs_180d": 0,
+        "qualified_count": 0,
+        "warm_stable_included": 0,
+        "acclimated_yellow_included": 0,
+        "seasonal_365d_included": 0,
+        "excluded_short": 0,
+        "excluded_interval_or_flag": 0,
+        "excluded_hilly": 0,
+        "excluded_hot_drift": 0,
+        "excluded_extreme_heat": 0,
+        "excluded_progressive": 0,
+        "excluded_no_pahr": 0,
+    }
 
     # 1. Check recent formal Lab or 60m AeT Drift test (<= 180d)
     all_tests = list(getattr(cfg, "hr_test_anchors", None) or []) + list(auto_detected_tests or [])
@@ -968,11 +1003,14 @@ def estimate_candidate_lt1(
         conf = "HIGH" if age <= 90 else "MEDIUM"
         if status_lbl == "LOWER_BOUND" and conf == "HIGH":
             conf = "MEDIUM"
+        diag["tier_used"] = "FORMAL_TEST"
+        diag["qualified_count"] = 1
         return {
             "lt1_bpm": lt1_val,
             "source": src_lbl,
             "status": status_lbl,
             "confidence": conf,
+            "lt1_tier": "FORMAL_TEST",
             "is_formal_test": True,
             "is_lower_bound": (status_lbl == "LOWER_BOUND"),
             "anchor_date": td.isoformat(),
@@ -980,6 +1018,7 @@ def estimate_candidate_lt1(
             "qualifying_run_count": 1,
             "unbracketed_span_days": age if status_lbl == "LOWER_BOUND" else 0,
             "provenance": f"{lt1_val} bpm from {best_t['test_type']} ({td.isoformat()})",
+            "filter_diagnostics": diag,
             "supporting_runs": [{
                 "date": td.isoformat(),
                 "name": best_t.get("notes") or best_t["test_type"],
@@ -988,27 +1027,53 @@ def estimate_candidate_lt1(
                 "pa_hr_pct": best_t.get("drift_pct"),
                 "wbgt_c": None,
                 "wbgt_band": "TEST",
+                "elev_per_km": 0.0,
+                "inclusion_tag": "FORMAL_TEST",
                 "role": status_lbl,
                 "source": src_lbl,
             }],
         }
 
-    # 2. Collect qualifying steady >= 45m runs over last 180d
+    # 2. Collect qualifying steady >= 45m runs across 365d (partitioned into 180d primary vs 181-365d seasonal)
     cutoff_180 = today - timedelta(days=180)
-    qualifying: List[dict] = []
+    cutoff_365 = today - timedelta(days=365)
+    primary_180d: List[dict] = []
+    acclimated_yellow_drift_180d: List[dict] = []
+    seasonal_365d: List[dict] = []
+    ha_day_cache: Dict[date, float] = {}
+
     for a in (activities or []):
         if a.sport_type not in VALID_RUN_SPORTS:
             continue
-        if not (cutoff_180 <= a.activity_date <= today):
+        if not (cutoff_365 <= a.activity_date <= today):
             continue
+        is_180d = a.activity_date >= cutoff_180
+        if is_180d:
+            diag["total_runs_180d"] += 1
+
         if float(a.duration_min or 0.0) < 45.0:
+            if is_180d:
+                diag["excluded_short"] += 1
             continue
         if a.is_interval_or_race or a.cadence_lock_flagged or a.gps_spike_flagged:
+            if is_180d:
+                diag["excluded_interval_or_flag"] += 1
             continue
-        if float(a.distance_km or 0.0) > 0.0:
-            elev_per_km = float(a.elevation_gain_m or 0.0) / float(a.distance_km)
-            if elev_per_km > 25.0:
-                continue
+
+        stream = (activity_streams or {}).get(str(a.activity_id))
+        has_grade_or_gap_stream = bool(
+            stream
+            and (
+                any(v is not None for v in (stream.get("gap") or []))
+                or any(v is not None for v in (stream.get("grade_smooth") or []))
+            )
+        )
+        elev_cap = 40.0 if has_grade_or_gap_stream else 25.0
+        elev_per_km = round(float(a.elevation_gain_m or 0.0) / float(a.distance_km), 1) if float(a.distance_km or 0.0) > 0.0 else 0.0
+        if elev_per_km > elev_cap:
+            if is_180d:
+                diag["excluded_hilly"] += 1
+            continue
 
         name_l = (a.name or "").lower()
         is_indoor = (a.sport_type == "VirtualRun") or any(tok in name_l for tok in ("treadmill", "indoor", "zwift"))
@@ -1017,16 +1082,15 @@ def estimate_candidate_lt1(
         if not is_indoor and a.temp_c is not None and a.dew_point_c is not None:
             wbgt_c = compute_wbgt_shade_c(float(a.temp_c), float(a.dew_point_c))
             wbgt_band = classify_acsm_wbgt_band(wbgt_c)
-            if wbgt_c >= 22.3:
-                continue  # Gate out YELLOW / RED / BLACK heat-stress runs
 
-        stream = (activity_streams or {}).get(str(a.activity_id))
         pa_hr: Optional[float] = None
         steady_hr: Optional[float] = None
         data_src = "ACTIVITY"
         if stream is not None:
             res = compute_stream_pa_hr_decoupling(stream, warmup_sec=600.0, min_steady_sec=1800.0)
             if res is None:
+                if is_180d:
+                    diag["excluded_progressive"] += 1
                 continue
             pa_hr = res["pa_hr_pct"]
             steady_hr = res["steady_avg_hr"]
@@ -1035,11 +1099,22 @@ def estimate_candidate_lt1(
             pa_hr = float(a.pa_hr_decoupling)
             steady_hr = float(a.avg_hr)
         else:
+            if is_180d:
+                diag["excluded_no_pahr"] += 1
             continue
 
         if not (80.0 <= steady_hr <= 215.0):
+            if is_180d:
+                diag["excluded_no_pahr"] += 1
             continue
-        qualifying.append({
+
+        # Asymmetric heat gating
+        if wbgt_c is not None and wbgt_c >= 27.8:
+            if is_180d:
+                diag["excluded_extreme_heat"] += 1
+            continue
+
+        entry = {
             "date": a.activity_date.isoformat(),
             "act_date": a.activity_date,
             "name": a.name,
@@ -1048,26 +1123,100 @@ def estimate_candidate_lt1(
             "pa_hr_pct": round(pa_hr, 2),
             "wbgt_c": wbgt_c,
             "wbgt_band": wbgt_band,
+            "elev_per_km": elev_per_km,
             "source": data_src,
             "role": "STABLE" if pa_hr < 5.0 else "DRIFT",
-        })
+            "inclusion_tag": "COOL",
+        }
+
+        if pa_hr < 5.0:
+            # Stable (< 5%) runs in GREEN/MODERATE/YELLOW/RED heat (< 27.8°C) prove lower bound
+            if wbgt_c is not None and wbgt_c >= 22.3:
+                entry["inclusion_tag"] = "WARM_STABLE"
+            if is_180d:
+                primary_180d.append(entry)
+            else:
+                seasonal_365d.append(entry)
+        else:
+            # Drifting (>= 5%) runs: strict cool gate (< 22.3°C), else acclimated YELLOW fallback (22.3-25.7°C)
+            if wbgt_c is None or wbgt_c < 22.3:
+                if is_180d:
+                    primary_180d.append(entry)
+                else:
+                    seasonal_365d.append(entry)
+            elif wbgt_c < 25.7:
+                if is_180d:
+                    diag["excluded_hot_drift"] += 1
+                    run_ha = cur_ha
+                    if run_ha < 80.0:
+                        if a.activity_date not in ha_day_cache:
+                            ha_day_cache[a.activity_date] = float(
+                                compute_heat_acclimation(activities, ref_day=a.activity_date, max_dampening_pct=max_damp).get("acclimation_pct", 0.0)
+                            )
+                        run_ha = ha_day_cache[a.activity_date]
+                    if max(cur_ha, run_ha) >= 80.0:
+                        acclimated_yellow_drift_180d.append(entry)
+            else:
+                if is_180d:
+                    diag["excluded_hot_drift"] += 1
+
+    # Tiered fallback selection
+    qualifying = list(primary_180d)
+    warm_cnt = sum(1 for r in qualifying if r["inclusion_tag"] == "WARM_STABLE")
+    tier_used = "WARM_STABLE_180D" if warm_cnt > 0 else "PRIMARY_180D"
+    window_days = 180
+
+    # Tier 2A: Heat-acclimated YELLOW drift fallback (helps bracket warm-climate steady runs)
+    if (
+        (len(qualifying) < 3 and acclimated_yellow_drift_180d)
+        or (len(qualifying) >= 3 and not any(r["pa_hr_pct"] >= 5.0 for r in qualifying) and len(acclimated_yellow_drift_180d) >= 2)
+    ):
+        promoted = []
+        for r in acclimated_yellow_drift_180d:
+            rc = dict(r)
+            rc["inclusion_tag"] = "ACCLIMATED_YELLOW"
+            promoted.append(rc)
+        qualifying.extend(promoted)
+        diag["acclimated_yellow_included"] = len(promoted)
+        diag["excluded_hot_drift"] = max(0, diag["excluded_hot_drift"] - len(promoted))
+        tier_used = "HEAT_ACCLIMATED_180D"
+
+    # Tier 2B: Seasonal 365d fallback when 180d still has < 3 qualifying runs
+    if len(qualifying) < 3 and (len(qualifying) + len(seasonal_365d)) >= 3:
+        promoted_s = []
+        for r in seasonal_365d:
+            rc = dict(r)
+            rc["inclusion_tag"] = "SEASONAL_365D"
+            promoted_s.append(rc)
+        qualifying.extend(promoted_s)
+        diag["seasonal_365d_included"] = len(promoted_s)
+        window_days = 365
+        tier_used = "SEASONAL_365D"
+
+    diag["warm_stable_included"] = sum(1 for r in qualifying if r["inclusion_tag"] == "WARM_STABLE")
+    diag["window_days"] = window_days
+    diag["tier_used"] = tier_used
+    diag["qualified_count"] = len(qualifying)
 
     qualifying.sort(key=lambda r: r["date"], reverse=True)
 
     if len(qualifying) < 3:
+        diag["tier_used"] = "COLD_START"
         cold_lt1 = max(lo_guard, min(hi_guard, int(round(0.89 * lt2_i))))
         return {
             "lt1_bpm": cold_lt1,
             "source": "COLD_START",
             "status": "COLD_START",
             "confidence": "LOW",
+            "lt1_tier": "COLD_START",
             "is_formal_test": False,
             "is_lower_bound": False,
             "anchor_date": qualifying[0]["date"] if qualifying else None,
             "anchor_age_days": (today - qualifying[0]["act_date"]).days if qualifying else None,
             "qualifying_run_count": len(qualifying),
             "unbracketed_span_days": 0,
-            "provenance": f"{cold_lt1} bpm cold-start Friel 89% LT2 fallback ({len(qualifying)}/3 steady >=45m cool runs)",
+            "provenance": f"{cold_lt1} bpm cold-start Friel 89% LT2 fallback ({len(qualifying)}/3 qualifying steady >=45m runs)",
+            "filter_diagnostics": diag,
             "supporting_runs": [{k: v for k, v in r.items() if k != "act_date"} for r in qualifying[:10]],
         }
 
@@ -1107,23 +1256,35 @@ def estimate_candidate_lt1(
         status = "UPPER_BOUND_ONLY"
         conf = "LOW"
 
+    if tier_used in ("HEAT_ACCLIMATED_180D", "SEASONAL_365D") and conf == "HIGH":
+        conf = "MEDIUM"
+
     lt1_val = max(lo_guard, min(hi_guard, int(round(raw_lt1))))
     latest_d = qualifying[0]["act_date"]
     earliest_d = qualifying[-1]["act_date"]
     span_days = (today - earliest_d).days if is_lower_bound else 0
 
+    tier_suffix = ""
+    if tier_used == "WARM_STABLE_180D":
+        tier_suffix = f"; incl. {diag['warm_stable_included']} warm <5% stable"
+    elif tier_used == "HEAT_ACCLIMATED_180D":
+        tier_suffix = f"; incl. heat-acclimated ({cur_ha:.0f}%) YELLOW drift"
+    elif tier_used == "SEASONAL_365D":
+        tier_suffix = f"; extended 365d seasonal pool"
+
     if status == "BRACKETED":
-        prov = f"{lt1_val} bpm bracketed from {len(stable)} stable (<5% Pa:Hr) & {len(upper_drift_hrs)} drift (>=5%) cool runs"
+        prov = f"{lt1_val} bpm bracketed from {len(stable)} stable (<5% Pa:Hr) & {len(upper_drift_hrs)} drift (>=5%) runs{tier_suffix}"
     elif status == "LOWER_BOUND":
-        prov = f"{lt1_val} bpm lower-bound verified across {len(stable)} steady runs (<5% Pa:Hr; no >=5% drift runs yet)"
+        prov = f"{lt1_val} bpm lower-bound verified across {len(stable)} steady runs (<5% Pa:Hr; no >=5% drift runs yet{tier_suffix})"
     else:
-        prov = f"{lt1_val} bpm ceiling below {len(drift)} drifting runs (>=5% Pa:Hr)"
+        prov = f"{lt1_val} bpm ceiling below {len(drift)} drifting runs (>=5% Pa:Hr{tier_suffix})"
 
     return {
         "lt1_bpm": lt1_val,
         "source": "PA_HR_DECOUPLING",
         "status": status,
         "confidence": conf,
+        "lt1_tier": tier_used,
         "is_formal_test": False,
         "is_lower_bound": is_lower_bound,
         "anchor_date": latest_d.isoformat(),
@@ -1131,6 +1292,7 @@ def estimate_candidate_lt1(
         "qualifying_run_count": len(qualifying),
         "unbracketed_span_days": span_days,
         "provenance": prov,
+        "filter_diagnostics": diag,
         "supporting_runs": [{k: v for k, v in r.items() if k != "act_date"} for r in qualifying[:10]],
     }
 
@@ -1237,6 +1399,7 @@ def evaluate_hr_zones_full(
     activity_streams: Optional[Dict[str, dict]] = None,
     prescriptions: Optional[List[PrescriptionRecord]] = None,
     reference_date: Optional[date] = None,
+    heat_acclimation_pct: Optional[float] = None,
 ) -> dict:
     """
     Master evaluation for EMPIRICAL_LT1_LT2 + legacy zone models:
@@ -1268,6 +1431,7 @@ def evaluate_hr_zones_full(
         cfg=cfg,
         auto_detected_tests=detected_tests,
         ref_date=today,
+        heat_acclimation_pct=heat_acclimation_pct,
     )
 
     lt2_override = int(getattr(cfg, "lthr_override_bpm", 0) or 0)
@@ -1424,6 +1588,7 @@ def evaluate_hr_zones_full(
         "lt1_source": lt1_source,
         "lt1_status": "MANUAL" if lt1_locked else cand_lt1["status"],
         "lt2_status": "MANUAL" if lt2_locked else cand_lt2["status"],
+        "lt1_tier": "MANUAL" if lt1_locked else cand_lt1.get("lt1_tier", "PRIMARY_180D"),
         "lt1_confidence": "LOCKED" if lt1_locked else cand_lt1["confidence"],
         "lt2_confidence": "LOCKED" if lt2_locked else cand_lt2["confidence"],
         "lt1_anchor_date": cand_lt1.get("anchor_date"),
@@ -1449,6 +1614,7 @@ def evaluate_hr_zones_full(
         "evidence": {
             "lt2_anchors": cand_lt2.get("supporting_runs", []),
             "lt1_steady_runs": cand_lt1.get("supporting_runs", []),
+            "lt1_filter_diagnostics": cand_lt1.get("filter_diagnostics", {}),
             "hr_test_anchors": all_anchors[:12],
             "qualifying_steady_count_180d": cand_lt1.get("qualifying_run_count", 0),
             "cached_streams_count": len(activity_streams or {}),
