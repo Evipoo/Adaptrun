@@ -64,77 +64,17 @@ def _valid_threshold_pace(threshold_pace_sec_km: Optional[float]) -> Optional[fl
     return p
 
 
-def sanitize_hr_stream(stream: dict, threshold_pace_sec_km: Optional[float] = None) -> dict:
+def _scrub_hr_range_and_spikes(
+    times: List[float],
+    hr_raw: list,
+    is_pause: List[bool],
+) -> Tuple[List[Optional[float]], int]:
     """
-    Cleans raw per-activity telemetry streams:
-      1. Computes per-sample forward duration `dt` (pause gaps > 10s get `dt = 0` & mark segment breaks).
-      2. Scrubs out-of-range HR (< 60 or > 230 bpm).
-      3. Scrubs isolated optical spikes/dropouts (> 25 bpm jump returning within <= 10s).
-      4. Scrubs mid-run cadence-lock bursts (>= 30s contiguous at easy effort where HR matches cadence).
-
-    Easy effort for cadence-lock detection:
-      - With `threshold_pace_sec_km` (Critical Speed pace): grade-adjusted speed (Intervals.icu `gap`
-        stream, else Minetti-adjusted `velocity_smooth` x `grade_smooth`) slower than 1.16x CS pace.
-        Samples lacking grade/GAP telemetry whose raw speed collapses below 85% of the run's median
-        moving speed are treated as possible unadjusted climbs and never scrubbed.
-      - Without it (standalone fallback): legacy flat raw `velocity_smooth < 3.2 m/s`.
+    Scrubs out-of-range HR (< 60 or > 230 bpm) and transient optical spikes/dropouts
+    (> 25 bpm jump returning within <= 10s, plus single samples > 30 bpm off their ±15s median).
+    Returns (clean_hr, scrubbed_count).
     """
-    cs_pace = _valid_threshold_pace(threshold_pace_sec_km)
-    time_arr = list(stream.get("time") or [])
-    hr_raw = list(stream.get("heartrate") or [])
-    n = min(len(time_arr), len(hr_raw))
-    if n == 0:
-        return {
-            "time": [],
-            "heartrate": [],
-            "raw_heartrate": [],
-            "dt": [],
-            "is_pause": [],
-            "velocity_smooth": [],
-            "grade_smooth": [],
-            "cadence": [],
-            "gap": [],
-            "scrubbed_count": 0,
-            "cadence_lock_threshold_pace_sec_km": cs_pace,
-        }
-
-    times = [float(time_arr[i]) for i in range(n)]
-    pos_diffs = [times[i + 1] - times[i] for i in range(min(n - 1, 30)) if 0.0 < (times[i + 1] - times[i]) <= 10.0]
-    base_step = statistics.median(pos_diffs) if pos_diffs else float(stream.get("sample_step_sec") or 1.0)
-    base_step = max(1.0, min(10.0, base_step))
-
-    dt: List[float] = [0.0] * n
-    is_pause: List[bool] = [False] * n
-    for i in range(n - 1):
-        diff = times[i + 1] - times[i]
-        if diff <= 0.0:
-            dt[i] = 0.0
-        elif diff > 10.0:
-            dt[i] = 0.0
-            is_pause[i + 1] = True
-        else:
-            dt[i] = diff
-    dt[n - 1] = base_step
-
-    def _aligned(key: str) -> List[Optional[float]]:
-        arr = stream.get(key)
-        if not isinstance(arr, list):
-            return [None] * n
-        out: List[Optional[float]] = []
-        for i in range(n):
-            v = arr[i] if i < len(arr) else None
-            try:
-                fv = float(v) if v is not None else None
-                out.append(fv if (fv is not None and math.isfinite(fv)) else None)
-            except (TypeError, ValueError):
-                out.append(None)
-        return out
-
-    vel = _aligned("velocity_smooth")
-    grade = _aligned("grade_smooth")
-    cad = _aligned("cadence")
-    gap = _aligned("gap")
-
+    n = len(times)
     clean_hr: List[Optional[float]] = []
     scrubbed = 0
     for i in range(n):
@@ -210,6 +150,99 @@ def sanitize_hr_stream(stream: dict, threshold_pace_sec_km: Optional[float] = No
         if flag and clean_hr[idx] is not None:
             clean_hr[idx] = None
             scrubbed += 1
+    return clean_hr, scrubbed
+
+
+def scrub_hr_optical_artifacts(time_arr: list, hr_arr: list) -> List[Optional[float]]:
+    """
+    Raw 1 Hz HR scrub (out-of-range values + transient optical spikes) used before stream
+    compaction so single-second spikes never contaminate persisted 5s buckets.
+    Pause gaps (> 10s) break spike look-back/look-ahead exactly as in `sanitize_hr_stream`.
+    """
+    n = min(len(time_arr or []), len(hr_arr or []))
+    if n == 0:
+        return []
+    times = [float(time_arr[i]) for i in range(n)]
+    is_pause = [False] * n
+    for i in range(n - 1):
+        if times[i + 1] - times[i] > 10.0:
+            is_pause[i + 1] = True
+    clean_hr, _ = _scrub_hr_range_and_spikes(times, list(hr_arr[:n]), is_pause)
+    return clean_hr
+
+
+def sanitize_hr_stream(stream: dict, threshold_pace_sec_km: Optional[float] = None) -> dict:
+    """
+    Cleans raw per-activity telemetry streams:
+      1. Computes per-sample forward duration `dt` (pause gaps > 10s get `dt = 0` & mark segment breaks).
+      2. Scrubs out-of-range HR (< 60 or > 230 bpm).
+      3. Scrubs isolated optical spikes/dropouts (> 25 bpm jump returning within <= 10s).
+      4. Scrubs mid-run cadence-lock bursts (>= 30s contiguous at easy effort where HR matches cadence).
+
+    Easy effort for cadence-lock detection:
+      - With `threshold_pace_sec_km` (Critical Speed pace): grade-adjusted speed (Intervals.icu `gap`
+        stream, else Minetti-adjusted `velocity_smooth` x `grade_smooth`) slower than 1.16x CS pace.
+        Samples lacking grade/GAP telemetry whose raw speed collapses below 85% of the run's median
+        moving speed are treated as possible unadjusted climbs and never scrubbed.
+      - Without it (standalone fallback): legacy flat raw `velocity_smooth < 3.2 m/s`.
+    """
+    cs_pace = _valid_threshold_pace(threshold_pace_sec_km)
+    time_arr = list(stream.get("time") or [])
+    hr_raw = list(stream.get("heartrate") or [])
+    n = min(len(time_arr), len(hr_raw))
+    if n == 0:
+        return {
+            "time": [],
+            "heartrate": [],
+            "raw_heartrate": [],
+            "dt": [],
+            "is_pause": [],
+            "velocity_smooth": [],
+            "grade_smooth": [],
+            "cadence": [],
+            "gap": [],
+            "scrubbed_count": 0,
+            "cadence_lock_threshold_pace_sec_km": cs_pace,
+        }
+
+    times = [float(time_arr[i]) for i in range(n)]
+    pos_diffs = [times[i + 1] - times[i] for i in range(min(n - 1, 30)) if 0.0 < (times[i + 1] - times[i]) <= 10.0]
+    base_step = statistics.median(pos_diffs) if pos_diffs else float(stream.get("sample_step_sec") or 1.0)
+    base_step = max(1.0, min(10.0, base_step))
+
+    dt: List[float] = [0.0] * n
+    is_pause: List[bool] = [False] * n
+    for i in range(n - 1):
+        diff = times[i + 1] - times[i]
+        if diff <= 0.0:
+            dt[i] = 0.0
+        elif diff > 10.0:
+            dt[i] = 0.0
+            is_pause[i + 1] = True
+        else:
+            dt[i] = diff
+    dt[n - 1] = base_step
+
+    def _aligned(key: str) -> List[Optional[float]]:
+        arr = stream.get(key)
+        if not isinstance(arr, list):
+            return [None] * n
+        out: List[Optional[float]] = []
+        for i in range(n):
+            v = arr[i] if i < len(arr) else None
+            try:
+                fv = float(v) if v is not None else None
+                out.append(fv if (fv is not None and math.isfinite(fv)) else None)
+            except (TypeError, ValueError):
+                out.append(None)
+        return out
+
+    vel = _aligned("velocity_smooth")
+    grade = _aligned("grade_smooth")
+    cad = _aligned("cadence")
+    gap = _aligned("gap")
+
+    clean_hr, scrubbed = _scrub_hr_range_and_spikes(times, hr_raw, is_pause)
 
     # Scrub mid-run cadence-lock bursts (>= 30s contiguous easy-pace HR matching cadence)
     easy_ceiling_ms = (1000.0 / (cs_pace * CADENCE_LOCK_EASY_PACE_MULT)) if cs_pace else CADENCE_LOCK_LEGACY_EASY_MS
@@ -336,6 +369,12 @@ def compute_stream_peak_hrs(
     if cur_seg:
         segments.append(cur_seg)
 
+    # Garmin Smart Recording (>= 6s median step, e.g. 8s) needs only 2 samples to span 15s (2 x 8s = 16s);
+    # dense 1s/5s streams keep the 3-sample floor.
+    pos_dts = [d for d in dts if d > 0.0]
+    median_step = statistics.median(pos_dts) if pos_dts else 1.0
+    min_samples = 2 if median_step >= 6.0 else 3
+
     peaks: Dict[int, float] = {}
     for w_s in windows_sec:
         target_dur = float(w_s)
@@ -358,7 +397,7 @@ def compute_stream_peak_hrs(
                     win_dt -= dt_l
                     win_weighted -= hr_l * dt_l
                     l += 1
-                if win_dt + 1e-6 >= target_dur and (r - l + 1) >= 3:
+                if win_dt + 1e-6 >= target_dur and (r - l + 1) >= min_samples:
                     excess = max(0.0, win_dt - target_dur)
                     trim_l = min(excess, seg[l][1])
                     eff_dt = win_dt - trim_l
@@ -1512,7 +1551,7 @@ def build_empirical_lt1_lt2_zones(
 ) -> List[dict]:
     """
     Carves 5 contiguous HR zones around personal LT1 (Z2 ceiling) and LT2 (Z4 ceiling):
-      - Z1: 0 .. round(LT1 * 0.90) (clamped >= RHR + 1 and leaving >= 6 bpm Z2 width)
+      - Z1: 0 .. round(LT1 * 0.90) (clamped >= RHR + 1, but always leaving >= 6 bpm Z2 width)
       - Z2: Z1_max + 1 .. LT1
       - Z3: LT1 + 1 .. LT2 - Z4_width (lower ~65% of LT1..LT2 gap, >= 2 bpm)
       - Z4: Z3_max + 1 .. LT2 (upper ~35% of LT1..LT2 gap, >= 5 bpm width guardrail)
@@ -1524,6 +1563,8 @@ def build_empirical_lt1_lt2_zones(
 
     z1_max = int(round(lt1_i * 0.90))
     z1_max = max(rhr_i + 1, min(lt1_i - 6, z1_max))
+    # Extreme resting HR must never push Z1 past LT1 (inverting Z2): Z2 width guardrail wins
+    z1_max = min(lt1_i - 6, z1_max)
     z2_min = z1_max + 1
     z2_max = lt1_i
 

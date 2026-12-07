@@ -408,7 +408,7 @@ def run_focus_delta_sync(
                     window_days=STREAM_BACKFILL_WINDOW_DAYS,
                     sleep_sec=0.1,
                     today_ref=today,
-                    retry_unavailable_if_empty=True,
+                    retry_unavailable_if_empty=False,  # Only manual sync retries UNAVAILABLE (no HR-less refetch loops)
                 )
                 streams_fetched = int(bf_res.get("fetched_ok", 0) or 0)
                 if bf_res.get("errors", 0) > 0 and bf_res.get("last_error"):
@@ -537,7 +537,7 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
                     window_days=STREAM_BACKFILL_WINDOW_DAYS,
                     sleep_sec=0.1,
                     today_ref=today,
-                    retry_unavailable_if_empty=True,
+                    retry_unavailable_if_empty=False,  # Only manual sync retries UNAVAILABLE (no HR-less refetch loops)
                 )
             except Exception as exc:
                 add_system_log("WARN", "scheduler", f"Morning stream backfill error: {exc}")

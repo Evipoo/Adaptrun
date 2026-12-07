@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import math
+import statistics
 import time
 import urllib.error
 import urllib.request
@@ -337,7 +338,7 @@ def parse_intervals_activity(a: dict) -> Optional[ActivityIn]:
 def parse_athlete_hr_profile(athlete_json: dict) -> dict:
     """
     Extracts Run LTHR, Max HR, Resting HR, weight, and Run sportSettings ID from Intervals.icu GET /athlete/{id}.
-    Inspects sportSettings entries matching 'Run' first, falling back to generic/top-level values.
+    Prefers the exact 'Run' sportSettings entry, then TrailRun/VirtualRun, then generic/top-level values.
     """
     if not isinstance(athlete_json, dict):
         return {
@@ -359,17 +360,22 @@ def parse_athlete_hr_profile(athlete_json: dict) -> dict:
 
     settings_list = athlete_json.get("sportSettings") or athlete_json.get("sport_settings") or []
     if isinstance(settings_list, list):
-        run_entry = None
+        exact_run_entry = None
+        other_run_entry = None
         fallback_entry = None
         for entry in settings_list:
             if not isinstance(entry, dict):
                 continue
             types = [str(t).lower() for t in (entry.get("types") or [])]
-            if any(t in ("run", "trailrun", "virtualrun") for t in types):
-                run_entry = entry
+            if "run" in types:
+                exact_run_entry = entry
                 break
+            if other_run_entry is None and any(t in ("trailrun", "virtualrun") for t in types):
+                other_run_entry = entry
             if fallback_entry is None and entry.get("lthr"):
                 fallback_entry = entry
+        # Exact `Run` profile wins over TrailRun/VirtualRun when several running profiles exist
+        run_entry = exact_run_entry or other_run_entry
 
         if run_entry is not None:
             if run_entry.get("id") is not None:
@@ -482,7 +488,7 @@ def parse_intervals_wellness_row(w: dict) -> Optional[WellnessDay]:
     return WellnessDay(
         day=w_day,
         hrv_rmssd=raw_hrv if (raw_hrv is not None and raw_hrv > 0) else None,
-        rhr=raw_rhr if (raw_rhr is not None and raw_rhr > 0) else None,
+        rhr=raw_rhr if (raw_rhr is not None and WELLNESS_RHR_MIN <= raw_rhr <= WELLNESS_RHR_MAX) else None,
         sleep_hours=round(sleep_s / 3600.0, 2) if sleep_s else None,
         feel=_safe_scale(w.get("feel"), hi=5),
         soreness=_safe_scale(w.get("soreness"), hi=4),
@@ -645,6 +651,13 @@ def parse_hr_curve_response(payload, fetched_date: Optional[str] = None) -> List
     return points
 
 
+HR_STREAM_ALIASES = ("fixed_heartrate", "heartrate", "heart_rate", "hr")
+HR_PHYS_MIN = 60.0   # Physiological HR bounds for stream ingestion (matches hr_zones.sanitize_hr_stream)
+HR_PHYS_MAX = 230.0
+WELLNESS_RHR_MIN = 25.0
+WELLNESS_RHR_MAX = 120.0
+
+
 def parse_activity_streams_response(payload) -> Optional[dict]:
     """
     Parses Intervals.icu GET /activity/{id}/streams.json into aligned numeric arrays:
@@ -670,18 +683,20 @@ def parse_activity_streams_response(payload) -> Optional[dict]:
     else:
         return None
 
-    hr_raw = (
-        raw_map.get("heartrate")
-        or raw_map.get("fixed_heartrate")
-        or raw_map.get("heart_rate")
-        or raw_map.get("hr")
-    )
-    if not isinstance(hr_raw, list) or not hr_raw:
+    # First HR channel (corrected `fixed_heartrate` preferred) carrying >= 30 physiological samples;
+    # an empty/garbage raw `heartrate` falls through to the next alias.
+    hr_key = None
+    for alias in HR_STREAM_ALIASES:
+        cand = raw_map.get(alias)
+        if not isinstance(cand, list) or not cand:
+            continue
+        valid_hr_count = sum(1 for x in cand if (v := _safe_float(x)) is not None and HR_PHYS_MIN <= v <= HR_PHYS_MAX)
+        if valid_hr_count >= 30:
+            hr_key = alias
+            break
+    if hr_key is None:
         return None
-
-    valid_hr_count = sum(1 for x in hr_raw if (v := _safe_float(x)) is not None and 30.0 <= v <= 240.0)
-    if valid_hr_count < 30:
-        return None
+    hr_raw = raw_map[hr_key]
 
     t_raw = raw_map.get("time")
     n = len(hr_raw)
@@ -716,7 +731,7 @@ def parse_activity_streams_response(payload) -> Optional[dict]:
             out.append(round(v, ndigits) if v is not None else None)
         return out
 
-    hr_arr = _clean_arr(("heartrate", "fixed_heartrate", "heart_rate", "hr"), lo=30.0, hi=240.0, ndigits=1)
+    hr_arr = _clean_arr((hr_key,), lo=HR_PHYS_MIN, hi=HR_PHYS_MAX, ndigits=1)
     vel_arr = _clean_arr(("velocity_smooth", "velocity"), lo=0.0, hi=12.0, ndigits=2)
     grade_arr = _clean_arr(("grade_smooth", "grade"), lo=-45.0, hi=45.0, ndigits=1)
     cad_arr = _clean_arr(("cadence",), lo=0.0, hi=260.0, ndigits=1)
@@ -744,7 +759,8 @@ def parse_activity_streams_response(payload) -> Optional[dict]:
 
 def compact_activity_stream(stream_dict: dict, target_step_sec: int = 5) -> dict:
     """
-    Downsamples long 1 Hz streams (> 900 samples) into compact fixed-step buckets (default 5s)
+    Downsamples long 1 Hz streams (> 900 samples) into compact fixed-step buckets (default 5s),
+    scrubbing out-of-range HR and transient optical spikes first and storing the bucket median HR,
     so 180 days of SQLite stream storage remains tiny while preserving >= 15s sustained HR
     and half-split Pa:Hr Decoupling precision.
     """
@@ -776,6 +792,10 @@ def compact_activity_stream(stream_dict: dict, target_step_sec: int = 5) -> dict
                 ]
         return out
 
+    # Scrub 1 Hz out-of-range values & transient optical spikes BEFORE bucketing (raw samples are discarded)
+    from .hr_zones import scrub_hr_optical_artifacts
+    hr_arr = scrub_hr_optical_artifacts(time_arr[:n], hr_arr[:n])
+
     step = max(2, int(target_step_sec))
     opt_keys = [k for k in ("velocity_smooth", "grade_smooth", "cadence", "gap") if isinstance(stream_dict.get(k), list)]
     out_t: List[int] = []
@@ -783,14 +803,13 @@ def compact_activity_stream(stream_dict: dict, target_step_sec: int = 5) -> dict
     out_opt: Dict[str, List[Optional[float]]] = {k: [] for k in opt_keys}
 
     cur_bucket = int(float(time_arr[0]) // step) * step
-    hr_sum = 0.0
-    hr_cnt = 0
+    hr_vals: List[float] = []
     opt_sums = {k: 0.0 for k in opt_keys}
     opt_cnts = {k: 0 for k in opt_keys}
 
     def _flush(b_t: int) -> None:
         out_t.append(b_t)
-        out_hr.append(round(hr_sum / hr_cnt, 1) if hr_cnt > 0 else None)
+        out_hr.append(round(statistics.median(hr_vals), 1) if hr_vals else None)
         for k in opt_keys:
             if opt_cnts[k] > 0:
                 val = opt_sums[k] / opt_cnts[k]
@@ -809,15 +828,13 @@ def compact_activity_stream(stream_dict: dict, target_step_sec: int = 5) -> dict
         if b_idx != cur_bucket:
             _flush(cur_bucket)
             cur_bucket = b_idx
-            hr_sum = 0.0
-            hr_cnt = 0
+            hr_vals = []
             for k in opt_keys:
                 opt_sums[k] = 0.0
                 opt_cnts[k] = 0
         hv = hr_arr[i]
         if hv is not None:
-            hr_sum += float(hv)
-            hr_cnt += 1
+            hr_vals.append(float(hv))
         for k in opt_keys:
             arr = stream_dict[k]
             if i < len(arr) and arr[i] is not None:
@@ -1282,7 +1299,7 @@ def parse_gap_patch_csv(csv_text: str) -> List[WellnessDay]:
         patched.append(WellnessDay(
             day=date.fromisoformat(d_str),
             hrv_rmssd=hrv_val if (hrv_val is not None and hrv_val > 0) else None,
-            rhr=rhr_val if (rhr_val is not None and rhr_val > 0) else None,
+            rhr=rhr_val if (rhr_val is not None and WELLNESS_RHR_MIN <= rhr_val <= WELLNESS_RHR_MAX) else None,
             sleep_hours=sleep_val if (sleep_val is not None and sleep_val > 0) else None,
             state_tag=tag,
         ))
