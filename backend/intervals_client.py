@@ -192,6 +192,17 @@ def parse_work_reps(a: dict, is_quality: bool) -> Optional[List[dict]]:
             break
     return reps if len(reps) >= 2 else None
 
+def _parse_local_start_hour(start_local: Optional[str]) -> Optional[int]:
+    """Extracts the local start hour (0-23) from an ISO `YYYY-MM-DDTHH:MM[:SS]` string; None when absent."""
+    s = str(start_local or "").strip()
+    if len(s) < 13 or s[10] not in ("T", " "):
+        return None
+    try:
+        hr = int(s[11:13])
+    except ValueError:
+        return None
+    return hr if 0 <= hr <= 23 else None
+
 def parse_intervals_activity(a: dict) -> Optional[ActivityIn]:
     """Safely parses one Intervals.icu JSON activity dict, skipping Strava-only stubs lacking dates."""
     if not isinstance(a, dict):
@@ -207,6 +218,8 @@ def parse_intervals_activity(a: dict) -> Optional[ActivityIn]:
     act_id = str(a.get("id") or "").strip()
     if not act_id:
         return None
+
+    start_hour = _parse_local_start_hour(start_local)
 
     note_l = str(a.get("_note") or "").lower()
     if "strava" in note_l or "not available" in note_l:
@@ -311,6 +324,7 @@ def parse_intervals_activity(a: dict) -> Optional[ActivityIn]:
             and -30.0 <= dp_raw <= 35.0
             else None
         ),
+        start_hour=start_hour,
         gear_id=gear_id,
         gear_name=gear_name,
     )
@@ -1480,6 +1494,7 @@ def parse_activities_csv(csv_text: str) -> List[ActivityIn]:
             injury_flag=str(row.get("injury_flag", "")).strip().lower() in ("true", "1", "yes"),
             temp_c=temp_c,
             dew_point_c=dew_point_c,
+            start_hour=_parse_local_start_hour(d_raw),
             gear_id=(row.get("gear_id") or "").strip() or None,
             gear_name=(row.get("gear_name") or row.get("gear") or row.get("shoe") or row.get("shoes") or "").strip() or None,
         ))

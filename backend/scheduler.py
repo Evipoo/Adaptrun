@@ -347,6 +347,20 @@ def run_focus_delta_sync(
         client = IntervalsClient(cfg_snap.intervals_athlete_id or "0", cfg_snap.intervals_api_key)
         acts, well = client.fetch_multi_year(oldest, today)
         if acts:
+            # Backfill Open-Meteo ambient weather only for runs not already stored with it; stored values are
+            # preserved by the upsert merge, so re-querying them would waste API calls.
+            stored_by_id = {a.activity_id: a for a in load_activities(db_path)}
+            needs_wx = [
+                a for a in acts
+                if (a.temp_c is None or a.dew_point_c is None)
+                and (
+                    (st := stored_by_id.get(a.activity_id)) is None
+                    or st.temp_c is None
+                    or st.dew_point_c is None
+                )
+            ]
+            if needs_wx:
+                maybe_backfill_activities_weather(needs_wx, cfg_snap, lookback_days=180)
             save_activities(acts, db_path=db_path)
         if well:
             save_wellness(well, db_path=db_path)

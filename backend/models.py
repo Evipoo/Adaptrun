@@ -66,6 +66,7 @@ class ActivityIn(BaseModel):
     injury_flag: bool = False
     temp_c: Optional[float] = None
     dew_point_c: Optional[float] = None
+    start_hour: Optional[int] = Field(default=None, ge=0, le=23)  # Local start hour (0-23) from start_date_local
     gear_id: Optional[str] = None       # Optional shoe/gear identifier (display-only)
     gear_name: Optional[str] = None     # Optional shoe/gear display name (display-only)
 

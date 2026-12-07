@@ -140,6 +140,18 @@ def _merge_feedback(incoming: ActivityIn, existing: ActivityIn) -> ActivityIn:
         updates["name"] = f"{incoming.name} {niggle}".strip()
     return incoming.model_copy(update=updates) if updates else incoming
 
+_AMBIENT_FIELDS = ("temp_c", "dew_point_c", "start_hour")
+
+def _merge_ambient(incoming: ActivityIn, existing: ActivityIn) -> ActivityIn:
+    """Keeps stored ambient temp / dew point / local start hour when the incoming sync row omits them
+    (Intervals.icu rarely reports weather; Open-Meteo backfills must survive later delta syncs)."""
+    updates = {
+        fld: getattr(existing, fld)
+        for fld in _AMBIENT_FIELDS
+        if getattr(incoming, fld, None) is None and getattr(existing, fld, None) is not None
+    }
+    return incoming.model_copy(update=updates) if updates else incoming
+
 def _is_fuzzy_duplicate(a: ActivityIn, b: ActivityIn) -> bool:
     if a.activity_date != b.activity_date or a.sport_type != b.sport_type:
         return False
@@ -184,6 +196,9 @@ def _upsert_activities_cur(cur: sqlite3.Cursor, activities: List[ActivityIn], ov
         # 1. Exact ID match: preserve local feedback if overwrite_feedback=False
         if exact_match is not None and not overwrite_feedback:
             to_save = _merge_feedback(to_save, exact_match)
+        # 1b. Exact ID match: never erase stored ambient weather / start hour with an omitted incoming value
+        if exact_match is not None:
+            to_save = _merge_ambient(to_save, exact_match)
 
         # 2. Cross-source fuzzy deduplication (only for non-stub real activities)
         skip_insert = False
@@ -201,6 +216,7 @@ def _upsert_activities_cur(cur: sqlite3.Cursor, activities: List[ActivityIn], ov
                         # Incoming Intervals.icu native row supersedes csv_* row; merge local feedback & delete csv_*
                         if not overwrite_feedback:
                             to_save = _merge_feedback(to_save, ex)
+                        to_save = _merge_ambient(to_save, ex)
                         cur.execute("DELETE FROM activities WHERE activity_id = ?", (ex.activity_id,))
                     elif is_incoming_csv and ex_is_csv:
                         # Preserve distinct same-day doubles imported in the same batch (whether already processed or still pending in incoming_ids)

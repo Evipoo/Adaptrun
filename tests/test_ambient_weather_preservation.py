@@ -1,0 +1,205 @@
+"""Issue #6: ambient weather survives focus-sync, run-hour backfill, strict unknown-weather LT1 drift gating."""
+import json
+import os
+import shutil
+import tempfile
+from datetime import date, datetime, timedelta
+from unittest.mock import patch
+
+from backend.config import EngineConfig
+from backend.database import init_db, load_activities, save_activities
+from backend.hr_zones import estimate_candidate_lt1
+from backend.intervals_client import parse_activities_csv, parse_intervals_activity
+from backend.models import ActivityIn, SanitizedActivity
+from backend.weather import backfill_activities_ambient_weather
+
+
+class _FakeResp:
+    def __init__(self, payload: dict):
+        self._body = json.dumps(payload).encode("utf-8")
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _archive_payload(day: date, temps_by_hour: dict, dews_by_hour: dict) -> dict:
+    times, temps, dews = [], [], []
+    for hr in range(24):
+        times.append(f"{day.isoformat()}T{hr:02d}:00")
+        temps.append(temps_by_hour.get(hr, 10.0))
+        dews.append(dews_by_hour.get(hr, 5.0))
+    return {"hourly": {"time": times, "temperature_2m": temps, "dew_point_2m": dews}}
+
+
+# ---------------------------------------------------------------- start hour extraction
+
+def test_parse_intervals_activity_captures_local_start_hour():
+    base = {"id": "i1", "type": "Run", "moving_time": 3000, "distance": 10000}
+    act = parse_intervals_activity({**base, "start_date_local": "2026-11-20T17:42:10"})
+    assert act is not None and act.start_hour == 17
+
+    act_midnight = parse_intervals_activity({**base, "start_date_local": "2026-11-20T00:05:00"})
+    assert act_midnight.start_hour == 0
+
+    act_date_only = parse_intervals_activity({**base, "start_date_local": "2026-11-20"})
+    assert act_date_only is not None and act_date_only.start_hour is None
+
+    csv_acts = parse_activities_csv(
+        "start_date_local,type,name,moving_time,distance\n2026-11-20T06:30:00,Run,Dawn Run,3000,10000\n"
+    )
+    assert csv_acts and csv_acts[0].start_hour == 6
+
+
+def test_legacy_stored_rows_without_start_hour_still_load():
+    legacy = ActivityIn.model_validate_json(
+        json.dumps({"activity_id": "old", "activity_date": "2026-01-01", "duration_min": 40.0})
+    )
+    assert legacy.start_hour is None
+
+
+# ---------------------------------------------------------------- upsert preservation
+
+def test_upsert_preserves_stored_ambient_weather_and_start_hour_when_incoming_omits_them():
+    tmp_dir = tempfile.mkdtemp(prefix="adaptrun_wx_upsert_")
+    db_path = os.path.join(tmp_dir, "wx.db")
+    try:
+        init_db(db_path)
+        day = date(2026, 11, 20)
+        stored = ActivityIn(activity_id="icu_1", activity_date=day, name="Easy", duration_min=50.0, distance_km=9.0,
+                            temp_c=14.2, dew_point_c=8.1, start_hour=17)
+        save_activities([stored], db_path=db_path)
+
+        incoming = ActivityIn(activity_id="icu_1", activity_date=day, name="Easy", duration_min=50.0, distance_km=9.0)
+        save_activities([incoming], db_path=db_path)
+        got = {a.activity_id: a for a in load_activities(db_path)}["icu_1"]
+        assert got.temp_c == 14.2 and got.dew_point_c == 8.1 and got.start_hour == 17
+
+        # Incoming device-recorded values still win over stored ones
+        incoming2 = ActivityIn(activity_id="icu_1", activity_date=day, name="Easy", duration_min=50.0, distance_km=9.0,
+                               temp_c=20.0, dew_point_c=11.0, start_hour=18)
+        save_activities([incoming2], db_path=db_path)
+        got2 = {a.activity_id: a for a in load_activities(db_path)}["icu_1"]
+        assert got2.temp_c == 20.0 and got2.dew_point_c == 11.0 and got2.start_hour == 18
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- Open-Meteo run-hour lookup
+
+def test_backfill_queries_actual_run_hour_before_preferred_hour():
+    day = date.today() - timedelta(days=5)
+    payload = _archive_payload(day, {6: 4.0, 18: 21.0}, {6: 1.0, 18: 13.0})
+    evening = ActivityIn(activity_id="pm", activity_date=day, name="Evening Run", duration_min=50.0, start_hour=18)
+    legacy = ActivityIn(activity_id="leg", activity_date=day, name="Morning Run", duration_min=50.0)
+    with patch("backend.weather.urllib.request.urlopen", return_value=_FakeResp(payload)):
+        n = backfill_activities_ambient_weather([evening, legacy], 45.0, -73.0, default_hour=6)
+    assert n == 2
+    assert (evening.temp_c, evening.dew_point_c) == (21.0, 13.0)
+    assert (legacy.temp_c, legacy.dew_point_c) == (4.0, 1.0)
+
+
+# ---------------------------------------------------------------- focus-sync
+
+def test_focus_sync_backfills_new_outdoor_runs_and_preserves_weather_with_changed_false():
+    import backend.scheduler as sched_mod
+
+    tmp_dir = tempfile.mkdtemp(prefix="adaptrun_wx_focus_")
+    db_path = os.path.join(tmp_dir, "focus.db")
+    orig_client_cls = sched_mod.IntervalsClient
+    today = date.today()
+    run_day = today - timedelta(days=1)
+    url_calls = []
+    payload = _archive_payload(run_day, {7: 9.0, 17: 16.0}, {7: 3.0, 17: 9.0})
+
+    def _fake_urlopen(req, timeout=10):
+        url_calls.append(getattr(req, "full_url", str(req)))
+        return _FakeResp(payload)
+
+    class FakeClient:
+        def __init__(self, aid, key):
+            pass
+
+        def fetch_multi_year(self, oldest, newest):
+            # Intervals.icu omits weather for this run on every pull
+            return (
+                [ActivityIn(activity_id="icu_pm", activity_date=run_day, sport_type="Run", name="After-Work Run",
+                            duration_min=50.0, distance_km=10.0, raw_tss=50.0, start_hour=17)],
+                [],
+            )
+
+    try:
+        init_db(db_path)
+        sched_mod.IntervalsClient = FakeClient
+        with sched_mod._SCHEDULER_LOCK:
+            sched_mod._last_focus_sync_ts = None
+            sched_mod._focus_sync_in_progress = False
+
+        cfg = EngineConfig(intervals_athlete_id="0", intervals_api_key="k", weather_enabled=True,
+                           weather_lat=45.5, weather_lon=-73.6, preferred_run_hour=7)
+        t0 = datetime.combine(today, datetime.min.time()).replace(hour=19)
+        with patch("backend.weather.urllib.request.urlopen", side_effect=_fake_urlopen):
+            r1 = sched_mod.run_focus_delta_sync(cfg, lookback_days=3, min_interval_sec=300, now=t0, db_path=db_path)
+            assert r1["status"] == "SYNCED" and r1["changed"] is True
+            got = {a.activity_id: a for a in load_activities(db_path)}["icu_pm"]
+            assert (got.temp_c, got.dew_point_c, got.start_hour) == (16.0, 9.0, 17)
+            assert len(url_calls) == 1
+
+            r2 = sched_mod.run_focus_delta_sync(cfg, lookback_days=3, min_interval_sec=300,
+                                                now=t0 + timedelta(minutes=10), db_path=db_path)
+        assert r2["status"] == "SYNCED" and r2["changed"] is False
+        got2 = {a.activity_id: a for a in load_activities(db_path)}["icu_pm"]
+        assert (got2.temp_c, got2.dew_point_c, got2.start_hour) == (16.0, 9.0, 17)
+        # Already-backfilled run is not re-queried
+        assert len(url_calls) == 1
+    finally:
+        sched_mod.IntervalsClient = orig_client_cls
+        with sched_mod._SCHEDULER_LOCK:
+            sched_mod._last_focus_sync_ts = None
+            sched_mod._focus_sync_in_progress = False
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- strict LT1 unknown-weather drift gate
+
+def _run(act_id, day, avg_hr, pa_hr, temp_c=None, dew_point_c=None, name="Steady Aerobic Run", sport_type="Run"):
+    return SanitizedActivity(
+        activity_id=act_id, activity_date=day, sport_type=sport_type, name=name,
+        duration_min=55.0, distance_km=10.0, elevation_gain_m=50.0, elevation_loss_m=50.0,
+        avg_hr=avg_hr, max_hr=avg_hr + 12, pa_hr_decoupling=pa_hr, pa_hr_valid=True,
+        temp_c=temp_c, dew_point_c=dew_point_c,
+    )
+
+
+def test_lt1_excludes_outdoor_drift_with_unknown_weather_but_allows_indoor():
+    today = date(2026, 11, 15)
+    cfg = EngineConfig(max_hr_default=198, resting_hr_default=48, weather_enabled=False)
+    stable = [_run(f"s{i}", today - timedelta(days=4 + 7 * i), 146.0 + i, 2.5, 12.0, 6.0) for i in range(3)]
+    unknown_drift = _run("ud", today - timedelta(days=2), 158.0, 6.5)  # outdoor, no weather
+    res = estimate_candidate_lt1(stable + [unknown_drift], {}, lt2_bpm=178, cfg=cfg, ref_date=today, heat_acclimation_pct=0.0)
+    diag = res["filter_diagnostics"]
+    assert diag["excluded_unknown_weather_drift"] == 1
+    assert all(r["date"] != unknown_drift.activity_date.isoformat() for r in res["supporting_runs"])
+    assert res["status"] == "LOWER_BOUND"
+
+    for indoor in (
+        _run("tm", today - timedelta(days=2), 158.0, 6.5, name="Treadmill Steady"),
+        _run("vr", today - timedelta(days=2), 158.0, 6.5, name="Zwift Run", sport_type="VirtualRun"),
+    ):
+        res_in = estimate_candidate_lt1(stable + [indoor], {}, lt2_bpm=178, cfg=cfg, ref_date=today, heat_acclimation_pct=0.0)
+        assert res_in["filter_diagnostics"]["excluded_unknown_weather_drift"] == 0
+        assert res_in["status"] == "BRACKETED"
+
+
+def test_lt1_stable_runs_without_weather_still_support_lower_bound():
+    today = date(2026, 11, 15)
+    cfg = EngineConfig(max_hr_default=198, resting_hr_default=48)
+    stable_unknown = [_run(f"u{i}", today - timedelta(days=3 + 7 * i), 147.0 + i, 3.0) for i in range(3)]
+    res = estimate_candidate_lt1(stable_unknown, {}, lt2_bpm=178, cfg=cfg, ref_date=today, heat_acclimation_pct=0.0)
+    assert res["status"] == "LOWER_BOUND"
+    assert res["filter_diagnostics"]["excluded_unknown_weather_drift"] == 0

@@ -999,7 +999,8 @@ def estimate_candidate_lt1(
     Estimates candidate LT1 (Z2 ceiling) via internal Pa:Hr Decoupling (< 5.0%) across
     qualifying steady >= 45m runs, or a recent formal LAB_LACTATE / AET_DRIFT_60M test:
       - Asymmetric heat gating: `< 5%` stable runs in GREEN/MODERATE/YELLOW/RED heat (< 27.8°C WBGT)
-        remain valid lower-bound proof; `>= 5%` drift runs require WBGT < 22.3°C (unless acclimated).
+        remain valid lower-bound proof; outdoor `>= 5%` drift runs require verified WBGT < 22.3°C
+        (unless acclimated; unknown weather is excluded), while indoor drift runs remain eligible.
       - Tiered fallbacks when < 3 strict 180d cool runs qualify:
         (a) Heat-acclimated (>= 80%) YELLOW WBGT (22.3–25.7°C) drift runs at MEDIUM confidence;
         (b) 365-day seasonal lookback at MEDIUM confidence.
@@ -1034,6 +1035,7 @@ def estimate_candidate_lt1(
         "excluded_interval_or_flag": 0,
         "excluded_hilly": 0,
         "excluded_hot_drift": 0,
+        "excluded_unknown_weather_drift": 0,
         "excluded_extreme_heat": 0,
         "excluded_progressive": 0,
         "excluded_no_pahr": 0,
@@ -1203,12 +1205,17 @@ def estimate_candidate_lt1(
             else:
                 seasonal_365d.append(entry)
         else:
-            # Drifting (>= 5%) runs: strict cool gate (< 22.3°C), else acclimated YELLOW fallback (22.3-25.7°C)
-            if wbgt_c is None or wbgt_c < 22.3:
+            # Drifting (>= 5%) runs: strict verified-cool gate (< 22.3°C shade WBGT), else acclimated YELLOW
+            # fallback (22.3-25.7°C). Outdoor drift with unknown weather is excluded: heat-driven cardiac drift
+            # cannot be ruled out, so it must not pull the LT1 ceiling down. Indoor runs are climate-controlled.
+            if is_indoor or (wbgt_c is not None and wbgt_c < 22.3):
                 if is_180d:
                     primary_180d.append(entry)
                 else:
                     seasonal_365d.append(entry)
+            elif wbgt_c is None:
+                if is_180d:
+                    diag["excluded_unknown_weather_drift"] += 1
             elif wbgt_c < 25.7:
                 if is_180d:
                     diag["excluded_hot_drift"] += 1
