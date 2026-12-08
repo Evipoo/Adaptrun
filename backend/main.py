@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 import hmac
+import math
 import os
 import re
 import tempfile
@@ -19,6 +20,7 @@ from .config import (
     normalize_next_quality_tss_modifier, VALID_HR_ZONE_MODELS, VALID_HR_TEST_TYPES,
     VALID_CALIBRATION_TEST_TYPES, normalize_hr_test_anchors, normalize_dismissed_zone_proposal,
     normalize_scheduled_calibration_test, normalize_dismissed_calibration_prompts, MIN_LT1_LT2_GAP_BPM,
+    MAX_WEEKLY_RUN_HOURS_MIN, MAX_WEEKLY_RUN_HOURS_MAX,
 )
 from .models import DailyOverride, BacktestRequest, WellnessDay, RaceGoal, VALID_STATE_TAGS
 from .database import (
@@ -201,6 +203,8 @@ class SystemSettingsRequest(BaseModel):
     compliance_throttle_warn_only: Optional[bool] = None
     shoe_alert_km: Optional[float] = None
     body_weight_kg: Optional[float] = None
+    max_weekly_run_hours: Optional[float] = None
+    clear_max_weekly_run_hours: Optional[bool] = None
     enable_weekly_digest_webhook: Optional[bool] = None
     notification_webhook_url: Optional[str] = None
     clear_notification_webhook: Optional[bool] = None
@@ -556,6 +560,7 @@ def get_dashboard(
                 max_ctl_ramp_per_week=cfg_snap.max_ctl_ramp_per_week,
                 weekly_time_budget_km=compute_weekly_time_budget_km(cfg_snap, zones),
                 starting_weekly_km_override=cfg_snap.starting_weekly_km_override,
+                max_weekly_run_hours=cfg_snap.max_weekly_run_hours,
             )
     race_day_projection = project_race_day_fitness_and_times(
         upcoming_a_race=upcoming_a,
@@ -736,6 +741,7 @@ def get_dashboard(
             "shoe_alert_km": cfg_snap.shoe_alert_km,
             "shoe_roles": cfg_snap.shoe_roles,
             "body_weight_kg": cfg_snap.body_weight_kg,
+            "max_weekly_run_hours": cfg_snap.max_weekly_run_hours,
             "enable_weekly_digest_webhook": cfg_snap.enable_weekly_digest_webhook,
             "notification_webhook_set": bool(cfg_snap.notification_webhook_url),
             "total_activities_count": len(sanitized),
@@ -967,6 +973,24 @@ def update_system_settings(req: SystemSettingsRequest):
         if not (wh_url_validated.startswith("http://") or wh_url_validated.startswith("https://")):
             raise HTTPException(status_code=400, detail="Webhook URL must start with http:// or https://.")
 
+    update_max_weekly_hrs = False
+    validated_max_weekly_hrs: Optional[float] = None
+    if req.clear_max_weekly_run_hours:
+        update_max_weekly_hrs = True
+        validated_max_weekly_hrs = None
+    elif "max_weekly_run_hours" in req.model_fields_set:
+        update_max_weekly_hrs = True
+        if req.max_weekly_run_hours is None:
+            validated_max_weekly_hrs = None
+        else:
+            raw_hrs = float(req.max_weekly_run_hours)
+            if (not math.isfinite(raw_hrs)) or raw_hrs < MAX_WEEKLY_RUN_HOURS_MIN or raw_hrs > MAX_WEEKLY_RUN_HOURS_MAX:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Weekly run hours ceiling must be between {MAX_WEEKLY_RUN_HOURS_MIN:.1f} and {MAX_WEEKLY_RUN_HOURS_MAX:.1f} hours (or blank to disable).",
+                )
+            validated_max_weekly_hrs = round(raw_hrs, 2)
+
     with CFG_LOCK:
         if req.intervals_athlete_id is not None:
             cfg.intervals_athlete_id = req.intervals_athlete_id.strip()
@@ -1007,6 +1031,8 @@ def update_system_settings(req: SystemSettingsRequest):
             cfg.shoe_alert_km = round(max(150.0, min(2000.0, float(req.shoe_alert_km))), 1)
         if req.body_weight_kg is not None:
             cfg.body_weight_kg = round(max(40.0, min(130.0, float(req.body_weight_kg))), 1)
+        if update_max_weekly_hrs:
+            cfg.max_weekly_run_hours = validated_max_weekly_hrs
         if req.enable_weekly_digest_webhook is not None:
             cfg.enable_weekly_digest_webhook = bool(req.enable_weekly_digest_webhook)
         if req.clear_notification_webhook:
@@ -1035,6 +1061,7 @@ def update_system_settings(req: SystemSettingsRequest):
             "compliance_throttle_warn_only": cfg.compliance_throttle_warn_only,
             "shoe_alert_km": cfg.shoe_alert_km,
             "body_weight_kg": cfg.body_weight_kg,
+            "max_weekly_run_hours": cfg.max_weekly_run_hours,
             "enable_weekly_digest_webhook": cfg.enable_weekly_digest_webhook,
             "notification_webhook_set": bool(cfg.notification_webhook_url),
         }
@@ -1252,6 +1279,7 @@ def simulate_today(req: SimulationRequest):
         max_ctl_ramp_per_week=cfg_snap.max_ctl_ramp_per_week,
         weekly_time_budget_km=compute_weekly_time_budget_km(cfg_snap, zones),
         starting_weekly_km_override=cfg_snap.starting_weekly_km_override,
+        max_weekly_run_hours=cfg_snap.max_weekly_run_hours,
     )
     target_dist = req.target_race_distance_km if req.target_race_distance_km is not None else get_target_race_distance_km(races)
     phase = req.macrocycle_phase if req.macrocycle_phase is not None else periodization["active_phase"]

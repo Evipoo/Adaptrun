@@ -156,6 +156,7 @@ async function refreshDashboard() {
     setIfIdle("sysComplianceWarnOnly", data.system.compliance_throttle_warn_only, true);
     setIfIdle("sysShoeAlertKm", data.system.shoe_alert_km ?? 600);
     setIfIdle("sysBodyWeightKg", data.system.body_weight_kg ?? 70);
+    setIfIdle("sysMaxWeeklyRunHours", data.system.max_weekly_run_hours ?? "");
     setIfIdle("sysWeeklyDigest", data.system.enable_weekly_digest_webhook, true);
     renderBackupStatus(data.system.backup_status);
     document.getElementById("sysApiKey").placeholder = data.system.intervals_api_key_set
@@ -348,7 +349,10 @@ async function refreshDashboard() {
   const mmEl = document.getElementById("macroMetaLine");
   if (mmEl && data.periodization) {
     const anchorTag = data.periodization.starting_anchor_source === "MANUAL_OVERRIDE" ? ' <span class="badge blue">Manual</span>' : "";
-    mmEl.innerHTML = `Anchored to <strong>${data.periodization.starting_weekly_km ?? "-"} km/wk</strong>${anchorTag}${data.periodization.historical_peak_km ? ` (365d Best: ${data.periodization.historical_peak_km} km/wk)` : ""} &bull; Peak Projected: <strong>${data.periodization.peak_projected_km ?? "-"} km/wk</strong>${data.periodization.peak_projected_vert_m ? ` &bull; Peak Vert: <strong>+${data.periodization.peak_projected_vert_m}m/wk</strong>` : ""} &bull; Ramp Cap: <strong>+${data.periodization.effective_ramp_cap_pct ?? 8}%/wk</strong> (CTL +${data.periodization.max_ctl_ramp_per_week ?? 6}/wk) &bull; Load Cost: <strong>${data.periodization.tss_per_km ?? 6.8} rTSS/km</strong>${data.periodization.compliance_throttle ? ' &bull; <span class="badge amber">Ramp Held (Throttle)</span>' : ""}`;
+    const timeCapTag = data.periodization.time_ceiling_capped && data.periodization.max_weekly_run_hours
+      ? ` &bull; <span class="badge blue" title="${escHtml(data.periodization.time_ceiling_note || "")}">Time Cap: ${data.periodization.max_weekly_run_hours}h/wk (${data.periodization.weekly_time_budget_km ?? "-"} km)</span>`
+      : "";
+    mmEl.innerHTML = `Anchored to <strong>${data.periodization.starting_weekly_km ?? "-"} km/wk</strong>${anchorTag}${data.periodization.historical_peak_km ? ` (365d Best: ${data.periodization.historical_peak_km} km/wk)` : ""} &bull; Peak Projected: <strong>${data.periodization.peak_projected_km ?? "-"} km/wk</strong>${data.periodization.peak_projected_vert_m ? ` &bull; Peak Vert: <strong>+${data.periodization.peak_projected_vert_m}m/wk</strong>` : ""} &bull; Ramp Cap: <strong>+${data.periodization.effective_ramp_cap_pct ?? 8}%/wk</strong> (CTL +${data.periodization.max_ctl_ramp_per_week ?? 6}/wk) &bull; Load Cost: <strong>${data.periodization.tss_per_km ?? 6.8} rTSS/km</strong>${timeCapTag}${data.periodization.compliance_throttle ? ' &bull; <span class="badge amber">Ramp Held (Throttle)</span>' : ""}`;
   }
   const feasEl = document.getElementById("macroFeasibilityBanner");
   if (feasEl && data.periodization && data.periodization.peak_feasibility) {

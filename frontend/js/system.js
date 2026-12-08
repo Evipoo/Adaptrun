@@ -175,6 +175,14 @@ export async function saveSystemSettings() {
     };
     const whEl = document.getElementById("sysWebhookUrl");
     const clearWhEl = document.getElementById("sysClearWebhook");
+    const maxHrsEl = document.getElementById("sysMaxWeeklyRunHours");
+    const rawMaxHrs = maxHrsEl ? maxHrsEl.value.trim() : "";
+    const parsedMaxHrs = rawMaxHrs === "" ? null : parseFloat(rawMaxHrs);
+    if (rawMaxHrs !== "" && (!Number.isFinite(parsedMaxHrs) || parsedMaxHrs < 2.0 || parsedMaxHrs > 20.0)) {
+      statusEl.innerText = "Weekly Time-on-Feet Ceiling must be between 2.0 and 20.0 hours (or blank to disable).";
+      showToast("Weekly Time-on-Feet Ceiling must be 2.0–20.0 hours or blank.", true);
+      return;
+    }
     const payload = {
       intervals_athlete_id: document.getElementById("sysAthleteId").value.trim(),
       intervals_api_key: document.getElementById("sysApiKey").value.trim() || null,
@@ -192,6 +200,8 @@ export async function saveSystemSettings() {
       compliance_throttle_warn_only: !!((document.getElementById("sysComplianceWarnOnly") || {}).checked),
       shoe_alert_km: parseFloatOr((document.getElementById("sysShoeAlertKm") || {}).value, 600.0),
       body_weight_kg: parseFloatOr((document.getElementById("sysBodyWeightKg") || {}).value, 70.0),
+      max_weekly_run_hours: parsedMaxHrs,
+      clear_max_weekly_run_hours: rawMaxHrs === "",
       enable_weekly_digest_webhook: !!((document.getElementById("sysWeeklyDigest") || {}).checked),
       notification_webhook_url: (whEl && whEl.value.trim()) || null,
       clear_notification_webhook: !!(clearWhEl && clearWhEl.checked),

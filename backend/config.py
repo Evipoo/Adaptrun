@@ -1,6 +1,8 @@
+import math
 import os
 import threading
 from dataclasses import dataclass, asdict, replace
+from typing import Optional
 
 CFG_LOCK = threading.RLock()
 
@@ -101,12 +103,30 @@ PERSISTED_KEYS = {
     "day_constraints",
     "weekly_schedule",
     "max_weekday_run_min",
+    "max_weekly_run_hours",
 }
 
 VALID_SHOE_ROLES = {"DAILY", "TEMPO", "LONG_RACE", "TRAIL"}
 VALID_HR_ZONE_MODELS = {"EMPIRICAL_LT1_LT2", "FRIEL_LTHR", "KARVONEN_HRR", "PCT_MAX_HR"}
 VALID_HR_TEST_TYPES = {"LAB_LACTATE", "LTHR_30M", "AET_DRIFT_60M"}
 VALID_CALIBRATION_TEST_TYPES = {"LTHR_30M", "AET_DRIFT_60M"}
+MAX_WEEKLY_RUN_HOURS_MIN = 2.0
+MAX_WEEKLY_RUN_HOURS_MAX = 20.0
+
+
+def normalize_max_weekly_run_hours(raw) -> Optional[float]:
+    """Normalizes optional weekly time-on-feet ceiling (hours, 2.0-20.0; None = disabled)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str) and raw.strip() == "":
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    return round(max(MAX_WEEKLY_RUN_HOURS_MIN, min(MAX_WEEKLY_RUN_HOURS_MAX, val)), 2)
 
 
 def _valid_iso_date(raw) -> str:
@@ -428,6 +448,8 @@ class EngineConfig:
 
     # v4.0 Flexible Day Constraints (0=Mon..6=Sun -> {role, max_duration_min})
     day_constraints: dict = None
+    # Optional standalone weekly time-on-feet ceiling (hours, 2.0-20.0; None = disabled/use daily caps only)
+    max_weekly_run_hours: Optional[float] = None
     # Legacy v3.0 fields retained for backward-compatible migration
     weekly_schedule: dict = None
     max_weekday_run_min: int = 75
@@ -492,6 +514,7 @@ class EngineConfig:
         self.hr_zone_model = zm if zm in VALID_HR_ZONE_MODELS else "EMPIRICAL_LT1_LT2"
         self.mobility_completed_dates = sorted({str(d)[:10] for d in (self.mobility_completed_dates or []) if len(str(d)) >= 10})[-90:]
         self.strength_completed_dates = sorted({str(d)[:10] for d in (self.strength_completed_dates or []) if len(str(d)) >= 10})[-90:]
+        self.max_weekly_run_hours = normalize_max_weekly_run_hours(self.max_weekly_run_hours)
 
     def export_persisted(self) -> dict:
         d = asdict(self)
@@ -516,6 +539,7 @@ class EngineConfig:
         for k, v in data.items():
             if k in (
                 "day_constraints",
+                "max_weekly_run_hours",
                 "next_quality_tss_modifier",
                 "dismissed_zone_proposal",
                 "hr_test_anchors",
@@ -562,6 +586,8 @@ class EngineConfig:
             self.scheduled_calibration_test = normalize_scheduled_calibration_test(data.get("scheduled_calibration_test"))
         if "dismissed_calibration_prompts" in data:
             self.dismissed_calibration_prompts = normalize_dismissed_calibration_prompts(data.get("dismissed_calibration_prompts"))
+        if "max_weekly_run_hours" in data:
+            self.max_weekly_run_hours = normalize_max_weekly_run_hours(data.get("max_weekly_run_hours"))
         zm = str(self.hr_zone_model or "EMPIRICAL_LT1_LT2").strip().upper()
         self.hr_zone_model = zm if zm in VALID_HR_ZONE_MODELS else "EMPIRICAL_LT1_LT2"
         # Migrate legacy Intervals.icu profile LTHR lock into confirmed baseline so sync no longer overwrites it

@@ -47,8 +47,13 @@ def get_target_race_distance_km(races: List[RaceGoal], default_km: float = 21.1,
     primary = get_primary_upcoming_race(races, today=today)
     return float(primary.distance_km) if primary is not None else float(default_km)
 
-def compute_weekly_time_budget_km(engine_cfg: EngineConfig, zones_info: Optional[dict]) -> Optional[float]:
-    """Computes weekly distance budget ceiling (km) from configured runnable day duration caps."""
+def compute_weekly_time_budget_km(
+    engine_cfg: EngineConfig,
+    zones_info: Optional[dict],
+    heat_pace_penalty_pct: float = 0.0,
+) -> Optional[float]:
+    """Computes weekly distance budget ceiling (km) from configured runnable day duration caps
+    and optional standalone weekly time-on-feet ceiling (`max_weekly_run_hours`)."""
     constraints = normalize_day_constraints(engine_cfg.day_constraints)
     total_min = sum(
         int(dc.get("max_duration_min", 0) or 0)
@@ -57,14 +62,20 @@ def compute_weekly_time_budget_km(engine_cfg: EngineConfig, zones_info: Optional
     )
     if total_min <= 0:
         return None
+    effective_min = float(total_min)
+    max_hrs = getattr(engine_cfg, "max_weekly_run_hours", None)
+    if max_hrs is not None and float(max_hrs) > 0.0:
+        effective_min = min(effective_min, float(max_hrs) * 60.0)
     z_map = {z["zone"]: z for z in (zones_info or {}).get("zones", [])}
     z2_s = (
         (float(z_map["Z2"]["pace_fast_sec"]) + float(z_map["Z2"]["pace_slow_sec"])) / 2.0
         if "Z2" in z_map
         else 330.0
     )
+    heat_pen = max(0.0, min(25.0, float(heat_pace_penalty_pct or 0.0)))
+    effective_z2_s = max(180.0, z2_s) * (1.0 + heat_pen / 100.0)
     # Allow 10% headroom above pure Z2 pace since tempo/threshold/race-pace sessions run faster than Z2
-    return round(((total_min * 60.0) / max(180.0, z2_s)) * 1.10, 1)
+    return round(((effective_min * 60.0) / effective_z2_s) * 1.10, 1)
 
 def _build_completed_today_adaptation(
     today: date,
@@ -232,6 +243,7 @@ def assemble_adaptation_bundle(
         weekly_time_budget_km=compute_weekly_time_budget_km(cfg_snap, zones),
         starting_weekly_km_override=cfg_snap.starting_weekly_km_override,
         today=today,
+        max_weekly_run_hours=cfg_snap.max_weekly_run_hours,
     )
     primary_race = get_primary_upcoming_race(races, today=today)
     target_dist = float(primary_race.distance_km) if primary_race is not None else 21.1
@@ -1521,6 +1533,7 @@ def build_periodization_plan(
     weekly_time_budget_km: Optional[float] = None,
     starting_weekly_km_override: Optional[float] = None,
     today: Optional[date] = None,
+    max_weekly_run_hours: Optional[float] = None,
 ) -> dict:
     """
     Individualized Progressive 104-week Multi-Goal Periodization Engine (v4.2).
@@ -1621,6 +1634,18 @@ def build_periodization_plan(
     start_km = initial_km
     running_base_km = start_km
     peak_reached_km = start_km
+    time_ceiling_active = (
+        max_weekly_run_hours is not None
+        and float(max_weekly_run_hours) > 0.0
+        and weekly_time_budget_km is not None
+        and float(weekly_time_budget_km) > 0.0
+    )
+    time_ceiling_km = round(float(weekly_time_budget_km), 1) if time_ceiling_active else None
+    time_ceiling_capped = False
+    if time_ceiling_active and running_base_km > time_ceiling_km + 0.05:
+        running_base_km = time_ceiling_km
+        peak_reached_km = time_ceiling_km
+        time_ceiling_capped = True
     build_weeks_in_cycle = estimate_cycle_position(daily_metrics, monday)
     pre_qual_base_by_week: Dict[int, float] = {}
     weeks = []
@@ -1660,6 +1685,16 @@ def build_periodization_plan(
             target_peak_km_override=next_a_peak_override,
             weekly_time_budget_km=weekly_time_budget_km,
         )
+        uncapped_cycle_peak_km = cycle_peak_km
+        if time_ceiling_active:
+            uncapped_cycle_peak_km = _peak_km_target_for_race(
+                start_km,
+                next_a_dist,
+                historical_peak_km=historical_peak_km,
+                target_peak_km_override=next_a_peak_override,
+                weekly_time_budget_km=None,
+            )
+            cycle_peak_km = min(cycle_peak_km, time_ceiling_km)
         taper_len = 3 if (next_a_dist is not None and float(next_a_dist) > 65.0) else 2
 
         same_week_past_a = (w == 0 and 0 in a_race_week_map and a_race_week_map[0].race_date < today)
@@ -1806,7 +1841,12 @@ def build_periodization_plan(
                     step_km = max(running_base_km * phase_step, 1.5 * ctl_ramp_scale)
                     max_allowed_step = max(running_base_km * ramp_cap, abs_step_cap)
                     next_km = running_base_km + min(step_km, max_allowed_step)
+                    if time_ceiling_active and cycle_peak_km < uncapped_cycle_peak_km - 0.05 and next_km > phase_cap + 0.05:
+                        time_ceiling_capped = True
                     running_base_km = round(max(running_base_km, min(phase_cap, next_km)), 1)
+                if time_ceiling_active and running_base_km > time_ceiling_km + 0.05:
+                    running_base_km = time_ceiling_km
+                    time_ceiling_capped = True
                 target_km = round(running_base_km, 1)
                 peak_reached_km = max(peak_reached_km, target_km)
                 build_weeks_in_cycle += 1
@@ -1886,6 +1926,8 @@ def build_periodization_plan(
             target_peak_km_override=getattr(first_a_race, "target_peak_km", None),
             weekly_time_budget_km=weekly_time_budget_km,
         )
+        if time_ceiling_active:
+            goal_peak_km = min(goal_peak_km, time_ceiling_km)
         pre_race_end = min(len(weeks), first_a_idx + 1)
         pre_race_peak = round(max((wk["target_km"] for wk in weeks[:pre_race_end]), default=initial_km), 1)
         if pre_race_end > 0 and first_a_idx < horizon_weeks and pre_race_peak < (goal_peak_km - 1.5):
@@ -1916,6 +1958,14 @@ def build_periodization_plan(
         "max_ctl_ramp_per_week": round(float(max_ctl_ramp_per_week or 6.0), 1),
         "tss_per_km": personal_tss_ratio,
         "compliance_throttle": bool(compliance_throttle),
+        "max_weekly_run_hours": round(float(max_weekly_run_hours), 2) if max_weekly_run_hours is not None else None,
+        "weekly_time_budget_km": round(float(weekly_time_budget_km), 1) if weekly_time_budget_km is not None else None,
+        "time_ceiling_capped": bool(time_ceiling_capped),
+        "time_ceiling_note": (
+            f"Weekly targets soft-capped at {time_ceiling_km:g} km/wk by {round(float(max_weekly_run_hours), 2):g}h/wk time-on-feet ceiling."
+            if time_ceiling_capped and time_ceiling_active and time_ceiling_km is not None
+            else None
+        ),
         "peak_projected_km": peak_proj_km,
         "peak_feasibility": {
             "feasible": peak_feasible,
