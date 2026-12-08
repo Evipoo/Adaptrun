@@ -1773,10 +1773,10 @@ button.is-busy::before {
 .stretch-diagram-frame {
   position: relative;
   width: 100%;
-  height: 122px;
+  height: 140px;
   margin-bottom: 10px;
   border-radius: var(--r-md);
-  background: radial-gradient(circle at 50% 42%, rgba(74, 90, 52, 0.36) 0%, rgba(22, 28, 16, 0.82) 100%);
+  background: radial-gradient(ellipse 85% 85% at 50% 48%, #3c482c 0%, #262f1a 72%, #1d2414 100%);
   border: 1px solid rgba(92, 108, 66, 0.55);
   display: flex;
   align-items: center;
@@ -1786,91 +1786,37 @@ button.is-busy::before {
 .stretch-diagram-svg {
   width: 100%;
   height: 100%;
-  max-width: 240px;
+  max-width: 280px;
   display: block;
 }
-.sd-prop-floor {
-  stroke: rgba(188, 198, 168, 0.28);
-  stroke-width: 1.5;
-  stroke-linecap: round;
-}
-.sd-prop-mat {
-  stroke: rgba(137, 184, 122, 0.45);
-  stroke-width: 3.5;
-  stroke-linecap: round;
-}
-.sd-prop-wall {
-  stroke: rgba(188, 198, 168, 0.48);
-  stroke-width: 2;
-  stroke-linecap: round;
-}
-.sd-prop-wall-fill {
-  fill: rgba(188, 198, 168, 0.08);
-}
-.sd-prop-box {
-  fill: rgba(188, 198, 168, 0.14);
-  stroke: rgba(188, 198, 168, 0.42);
-  stroke-width: 1.5;
-}
-.sd-limb {
-  stroke: var(--cream);
-  stroke-width: 5.5;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  fill: none;
-}
-.sd-limb-back {
-  stroke: rgba(235, 235, 216, 0.36);
-  stroke-width: 4.5;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  fill: none;
-}
-.sd-torso {
-  stroke: var(--cream);
-  stroke-width: 7;
-  stroke-linecap: round;
-  fill: none;
-}
-.sd-head {
-  fill: var(--cream);
-}
-.sd-target-glow {
-  stroke: rgba(137, 184, 122, 0.45);
-  stroke-width: 12;
-  stroke-linecap: round;
-  fill: none;
-}
-.sd-target-core {
-  stroke: var(--green);
-  stroke-width: 5.5;
-  stroke-linecap: round;
-  fill: none;
-}
-.sd-target-oval {
-  fill: rgba(137, 184, 122, 0.28);
-  stroke: var(--green);
-  stroke-width: 1.8;
-}
-.sd-arrow {
-  stroke: var(--amber);
-  stroke-width: 1.9;
-  stroke-linecap: round;
-  fill: none;
-  stroke-dasharray: 3 2;
-}
-.sd-arrow-head {
-  stroke: var(--amber);
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  fill: none;
-}
-.sd-strap {
-  stroke: var(--blue);
-  stroke-width: 2;
-  stroke-dasharray: 4 2;
-}
+/* Pose figure (frontend/js/stretch_figure.js): ink outline under flat fills */
+.sf-ol { fill: none; stroke: #141a0d; stroke-width: 4.4; stroke-linejoin: round; stroke-linecap: round; }
+.sf-skin { fill: #efe8d6; }
+.sf-top { fill: #8fa07a; }
+.sf-shorts { fill: #4b5741; }
+.sf-shoe { fill: #2d3526; }
+.sf-hair { fill: #3a3024; }
+.sf-muscle { fill: #7dc95e; }
+.sf-far .sf-skin { fill: #c9c1ab; }
+.sf-far .sf-top { fill: #6f7f5e; }
+.sf-far .sf-shorts { fill: #3b4534; }
+.sf-far .sf-shoe { fill: #242b1e; }
+.sf-far .sf-muscle { fill: #5c9e43; }
+.sf-detail { stroke: #141a0d; stroke-width: 0.9; fill: #ddd3bc; }
+.sf-ln { fill: none; stroke: #141a0d; stroke-width: 1.3; stroke-linecap: round; }
+.sf-sole { fill: none; stroke: #cfc8b1; stroke-width: 1.5; stroke-linecap: round; }
+.sf-floor { stroke: rgba(205, 214, 184, 0.32); stroke-width: 2; stroke-linecap: round; }
+.sf-mat { fill: rgba(137, 184, 122, 0.2); stroke: rgba(137, 184, 122, 0.5); stroke-width: 1.4; }
+.sf-wall { fill: rgba(205, 214, 184, 0.09); }
+.sf-wall-edge { stroke: rgba(205, 214, 184, 0.5); stroke-width: 2; }
+.sf-prop { fill: rgba(205, 214, 184, 0.14); stroke: rgba(205, 214, 184, 0.55); stroke-width: 1.6; }
+.sf-rail { stroke: rgba(205, 214, 184, 0.6); stroke-width: 3; stroke-linecap: round; }
+.sf-strap { fill: none; stroke: #7fb2c9; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+.sf-band { fill: none; stroke: #e07b5a; stroke-width: 2.6; }
+.sf-dumbbell rect { fill: #59614f; stroke: #141a0d; stroke-width: 1.2; }
+.sf-arrow-ol { fill: none; stroke: #141a0d; stroke-width: 7.6; stroke-linecap: round; }
+.sf-arrow { fill: none; stroke: var(--amber, #e8b65a); stroke-width: 4.2; stroke-linecap: round; }
+.sf-arrow-head { fill: var(--amber, #e8b65a); stroke: #141a0d; stroke-width: 1.6; stroke-linejoin: round; }
 .stretch-diagram-side-tag {
   position: absolute;
   top: 7px;
