@@ -1,4 +1,4 @@
-const CACHE_NAME = "adaptrun-v5.12.0-stretches";
+const CACHE_NAME = "adaptrun-v5.12.0-stretch-figures";
 const STATIC_ASSETS = [
   "/",
   "/static/styles.css",
@@ -19,6 +19,7 @@ const STATIC_ASSETS = [
   "/static/js/plan.js",
   "/static/js/mobility.js",
   "/static/js/stretch_diagrams.js",
+  "/static/js/stretch_figure.js",
   "/static/js/lab.js",
   "/static/js/system.js",
   "/static/icon.svg",
