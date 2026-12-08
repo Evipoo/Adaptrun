@@ -235,6 +235,7 @@ def assemble_adaptation_bundle(
     primary_race = get_primary_upcoming_race(races, today=today)
     target_dist = float(primary_race.distance_km) if primary_race is not None else 21.1
     active_phase = periodization["active_phase"]
+    active_prev_phase = get_prev_week_phase_for_date(today, periodization)
     active_week_km = periodization.get("active_week_target_km")
     active_week_vert = periodization.get("active_week_target_vert_m")
     active_week_loss = periodization.get("active_week_target_loss_m")
@@ -249,6 +250,9 @@ def assemble_adaptation_bundle(
         week_target_km=active_week_km,
         week_target_vert_m=active_week_vert,
         week_target_loss_m=active_week_loss,
+        target_race_distance_km=target_dist,
+        macrocycle_phase=active_phase,
+        prev_week_phase=active_prev_phase,
     )
     is_auto_mode = (not planned_type) or (str(planned_type).strip().upper() in ("", "AUTO"))
     today_runs = [
@@ -298,6 +302,7 @@ def assemble_adaptation_bundle(
             indoor_treadmill=indoor_treadmill,
             heat_acclimation_pct=float(heat_acc.get("acclimation_pct") or 0.0),
             quality_tss_scale=q_scale_val,
+            prev_week_phase=active_prev_phase,
         )
     return {
         "req_mod": req_mod,
@@ -1480,6 +1485,28 @@ def get_week_context_for_date(
     )
 
 
+def get_prev_week_phase_for_date(
+    target_day: date,
+    periodization: Optional[dict],
+) -> Optional[str]:
+    """Returns the macrocycle phase string of the week immediately preceding `target_day`'s week, or None."""
+    if not periodization or not periodization.get("weeks"):
+        return None
+    weeks = periodization["weeks"]
+    for idx, wk in enumerate(weeks):
+        try:
+            w_start = date.fromisoformat(wk["start_date"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        if w_start <= target_day < (w_start + timedelta(days=7)):
+            if idx > 0:
+                prev_p = str(weeks[idx - 1].get("phase") or "").strip()
+                return prev_p or None
+            raw_prev = wk.get("prev_phase")
+            return str(raw_prev).strip() if raw_prev else None
+    return None
+
+
 def build_periodization_plan(
     races: List[RaceGoal],
     horizon_weeks: int = 52,
@@ -1807,10 +1834,16 @@ def build_periodization_plan(
             target_vert_m = 0
             target_loss_m = 0
 
+        prev_phase = (
+            weeks[-1]["phase"]
+            if weeks
+            else ("General Prep" if (phase == "Build" and weeks_to_a == 14) else None)
+        )
         weeks.append({
             "week_num": w + 1,
             "start_date": w_start.isoformat(),
             "phase": phase,
+            "prev_phase": prev_phase,
             "is_deload": is_deload,
             "target_km": target_km,
             "target_tss": target_tss,
@@ -2147,6 +2180,7 @@ def build_14day_schedule(
     init_wp = state_vector.get("week_progress") or compute_week_progress(today, sanitized_activities or [], sim_cfg)
     sim_week_completed_km = float(init_wp.get("completed_km", 0.0))
     sim_week_monday = today - timedelta(days=today.weekday())
+    sim_yesterday_run_km = float(state_vector.get("yesterday_run_km") or 0.0)
     z_map_sim = {z["zone"]: z for z in (zones_info or {}).get("zones", [])}
     sim_z2_sec_km = (float(z_map_sim["Z2"]["pace_fast_sec"]) + float(z_map_sim["Z2"]["pace_slow_sec"])) / 2.0 if "Z2" in z_map_sim else 330.0
 
@@ -2165,10 +2199,14 @@ def build_14day_schedule(
         day_phase, day_week_km, day_week_vert = get_week_context_for_date(
             d, periodization, fallback_phase=macrocycle_phase, fallback_km=None
         )
+        day_prev_phase = get_prev_week_phase_for_date(d, periodization)
         day_wp = compute_week_progress(
             d, sanitized_activities or [], sim_cfg,
             week_target_km=day_week_km,
             completed_km_override=sim_week_completed_km,
+            target_race_distance_km=target_race_distance_km,
+            macrocycle_phase=day_phase,
+            prev_week_phase=day_prev_phase,
         )
 
         if i == 0:
@@ -2195,6 +2233,8 @@ def build_14day_schedule(
             sim_state = {
                 "target_day": d.isoformat(),
                 "max_run_30d_km": sim_max_run_30d_km,
+                "yesterday_run_km": round(sim_yesterday_run_km, 2),
+                "prev_week_phase": day_prev_phase,
                 "week_progress": day_wp,
                 "stimulus_recency": dict(sim_rec),
                 "tid_7d": sim_tid_7d,
@@ -2264,6 +2304,7 @@ def build_14day_schedule(
                 indoor_treadmill=indoor_treadmill,
                 heat_acclimation_pct=heat_acclimation_pct,
                 quality_tss_scale=sim_q_scale,
+                prev_week_phase=day_prev_phase,
             )
             wtype = ad["adapted_type"]
             wo = ad["workout"]
@@ -2291,6 +2332,7 @@ def build_14day_schedule(
             logged_today_km = round(sum(float(a.distance_km or 0.0) for a in logged_today_runs), 1)
             logged_today_max_km = max((float(a.distance_km or 0.0) for a in logged_today_runs), default=0.0)
             daily_max_run_hist.append(logged_today_max_km)
+            sim_yesterday_run_km = logged_today_km
             sim_week_completed_km += logged_today_km
             act_l = act_m = act_h = 0.0
             for a in logged_today_runs:
@@ -2311,6 +2353,7 @@ def build_14day_schedule(
                 loss_hist.append(act_loss)
         else:
             daily_max_run_hist.append(est_day_km)
+            sim_yesterday_run_km = est_day_km
             sim_week_completed_km += est_day_km
             if i == 0 and str(latest_m.get("date") or "") == d.isoformat():
                 # latest_m already decayed today with 0 logged runs: add est_tss without double-decaying or duplicating slot
@@ -2522,6 +2565,7 @@ def build_training_calendar(
     init_wp = state_vector.get("week_progress") or compute_week_progress(today, sanitized_activities or [], sim_cfg)
     sim_week_completed_km = float(init_wp.get("completed_km", 0.0))
     sim_week_monday = current_monday
+    sim_yesterday_run_km = float(state_vector.get("yesterday_run_km") or 0.0)
 
     projected_by_date: Dict[date, dict] = {}
     sim_q_scale_cal = max(0.65, min(1.0, float(quality_tss_scale or 1.0)))
@@ -2538,10 +2582,14 @@ def build_training_calendar(
         day_phase, day_week_km, day_week_vert = get_week_context_for_date(
             d, periodization, fallback_phase=macrocycle_phase, fallback_km=None
         )
+        day_prev_phase = get_prev_week_phase_for_date(d, periodization)
         day_wp = compute_week_progress(
             d, sanitized_activities or [], sim_cfg,
             week_target_km=day_week_km,
             completed_km_override=sim_week_completed_km,
+            target_race_distance_km=target_race_distance_km,
+            macrocycle_phase=day_phase,
+            prev_week_phase=day_prev_phase,
         )
 
         if i == 0:
@@ -2568,6 +2616,8 @@ def build_training_calendar(
             sim_state = {
                 "target_day": d.isoformat(),
                 "max_run_30d_km": sim_max_run_30d_km,
+                "yesterday_run_km": round(sim_yesterday_run_km, 2),
+                "prev_week_phase": day_prev_phase,
                 "week_progress": day_wp,
                 "stimulus_recency": dict(sim_rec),
                 "tid_7d": sim_tid_7d,
@@ -2637,6 +2687,7 @@ def build_training_calendar(
                 indoor_treadmill=indoor_treadmill,
                 heat_acclimation_pct=heat_acclimation_pct,
                 quality_tss_scale=sim_q_scale_cal,
+                prev_week_phase=day_prev_phase,
             )
             wtype = ad["adapted_type"]
             wo = ad["workout"]
@@ -2662,6 +2713,7 @@ def build_training_calendar(
             logged_today_km = round(sum(float(a.distance_km or 0.0) for a in logged_today_runs), 1)
             logged_today_max_km = max((float(a.distance_km or 0.0) for a in logged_today_runs), default=0.0)
             daily_max_run_hist.append(logged_today_max_km)
+            sim_yesterday_run_km = logged_today_km
             sim_week_completed_km += logged_today_km
             act_l = act_m = act_h = 0.0
             for a in logged_today_runs:
@@ -2680,7 +2732,9 @@ def build_training_calendar(
                 vert_hist.append(act_vert)
                 loss_hist.append(act_loss)
         else:
-            daily_max_run_hist.append(est_km if wtype not in ("REST", "COMPLETED_RUN") else 0.0)
+            sim_day_run_km = est_km if wtype not in ("REST", "COMPLETED_RUN") else 0.0
+            daily_max_run_hist.append(sim_day_run_km)
+            sim_yesterday_run_km = sim_day_run_km
             sim_week_completed_km += est_km
             if i == 0 and str(latest_m.get("date") or "") == d.isoformat():
                 sim_ctl = sim_ctl + alpha_ctl * est_tss

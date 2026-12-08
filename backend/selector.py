@@ -177,6 +177,30 @@ def _compute_tid_window(
     }
 
 
+def _is_week_b2b_eligible(
+    cfg: EngineConfig,
+    week_target_km: Optional[float],
+    target_race_distance_km: Optional[float] = None,
+    macrocycle_phase: Optional[str] = None,
+    prev_week_phase: Optional[str] = None,
+) -> bool:
+    """Returns True when the week satisfies race-distance, phase, Build-W1, and minimum-volume gates for B2B_FATIGUE_RUN."""
+    b2b_min_wk_km = float(getattr(cfg, "b2b_min_weekly_km", 60.0))
+    if week_target_km is None or float(week_target_km) < b2b_min_wk_km:
+        return False
+    if target_race_distance_km is None or float(target_race_distance_km) < 55.0:
+        return False
+    if macrocycle_phase is not None:
+        phase_bucket, is_deload = normalize_phase(macrocycle_phase)
+        if phase_bucket not in ("BUILD", "PEAK") or is_deload:
+            return False
+        if phase_bucket == "BUILD" and prev_week_phase:
+            prev_bucket, _ = normalize_phase(prev_week_phase)
+            if prev_bucket == "BASE":
+                return False
+    return True
+
+
 def compute_week_progress(
     target_day: date,
     sanitized_activities: List[SanitizedActivity],
@@ -185,6 +209,9 @@ def compute_week_progress(
     completed_km_override: Optional[float] = None,
     week_target_vert_m: Optional[float] = None,
     week_target_loss_m: Optional[float] = None,
+    target_race_distance_km: Optional[float] = None,
+    macrocycle_phase: Optional[str] = None,
+    prev_week_phase: Optional[str] = None,
 ) -> dict:
     """Computes Monday-Sunday intra-week running volume & vertical budget and remaining runnable days."""
     week_monday = target_day - timedelta(days=target_day.weekday())
@@ -199,14 +226,32 @@ def compute_week_progress(
     completed_vert_m = round(sum(float(a.elevation_gain_m or 0.0) for a in week_runs), 0)
     completed_loss_m = round(sum(float(a.elevation_loss_m or 0.0) for a in week_runs), 0)
 
+    tgt = float(week_target_km) if (week_target_km is not None and float(week_target_km) > 0) else None
+    b2b_week_eligible = _is_week_b2b_eligible(
+        cfg,
+        week_target_km=tgt,
+        target_race_distance_km=target_race_distance_km,
+        macrocycle_phase=macrocycle_phase,
+        prev_week_phase=prev_week_phase,
+    )
+
     remaining_roles: List[str] = []
     for dow_i in range(target_day.weekday(), 7):
         day_d = week_monday + timedelta(days=dow_i)
         dc = resolve_day_constraint(cfg, day_d)
         if dc["role"] != "UNAVAILABLE" and int(dc["max_duration_min"]) > 0:
-            remaining_roles.append(dc["role"])
+            role_tag = dc["role"]
+            if b2b_week_eligible and role_tag in ("AUTO", "PIN_LONG_RUN") and int(dc["max_duration_min"]) >= 70:
+                prev_dc = resolve_day_constraint(cfg, day_d - timedelta(days=1))
+                next_dc = resolve_day_constraint(cfg, day_d + timedelta(days=1))
+                if (
+                    prev_dc["role"] == "PIN_LONG_RUN"
+                    and int(prev_dc["max_duration_min"]) >= 60
+                    and next_dc["role"] != "PIN_SPEEDWORK"
+                ):
+                    role_tag = "B2B_SLOT"
+            remaining_roles.append(role_tag)
 
-    tgt = float(week_target_km) if (week_target_km is not None and float(week_target_km) > 0) else None
     rem_km = max(0.0, tgt - completed_km) if tgt is not None else None
     pct = round(min(200.0, (completed_km / tgt) * 100.0), 1) if (tgt is not None and tgt > 0) else 0.0
     tgt_v = int(round(float(week_target_vert_m))) if (week_target_vert_m is not None and float(week_target_vert_m) > 0) else 0
@@ -222,6 +267,8 @@ def compute_week_progress(
         "target_loss_m": tgt_l,
         "remaining_run_days": len(remaining_roles),
         "remaining_roles": remaining_roles,
+        "b2b_week_eligible": bool(b2b_week_eligible),
+        "b2b_reserved": bool("B2B_SLOT" in remaining_roles),
         "pct_complete": pct,
     }
 
@@ -232,9 +279,10 @@ def allocate_day_target_km(
 ) -> Optional[float]:
     """
     Allocates today's target running distance (km) from the remaining Monday-Sunday weekly budget.
-    Uses archetype weights (Long Run 0.32, Quality 0.20, Easy 0.14) normalized across remaining
-    runnable days, clamped safely (<= 38% week target for Long Run, <= 22% for non-long runs)
-    so missed mid-week runs never cram into an unsafe spike and unplanned runs trim remaining days.
+    Uses archetype weights (Long Run 0.32, B2B Fatigue 0.24, Quality 0.20, Easy 0.14) normalized
+    across remaining runnable days, clamped safely (<= 38% week target for Long Run, <= 28% for
+    B2B Fatigue, <= 22% for non-long runs) so missed mid-week runs never cram into an unsafe spike
+    and unplanned runs trim remaining days.
     """
     wt = (chosen_type or "REST").upper()
     if wt in ("REST", "RACE_EXECUTION") or not week_progress or not week_progress.get("target_km"):
@@ -246,6 +294,9 @@ def allocate_day_target_km(
     if wt in LONG_TYPES:
         my_w = 0.32
         max_share = 0.38
+    elif wt == "B2B_FATIGUE_RUN":
+        my_w = 0.24
+        max_share = 0.28
     elif wt in SPEEDWORK_TYPES:
         my_w = 0.20
         max_share = 0.22
@@ -255,6 +306,7 @@ def allocate_day_target_km(
 
     role_weight_map = {
         "PIN_LONG_RUN": 0.32,
+        "B2B_SLOT": 0.24,
         "PIN_SPEEDWORK": 0.20,
         "AUTO": 0.16,
         "PIN_EASY": 0.14,
@@ -267,7 +319,7 @@ def allocate_day_target_km(
 
     raw_km = rem_km * (my_w / total_w)
     max_safe_km = week_tgt * max_share
-    min_floor_km = 3.5 if wt not in LONG_TYPES else 6.0
+    min_floor_km = 6.0 if (wt in LONG_TYPES or wt == "B2B_FATIGUE_RUN") else 3.5
     if rem_km <= min_floor_km:
         alloc = max(3.0, rem_km) if rem_km > 0 else 3.0
     else:
@@ -285,6 +337,9 @@ def compute_athlete_state_vector(
     week_target_km: Optional[float] = None,
     week_target_vert_m: Optional[float] = None,
     week_target_loss_m: Optional[float] = None,
+    target_race_distance_km: Optional[float] = None,
+    macrocycle_phase: Optional[str] = None,
+    prev_week_phase: Optional[str] = None,
 ) -> dict:
     """
     Computes the full stimulus-history, rolling TID (7d/14d), fatigue, and compliance
@@ -357,11 +412,24 @@ def compute_athlete_state_vector(
         2,
     )
 
+    yesterday_date = target_day - timedelta(days=1)
+    yesterday_run_km = round(
+        sum(
+            float(a.distance_km or 0.0)
+            for a in sanitized_activities
+            if a.sport_type in VALID_RUN_SPORTS and a.activity_date == yesterday_date
+        ),
+        2,
+    )
+
     week_prog = compute_week_progress(
         target_day, sanitized_activities, cfg,
         week_target_km=week_target_km,
         week_target_vert_m=week_target_vert_m,
         week_target_loss_m=week_target_loss_m,
+        target_race_distance_km=target_race_distance_km,
+        macrocycle_phase=macrocycle_phase,
+        prev_week_phase=prev_week_phase,
     )
     tgt_iso = target_day.isoformat()
     upto_m = [m for m in (daily_metrics or []) if str(m.get("date") or "")[:10] <= tgt_iso]
@@ -369,6 +437,8 @@ def compute_athlete_state_vector(
     return {
         "target_day": target_day.isoformat(),
         "max_run_30d_km": max_run_30d_km,
+        "yesterday_run_km": yesterday_run_km,
+        "prev_week_phase": prev_week_phase,
         "week_progress": week_prog,
         "stimulus_recency": {
             "days_since_long_run": d_long,
@@ -474,6 +544,7 @@ def select_optimal_workout(
     indoor_treadmill: bool = False,
     heat_acclimation_pct: float = 0.0,
     quality_tss_scale: float = 1.0,
+    prev_week_phase: Optional[str] = None,
 ) -> dict:
     """
     v4.0 Constraint-Aware Autonomous Workout Selector.
@@ -680,6 +751,8 @@ def select_optimal_workout(
     # Hard gates per candidate
     blocked: Dict[str, str] = {}
     pin_override_reason: Optional[str] = None
+    b2b_weekend_cap_km: Optional[float] = None
+    b2b_weekend_cap_min: Optional[int] = None
 
     if day_role == "UNAVAILABLE" or max_dur_min <= 0:
         for wt in ALL_CANDIDATES:
@@ -786,8 +859,45 @@ def select_optimal_workout(
 
         # Smart Back-to-Back Fatigue Run gate: eligible for >=55 km road ultras in Build/Peak on Day 2 after Long Run
         # Allows load-only caution (expected after yesterday's LR) while still blocking if HRV/RHR/sleep/soreness are strained.
+        # Also enforces minimum weekly volume (>=60 km), Build Week 1 deferral after Base, and 48h weekend share cap (<=50% week target).
         autonomic_strained = _has_autonomic_or_medical_strain(today_metrics, recent_metrics, cfg)
-        b2b_eligible = (
+        b2b_min_wk_km = float(getattr(cfg, "b2b_min_weekly_km", 60.0))
+        b2b_max_wknd_share = float(getattr(cfg, "b2b_max_weekend_share", 0.50))
+        wp_raw = state_vector.get("week_progress") or {}
+        eff_week_target_km: Optional[float] = (
+            float(week_target_km)
+            if (week_target_km is not None and float(week_target_km) > 0)
+            else (float(wp_raw["target_km"]) if (wp_raw.get("target_km") is not None and float(wp_raw["target_km"]) > 0) else None)
+        )
+        eff_prev_week_phase = prev_week_phase if prev_week_phase is not None else state_vector.get("prev_week_phase")
+        prev_phase_bucket = normalize_phase(eff_prev_week_phase)[0] if eff_prev_week_phase else None
+        is_build_w1_from_base = (
+            phase_bucket == "BUILD"
+            and not is_deload
+            and prev_phase_bucket == "BASE"
+        )
+        z_map_sel = {z["zone"]: z for z in (zones_info or {}).get("zones", [])}
+        z2_sec_km_sel = (
+            (float(z_map_sel["Z2"]["pace_fast_sec"]) + float(z_map_sel["Z2"]["pace_slow_sec"])) / 2.0
+            if "Z2" in z_map_sel
+            else 330.0
+        )
+        yesterday_run_km = max(0.0, float(state_vector.get("yesterday_run_km") or 0.0))
+        b2b_weekend_cap_km: Optional[float] = None
+        b2b_weekend_cap_min: Optional[int] = None
+        if eff_week_target_km is not None and eff_week_target_km > 0:
+            max_weekend_km = b2b_max_wknd_share * eff_week_target_km
+            b2b_weekend_cap_km = round(max(0.0, max_weekend_km - yesterday_run_km), 2)
+            raw_cap_min = (b2b_weekend_cap_km * max(180.0, z2_sec_km_sel)) / 60.0
+            cap_min_5 = int(raw_cap_min // 5) * 5
+            while (
+                cap_min_5 >= 70
+                and round((cap_min_5 * 60.0) / max(180.0, z2_sec_km_sel), 1) + yesterday_run_km > (max_weekend_km + 1e-6)
+            ):
+                cap_min_5 -= 5
+            b2b_weekend_cap_min = cap_min_5
+
+        b2b_structural_ok = (
             dist_km >= 55.0
             and phase_bucket in ("BUILD", "PEAK")
             and not is_deload
@@ -798,8 +908,34 @@ def select_optimal_workout(
             and not autonomic_strained
             and readiness_sev <= 1
         )
-        if not b2b_eligible:
+        if not b2b_structural_ok:
             blocked.setdefault("B2B_FATIGUE_RUN", "Requires >=55 km Build/Peak Day 2 after Long Run with green autonomic biometrics")
+        elif is_build_w1_from_base:
+            blocked.setdefault("B2B_FATIGUE_RUN", "Deferred out of Build Week 1 when transitioning directly from Base")
+        elif eff_week_target_km is None or eff_week_target_km < b2b_min_wk_km:
+            if eff_week_target_km is not None:
+                blocked.setdefault(
+                    "B2B_FATIGUE_RUN",
+                    f"Weekly target {eff_week_target_km:.1f} km < {b2b_min_wk_km:.0f} km minimum for Back-to-Back Fatigue Run",
+                )
+            else:
+                blocked.setdefault(
+                    "B2B_FATIGUE_RUN",
+                    f"Requires weekly target >= {b2b_min_wk_km:.0f} km for Back-to-Back Fatigue Run",
+                )
+        elif b2b_weekend_cap_min is not None and b2b_weekend_cap_min < 70:
+            blocked.setdefault(
+                "B2B_FATIGUE_RUN",
+                f"48h weekend share cap: yesterday {yesterday_run_km:.1f} km + 70m B2B exceeds {b2b_max_wknd_share * 100:.0f}% of {eff_week_target_km:.1f} km weekly target",
+            )
+        else:
+            min_b2b_70m_km = (70.0 * 60.0) / max(180.0, z2_sec_km_sel)
+            comp_wk_km = float(wp_raw.get("completed_km") or 0.0)
+            if eff_week_target_km is not None and comp_wk_km > 0 and (comp_wk_km + min_b2b_70m_km) > (eff_week_target_km * 1.05):
+                blocked.setdefault(
+                    "B2B_FATIGUE_RUN",
+                    f"Weekly budget cap: {comp_wk_km:.1f} km completed + 70m B2B ({min_b2b_70m_km:.1f} km) exceeds {eff_week_target_km:.1f} km weekly target",
+                )
 
     # Check if user's soft pin was overridden by a hard gate
     if day_role == "PIN_LONG_RUN" and all(wt in blocked for wt in LONG_TYPES):
@@ -1032,7 +1168,13 @@ def select_optimal_workout(
             "pct_complete": round(min(200.0, (comp_f / tgt_f) * 100.0), 1) if tgt_f > 0 else 0.0,
         }
     post_race_active = bool(today_metrics.get("post_race_recovery_active", False))
-    day_target_km = allocate_day_target_km(chosen_type, week_prog) if (not is_ultra_b2b and chosen_type != "B2B_FATIGUE_RUN" and not post_race_active) else None
+    day_target_km = allocate_day_target_km(chosen_type, week_prog) if (not is_ultra_b2b and not post_race_active) else None
+    eff_max_dur_cap = max_dur_min if max_dur_min > 0 else (210 if dist_km >= 50.0 else 180)
+    if chosen_type == "B2B_FATIGUE_RUN":
+        if b2b_weekend_cap_km is not None:
+            day_target_km = round(min(float(day_target_km), float(b2b_weekend_cap_km)), 1) if day_target_km is not None else round(float(b2b_weekend_cap_km), 1)
+        if b2b_weekend_cap_min is not None and b2b_weekend_cap_min >= 70:
+            eff_max_dur_cap = min(eff_max_dur_cap, b2b_weekend_cap_min)
 
     eff_target_vert_m = target_vert_m
     if target_vert_m is not None and isinstance(week_prog, dict) and week_prog.get("completed_vert_m") is not None:
@@ -1051,7 +1193,7 @@ def select_optimal_workout(
         macrocycle_phase=macrocycle_phase,
         weather_info=weather_info,
         modality_override=modality_override,
-        max_duration_cap_min=max_dur_min if max_dur_min > 0 else (210 if dist_km >= 50.0 else 180),
+        max_duration_cap_min=eff_max_dur_cap,
         week_target_km=week_target_km,
         day_target_km=day_target_km,
         is_ultra_b2b=is_ultra_b2b,
@@ -1087,6 +1229,7 @@ def select_optimal_workout(
         "summary": summary_line,
         "score_breakdown": scored[:4],
         "top_alternative": runner_up,
+        "blocked_candidates": dict(blocked),
         "tid_7d": tid_7d,
         "stimulus_recency": rec,
     }

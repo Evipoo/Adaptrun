@@ -52,7 +52,7 @@ from .selector import compute_athlete_state_vector, select_optimal_workout
 from .periodization import (
     assemble_adaptation_bundle, build_periodization_plan, build_14day_schedule, build_training_calendar,
     build_race_pacing_plan, build_race_week_countdown, project_race_day_fitness_and_times, compute_weekly_time_budget_km,
-    get_primary_upcoming_race, get_target_race_distance_km, predict_race_times, compute_durability_profile
+    get_primary_upcoming_race, get_target_race_distance_km, get_prev_week_phase_for_date, predict_race_times, compute_durability_profile
 )
 from .backtester import run_backtest
 from .intervals_client import (
@@ -1276,6 +1276,7 @@ def simulate_today(req: SimulationRequest):
         "state_tag": req.state_tag.upper(),
     })
     recent = list(metrics[-7:-1]) + [sim_metrics]
+    sim_prev_phase = get_prev_week_phase_for_date(today, periodization)
     state_vec = compute_athlete_state_vector(
         today,
         list(metrics[:-1]) + [sim_metrics],
@@ -1286,6 +1287,9 @@ def simulate_today(req: SimulationRequest):
         week_target_km=periodization.get("active_week_target_km"),
         week_target_vert_m=periodization.get("active_week_target_vert_m"),
         week_target_loss_m=periodization.get("active_week_target_loss_m"),
+        target_race_distance_km=target_dist,
+        macrocycle_phase=phase,
+        prev_week_phase=sim_prev_phase,
     )
     adaptation = select_optimal_workout(
         target_day=today,
@@ -1306,6 +1310,7 @@ def simulate_today(req: SimulationRequest):
         adherence_profile=adherence,
         course_profile=periodization.get("target_race_course_profile", "FLAT"),
         indoor_treadmill=bool(req.indoor_treadmill),
+        prev_week_phase=sim_prev_phase,
     )
     schedule_14d = build_14day_schedule(
         today_adaptation=adaptation,

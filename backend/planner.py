@@ -1283,7 +1283,10 @@ def _build_structured_workout_core(
     if wtype == "B2B_FATIGUE_RUN":
         base_b2b = 115.0 if dist_km >= 66.0 else 90.0
         b2b_hi = 150 if dist_km >= 66.0 else 115
-        total_min = _round5(base_b2b * max(0.85, min(1.25, week_vol_factor)), 70, min(b2b_hi, dur_cap))
+        if day_target_km is not None and float(day_target_km) > 0:
+            total_min = _round5(km_to_min(float(day_target_km), z2_sec_km), 70, min(b2b_hi, dur_cap))
+        else:
+            total_min = _round5(base_b2b * max(0.85, min(1.25, week_vol_factor)), 70, min(b2b_hi, dur_cap))
         total_min = _apply_frandsen_cap(total_min, z2_sec_km)
         wu_min = 5 if total_min <= 35 else 10
         main_min = max(15, total_min - wu_min)

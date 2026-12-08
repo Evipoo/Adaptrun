@@ -369,6 +369,8 @@ class EngineConfig:
     vol_ramp_low_vol_floor_km: float = 20.0 # exempt low-volume comebacks <= 20 km/wk from 2w volume ramp caution
     single_session_spike_pct: float = 0.15  # Frandsen (2025) single-session spike >15% above 30d longest run
     single_session_spike_min_km: float = 10.0  # minimum run distance (km) before single-session spike guard fires
+    b2b_min_weekly_km: float = 60.0         # minimum weekly target km required before B2B_FATIGUE_RUN unlocks
+    b2b_max_weekend_share: float = 0.50     # max combined 48h share (Sat Long Run + Sun B2B) of week_target_km
     adaptive_deload_streak_days: int = 4    # consecutive strain days to trigger adaptive deload
     macrocycle_ramp_pct: float = 0.08       # macrocycle weekly progression ramp target
     compliance_min_score_pct: float = 75.0  # heuristic 14d adherence warning/throttle threshold
