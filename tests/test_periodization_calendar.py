@@ -932,3 +932,142 @@ def test_v564_completed_today_state_and_actual_run_forward_simulation():
     assert tue_card["is_today"] is True and tue_card["is_completed"] is True and tue_card["workout_type"] == "COMPLETED_RUN"
     assert tue_card["estimated_km"] == 11.5 and tue_card["duration_min"] == 55
     assert wed_card["workout_type"] in ("EASY_AEROBIC", "EASY_STRIDES", "REST")
+
+
+def test_race_day_projection_forwards_gpx_course_and_never_slower_than_current():
+    from backend.periodization import project_race_day_fitness_and_times, compute_durability_profile
+
+    cfg = EngineConfig(tau1_fitness=42.0, tau2_fatigue=7.0, max_ctl_ramp_per_week=6.0)
+    zones = estimate_lthr_and_zones([], [], cfg)
+    today = date(2026, 3, 2)
+    # Rolling 50 km road race (+1000m / -1000m): Minetti GPX equiv km (~51.7 km) is significantly
+    # shorter than Scarf fallback (50 + 10*0.8 = 58.0 km).
+    race = RaceGoal(
+        race_id="rolling_50k",
+        name="Rolling 50K",
+        race_date=today + timedelta(weeks=12),
+        distance_km=50.0,
+        priority="A",
+        elevation_gain_m=1000.0,
+        elevation_loss_m=1000.0,
+        terrain="ROAD",
+    )
+    gpx_course = {
+        "distance_km": 50.0,
+        "km_segments": [
+            {
+                "km": i + 1,
+                "dist_km": 1.0,
+                "gain_m": 40.0 if i % 2 == 0 else 0.0,
+                "loss_m": 0.0 if i % 2 == 0 else 40.0,
+                "avg_grade_pct": 4.0 if i % 2 == 0 else -4.0,
+            }
+            for i in range(50)
+        ],
+    }
+    metrics = [
+        {
+            "date": (today - timedelta(days=59 - i)).isoformat(),
+            "run_km": 45.0 / 7.0,
+            "run_tss": 45.0,
+            "cross_train_tss": 0.0,
+            "ctl": 48.0,
+            "atl": 46.0,
+            "pa_hr_valid_pct": 3.5,
+            "state_tag": "NORMAL",
+        }
+        for i in range(60)
+    ]
+    plan = build_periodization_plan([race], horizon_weeks=16, daily_metrics=metrics, today=today)
+    dur_prof = compute_durability_profile(metrics)
+    cur_preds = predict_race_times(
+        zones["cs_pace_sec_km"],
+        d_prime_m=zones["d_prime_m"],
+        ctl=48.0,
+        median_pahr_90d=dur_prof["median_pahr_90d"],
+        weekly_km_28d=dur_prof["weekly_km_28d"],
+        upcoming_a_race=race,
+        gpx_course=gpx_course,
+    )
+
+    proj = project_race_day_fitness_and_times(
+        upcoming_a_race=race,
+        periodization=plan,
+        daily_metrics=metrics,
+        zones_info=zones,
+        cfg=cfg,
+        durability_profile=dur_prof,
+        current_predictions=cur_preds,
+        gpx_course=gpx_course,
+        today=today,
+    )
+    assert proj is not None
+    for row in proj["comparison_rows"]:
+        assert row["realistic_85_delta_sec"] <= 0, f"85% projected slower than current for {row['event']}: {row}"
+        assert row["ceiling_100_delta_sec"] <= row["realistic_85_delta_sec"], (
+            f"100% projected slower than 85% for {row['event']}: {row}"
+        )
+
+
+def test_dashboard_race_day_projection_not_slower_with_gpx_and_zero_28d_volume(tmp_path, monkeypatch):
+    import backend.database as db_mod
+    import backend.main as main_mod
+    from backend.database import init_db, save_races, save_race_course, save_wellness
+    from backend.models import WellnessDay
+
+    db_file = str(tmp_path / "test_proj.db")
+    orig_get_conn = db_mod.get_conn
+    monkeypatch.setattr(db_mod, "DB_PATH", db_file)
+    monkeypatch.setattr(db_mod, "get_conn", lambda db_path=db_file: orig_get_conn(db_file))
+    monkeypatch.setattr(main_mod, "DB_PATH", db_file, raising=False)
+    monkeypatch.setattr(main_mod, "_get_cached_weather", lambda *a, **kw: None, raising=False)
+    init_db(db_file)
+
+    today = date.today()
+    # 30 days of wellness with zero running (weekly_km_28d is None)
+    save_wellness(
+        [
+            WellnessDay(day=today - timedelta(days=29 - i), hrv=62.0, resting_hr=50.0, sleep_score=80.0)
+            for i in range(30)
+        ],
+        db_path=db_file,
+    )
+
+    race = RaceGoal(
+        race_id="gpx_50k",
+        name="Rolling GPX 50K",
+        race_date=today + timedelta(weeks=8),
+        distance_km=50.0,
+        priority="A",
+        elevation_gain_m=1000.0,
+        elevation_loss_m=1000.0,
+        terrain="ROAD",
+    )
+    save_races([race], db_path=db_file)
+    save_race_course(
+        race.race_id,
+        {
+            "filename": "rolling_50k.gpx",
+            "distance_km": 50.0,
+            "km_segments": [
+                {
+                    "km": i + 1,
+                    "dist_km": 1.0,
+                    "gain_m": 40.0 if i % 2 == 0 else 0.0,
+                    "loss_m": 0.0 if i % 2 == 0 else 40.0,
+                    "avg_grade_pct": 4.0 if i % 2 == 0 else -4.0,
+                }
+                for i in range(50)
+            ],
+        },
+        db_path=db_file,
+    )
+
+    data = main_mod.get_dashboard(days=30)
+    proj = data.get("race_day_projection")
+    assert proj is not None
+    for row in proj["comparison_rows"]:
+        assert row["realistic_85_delta_sec"] <= 0, f"85% projected slower than current for {row['event']}: {row}"
+        assert row["ceiling_100_delta_sec"] <= row["realistic_85_delta_sec"], (
+            f"100% projected slower than 85% for {row['event']}: {row}"
+        )

@@ -987,6 +987,7 @@ def project_race_day_fitness_and_times(
     cfg: EngineConfig,
     durability_profile: Optional[dict] = None,
     current_predictions: Optional[List[dict]] = None,
+    gpx_course: Optional[dict] = None,
     today: Optional[date] = None,
 ) -> Optional[dict]:
     """
@@ -1030,6 +1031,7 @@ def project_race_day_fitness_and_times(
         median_pahr_90d=cur_pahr,
         weekly_km_28d=cur_wk_km,
         upcoming_a_race=upcoming_a_race,
+        gpx_course=gpx_course,
     )
 
     # Index periodization weeks by date span
@@ -1110,13 +1112,13 @@ def project_race_day_fitness_and_times(
                 )
             else:
                 peak_4wk_km = sum(pre_taper_week_kms) / len(pre_taper_week_kms)
-            eff_peak_wk_km = round(max(cur_wk_km, peak_4wk_km), 1)
+            eff_peak_wk_km = max(cur_wk_km, round(peak_4wk_km, 1))
         else:
-            eff_peak_wk_km = round(cur_wk_km, 1)
+            eff_peak_wk_km = cur_wk_km
 
         # Hold Critical Speed and Pa:Hr at current baseline (no speculative CTL -> CS/Pa:Hr gain projections)
         cs_gain_pct = 0.0
-        proj_cs_s = round(cs_s, 2)
+        proj_cs_s = cs_s
         proj_pahr = round(float(cur_pahr), 2) if cur_pahr is not None else None
 
         if 10.0 <= race_tsb <= 25.0:
@@ -1135,6 +1137,7 @@ def project_race_day_fitness_and_times(
             median_pahr_90d=proj_pahr,
             weekly_km_28d=eff_peak_wk_km,
             upcoming_a_race=upcoming_a_race,
+            gpx_course=gpx_course,
         )
         return {
             "label": label,
@@ -1145,7 +1148,7 @@ def project_race_day_fitness_and_times(
             "race_day_atl": race_atl,
             "race_day_tsb": race_tsb,
             "taper_status": taper_status,
-            "peak_4wk_km": eff_peak_wk_km,
+            "peak_4wk_km": round(eff_peak_wk_km, 1),
             "projected_cs_pace_sec_km": round(proj_cs_s, 1),
             "projected_cs_pace_fmt": f"{_fmt_duration(proj_cs_s)}/km",
             "cs_gain_pct": cs_gain_pct,

@@ -526,12 +526,13 @@ def get_dashboard(
     dur_prof = compute_durability_profile(metrics)
     upcoming_a = next((r for r in races if r.race_date >= today and r.priority.upper() == "A"), None)
     race_gpx = load_race_course(upcoming_a.race_id) if upcoming_a is not None else None
+    baseline_wk_km = dur_prof["weekly_km_28d"] or periodization.get("starting_weekly_km")
     race_predictions = predict_race_times(
         cs_pace_sec_km=zones.get("cs_pace_sec_km", 255.0),
         d_prime_m=zones.get("d_prime_m", 180.0),
         ctl=current_ctl,
         median_pahr_90d=dur_prof["median_pahr_90d"],
-        weekly_km_28d=dur_prof["weekly_km_28d"],
+        weekly_km_28d=baseline_wk_km,
         upcoming_a_race=upcoming_a,
         gpx_course=race_gpx,
     )
@@ -570,6 +571,7 @@ def get_dashboard(
         cfg=cfg_snap,
         durability_profile=dur_prof,
         current_predictions=race_predictions,
+        gpx_course=race_gpx,
         today=today,
     )
     shoe_mileage = compute_shoe_mileage(sanitized, alert_km=cfg_snap.shoe_alert_km, shoe_roles=cfg_snap.shoe_roles)
