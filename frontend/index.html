@@ -407,6 +407,14 @@
             <button type="button" class="secondary sm" data-mobmin="10" onclick="setMobilityMinutes(10)">10m Deep</button>
           </div>
         </h3>
+        <div id="mobilityFocusChips" class="mobility-focus-chips" role="group" aria-label="Target body area focus">
+          <button type="button" class="focus-chip active" data-mobfocus="auto" onclick="setMobilityFocusArea('auto')">Auto (Today's Load)</button>
+          <button type="button" class="focus-chip" data-mobfocus="calves" onclick="setMobilityFocusArea('calves')">Calves &amp; Achilles</button>
+          <button type="button" class="focus-chip" data-mobfocus="hips_quads" onclick="setMobilityFocusArea('hips_quads')">Hips &amp; Quads</button>
+          <button type="button" class="focus-chip" data-mobfocus="hamstrings" onclick="setMobilityFocusArea('hamstrings')">Hamstrings</button>
+          <button type="button" class="focus-chip" data-mobfocus="glutes_itb" onclick="setMobilityFocusArea('glutes_itb')">Glutes &amp; ITB</button>
+          <button type="button" class="focus-chip" data-mobfocus="feet_ankles" onclick="setMobilityFocusArea('feet_ankles')">Feet &amp; Ankles</button>
+        </div>
         <div id="mobilityHeaderSummary" class="mobility-summary-row">
           <div class="skeleton skeleton-line tall"></div>
         </div>
@@ -414,6 +422,8 @@
       </div>
 
       <div id="mobilityTimerCard" class="card mobility-timer-card" style="display:none;"></div>
+      <div id="strengthRestBar" class="card strength-rest-bar" style="display:none;" role="status" aria-live="polite"></div>
+      <div id="mobilityLibraryDrawer" class="card mobility-library-drawer" style="display:none;" role="region" aria-label="Stretch library picker"></div>
 
       <div class="mobility-grid" id="mobilityCardsGrid">
         <div class="empty-state"><strong>Loading daily stretches...</strong>Tailoring your 5&ndash;10 minute routine to today's training load.</div>

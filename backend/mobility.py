@@ -395,6 +395,63 @@ def _format_step(item: dict, scale: float = 1.0, why: Optional[str] = None, prio
     }
 
 
+FOCUS_AREA_PRESETS: Dict[str, dict] = {
+    "calves": {
+        "title": "Calves & Achilles Relief",
+        "badge": "CALVES / ACHILLES",
+        "rationale": "Targeted soleus, gastrocnemius, Achilles, and ankle-dorsiflexion decompression.",
+        "ordered_ids": [
+            "soleus_wall", "gastroc_wall", "ankle_knee_wall", "plantar_toe_stretch",
+            "hamstring_active_floss", "couch_hip_flexor", "figure4_glute", "legs_up_breathing",
+        ],
+    },
+    "hips_quads": {
+        "title": "Hip Flexors & Quads Release",
+        "badge": "HIPS / QUADS",
+        "rationale": "Targeted hip-flexor, eccentric quad, and anterior pelvic decompression.",
+        "ordered_ids": [
+            "couch_hip_flexor", "quad_couch_elevated", "hip_90_90", "adductor_rockback",
+            "figure4_glute", "thoracic_open_book", "soleus_wall", "legs_up_breathing",
+        ],
+    },
+    "hamstrings": {
+        "title": "Hamstrings & Posterior Chain",
+        "badge": "HAMSTRINGS",
+        "rationale": "Targeted hamstring flossing, glute release, and lower-leg posterior-chain decompression.",
+        "ordered_ids": [
+            "hamstring_active_floss", "figure4_glute", "gastroc_wall", "soleus_wall",
+            "couch_hip_flexor", "adductor_rockback", "hip_90_90", "legs_up_breathing",
+        ],
+    },
+    "glutes_itb": {
+        "title": "Glutes, Outer Hip & ITB",
+        "badge": "GLUTES / ITB",
+        "rationale": "Targeted deep glute, piriformis, hip-capsule rotation, and outer-hip release.",
+        "ordered_ids": [
+            "figure4_glute", "hip_90_90", "couch_hip_flexor", "adductor_rockback",
+            "quad_couch_elevated", "hamstring_active_floss", "thoracic_open_book", "legs_up_breathing",
+        ],
+    },
+    "feet_ankles": {
+        "title": "Feet, Plantar Fascia & Ankles",
+        "badge": "FEET / ANKLES",
+        "rationale": "Targeted plantar fascia, toe extension, ankle mobility, and lower-calf release.",
+        "ordered_ids": [
+            "plantar_toe_stretch", "ankle_knee_wall", "soleus_wall", "gastroc_wall",
+            "hamstring_active_floss", "figure4_glute", "couch_hip_flexor", "legs_up_breathing",
+        ],
+    },
+}
+
+
+def get_mobility_library(mode: str = "post_run") -> List[dict]:
+    """Returns all formatted drills in the Post-Run or Pre-Run library for the Add/Swap picker."""
+    mode_norm = "pre_run" if str(mode or "").strip().lower() in ("pre_run", "pre", "warmup", "dynamic") else "post_run"
+    if mode_norm == "pre_run":
+        return [_format_step(it, scale=1.0, why=it["benefit"]) for it in PRE_RUN_DYNAMIC_LIBRARY]
+    return [_format_step(it, scale=1.0, why=it["benefit"]) for it in POST_RUN_LIBRARY.values()]
+
+
 def build_daily_mobility_plan(
     adaptation: Optional[dict],
     today_metrics: Optional[dict] = None,
@@ -403,6 +460,7 @@ def build_daily_mobility_plan(
     target_minutes: int = 8,
     completed_dates: Optional[List[str]] = None,
     today: Optional[date] = None,
+    focus_area: str = "auto",
 ) -> dict:
     """
     Builds a 5-10 minute long-distance running mobility & stretching plan adapted to
@@ -410,6 +468,8 @@ def build_daily_mobility_plan(
     """
     ref_day = today or date.today()
     mode_norm = "pre_run" if str(mode or "").strip().lower() in ("pre_run", "pre", "warmup", "dynamic") else "post_run"
+    focus_raw = str(focus_area or "auto").strip().lower()
+    focus_norm = focus_raw if focus_raw in FOCUS_AREA_PRESETS else "auto"
     tgt_min = max(5, min(10, int(target_minutes or 8)))
 
     ad = adaptation or {}
@@ -444,6 +504,7 @@ def build_daily_mobility_plan(
             "mode_label": "Pre-Run Dynamic Activation",
             "focus_title": "Dynamic Runner Warmup (Zero Static Holds)",
             "focus_badge": "PRE-RUN",
+            "focus_area": "auto",
             "rationale": "Dynamic leg swings, ankle rocks, and hip openers prime running economy and tendon elasticity before you start.",
             "target_minutes": tgt_min,
             "estimated_total_sec": total_sec,
@@ -456,7 +517,13 @@ def build_daily_mobility_plan(
         }
 
     # Post-Run / Daily Recovery Mobility (5, 8, or 10 minutes)
-    if post_race or rtr_active or status in ("REST_OVERRIDE", "POST_RACE_RECOVERY", "RETURN_TO_RUN_GATE") or wtype == "REST":
+    if focus_norm in FOCUS_AREA_PRESETS:
+        preset = FOCUS_AREA_PRESETS[focus_norm]
+        focus_title = preset["title"]
+        focus_badge = preset["badge"]
+        rationale = preset["rationale"]
+        ordered_ids = list(preset["ordered_ids"])
+    elif post_race or rtr_active or status in ("REST_OVERRIDE", "POST_RACE_RECOVERY", "RETURN_TO_RUN_GATE") or wtype == "REST":
         focus_title = "Gentle Recovery & Parasympathetic Reset"
         focus_badge = "RECOVERY"
         rationale = "Gentle, low-tension holds plus venous flush to restore joint range without loading recovering tissue."
@@ -545,6 +612,7 @@ def build_daily_mobility_plan(
         "mode_label": "Post-Run / Daily Recovery Mobility",
         "focus_title": focus_title,
         "focus_badge": focus_badge,
+        "focus_area": focus_norm,
         "rationale": rationale,
         "target_minutes": tgt_min,
         "estimated_total_sec": total_sec,

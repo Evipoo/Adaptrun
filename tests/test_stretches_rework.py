@@ -1,0 +1,256 @@
+"""Regression, parity, API & Playwright browser tests for the Stretches Section Rework."""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+import pytest
+
+from backend.config import EngineConfig, DEFAULT_MOBILITY_PREFS, normalize_mobility_prefs
+from backend.mobility import (
+    POST_RUN_LIBRARY,
+    PRE_RUN_DYNAMIC_LIBRARY,
+    STRENGTH_EXERCISES,
+    FOCUS_AREA_PRESETS,
+    build_daily_mobility_plan,
+    get_mobility_library,
+)
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FRONTEND_DIR = os.path.join(BASE_DIR, "frontend")
+
+
+def test_mobility_prefs_defaults_clamping_and_roundtrip():
+    cfg = EngineConfig()
+    assert cfg.mobility_prefs == DEFAULT_MOBILITY_PREFS
+
+    # Legacy SQLite settings row without mobility_prefs loads safe defaults
+    cfg.apply_persisted({"training_modality": "HYBRID"})
+    assert cfg.mobility_prefs == DEFAULT_MOBILITY_PREFS
+
+    # Clamping & deduplication
+    normalized = normalize_mobility_prefs({
+        "preferred_alts": ["soleus_wall", "soleus_wall", "quad_couch_elevated", ""],
+        "sound_enabled": False,
+        "voice_enabled": True,
+        "transition_sec": 42,
+        "hold_scale": 3.2,
+        "rest_sec": 5,
+    })
+    assert normalized == {
+        "preferred_alts": ["soleus_wall", "quad_couch_elevated"],
+        "sound_enabled": False,
+        "voice_enabled": True,
+        "transition_sec": 15,
+        "hold_scale": 1.5,
+        "rest_sec": 15,
+    }
+
+    cfg.apply_persisted({"mobility_prefs": normalized})
+    exported = cfg.export_persisted()
+    assert exported["mobility_prefs"] == normalized
+
+    cfg2 = EngineConfig()
+    cfg2.apply_persisted(exported)
+    assert cfg2.mobility_prefs == normalized
+
+
+def test_focus_area_presets_and_library_api():
+    auto_plan = build_daily_mobility_plan({}, focus_area="auto", target_minutes=8)
+    assert auto_plan["focus_area"] == "auto"
+    assert len(auto_plan["stretches"]) == 6
+
+    for area, preset in FOCUS_AREA_PRESETS.items():
+        plan = build_daily_mobility_plan({}, focus_area=area, target_minutes=8)
+        assert plan["focus_area"] == area
+        assert plan["focus_badge"] == preset["badge"]
+        assert plan["stretches"][0]["id"] == preset["ordered_ids"][0]
+
+    post_lib = get_mobility_library("post_run")
+    pre_lib = get_mobility_library("pre_run")
+    assert len(post_lib) == len(POST_RUN_LIBRARY) == 12
+    assert len(pre_lib) == len(PRE_RUN_DYNAMIC_LIBRARY) == 6
+    assert all(item.get("alternative") for item in post_lib)
+    assert all(item.get("alternative") for item in pre_lib)
+
+
+def test_all_44_stretch_diagrams_unique_and_mirrored():
+    expected = set()
+    for sid, item in POST_RUN_LIBRARY.items():
+        expected.add(sid)
+        if item.get("alternative"):
+            expected.add(sid + "__alt")
+    for item in PRE_RUN_DYNAMIC_LIBRARY:
+        expected.add(item["id"])
+        if item.get("alternative"):
+            expected.add(item["id"] + "__alt")
+    for sid in STRENGTH_EXERCISES:
+        expected.add(sid)
+
+    node_script = """
+import { getAvailableDiagramKeys, renderStretchDiagram } from "./frontend/js/stretch_diagrams.js";
+const keys = getAvailableDiagramKeys();
+const svgs = {};
+for (const k of keys) {
+  const isAlt = k.endsWith("__alt");
+  const id = isAlt ? k.slice(0, -5) : k;
+  svgs[k] = renderStretchDiagram(id, { isAlt, label: k });
+}
+const mirrored = renderStretchDiagram("soleus_wall", { mirror: true, label: "Soleus R" });
+console.log(JSON.stringify({
+  keys,
+  uniqueSvgCount: new Set(Object.values(svgs)).size,
+  allHaveSvg: Object.values(svgs).every(s => s.startsWith("<svg ") && s.endsWith("</svg>")),
+  mirroredHasScale: mirrored.includes("scale(-1,1)"),
+}));
+"""
+    out = subprocess.check_output(
+        ["node", "--input-type=module", "-e", node_script],
+        cwd=BASE_DIR,
+        text=True,
+    )
+    data = json.loads(out)
+    got = set(data["keys"])
+    assert expected == got, f"Diagram key mismatch: missing={expected - got}, extra={got - expected}"
+    assert len(got) == 44
+    assert data["uniqueSvgCount"] == 44
+    assert data["allHaveSvg"] is True
+    assert data["mirroredHasScale"] is True
+
+
+def test_sw_precaches_stretch_diagrams():
+    with open(os.path.join(FRONTEND_DIR, "sw.js"), "r", encoding="utf-8") as f:
+        sw = f.read()
+    assert "/static/js/stretch_diagrams.js" in sw
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture(scope="module")
+def _stretches_server():
+    pytest.importorskip("playwright.sync_api", reason="Playwright not installed")
+    port = _free_port()
+    td = tempfile.mkdtemp(prefix="adaptrun-stretches-")
+    env = dict(os.environ, ADAPTRUN_DB_PATH=os.path.join(td, "test.db"))
+    env.pop("ADAPTRUN_AUTH_TOKEN", None)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "backend.main:app", "--port", str(port), "--log-level", "warning"],
+        cwd=BASE_DIR,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    url = f"http://127.0.0.1:{port}"
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"{url}/api/health", timeout=1) as r:
+                if r.status == 200:
+                    break
+        except Exception:
+            time.sleep(0.2)
+    yield url
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        proc.kill()
+
+
+@pytest.mark.browser
+def test_browser_stretches_rework_end_to_end(_stretches_server):
+    from playwright.sync_api import sync_playwright
+
+    console_errors = []
+    page_errors = []
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        page.goto(_stretches_server, wait_until="networkidle")
+        page.locator('.tab-btn[data-tab="mobility"]').click()
+        page.wait_for_selector("#mobilityCardsGrid .stretch-card .stretch-diagram-svg")
+
+        # 1. Stretch cards show SVG diagrams + 14-day streak strip
+        assert page.locator("#mobilityCardsGrid .stretch-card .stretch-diagram-svg").count() >= 4
+        assert page.locator("#mobilityHeaderSummary .streak-day-cell").count() == 14
+        svg_box = page.locator("#mobilityCardsGrid .stretch-card .stretch-diagram-svg").first.bounding_box()
+        assert svg_box is not None and svg_box["width"] > 40 and svg_box["height"] > 40
+
+        # 2. Swap alternative updates diagram and persists via /api/mobility/prefs across reload
+        first_card = page.locator("#mobilityCardsGrid .stretch-card").first
+        first_id = first_card.get_attribute("data-stretch-id")
+        svg_before = first_card.locator(".stretch-diagram-svg").inner_html()
+        first_card.locator(".stretch-alt-swap-btn").click()
+        page.wait_for_timeout(250)
+        svg_after = page.locator(f'#mobilityCardsGrid .stretch-card[data-stretch-id="{first_id}"] .stretch-diagram-svg').inner_html()
+        assert svg_before != svg_after
+
+        # Reload and verify alt preference persisted
+        page.reload(wait_until="networkidle")
+        page.locator('.tab-btn[data-tab="mobility"]').click()
+        page.wait_for_selector(f'#mobilityCardsGrid .stretch-card[data-stretch-id="{first_id}"]')
+        assert "using-alt" in (
+            page.locator(f'#mobilityCardsGrid .stretch-card[data-stretch-id="{first_id}"]').get_attribute("class") or ""
+        )
+
+        # 3. Body-area focus chip re-tailors routine
+        page.locator('#mobilityFocusChips .focus-chip[data-mobfocus="calves"]').click()
+        page.wait_for_timeout(300)
+        assert "CALVES" in page.locator("#mobilityFocusBadge").inner_text().upper()
+
+        # 4. Inline Add Stretch library picker adds a drill
+        count_before = page.locator("#mobilityCardsGrid .stretch-card").count()
+        page.locator('#mobilityHeaderSummary button:has-text("+ Add Stretch")').click()
+        page.wait_for_selector("#mobilityLibraryDrawer .mobility-lib-item .stretch-diagram-svg")
+        page.locator("#mobilityLibraryDrawer .mobility-lib-item button").first.click()
+        assert page.locator("#mobilityCardsGrid .stretch-card").count() == count_before + 1
+
+        # 5. Guided session: inline -> fullscreen -> Escape -> step to Right Side mirrored SVG
+        page.locator('#mobilityHeaderSummary button:has-text("Start Guided Session")').click()
+        page.wait_for_selector("#mobilityTimerCard .mobility-hero-diagram .stretch-diagram-svg")
+        # Skip initial 5s Get Ready wait -> Left Side active
+        page.locator('#mobilityTimerCard button:has-text("Skip Wait")').click()
+        # Toggle Focus Fullscreen and exit with Escape
+        page.locator('#mobilityTimerCard button:has-text("Focus Fullscreen")').click()
+        assert "is-fullscreen" in (page.locator("#mobilityTimerCard").get_attribute("class") or "")
+        page.keyboard.press("Escape")
+        assert "is-fullscreen" not in (page.locator("#mobilityTimerCard").get_attribute("class") or "")
+        # Step to Right Side -> SVG should mirror with scale(-1,1)
+        page.locator('#mobilityTimerCard button:has-text("Next")').click()
+        hero_svg = page.locator("#mobilityTimerCard .mobility-hero-diagram .stretch-diagram-svg").inner_html()
+        assert "scale(-1,1)" in hero_svg
+        page.locator('#mobilityTimerCard button:has-text("Stop")').click()
+
+        # 6. Strength & Prehab: 8 SVG diagrams + set pills + rest countdown bar
+        page.locator('button[data-mobmode="strength"]').click()
+        page.wait_for_selector("#mobilityCardsGrid .strength-set-pill")
+        assert page.locator("#mobilityCardsGrid .stretch-diagram-svg").count() >= 4
+        page.locator("#mobilityCardsGrid .strength-set-pill").first.click()
+        assert page.locator("#strengthRestBar").is_visible()
+        page.locator('#strengthRestBar button:has-text("Skip")').click()
+        assert not page.locator("#strengthRestBar").is_visible()
+
+        # 7. Mobile 390px viewport sanity check
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.locator('button[data-mobmode="post_run"]').click()
+        page.wait_for_selector("#mobilityCardsGrid .stretch-card .stretch-diagram-svg")
+        m_box = page.locator("#mobilityCardsGrid .stretch-card").first.bounding_box()
+        assert m_box is not None and m_box["width"] <= 390
+
+        browser.close()
+
+    assert not console_errors, f"Console errors: {console_errors}"
+    assert not page_errors, f"Page errors: {page_errors}"

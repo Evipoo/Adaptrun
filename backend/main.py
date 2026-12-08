@@ -20,7 +20,7 @@ from .config import (
     normalize_next_quality_tss_modifier, VALID_HR_ZONE_MODELS, VALID_HR_TEST_TYPES,
     VALID_CALIBRATION_TEST_TYPES, normalize_hr_test_anchors, normalize_dismissed_zone_proposal,
     normalize_scheduled_calibration_test, normalize_dismissed_calibration_prompts, MIN_LT1_LT2_GAP_BPM,
-    MAX_WEEKLY_RUN_HOURS_MIN, MAX_WEEKLY_RUN_HOURS_MAX,
+    MAX_WEEKLY_RUN_HOURS_MIN, MAX_WEEKLY_RUN_HOURS_MAX, normalize_mobility_prefs,
 )
 from .models import DailyOverride, BacktestRequest, WellnessDay, RaceGoal, VALID_STATE_TAGS
 from .database import (
@@ -48,7 +48,7 @@ from .physiology import (
     compute_niggle_correlations, compute_long_run_durability_log, compute_weekly_review
 )
 from .planner import build_prescription_record
-from .mobility import build_daily_mobility_plan, compute_mobility_streak, build_strength_prehab_plan
+from .mobility import build_daily_mobility_plan, compute_mobility_streak, build_strength_prehab_plan, get_mobility_library
 from .gpx_pacing import parse_gpx_course, build_race_split_band
 from .selector import compute_athlete_state_vector, select_optimal_workout
 from .periodization import (
@@ -226,6 +226,14 @@ class WebhookTestRequest(BaseModel):
 class MobilityCompleteRequest(BaseModel):
     day: Optional[date] = None
     completed: bool = True
+
+class MobilityPrefsRequest(BaseModel):
+    preferred_alts: Optional[list[str]] = None
+    sound_enabled: Optional[bool] = None
+    voice_enabled: Optional[bool] = None
+    transition_sec: Optional[int] = None
+    hold_scale: Optional[float] = None
+    rest_sec: Optional[int] = None
 
 class RpeLogRequest(BaseModel):
     day: date
@@ -590,6 +598,7 @@ def get_dashboard(
         completed_dates=cfg_snap.mobility_completed_dates,
         today=today,
     )
+    daily_mobility["prefs"] = normalize_mobility_prefs(cfg_snap.mobility_prefs)
     strength_prehab = build_strength_prehab_plan(
         macrocycle_phase=active_phase,
         day_constraints=cfg_snap.day_constraints,
@@ -761,6 +770,7 @@ def get_daily_mobility(
     planned_type: str = "AUTO",
     modality: str = "HYBRID",
     indoor_treadmill: bool = False,
+    focus_area: str = "auto",
 ):
     b = _build_today_adaptation_bundle(
         planned_type=planned_type,
@@ -768,7 +778,7 @@ def get_daily_mobility(
         horizon_weeks=52,
         indoor_treadmill=indoor_treadmill,
     )
-    return build_daily_mobility_plan(
+    plan = build_daily_mobility_plan(
         adaptation=b["adaptation"],
         today_metrics=b["metrics"][-1],
         activities=b["sanitized"],
@@ -776,7 +786,32 @@ def get_daily_mobility(
         target_minutes=minutes,
         completed_dates=b["cfg"].mobility_completed_dates,
         today=b["today"],
+        focus_area=focus_area,
     )
+    plan["prefs"] = normalize_mobility_prefs(b["cfg"].mobility_prefs)
+    return plan
+
+@app.get("/api/mobility/library")
+def get_mobility_library_endpoint(mode: str = "post_run"):
+    mode_norm = "pre_run" if str(mode or "").strip().lower() in ("pre_run", "pre", "warmup", "dynamic") else "post_run"
+    return {"mode": mode_norm, "items": get_mobility_library(mode_norm)}
+
+@app.get("/api/mobility/prefs")
+def get_mobility_prefs():
+    with CFG_LOCK:
+        prefs = normalize_mobility_prefs(cfg.mobility_prefs)
+    return {"prefs": prefs}
+
+@app.post("/api/mobility/prefs")
+def update_mobility_prefs(req: MobilityPrefsRequest):
+    updates = {k: v for k, v in req.model_dump().items() if v is not None}
+    with CFG_LOCK:
+        merged = normalize_mobility_prefs(cfg.mobility_prefs)
+        merged.update(updates)
+        cfg.mobility_prefs = normalize_mobility_prefs(merged)
+        save_settings(cfg.export_persisted())
+        prefs_snap = normalize_mobility_prefs(cfg.mobility_prefs)
+    return {"status": "UPDATED", "prefs": prefs_snap}
 
 @app.post("/api/mobility/complete")
 def mark_mobility_complete(req: Optional[MobilityCompleteRequest] = None):
@@ -799,7 +834,7 @@ def mark_mobility_complete(req: Optional[MobilityCompleteRequest] = None):
 @app.get("/api/strength")
 def get_strength_prehab():
     b = _build_today_adaptation_bundle(planned_type="AUTO", modality=cfg.training_modality, horizon_weeks=52)
-    return build_strength_prehab_plan(
+    plan = build_strength_prehab_plan(
         macrocycle_phase=b["active_phase"],
         day_constraints=b["cfg"].day_constraints,
         course_profile=b["periodization"].get("target_race_course_profile", "FLAT"),
@@ -810,6 +845,8 @@ def get_strength_prehab():
         date_overrides=b["cfg"].date_overrides,
         adaptation=b["adaptation"],
     )
+    plan["prefs"] = normalize_mobility_prefs(b["cfg"].mobility_prefs)
+    return plan
 
 @app.post("/api/strength/complete")
 def mark_strength_complete(req: Optional[MobilityCompleteRequest] = None):

@@ -1708,6 +1708,354 @@ button.is-busy::before {
   transition: width 0.3s linear;
 }
 
+/* Stretches Rework: SVG Diagrams, Focus Chips, 14-Day Streak, Library Picker, Fullscreen Guided Session & Strength Sets */
+.mobility-focus-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(69, 82, 48, 0.55);
+}
+.focus-chip {
+  background: rgba(24, 30, 17, 0.56);
+  color: var(--text-soft);
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  padding: 5px 11px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  min-height: 30px;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.focus-chip:hover {
+  color: var(--cream);
+  border-color: var(--border-strong);
+}
+.focus-chip.active {
+  background: rgba(137, 184, 122, 0.22);
+  color: var(--cream);
+  border-color: var(--green);
+}
+
+.mobility-streak-strip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.streak-day-cell {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: rgba(24, 30, 17, 0.6);
+  color: var(--text-soft);
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+}
+.streak-day-cell.done {
+  background: rgba(137, 184, 122, 0.34);
+  border-color: var(--green);
+  color: var(--cream);
+  font-weight: 700;
+}
+.streak-day-cell.today {
+  box-shadow: 0 0 0 1.5px var(--cream);
+}
+
+.stretch-diagram-frame {
+  position: relative;
+  width: 100%;
+  height: 122px;
+  margin-bottom: 10px;
+  border-radius: var(--r-md);
+  background: radial-gradient(circle at 50% 42%, rgba(74, 90, 52, 0.36) 0%, rgba(22, 28, 16, 0.82) 100%);
+  border: 1px solid rgba(92, 108, 66, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.stretch-diagram-svg {
+  width: 100%;
+  height: 100%;
+  max-width: 240px;
+  display: block;
+}
+.sd-prop-floor {
+  stroke: rgba(188, 198, 168, 0.28);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+.sd-prop-mat {
+  stroke: rgba(137, 184, 122, 0.45);
+  stroke-width: 3.5;
+  stroke-linecap: round;
+}
+.sd-prop-wall {
+  stroke: rgba(188, 198, 168, 0.48);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.sd-prop-wall-fill {
+  fill: rgba(188, 198, 168, 0.08);
+}
+.sd-prop-box {
+  fill: rgba(188, 198, 168, 0.14);
+  stroke: rgba(188, 198, 168, 0.42);
+  stroke-width: 1.5;
+}
+.sd-limb {
+  stroke: var(--cream);
+  stroke-width: 5.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+.sd-limb-back {
+  stroke: rgba(235, 235, 216, 0.36);
+  stroke-width: 4.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+.sd-torso {
+  stroke: var(--cream);
+  stroke-width: 7;
+  stroke-linecap: round;
+  fill: none;
+}
+.sd-head {
+  fill: var(--cream);
+}
+.sd-target-glow {
+  stroke: rgba(137, 184, 122, 0.45);
+  stroke-width: 12;
+  stroke-linecap: round;
+  fill: none;
+}
+.sd-target-core {
+  stroke: var(--green);
+  stroke-width: 5.5;
+  stroke-linecap: round;
+  fill: none;
+}
+.sd-target-oval {
+  fill: rgba(137, 184, 122, 0.28);
+  stroke: var(--green);
+  stroke-width: 1.8;
+}
+.sd-arrow {
+  stroke: var(--amber);
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  fill: none;
+  stroke-dasharray: 3 2;
+}
+.sd-arrow-head {
+  stroke: var(--amber);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+.sd-strap {
+  stroke: var(--blue);
+  stroke-width: 2;
+  stroke-dasharray: 4 2;
+}
+.stretch-diagram-side-tag {
+  position: absolute;
+  top: 7px;
+  right: 8px;
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  border-radius: var(--r-pill);
+  background: rgba(20, 26, 14, 0.78);
+  color: var(--text-soft);
+  border: 1px solid rgba(92, 108, 66, 0.6);
+}
+.stretch-card-footer-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+/* Inline Add/Swap Library Picker */
+.mobility-library-drawer {
+  border-left: 4px solid var(--blue);
+  margin-bottom: 14px;
+}
+.mobility-library-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.mobility-library-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 960px) {
+  .mobility-library-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 600px) {
+  .mobility-library-grid { grid-template-columns: 1fr; }
+}
+.mobility-lib-item {
+  background: rgba(24, 30, 17, 0.68);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mobility-lib-item .stretch-diagram-frame {
+  height: 82px;
+  margin-bottom: 2px;
+}
+
+/* Guided Session Hero Diagram, Transition & Fullscreen Focus Mode */
+.mobility-timer-layout {
+  display: flex;
+  gap: 18px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.mobility-hero-diagram {
+  flex: 0 1 260px;
+  min-width: 200px;
+  height: 158px;
+  margin-bottom: 0;
+}
+.mobility-hero-diagram .stretch-diagram-svg {
+  max-width: 260px;
+}
+.mobility-timer-card.is-transition {
+  border-left-color: var(--amber);
+}
+.mobility-timer-card.is-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  margin: 0;
+  border-radius: 0;
+  border: none;
+  border-left: none;
+  padding: 24px clamp(16px, 4vw, 48px);
+  overflow-y: auto;
+  display: flex !important;
+  flex-direction: column;
+  justify-content: center;
+  background: radial-gradient(circle at 50% 25%, #344023 0%, #182011 100%);
+}
+.mobility-timer-card.is-fullscreen .mobility-timer-layout {
+  max-width: 980px;
+  width: 100%;
+  margin: 0 auto;
+  gap: 24px;
+}
+.mobility-timer-card.is-fullscreen .mobility-hero-diagram {
+  flex: 1 1 360px;
+  height: 240px;
+}
+.mobility-timer-card.is-fullscreen .mobility-hero-diagram .stretch-diagram-svg {
+  max-width: 380px;
+}
+.mobility-timer-upnext {
+  margin-top: 10px;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  background: rgba(20, 26, 14, 0.56);
+  border: 1px solid rgba(92, 108, 66, 0.5);
+  font-size: 0.8rem;
+  color: var(--text-soft);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mobility-timer-prefs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(92, 108, 66, 0.4);
+}
+.mobility-kbd-hint {
+  font-size: 0.72rem;
+  color: var(--text-soft);
+  margin-left: auto;
+}
+@media (max-width: 720px) {
+  .mobility-kbd-hint { display: none; }
+}
+
+/* Strength & Prehab Set Pills + Rest Countdown Bar */
+.strength-sets-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0 6px;
+  align-items: center;
+}
+.strength-set-pill {
+  background: rgba(24, 30, 17, 0.65);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  padding: 4px 11px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  cursor: pointer;
+  min-height: 28px;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.strength-set-pill:hover {
+  border-color: var(--green);
+  color: var(--cream);
+}
+.strength-set-pill.done {
+  background: rgba(137, 184, 122, 0.28);
+  border-color: var(--green);
+  color: var(--cream);
+}
+.strength-rest-bar {
+  border-left: 4px solid var(--purple);
+  margin-bottom: 14px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.strength-rest-clock {
+  font-family: var(--font-mono);
+  font-size: 1.35rem;
+  font-weight: 800;
+  color: var(--cream);
+}
+
 /* v5.8.0 Cross-Training Box, Weekly Review, Race-Week Countdown, 5-Day Heat Strip, Split Band & Niggle Cards */
 .xtrain-box {
   margin: 10px 0 12px;

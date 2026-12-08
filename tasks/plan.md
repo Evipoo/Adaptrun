@@ -1,74 +1,96 @@
-# Implementation Plan: UI Progressive Disclosure & Jargon Info Indicators (V1)
+# Implementation Plan: Stretches Section Rework
 
-Source spec: `docs/ui-progressive-disclosure-spec.md`
+Source spec: `docs/stretches-rework-design.md`
 
 ## Overview
 
-Reduce default visual density on AdaptRun's daily/core tabs (`Today`, `Calendar`, `Plan`) by wrapping secondary sections in native `<details class="section-drawer">` elements that always reset to collapsed on reload, while introducing a zero-dependency inline info-indicator (`ⓘ`) and floating popover system (`frontend/js/glossary.js`) for 18 physiology terms across all tabs. No backend changes or third-party dependencies are required.
+Rework AdaptRun's Stretches tab (`#mobility`) across all three modes — **Post-Run / Daily**, **Pre-Run Dynamic**, and **Strength & Prehab** — so daily mobility routines are visual, customizable, and hands-free on the floor. Every one of the 44 drills (26 primary movements and 18 same-muscle alternatives) receives a dedicated, theme-matched inline SVG pose diagram with highlighted target muscles and directional cues. The rework adds a 14-day visual streak strip, body-area focus chips, an inline Add/Swap stretch picker, an upgraded guided session (inline by default with 1-click Focus/Fullscreen overlay, L/R diagram mirroring, 5s transition countdowns, opt-in Web Speech API cues, keyboard shortcuts, and Screen Wake Lock), tappable Strength set-tracker pills with an optional rest countdown, and backend-persisted mobility preferences in `cfg`.
 
 ## Architecture Decisions
 
-1. **Native `<details class="section-drawer">` with zero `localStorage` persistence:** Reuses the browser's built-in accessible disclosure primitive and AdaptRun's existing `.quick-drawer` visual tokens while guaranteeing every reload starts clean and collapsed.
-2. **Chart.js resize-on-open hook:** `loadChart` and `bioChart` live inside `#todayChartsDrawer`. A `toggle` listener on `#todayChartsDrawer` calls `resize()` (or re-renders from cached dashboard state if needed) when `open === true` so Chart.js never renders at `0×0` inside a hidden container.
-3. **Single floating `#infoPopover` on `document.body`:** Delegated event handling in `frontend/js/glossary.js` renders one reusable tooltip popover anchored via `getBoundingClientRect()` with top/bottom flip and horizontal viewport clamping (`12px` margin). This prevents clipping inside `.card` / `.table-wrap` / `<details>` containers and works reliably at 390px mobile width.
-4. **Summary click isolation:** Clicking `.info-tip-btn` inside a `<summary>` calls `event.preventDefault(); event.stopPropagation();` so tapping `ⓘ` on mobile/desktop explains the term without toggling the parent `<details>`.
-5. **Preserve all existing DOM IDs and palette tokens:** Existing IDs (`#kpiGrid`, `#heroTodayCard`, `#lastExecutionStrip`, `#loadChart`, `#bioChart`, `#scheduleGrid`, `#macroChart`, `#calendarBoard`, `#racesTable`) and CSS variables tested by `tests/test_v591_ui_aesthetics.py` and `tests/test_mobile_calendar_browser.py` remain untouched.
+1. **All 3 modes unified (44 distinct inline SVGs):** Author one modular ES file (`frontend/js/stretch_diagrams.js`) using shared dark-theme SVG primitives (floor/wall/bench references, stylized runner figure, glowing target-muscle highlight layer, directional arrows, and horizontal mirroring for Left/Right sides) covering all 26 primary drills and all 18 same-muscle alternatives with zero external image requests or build steps.
+2. **Backend-persisted preferences in `cfg`:** Store `mobility_prefs` (preferred alternative swaps, chime on/off, voice cues on/off, transition seconds, hold-time scale, strength rest seconds) in `backend/config.py` alongside existing `mobility_completed_dates`, exposed via `GET/POST /api/mobility/prefs` with backward-compatible defaults so desktop and phone stay in sync over LAN.
+3. **Inline guided session + CSS Focus/Fullscreen overlay:** Keep one guided session renderer in `frontend/js/mobility.js` that defaults to an inline panel above the grid and toggles into a distraction-free fullscreen overlay via a CSS class (plus optional `Escape` / `F` shortcut), avoiding duplicated timer state.
+4. **Rep-native Strength & Prehab tracking:** Rather than forcing rep-based strength exercises into a hold timer, parse each exercise's prescription into tappable set pills (`Set 1` / `Set 2` / `Set 3`) that optionally start a lightweight 45–60s rest countdown.
+5. **Graceful degradation for browser APIs:** Guard `navigator.wakeLock` and `window.speechSynthesis` so unsupported browsers or non-HTTPS LAN origins never throw or block the guided session timer.
 
 ## Dependency Graph
 
 ```
-Task 1: Glossary module, floating popover & shared drawer CSS
+Task 1: Backend mobility_prefs (config + /api/mobility/prefs)
    │
-   ├──► Task 2: Today & Calendar collapsible drawers + Chart.js resize-on-open
-   ├──► Task 3: Plan collapsible drawers + dynamic race-count summary
-   ├──► Task 4: Info indicators on Today, Calendar & Plan
-   └──► Task 5: Info indicators on Lab, HR Zones & System
-           │
-           ▼
-   Task 6: Static + Playwright browser tests & SW cache bump
+   ├──► Task 2: Backend focus_area override & full library endpoint
+   │       │
+   │       ├──► Task 5: Reworked stretch cards, focus chips, 14d strip & pref sync
+   │       │       │
+   │       │       ├──► Task 6: Inline Add / Swap stretch library picker
+   │       │       ├──► Task 7: Hands-free guided session (inline + fullscreen, voice, Wake Lock)
+   │       │       └──► Task 8: Strength & Prehab diagrams, set pills & rest timer
+   │       │               │
+Task 3: SVG diagram engine + 24 Post-Run diagrams (parallel with Tasks 1-2)
+   │                        │
+   └──► Task 4: 12 Pre-Run + 8 Strength SVG diagrams
+                            │
+                            ▼
+                  Task 9: Regression & Playwright tests + SW cache bump
 ```
 
 ## Task List
 
-### Phase 1: Foundation
-- [ ] Task 1: Create `frontend/js/glossary.js`, floating `#infoPopover` controller, and shared `.section-drawer` / `.info-tip-btn` CSS
+### Phase 1: Backend Foundation
+- [x] Task 1: Add `mobility_prefs` persistence in `backend/config.py` and `/api/mobility/prefs` endpoints in `backend/main.py`
+- [x] Task 2: Add `focus_area` targeting and full drill library metadata in `backend/mobility.py` and `backend/main.py`
 
-### Checkpoint: Foundation
-- [ ] Existing UI & browser tests pass (`pytest tests/test_v591_ui_aesthetics.py tests/test_mobile_calendar_browser.py -q --tb=short`)
-- [ ] Popover opens on hover, focus, and tap; closes on `Escape` and outside click
+### Checkpoint: Backend Foundation
+- [x] `pytest tests/test_v570_features.py tests/test_api_integration.py -q --tb=short` passes
+- [x] Preferences persist across reloads with safe defaults on legacy SQLite settings
 
-### Phase 2: Progressive Disclosure Drawers
-- [ ] Task 2: Collapse Today trend charts (`#todayChartsDrawer`) with Chart.js resize-on-open and Calendar weather strip (`#calWeatherDrawer`)
-- [ ] Task 3: Collapse secondary Plan cards behind `<details class="section-drawer">` with dynamic Race Manager count badge
+### Phase 2: Inline SVG Diagram Library (44 Drills)
+- [x] Task 3: Build `frontend/js/stretch_diagrams.js` primitives and all 24 Post-Run SVG diagrams (12 primary + 12 alternative)
+- [x] Task 4: Add all 12 Pre-Run Dynamic and 8 Strength & Prehab SVG diagrams plus registry lookup helper
 
-### Checkpoint: Progressive Disclosure
-- [ ] Today shows Hero, Last Execution Strip, Week Progress, and 4 KPI cards; Trend Charts start collapsed and render cleanly on expand
-- [ ] Plan shows Next 7 Days Preview and 104-Week Macrocycle; remaining 6 sections start collapsed
-- [ ] Calendar board remains visible; 5-day weather strip starts collapsed
-- [ ] Reloading resets every drawer to collapsed
+### Checkpoint: Diagram Coverage
+- [x] All 44 drill keys (26 primary + 18 alternative) resolve to unique, valid inline SVG markup with mirror support
 
-### Phase 3: Jargon Info Indicators
-- [ ] Task 4: Wire `ⓘ` info indicators across Today, Calendar, and Plan
-- [ ] Task 5: Wire `ⓘ` info indicators across Lab, HR Zones, and System
+### Phase 3: Reworked Cards, Focus Chips & Customization
+- [x] Task 5: Rework Stretch cards with SVG headers, 14-day completion strip, body-area focus chips, and synced alt-swap preferences
+- [x] Task 6: Add inline Add / Swap Stretch library picker for on-the-fly session customization
 
-### Phase 4: Verification & Polish
-- [ ] Task 6: Add static + Playwright desktop/mobile regression tests (`tests/test_ui_progressive_disclosure.py`) and bump `frontend/sw.js` cache version
+### Checkpoint: Cards & Customization
+- [x] Cards display accurate SVGs and swap SVGs when toggling alternatives
+- [x] Body-area focus chips re-tailor the routine in 1 click; Add/Swap picker modifies today's session cleanly
+
+### Phase 4: Hands-Free Guided Session & Strength Tracker
+- [x] Task 7: Upgrade Guided Session with mirrored hero SVG, 5s transition countdown, Up Next preview, Focus/Fullscreen toggle, opt-in voice cues, keyboard shortcuts, and Wake Lock
+- [x] Task 8: Upgrade Strength & Prehab cards with SVG diagrams, tappable set-tracker pills, and optional 45–60s rest countdown
+
+### Checkpoint: Guided Session & Strength
+- [x] Guided session runs end-to-end in both inline and fullscreen modes with L/R mirroring and transitions
+- [x] Strength set pills track sets and trigger optional rest countdown cleanly
+
+### Phase 5: Verification & Polish
+- [x] Task 9: Add `tests/test_stretches_rework.py` (API, diagram coverage, UI/Playwright checks) and update `frontend/sw.js` precache
 
 ### Checkpoint: Complete
-- [ ] All acceptance criteria in `docs/ui-progressive-disclosure-spec.md` verified
-- [ ] Full `pytest -q --tb=short` passes with zero regressions
-- [ ] Ready for review
+- [x] All acceptance criteria in `docs/stretches-rework-design.md` verified
+- [x] Full `pytest -q --tb=short` passes with zero regressions
+- [x] Ready for review
 
 ## Risks and Mitigations
 
 | Risk | Impact | Mitigation |
-|---|---|---|
-| Chart.js renders `0×0` inside closed `<details>` on Today | High | Listen for `toggle` on `#todayChartsDrawer` and call `state.loadChart?.resize()` / `state.bioChart?.resize()` (or re-render via `renderLoadAndBioCharts(state.lastDashboardData)` if canvas width is 0) |
-| Clicking `ⓘ` inside a `<summary>` accidentally opens/closes the drawer | Med | In `glossary.js` click handler, call `e.preventDefault()` and `e.stopPropagation()` whenever the target is `.info-tip-btn` |
-| Tooltip clips off-screen on 390px mobile or inside overflow-hidden cards | Med | Mount `#infoPopover` on `document.body` with fixed/absolute viewport coordinates clamped to `[12px, innerWidth - width - 12px]` |
-| Breaking existing static assertions in `test_v591_ui_aesthetics.py` or Playwright checks in `test_mobile_calendar_browser.py` | High | Keep all existing element IDs, palette tokens, and calendar mobile toggle structure intact; run both test files at every checkpoint |
-| Stale cached JS/CSS in PWA service worker | Low | Bump `CACHE_NAME` in `frontend/sw.js` and add `./js/glossary.js` to precached assets if `sw.js` lists individual JS files |
+| --- | --- | --- |
+| Legacy SQLite `settings` rows lack `mobility_prefs` | High | Merge loaded JSON over `DEFAULT_MOBILITY_PREFS` in `config.py` and clamp/sanitize numeric bounds (`transition_sec`, `hold_scale`, `rest_sec`) |
+| `navigator.wakeLock` or `speechSynthesis` unavailable on non-HTTPS LAN or headless browsers | Med | Wrap both in feature detection + `try/catch`, hide or disable unsupported toggles gracefully without interrupting the countdown |
+| Visual clutter or unreadable poses across 44 hand-authored SVGs | High | Enforce a shared `viewBox="0 0 220 130"` coordinate system, clean floor/wall guides, high-contrast muscle highlight accent, and directional arrows |
+| Ad-hoc session edits conflicting with mode/duration/focus switches | Med | Keep session additions/removals in transient UI state that resets cleanly on mode/duration/focus change while preserving backend `preferred_alts` |
+| Stale cached JS/CSS in PWA service worker | Low | Add `/static/js/stretch_diagrams.js` to `STATIC_ASSETS` and bump `CACHE_NAME` in `frontend/sw.js` |
+
+## Parallelization Opportunities
+
+- **Tasks 3–4** (frontend SVG diagram module `frontend/js/stretch_diagrams.js`) have zero runtime dependency on **Tasks 1–2** (backend prefs and focus API) and can be built in parallel.
+- **Tasks 6, 7, and 8** can be implemented sequentially or in parallel once Task 5 establishes the reworked card layout and state wiring in `frontend/js/mobility.js`.
 
 ## Open Questions
 
-None — all open questions were resolved in `docs/ui-progressive-disclosure-spec.md`.
+None — all design decisions were locked in `docs/stretches-rework-design.md`.

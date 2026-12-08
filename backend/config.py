@@ -93,6 +93,7 @@ PERSISTED_KEYS = {
     "shoe_roles",
     "date_overrides",
     "mobility_completed_dates",
+    "mobility_prefs",
     "strength_completed_dates",
     "body_weight_kg",
     "enable_weekly_digest_webhook",
@@ -112,6 +113,62 @@ VALID_HR_TEST_TYPES = {"LAB_LACTATE", "LTHR_30M", "AET_DRIFT_60M"}
 VALID_CALIBRATION_TEST_TYPES = {"LTHR_30M", "AET_DRIFT_60M"}
 MAX_WEEKLY_RUN_HOURS_MIN = 2.0
 MAX_WEEKLY_RUN_HOURS_MAX = 20.0
+
+DEFAULT_MOBILITY_PREFS = {
+    "preferred_alts": [],
+    "sound_enabled": True,
+    "voice_enabled": False,
+    "transition_sec": 5,
+    "hold_scale": 1.0,
+    "rest_sec": 45,
+}
+
+
+def normalize_mobility_prefs(raw: Optional[dict]) -> dict:
+    """Normalizes persisted mobility UI preferences with safe defaults and bounds."""
+    src = raw if isinstance(raw, dict) else {}
+    out = {
+        "preferred_alts": [],
+        "sound_enabled": DEFAULT_MOBILITY_PREFS["sound_enabled"],
+        "voice_enabled": DEFAULT_MOBILITY_PREFS["voice_enabled"],
+        "transition_sec": DEFAULT_MOBILITY_PREFS["transition_sec"],
+        "hold_scale": DEFAULT_MOBILITY_PREFS["hold_scale"],
+        "rest_sec": DEFAULT_MOBILITY_PREFS["rest_sec"],
+    }
+    raw_alts = src.get("preferred_alts")
+    if isinstance(raw_alts, list):
+        seen = set()
+        cleaned = []
+        for item in raw_alts:
+            s = str(item or "").strip()
+            if s and len(s) <= 64 and s not in seen:
+                seen.add(s)
+                cleaned.append(s)
+        out["preferred_alts"] = cleaned[:64]
+
+    if "sound_enabled" in src and src["sound_enabled"] is not None:
+        v = src["sound_enabled"]
+        out["sound_enabled"] = v if isinstance(v, bool) else str(v).strip().lower() in ("true", "1", "yes")
+    if "voice_enabled" in src and src["voice_enabled"] is not None:
+        v = src["voice_enabled"]
+        out["voice_enabled"] = v if isinstance(v, bool) else str(v).strip().lower() in ("true", "1", "yes")
+    if "transition_sec" in src and src["transition_sec"] is not None:
+        try:
+            out["transition_sec"] = max(0, min(15, int(round(float(src["transition_sec"])))))
+        except (ValueError, TypeError):
+            pass
+    if "hold_scale" in src and src["hold_scale"] is not None:
+        try:
+            hs = float(src["hold_scale"])
+            out["hold_scale"] = round(max(0.75, min(1.5, hs)), 2)
+        except (ValueError, TypeError):
+            pass
+    if "rest_sec" in src and src["rest_sec"] is not None:
+        try:
+            out["rest_sec"] = max(15, min(120, int(round(float(src["rest_sec"])))))
+        except (ValueError, TypeError):
+            pass
+    return out
 
 
 def normalize_max_weekly_run_hours(raw) -> Optional[float]:
@@ -479,6 +536,7 @@ class EngineConfig:
     shoe_roles: dict = None                 # gear_id -> DAILY | TEMPO | LONG_RACE | TRAIL
     date_overrides: dict = None             # YYYY-MM-DD -> {role, max_duration_min} for ad-hoc single-week swaps
     mobility_completed_dates: list = None   # ISO dates where athlete completed daily mobility routine (last 90d)
+    mobility_prefs: dict = None             # Persisted Stretches tab preferences (preferred alts, audio, transition, scale, rest)
     strength_completed_dates: list = None   # ISO dates where athlete completed runner strength/prehab (last 90d)
     body_weight_kg: float = 70.0            # Optional athlete weight (kg) for race-week carb-load grams/day
     enable_weekly_digest_webhook: bool = False  # Optional Sunday weekly review webhook digest
@@ -513,6 +571,7 @@ class EngineConfig:
         zm = str(self.hr_zone_model or "EMPIRICAL_LT1_LT2").strip().upper()
         self.hr_zone_model = zm if zm in VALID_HR_ZONE_MODELS else "EMPIRICAL_LT1_LT2"
         self.mobility_completed_dates = sorted({str(d)[:10] for d in (self.mobility_completed_dates or []) if len(str(d)) >= 10})[-90:]
+        self.mobility_prefs = normalize_mobility_prefs(self.mobility_prefs)
         self.strength_completed_dates = sorted({str(d)[:10] for d in (self.strength_completed_dates or []) if len(str(d)) >= 10})[-90:]
         self.max_weekly_run_hours = normalize_max_weekly_run_hours(self.max_weekly_run_hours)
 
@@ -540,6 +599,7 @@ class EngineConfig:
             if k in (
                 "day_constraints",
                 "max_weekly_run_hours",
+                "mobility_prefs",
                 "next_quality_tss_modifier",
                 "dismissed_zone_proposal",
                 "hr_test_anchors",
@@ -603,6 +663,8 @@ class EngineConfig:
             self.mobility_completed_dates = sorted({
                 str(d)[:10] for d in data["mobility_completed_dates"] if len(str(d)) >= 10
             })[-90:]
+        if "mobility_prefs" in data:
+            self.mobility_prefs = normalize_mobility_prefs(data.get("mobility_prefs"))
         if isinstance(data.get("strength_completed_dates"), list):
             self.strength_completed_dates = sorted({
                 str(d)[:10] for d in data["strength_completed_dates"] if len(str(d)) >= 10
@@ -636,5 +698,6 @@ def snapshot_config(cfg: EngineConfig) -> EngineConfig:
             ),
             dismissed_calibration_prompts=dict(cfg.dismissed_calibration_prompts or {}),
             mobility_completed_dates=list(cfg.mobility_completed_dates or []),
+            mobility_prefs=normalize_mobility_prefs(cfg.mobility_prefs),
             strength_completed_dates=list(cfg.strength_completed_dates or []),
         )
