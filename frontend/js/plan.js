@@ -1,6 +1,7 @@
 import { state, DOW_LABELS, ROLE_OPTIONS, escHtml, showToast, withBusyButton } from "./state.js";
 import { apiFetch } from "./api.js";
 import { renderSwapStatus } from "./calendar.js";
+import { infoTip } from "./glossary.js";
 
 export function renderWeeklyConfig(wCfg) {
   if (!wCfg) return;
@@ -107,7 +108,7 @@ export function inspectWeek(idx) {
   document.querySelectorAll(".week-tile").forEach((el, i) => el.classList.toggle("selected", i === idx));
   document.getElementById("weekDetail").innerHTML = `
     <strong>Week ${w.week_num} (${w.start_date}) — ${escHtml(w.phase)}</strong><br/>
-    <span class="kpi-sub">Target: <strong>${w.target_km} km</strong>${w.target_vert_m ? ` &bull; <strong>+${w.target_vert_m}m vert</strong>` : ""} | ~${w.target_tss} rTSS | Focus: ${escHtml(w.focus)}</span><br/>
+    <span class="kpi-sub">Target: <strong>${w.target_km} km</strong>${w.target_vert_m ? ` &bull; <strong>+${w.target_vert_m}m vert</strong>` : ""} | ~${w.target_tss} rTSS${infoTip("rtss")} | Focus: ${escHtml(w.focus)}</span><br/>
     <span style="font-size:0.82rem;color:var(--text-soft);">Key Sessions: ${escHtml(w.key_sessions)}</span>
     ${w.races.length ? `<div style="margin-top:6px;">${w.races.map(r => `<span class="badge purple">${escHtml(r.priority)}-Race: ${escHtml(r.name)} (${r.distance_km}km)</span>`).join(" ")}</div>` : ""}
   `;
@@ -157,10 +158,10 @@ export function renderRaceDayProjection(proj) {
   fitEl.innerHTML = `
     <div class="kpi-sub" style="margin-bottom:10px;">Forward Coggan PMC EWMA simulation to <strong>${escHtml(proj.race_date)}</strong> (${proj.days_to_race}d)${xtNote}. Pre-taper Peak CTL &amp; Peak 4-week volume drive race-day time projections.</div>
     <div class="grid-4" style="margin-bottom:0;">
-      <div class="card" style="margin-bottom:0;"><div class="kpi-label">Current CTL / Form</div><div class="kpi-val">${proj.current_ctl} / ${proj.current_tsb >= 0 ? "+" : ""}${proj.current_tsb}</div><div class="kpi-sub">Today's baseline fitness &amp; TSB</div></div>
+      <div class="card" style="margin-bottom:0;"><div class="kpi-label">Current CTL ${infoTip("ctl")} / Form ${infoTip("tsb")}</div><div class="kpi-val">${proj.current_ctl} / ${proj.current_tsb >= 0 ? "+" : ""}${proj.current_tsb}</div><div class="kpi-sub">Today's baseline fitness &amp; TSB</div></div>
       <div class="card" style="margin-bottom:0;"><div class="kpi-label">85% Realistic Peak &rarr; Race CTL</div><div class="kpi-val">${s85.peak_ctl} &rarr; ${s85.race_day_ctl}</div><div class="kpi-sub">Build ${s85.ctl_build_delta >= 0 ? "+" : ""}${s85.ctl_build_delta} CTL &bull; Race TSB ${s85.race_day_tsb >= 0 ? "+" : ""}${s85.race_day_tsb}</div></div>
-      <div class="card" style="margin-bottom:0;"><div class="kpi-label">100% Ceiling Peak &rarr; Race CTL</div><div class="kpi-val">${s100.peak_ctl} &rarr; ${s100.race_day_ctl}</div><div class="kpi-sub">Build ${s100.ctl_build_delta >= 0 ? "+" : ""}${s100.ctl_build_delta} CTL &bull; Race ATL ${s100.race_day_atl}</div></div>
-      <div class="card" style="margin-bottom:0;"><div class="kpi-label">Race-Day Taper Form (100%)</div><div class="kpi-val">${s100.race_day_tsb >= 0 ? "+" : ""}${s100.race_day_tsb} TSB</div><div class="kpi-sub"><span class="badge ${tsbCls(s100.taper_status)}">${tsbLabel(s100.taper_status)}</span></div></div>
+      <div class="card" style="margin-bottom:0;"><div class="kpi-label">100% Ceiling Peak &rarr; Race CTL</div><div class="kpi-val">${s100.peak_ctl} &rarr; ${s100.race_day_ctl}</div><div class="kpi-sub">Build ${s100.ctl_build_delta >= 0 ? "+" : ""}${s100.ctl_build_delta} CTL &bull; Race ATL ${infoTip("atl")} ${s100.race_day_atl}</div></div>
+      <div class="card" style="margin-bottom:0;"><div class="kpi-label">Race-Day Taper Form (100%) ${infoTip("tsb")}</div><div class="kpi-val">${s100.race_day_tsb >= 0 ? "+" : ""}${s100.race_day_tsb} TSB</div><div class="kpi-sub"><span class="badge ${tsbCls(s100.taper_status)}">${tsbLabel(s100.taper_status)}</span></div></div>
     </div>
   `;
 
@@ -169,7 +170,7 @@ export function renderRaceDayProjection(proj) {
     timesBadge.innerText = `Peak CTL ${s85.peak_ctl}/${s100.peak_ctl} • ${s85.peak_4wk_km}/${s100.peak_4wk_km} km/wk`;
   }
   if (timesMeta) {
-    timesMeta.innerHTML = `Current CS <span class="mono">${escHtml(csPaceFmt)}</span> &bull; <strong>85% Realistic:</strong> Peak CTL ${s85.peak_ctl}, ${s85.peak_4wk_km} km/wk &bull; <strong>100% Ceiling:</strong> Peak CTL ${s100.peak_ctl}, ${s100.peak_4wk_km} km/wk`;
+    timesMeta.innerHTML = `Current CS${infoTip("cs")} <span class="mono">${escHtml(csPaceFmt)}</span> &bull; <strong>85% Realistic:</strong> Peak CTL ${s85.peak_ctl}, ${s85.peak_4wk_km} km/wk &bull; <strong>100% Ceiling:</strong> Peak CTL ${s100.peak_ctl}, ${s100.peak_4wk_km} km/wk`;
   }
   const rows = proj.comparison_rows || [];
   timesTbl.innerHTML = `

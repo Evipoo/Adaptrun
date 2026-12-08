@@ -5,6 +5,7 @@ import {
   renderWeekProgressBar, setChartVisibility, isTreadmillEnabled,
 } from "./js/state.js";
 import { apiFetch, copySyntax, downloadDbBackup } from "./js/api.js";
+import { infoTip, initInfoTooltips } from "./js/glossary.js";
 import { renderLoadAndBioCharts, renderMacroChart, renderEfTrend } from "./js/charts.js";
 import {
   renderHeroToday, renderOnboardingBanner, renderLastExecutionStrip, renderRaceWeekCountdown, renderWeeklyReview, openRpeForDate,
@@ -258,45 +259,45 @@ async function refreshDashboard() {
   };
 
   document.getElementById("kpiGrid").innerHTML = `
-    <div class="card kpi-card ${tsbTone}" style="--card-i:0;" title="Chronic Training Load (Fitness) / Acute Training Load (Fatigue) / Training Stress Balance (Form) across all sports.">
+    <div class="card kpi-card ${tsbTone}" style="--card-i:0;">
       <div class="kpi-head-row">
         <div>
-          <div class="kpi-label">Fitness / Fatigue / Form</div>
+          <div class="kpi-label">Fitness / Fatigue / Form ${infoTip("ctl", "Explain Fitness (CTL)")}</div>
           <div class="kpi-val">${l.ctl} <span class="kpi-sep">/</span> ${l.atl} <span class="kpi-sep">/</span> ${l.tsb}</div>
         </div>
         ${renderArcDial(tsbVal, -35, 25, -15, 12, tsbTone, `TSB ${tsbVal >= 0 ? "+" : ""}${tsbVal}`)}
       </div>
-      <div class="kpi-sub">CTL / ATL / TSB (Run + Ride + Strength)</div>
+      <div class="kpi-sub">CTL ${infoTip("ctl")} / ATL ${infoTip("atl")} / TSB ${infoTip("tsb")} (Run + Ride + Strength)</div>
     </div>
-    <div class="card kpi-card ${sysTone}" style="--card-i:1;" title="Systemic ACWR: short-term 7d cardio load divided by chronic fitness (floored to prevent comeback false alarms).">
+    <div class="card kpi-card ${sysTone}" style="--card-i:1;">
       <div class="kpi-head-row">
         <div>
-          <div class="kpi-label">Cardio Load Ratio</div>
+          <div class="kpi-label">Cardio Load Ratio (ACWR) ${infoTip("sys_acwr")}</div>
           <div class="kpi-val">${l.sys_acwr}</div>
         </div>
         ${renderArcDial(sysVal, 0.4, 1.8, 0.8, acwrCaut, sysTone, "ACWR")}
       </div>
-      <div class="kpi-sub">Floor: ${l.sys_floor_active ? "ACTIVE" : "OFF"} &bull; 7d CTL Ramp: ${l.ctl_ramp_7d}</div>
+      <div class="kpi-sub">Floor${infoTip("acwr_floor")}: ${l.sys_floor_active ? "ACTIVE" : "OFF"} &bull; 7d CTL Ramp: ${l.ctl_ramp_7d}</div>
     </div>
-    <div class="card kpi-card ${mechTone}" style="--card-i:2;" title="Uncoupled Mechanical ACWR: 7-day running &amp; lower-body leg impact divided by prior 21-day baseline, plus 7d vertical &amp; downhill eccentric load.">
+    <div class="card kpi-card ${mechTone}" style="--card-i:2;">
       <div class="kpi-head-row">
         <div>
-          <div class="kpi-label">Leg Impact Ratio</div>
+          <div class="kpi-label">Leg Impact Ratio ${infoTip("mech_acwr")}</div>
           <div class="kpi-val">${l.mech_acwr}</div>
         </div>
         ${renderArcDial(mechVal, 0.4, 1.8, 0.8, acwrCaut, mechTone, "IMPACT")}
       </div>
       <div class="kpi-sub">7d: ${l.vol_7d_km} km &bull; +${vert7}m / -${loss7}m &bull; Loss: ${l.loss_acwr ?? "-"}</div>
     </div>
-    <div class="card kpi-card ${bioTone}" style="--card-i:3;" title="7-day rolling HRV &amp; Resting HR Z-scores vs your 60-day personal baseline, plus sleep and steady-state cardiac drift (Pa:Hr).">
+    <div class="card kpi-card ${bioTone}" style="--card-i:3;">
       <div class="kpi-head-row">
         <div>
-          <div class="kpi-label">HRV Z / CV% / Sleep</div>
+          <div class="kpi-label">HRV Z ${infoTip("hrv_z")} / CV% ${infoTip("hrv_cv")} / Sleep</div>
           <div class="kpi-val">${l.hrv_z} <span class="kpi-sep">/</span> ${l.hrv_cv}%</div>
         </div>
         ${renderArcDial(sleepVal != null ? sleepVal : 7.0, 4.0, 9.5, 7.0, 9.0, bioTone, sleepVal != null ? `${sleepVal}h` : "SLEEP")}
       </div>
-      <div class="kpi-sub">RHR Z: ${l.rhr_z} &bull; Sleep: ${l.sleep_hours ?? "-"}h &bull; Pa:Hr: ${pahrDisplay}</div>
+      <div class="kpi-sub">RHR Z${infoTip("rhr_z")}: ${l.rhr_z} &bull; Sleep: ${l.sleep_hours ?? "-"}h &bull; Pa:Hr${infoTip("pahr")}: ${pahrDisplay}</div>
     </div>
   `;
 
@@ -342,6 +343,7 @@ async function refreshDashboard() {
     }
   }
 
+  state.lastDashboardData = data;
   renderLoadAndBioCharts(data);
   renderEfTrend(data.ef_trend, data.series || []);
 
@@ -352,7 +354,7 @@ async function refreshDashboard() {
     const timeCapTag = data.periodization.time_ceiling_capped && data.periodization.max_weekly_run_hours
       ? ` &bull; <span class="badge blue" title="${escHtml(data.periodization.time_ceiling_note || "")}">Time Cap: ${data.periodization.max_weekly_run_hours}h/wk (${data.periodization.weekly_time_budget_km ?? "-"} km)</span>`
       : "";
-    mmEl.innerHTML = `Anchored to <strong>${data.periodization.starting_weekly_km ?? "-"} km/wk</strong>${anchorTag}${data.periodization.historical_peak_km ? ` (365d Best: ${data.periodization.historical_peak_km} km/wk)` : ""} &bull; Peak Projected: <strong>${data.periodization.peak_projected_km ?? "-"} km/wk</strong>${data.periodization.peak_projected_vert_m ? ` &bull; Peak Vert: <strong>+${data.periodization.peak_projected_vert_m}m/wk</strong>` : ""} &bull; Ramp Cap: <strong>+${data.periodization.effective_ramp_cap_pct ?? 8}%/wk</strong> (CTL +${data.periodization.max_ctl_ramp_per_week ?? 6}/wk) &bull; Load Cost: <strong>${data.periodization.tss_per_km ?? 6.8} rTSS/km</strong>${timeCapTag}${data.periodization.compliance_throttle ? ' &bull; <span class="badge amber">Ramp Held (Throttle)</span>' : ""}`;
+    mmEl.innerHTML = `Anchored to <strong>${data.periodization.starting_weekly_km ?? "-"} km/wk</strong>${anchorTag}${data.periodization.historical_peak_km ? ` (365d Best: ${data.periodization.historical_peak_km} km/wk)` : ""} &bull; Peak Projected: <strong>${data.periodization.peak_projected_km ?? "-"} km/wk</strong>${data.periodization.peak_projected_vert_m ? ` &bull; Peak Vert: <strong>+${data.periodization.peak_projected_vert_m}m/wk</strong>` : ""} &bull; Ramp Cap: <strong>+${data.periodization.effective_ramp_cap_pct ?? 8}%/wk</strong> (CTL${infoTip("ctl")} +${data.periodization.max_ctl_ramp_per_week ?? 6}/wk) &bull; Load Cost: <strong>${data.periodization.tss_per_km ?? 6.8} rTSS/km</strong>${infoTip("rtss")}${timeCapTag}${data.periodization.compliance_throttle ? ' &bull; <span class="badge amber">Ramp Held (Throttle)</span>' : ""}`;
   }
   const feasEl = document.getElementById("macroFeasibilityBanner");
   if (feasEl && data.periodization && data.periodization.peak_feasibility) {
@@ -380,6 +382,11 @@ async function refreshDashboard() {
   }
 
   state.lastRaces = data.races || [];
+  const raceCountBadge = document.getElementById("planRaceCountBadge");
+  if (raceCountBadge) {
+    const n = state.lastRaces.length;
+    raceCountBadge.textContent = n === 0 ? "0 races — add a goal" : `${n} race${n === 1 ? "" : "s"}`;
+  }
   document.getElementById("racesTable").innerHTML = state.lastRaces.length ? `
     <tr><th>Priority</th><th>Race</th><th>Date</th><th>Dist / Vert</th><th>Peak km/wk</th><th>Terrain</th><th></th></tr>
     ${state.lastRaces.map(r => `<tr><td><span class="badge ${r.priority === "A" ? "purple" : "blue"}">${escHtml(r.priority)}</span>${r.is_qualifier ? ' <span class="badge amber">Qualifier</span>' : ""}</td><td>${escHtml(r.name)}</td><td class="mono">${escHtml(r.race_date)}</td><td>${r.distance_km} km${(r.elevation_gain_m || r.elevation_loss_m) ? ` (+${Math.round(r.elevation_gain_m || 0)}m / -${Math.round(r.elevation_loss_m ?? r.elevation_gain_m ?? 0)}m)` : ""}</td><td>${r.target_peak_km ? `${r.target_peak_km} km` : "Auto"}</td><td><span class="badge ${(r.terrain || "ROAD") === "TRAIL" ? "amber" : "blue"}">${escHtml(r.terrain || "ROAD")}</span></td><td style="white-space:nowrap;display:flex;gap:6px;"><button type="button" class="secondary sm" data-edit-race="${escHtml(r.race_id)}">Edit</button><button type="button" class="danger sm" data-del-race="${escHtml(r.race_id)}">Delete</button></td></tr>`).join("")}
@@ -711,6 +718,25 @@ if (tmToggle) {
   });
 }
 
+const todayChartsDrawer = document.getElementById("todayChartsDrawer");
+if (todayChartsDrawer) {
+  todayChartsDrawer.addEventListener("toggle", () => {
+    if (!todayChartsDrawer.open) return;
+    requestAnimationFrame(() => {
+      const loadCanvas = document.getElementById("loadChart");
+      const bioCanvas = document.getElementById("bioChart");
+      const needsRerender = (!state.loadChart || !state.bioChart || (loadCanvas && loadCanvas.clientWidth === 0) || (bioCanvas && bioCanvas.clientWidth === 0));
+      if (needsRerender && state.lastDashboardData) {
+        renderLoadAndBioCharts(state.lastDashboardData);
+      } else {
+        if (state.loadChart) state.loadChart.resize();
+        if (state.bioChart) state.bioChart.resize();
+      }
+    });
+  });
+}
+
 initLabListeners();
+initInfoTooltips();
 updateOverridePill();
 refreshDashboard().then(() => triggerFocusSync());

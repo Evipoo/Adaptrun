@@ -1,5 +1,6 @@
 import { apiFetch } from "./api.js";
 import { escHtml, localIsoDate, showToast, withBusyButton } from "./state.js";
+import { infoTip } from "./glossary.js";
 
 function _confBadgeClass(conf) {
   const c = String(conf || "").toUpperCase();
@@ -56,13 +57,13 @@ export function renderLabHrZonesSection(z, modality, stateVector, latestMetrics,
         </span>
       </h3>
       <p class="kpi-sub" style="margin-top:4px;">
-        <strong>LT1</strong> ${escHtml(z.lt1_provenance || "Awaiting qualifying steady runs")}
+        <strong>LT1</strong>${infoTip("lt1")} ${escHtml(z.lt1_provenance || "Awaiting qualifying steady runs")}
         ${z.lt1_anchor_age_days != null ? ` &bull; Verified ${_formatAgeBadge(z.lt1_anchor_age_days, z.lt1_anchor_date)}` : ""}
         <br/>
-        <strong>LT2</strong> ${escHtml(z.lt2_provenance || "Awaiting sustained peak anchor")}
+        <strong>LT2</strong>${infoTip("lt2")} ${escHtml(z.lt2_provenance || "Awaiting sustained peak anchor")}
         ${z.lt2_anchor_age_days != null ? ` &bull; Peak ${_formatAgeBadge(z.lt2_anchor_age_days, z.lt2_anchor_date)}` : ""}
         <br/>
-        Critical Speed: <strong class="mono">${escHtml(z.cs_pace_fmt || "-")}</strong> (${escHtml(z.cs_speed_ms ?? "-")} m/s) &bull; D': <strong>${escHtml(z.d_prime_m ?? "-")} m</strong> &bull; Model: <span class="badge blue">${escHtml(z.cs_model || "HYPERBOLIC_2P")}</span>
+        Critical Speed${infoTip("cs")}: <strong class="mono">${escHtml(z.cs_pace_fmt || "-")}</strong> (${escHtml(z.cs_speed_ms ?? "-")} m/s) &bull; D'${infoTip("d_prime")}: <strong>${escHtml(z.d_prime_m ?? "-")} m</strong> &bull; Model: <span class="badge blue">${escHtml(z.cs_model || "HYPERBOLIC_2P")}</span>
       </p>
     `;
   }

@@ -1,6 +1,7 @@
 import { state, escHtml, showToast, withBusyButton, isTreadmillEnabled } from "./state.js";
 import { apiFetch } from "./api.js";
 import { statusMeta, renderWorkoutStepBar } from "./today.js";
+import { infoTip } from "./glossary.js";
 
 let simDebounceTimer = null;
 
@@ -12,7 +13,7 @@ export function renderDurabilityLog(rows) {
     return;
   }
   tbl.innerHTML = `
-    <tr><th>Date</th><th>Run</th><th>Dist / Pace</th><th>Avg HR</th><th>EF</th><th>Pa:Hr</th><th>Vert / Temp</th></tr>
+    <tr><th>Date</th><th>Run</th><th>Dist / Pace</th><th>Avg HR</th><th>EF ${infoTip("ef")}</th><th>Pa:Hr ${infoTip("pahr")}</th><th>Vert / Temp</th></tr>
     ${rows.map(r => {
       const pCls = r.drift_status === "ROCK_SOLID" ? "green" : (r.drift_status === "STEADY" ? "blue" : (r.drift_status === "DRIFT" ? "amber" : "purple"));
       const pTxt = r.pa_hr_pct != null ? `${r.pa_hr_pct}%` : "Gated";

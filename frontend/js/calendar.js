@@ -377,12 +377,22 @@ export function renderSwapStatus(dateOverrides) {
 
 export function renderWeatherForecastStrip(days) {
   const el = document.getElementById("weatherForecastStrip");
+  const drawer = document.getElementById("calWeatherDrawer");
+  const badge = document.getElementById("calWeatherSummaryBadge");
   if (!el) return;
   if (!Array.isArray(days) || !days.length) {
     el.style.display = "none";
+    if (drawer) drawer.style.display = "none";
     return;
   }
   el.style.display = "block";
+  if (drawer) drawer.style.display = "";
+  if (badge) {
+    const first = days[0];
+    const hb0 = heatBandMeta(first.level);
+    badge.className = `badge ${hb0.badgeCls}`;
+    badge.textContent = `${first.temp_c}°C · ${hb0.lvl}`;
+  }
   el.innerHTML = `
     <div class="weather-strip-5d" aria-label="5-day run-hour weather forecast">
       ${days.map(d => {

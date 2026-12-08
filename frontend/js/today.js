@@ -1,5 +1,6 @@
 import { state, localIsoDate, escHtml, showToast, withBusyButton, updateOverridePill, isTreadmillEnabled, heatBandMeta } from "./state.js";
 import { apiFetch } from "./api.js";
+import { infoTip } from "./glossary.js";
 
 export function statusMeta(ad) {
   if (ad.status === "COMPLETED_TODAY") return { label: "DONE", pill: "go", cardCls: "status-go", badgeCls: "green" };
@@ -107,7 +108,7 @@ export function renderWeeklyReview(rev) {
           <div class="fuel-stat"><div class="fuel-stat-lbl">Run Volume</div><div class="fuel-stat-val mono">${rev.actual_km} km</div><div class="kpi-sub">${rev.run_days} run days${escHtml(deltaStr)}</div></div>
           <div class="fuel-stat"><div class="fuel-stat-lbl">80/20 Intensity Split</div><div class="fuel-stat-val mono">${Math.round(tid.low_pct ?? 100)}/${Math.round(tid.mod_pct ?? 0)}/${Math.round(tid.high_pct ?? 0)}%</div><div class="kpi-sub">Easy / Mod / Hard</div></div>
           <div class="fuel-stat"><div class="fuel-stat-lbl">Vert / Compliance</div><div class="fuel-stat-val mono">+${rev.actual_vert_m}m &bull; ${compDisp}</div><div class="kpi-sub">-${rev.actual_loss_m}m descent &bull; ${rev.actual_tss} TSS</div></div>
-          <div class="fuel-stat"><div class="fuel-stat-lbl">Fitness (CTL)</div><div class="fuel-stat-val mono">${rev.ctl_start} &rarr; ${rev.ctl_end}</div><div class="kpi-sub">Delta: ${ctlSign}${rev.ctl_delta} CTL</div></div>
+          <div class="fuel-stat"><div class="fuel-stat-lbl">Fitness (CTL) ${infoTip("ctl")}</div><div class="fuel-stat-val mono">${rev.ctl_start} &rarr; ${rev.ctl_end}</div><div class="kpi-sub">Delta: ${ctlSign}${rev.ctl_delta} CTL</div></div>
         </div>
         <div class="kpi-sub" style="margin-top:6px;"><strong>Highlight:</strong> ${escHtml(rev.highlight)} &bull; <strong>Coach Takeaway:</strong> ${escHtml(rev.takeaway)}</div>
       </div>
@@ -221,7 +222,7 @@ export function renderLastExecutionStrip(execInfo, activeQualityMod = null) {
   const paceBit = execInfo.actual_pace_fmt ? ` &bull; Pace <span class="mono">${escHtml(execInfo.actual_pace_fmt)}</span>` : "";
   const badgeHtml = sc != null
     ? `<span class="badge ${sc >= 80 ? "green" : "amber"}">${sc}% ${escHtml(execInfo.compliance_status || "")}</span>`
-    : `<span class="badge blue">${execInfo.actual_tss ?? 0} rTSS</span>`;
+    : `<span class="badge blue">${execInfo.actual_tss ?? 0} rTSS ${infoTip("rtss")}</span>`;
   const debriefHtml = execInfo.rep_debrief
     ? renderRepDebriefBox(execInfo.rep_debrief, execInfo.date || "", activeQualityMod)
     : "";
@@ -281,7 +282,7 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
     metaItems.push(`<span class="hero-meta-item"><strong>Indoor / Treadmill</strong> (Heat Adj Skipped)</span>`);
   }
   if (scaling.current_ctl != null) {
-    metaItems.push(`<span class="hero-meta-item">CTL <strong>${scaling.current_ctl}</strong> &bull; Target ${scaling.target_race_distance_km ?? "-"}km</span>`);
+    metaItems.push(`<span class="hero-meta-item">CTL${infoTip("ctl")} <strong>${scaling.current_ctl}</strong> &bull; Target ${scaling.target_race_distance_km ?? "-"}km</span>`);
   }
   if (ad.tid_7d) {
     metaItems.push(`<span class="hero-meta-item">7d TID <strong>${Math.round(ad.tid_7d.low_pct)}% Easy / ${Math.round(ad.tid_7d.high_pct)}% Hard</strong></span>`);
@@ -290,7 +291,7 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
     const wa = ad.weather_adjustment;
     const heatNote = wa.force_hr_fallback ? "HR Fallback" : (wa.pace_penalty_pct > 0 ? `Heat +${wa.pace_penalty_pct}%` : "Cool");
     const dampBit = wa.acclimation_dampening_pct > 0 ? `, -${Math.round(wa.acclimation_dampening_pct)}% HA dampened` : "";
-    const wbgtBit = wa.wbgt_c != null ? ` &bull; WBGT ${wa.wbgt_c}&deg;C` : "";
+    const wbgtBit = wa.wbgt_c != null ? ` &bull; WBGT${infoTip("wbgt")} ${wa.wbgt_c}&deg;C` : "";
     metaItems.push(`<span class="hero-meta-item">Weather <strong>${wa.temp_c}&deg;C / Dew ${wa.dew_point_c}&deg;C</strong>${wbgtBit} (${heatNote}${dampBit})</span>`);
   }
   const condAdv = ad.condition_advisory || (weatherInfo && weatherInfo.condition_advisory) || null;
