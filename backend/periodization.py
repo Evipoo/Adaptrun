@@ -13,6 +13,7 @@ from .selector import (
     _classify_activity_zones_min,
     _is_high_intensity_activity,
     _is_long_run_activity,
+    _is_mlr_activity,
     LONG_TYPES,
     SPEEDWORK_TYPES,
     HIGH_INTENSITY_TYPES,
@@ -1942,11 +1943,15 @@ def build_periodization_plan(
 def _advance_recency(rec: dict, executed_type: str) -> dict:
     """Updates stimulus recency counters by +1 day, resetting counters satisfied by executed_type."""
     nxt = {k: min(30, int(v) + 1) for k, v in rec.items()}
+    if "long_run_threshold_min" in rec:
+        nxt["long_run_threshold_min"] = rec["long_run_threshold_min"]
     wt = (executed_type or "REST").upper()
     if wt == "REST":
         nxt["days_since_rest"] = 1
     if wt in LONG_TYPES or wt in ("RACE_EXECUTION", "B2B_FATIGUE_RUN", "CALIBRATION_AET_60M"):
         nxt["days_since_long_run"] = 1
+    if wt == "MEDIUM_LONG_RUN":
+        nxt["days_since_mlr"] = 1
     if wt in HIGH_INTENSITY_TYPES or wt in ("TEMPO_Z3", "RACE_EXECUTION", "DOWNHILL_CONDITIONING", "CALIBRATION_LTHR_30M"):
         nxt["days_since_high_intensity"] = 1
     if wt in ("THRESHOLD", "CALIBRATION_LTHR_30M"):
@@ -1978,6 +1983,8 @@ def _advance_recency_from_activities(
         easy_named = name_has(name_clean, *STRICT_EASY_NAME_TOKENS)
         if _is_long_run_activity(a, min_duration_min=lr_thresh):
             nxt["days_since_long_run"] = 1
+        if _is_mlr_activity(a, long_run_threshold_min=lr_thresh, zones_info=zones_info):
+            nxt["days_since_mlr"] = 1
         if _is_high_intensity_activity(a, zones_info):
             nxt["days_since_high_intensity"] = 1
         if name_has(name_clean, "threshold") or (a.is_interval_or_race and not name_has(name_clean, "vo2", "vo2max", "vo2 max", "hill")):

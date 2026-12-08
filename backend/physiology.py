@@ -156,7 +156,7 @@ def evaluate_workout_compliance(
         reasons.append(f"Excessive over-distance ({total_dur:.0f}m vs {target_dur:.0f}m target).")
 
     # B. Easy / Long Run intensity discipline check
-    if wtype in ("EASY_AEROBIC", "LONG_RUN", "B2B_FATIGUE_RUN", "CALIBRATION_AET_60M"):
+    if wtype in ("EASY_AEROBIC", "MEDIUM_LONG_RUN", "LONG_RUN", "B2B_FATIGUE_RUN", "CALIBRATION_AET_60M"):
         if tiz_total >= 15.0 and not act.cadence_lock_flagged:
             high_z_min = tiz.get("Z4", 0.0) + tiz.get("Z5", 0.0)
             high_pct = high_z_min / tiz_total
@@ -489,6 +489,7 @@ def compute_daily_metrics(
     _RX_EXPECTED_RPE_MAP = {
         "EASY_AEROBIC": 4.0,
         "EASY_STRIDES": 4.5,
+        "MEDIUM_LONG_RUN": 5.0,
         "LONG_RUN": 6.0,
         "B2B_FATIGUE_RUN": 6.0,
         "DOWNHILL_CONDITIONING": 6.0,

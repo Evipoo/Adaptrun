@@ -124,6 +124,7 @@ export function suggestExpectedRpe(adaptedType) {
   const wt = String(adaptedType || "").toUpperCase();
   if (wt === "REST") return 1.0;
   if (wt.startsWith("EASY_")) return 3.5;
+  if (wt === "MEDIUM_LONG_RUN") return 5.0;
   if (wt === "LONG_RUN" || wt === "B2B_FATIGUE_RUN") return 6.0;
   if (wt === "DOWNHILL_CONDITIONING") return 6.5;
   if (wt === "TEMPO_Z3" || wt === "SUSTAINED_CLIMB" || wt === "RACE_PACE_LONG") return 7.0;

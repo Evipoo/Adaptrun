@@ -88,7 +88,7 @@ def test_v593_base_phase_quality_workouts_enforce_48h_spacing():
     assert rec["days_since_hills"] == 2
 
     ad = select_optimal_workout(d_wed, sv, metrics[-1], metrics, zones, cfg, macrocycle_phase="Base")
-    assert ad["adapted_type"] in ("EASY_AEROBIC", "EASY_STRIDES", "REST")
+    assert ad["adapted_type"] in ("EASY_AEROBIC", "EASY_STRIDES", "MEDIUM_LONG_RUN", "REST")
     assert ad["adapted_type"] != "HILL_REPS"
 
 

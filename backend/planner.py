@@ -355,7 +355,7 @@ def evaluate_daily_adaptation(
     # 6. Heavy Lower-Body Strength Yesterday Guard (Neuromuscular Interference)
     heavy_strength_yest = bool(today_metrics.get("heavy_strength_yesterday", False)) and bool(getattr(cfg, "enable_heavy_strength_guard", True))
     quality_types = {"THRESHOLD", "VO2MAX", "HILL_REPS", "TEMPO_Z3", "RACE_PACE_LONG", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING", "CALIBRATION_LTHR_30M"}
-    downgradable_types = quality_types | {"LONG_RUN", "CALIBRATION_AET_60M"}
+    downgradable_types = quality_types | {"LONG_RUN", "MEDIUM_LONG_RUN", "CALIBRATION_AET_60M"}
 
     if heavy_strength_yest and planned_type in quality_types:
         strain_points += 1
@@ -891,7 +891,7 @@ def _build_structured_workout_core(
     }
 
     def _apply_frandsen_cap(uncapped_min: int, eff_pace_sec_km: float) -> int:
-        if frandsen_cap_km is None or wtype not in ("LONG_RUN", "RACE_PACE_LONG", "B2B_FATIGUE_RUN"):
+        if frandsen_cap_km is None or wtype not in ("LONG_RUN", "RACE_PACE_LONG", "B2B_FATIGUE_RUN", "MEDIUM_LONG_RUN"):
             return uncapped_min
         raw_cap_min = km_to_min(frandsen_cap_km, max(180.0, eff_pace_sec_km))
         # Floor to 5-min increment so prescribed distance stays <= max_single_session_km
@@ -1280,6 +1280,41 @@ def _build_structured_workout_core(
             "scaling": scaling_meta,
         }
 
+    if wtype == "MEDIUM_LONG_RUN":
+        base_mlr = 75.0 if dist_km >= 35.0 else 65.0
+        mlr_hi = min(80, dur_cap)
+        mlr_lo = min(60, mlr_hi)
+        if day_target_km is not None and float(day_target_km) > 0:
+            total_min = _round5(km_to_min(float(day_target_km), z2_sec_km), mlr_lo, mlr_hi)
+        else:
+            total_min = _round5(base_mlr * max(0.85, min(1.15, week_vol_factor)), mlr_lo, mlr_hi)
+        total_min = _apply_frandsen_cap(total_min, z2_sec_km)
+        wu_min = 5 if total_min <= 35 else 10
+        main_min = max(15, total_min - wu_min)
+        total_min = wu_min + main_min
+        mlr_fuel_cue = " | Fueling & hydration: fluids + 30-60g carbs/hr" if total_min >= 70 else ""
+        mlr_fuel_note = (
+            "Fueling & Hydration Cue: fluids, electrolytes + 30-60g carbs/hr"
+            if total_min >= 70
+            else ""
+        )
+        title = f"Medium-Long Run ({total_min}m • {phase_bucket.title()})"
+        return {
+            "title": title,
+            "duration_min": total_min,
+            "quality_min": 0.0,
+            "summary": (
+                f"{total_min} min steady aerobic durability: {wu_min}m @ {target_str('Z1')} + "
+                f"{main_min}m steady @ {target_str('Z2')}{vert_cue(0.22)}{mlr_fuel_cue}"
+            ),
+            "intervals_icu_syntax": with_header_notes(
+                f"Medium-Long Run\n- {wu_min}m {icu_target('Z1')}\n- {main_min}m {icu_target('Z2')}",
+                vert_note(0.22),
+                mlr_fuel_note,
+            ),
+            "scaling": scaling_meta,
+        }
+
     if wtype == "B2B_FATIGUE_RUN":
         base_b2b = 115.0 if dist_km >= 66.0 else 90.0
         b2b_hi = 150 if dist_km >= 66.0 else 115
@@ -1438,7 +1473,7 @@ def build_prescription_record(adaptation: dict, zones_info: dict) -> Prescriptio
     elif wtype == "RACE_EXECUTION":
         target_z = "Z4" if scaling_d <= 21.5 else ("Z3" if scaling_d <= 45.0 else "Z2")
         q_min = float(explicit_q) if explicit_q is not None else float(wo.get("duration_min", 60)) * 0.60
-    elif wtype in ("EASY_AEROBIC", "EASY_STRIDES", "LONG_RUN", "B2B_FATIGUE_RUN", "DOWNHILL_CONDITIONING", "CALIBRATION_AET_60M"):
+    elif wtype in ("EASY_AEROBIC", "EASY_STRIDES", "MEDIUM_LONG_RUN", "LONG_RUN", "B2B_FATIGUE_RUN", "DOWNHILL_CONDITIONING", "CALIBRATION_AET_60M"):
         target_z, q_min = "Z2", 0.0
     elif wtype == "CALIBRATION_LTHR_30M":
         target_z = "Z4"

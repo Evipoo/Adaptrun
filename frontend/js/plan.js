@@ -83,7 +83,7 @@ export function renderSchedule(list) {
   const preview7 = list.slice(0, 7);
   grid.innerHTML = preview7.map(d => {
     const cls = d.day_offset === 0 ? "today" : (d.note.includes("Rescheduled") ? "rescheduled" : "");
-    const bCls = d.workout_type === "RACE_EXECUTION" ? "purple" : ((d.workout_type === "REST" || d.workout_type === "COMPLETED_RUN") ? "green" : (d.workout_type.startsWith("EASY") ? "blue" : "amber"));
+    const bCls = d.workout_type === "RACE_EXECUTION" ? "purple" : ((d.workout_type === "REST" || d.workout_type === "COMPLETED_RUN") ? "green" : ((d.workout_type.startsWith("EASY") || d.workout_type === "MEDIUM_LONG_RUN") ? "blue" : "amber"));
     return `
       <div class="day-card ${cls}">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;flex-wrap:wrap;margin-bottom:6px;">

@@ -9,6 +9,7 @@ ALL_CANDIDATES = (
     "REST",
     "EASY_AEROBIC",
     "EASY_STRIDES",
+    "MEDIUM_LONG_RUN",
     "TEMPO_Z3",
     "HILL_REPS",
     "SUSTAINED_CLIMB",
@@ -134,13 +135,16 @@ def compute_dynamic_long_run_threshold(
 def _is_long_run_activity(act: SanitizedActivity, min_duration_min: float = 75.0) -> bool:
     if act.sport_type not in VALID_RUN_SPORTS:
         return False
-    is_explicit_long = name_has(act.name, "long", "b2b", "back-to-back", "marathon", "ultra")
+    name_clean = strip_phase_tag(act.name).lower()
+    if name_has(name_clean, "medium-long", "medium long", "mlr") and act.duration_min < 85.0:
+        return False
+    is_explicit_long = name_has(name_clean, "long", "b2b", "back-to-back", "marathon", "ultra")
     is_midweek_quality = (
         not is_explicit_long
         and (
             act.is_interval_or_race
             or name_has(
-                act.name,
+                name_clean,
                 "threshold", "vo2", "vo2max", "vo2 max", "interval",
                 "hill", "climb", "climbing", "tempo", "downhill", "speedwork", "fartlek",
             )
@@ -150,6 +154,28 @@ def _is_long_run_activity(act: SanitizedActivity, min_duration_min: float = 75.0
         return act.duration_min >= max(95.0, float(min_duration_min) * 1.35)
     km_thresh = round(max(12.0, (float(min_duration_min) / 75.0) * 14.0), 1)
     return act.duration_min >= float(min_duration_min) or act.distance_km >= km_thresh
+
+
+def _is_mlr_activity(
+    act: SanitizedActivity,
+    long_run_threshold_min: float = 75.0,
+    zones_info: Optional[dict] = None,
+) -> bool:
+    """Identifies a midweek Medium-Long Run (60-80m steady aerobic Z2 or explicitly named MLR)."""
+    if act.sport_type not in VALID_RUN_SPORTS or act.duration_min < 55.0:
+        return False
+    name_clean = strip_phase_tag(act.name).lower()
+    if name_has(name_clean, "medium-long", "medium long", "mlr"):
+        return True
+    if 60.0 <= float(act.duration_min) <= 82.0:
+        if _is_long_run_activity(act, min_duration_min=long_run_threshold_min):
+            return False
+        if _is_high_intensity_activity(act, zones_info):
+            return False
+        if not name_has(name_clean, *STRICT_EASY_NAME_TOKENS) and name_has(name_clean, "tempo"):
+            return False
+        return True
+    return False
 
 
 def _compute_tid_window(
@@ -297,6 +323,9 @@ def allocate_day_target_km(
     elif wt == "B2B_FATIGUE_RUN":
         my_w = 0.24
         max_share = 0.28
+    elif wt == "MEDIUM_LONG_RUN":
+        my_w = 0.22
+        max_share = 0.26
     elif wt in SPEEDWORK_TYPES:
         my_w = 0.20
         max_share = 0.22
@@ -319,7 +348,7 @@ def allocate_day_target_km(
 
     raw_km = rem_km * (my_w / total_w)
     max_safe_km = week_tgt * max_share
-    min_floor_km = 6.0 if (wt in LONG_TYPES or wt == "B2B_FATIGUE_RUN") else 3.5
+    min_floor_km = 6.0 if (wt in LONG_TYPES or wt in ("B2B_FATIGUE_RUN", "MEDIUM_LONG_RUN")) else 3.5
     if rem_km <= min_floor_km:
         alloc = max(3.0, rem_km) if rem_km > 0 else 3.0
     else:
@@ -358,6 +387,7 @@ def compute_athlete_state_vector(
 
     long_run_thresh_min = compute_dynamic_long_run_threshold(prior_runs, target_day)
     d_long = days_since(lambda a: _is_long_run_activity(a, min_duration_min=long_run_thresh_min))
+    d_mlr = days_since(lambda a: _is_mlr_activity(a, long_run_threshold_min=long_run_thresh_min, zones_info=zones_info))
     d_thr = days_since(lambda a: name_has(a.name, "threshold") or (a.is_interval_or_race and not name_has(a.name, "vo2", "vo2max", "vo2 max", "hill")))
     d_vo2 = days_since(lambda a: name_has(a.name, "vo2", "vo2max", "vo2 max") or (not a.cadence_lock_flagged and (a.time_in_zones_min or {}).get("Z5", 0.0) >= 6.0))
     d_hills = days_since(lambda a: name_has(a.name, "hill", "climb", "climbing", "descent", "downhill"))
@@ -442,6 +472,7 @@ def compute_athlete_state_vector(
         "week_progress": week_prog,
         "stimulus_recency": {
             "days_since_long_run": d_long,
+            "days_since_mlr": d_mlr,
             "long_run_threshold_min": long_run_thresh_min,
             "days_since_high_intensity": d_high,
             "days_since_threshold": d_thr,
@@ -774,13 +805,13 @@ def select_optimal_workout(
             if wt not in ("REST", "EASY_AEROBIC"):
                 blocked[wt] = "Return-to-Run Gate active"
     else:
-        # Caution or Deload blocks hard/long sessions
+        # Caution or Deload blocks hard/long sessions and MLR
         if readiness_sev == 1:
             reason_str = ", ".join(readiness_notes) or "elevated strain"
-            for wt in HARD_OR_LONG_TYPES:
+            for wt in HARD_OR_LONG_TYPES | {"MEDIUM_LONG_RUN"}:
                 blocked[wt] = f"Caution readiness ({reason_str})"
         elif deload_rec:
-            for wt in HARD_OR_LONG_TYPES:
+            for wt in HARD_OR_LONG_TYPES | {"MEDIUM_LONG_RUN"}:
                 blocked[wt] = "Adaptive deload / recovery phase"
 
         # 48-hour spacing gate between hard or long sessions
@@ -811,7 +842,7 @@ def select_optimal_workout(
 
         # Post-Marathon / Post-Ultra musculoskeletal recovery gate
         if bool(today_metrics.get("post_race_recovery_active", False)):
-            for wt in HARD_OR_LONG_TYPES | {"B2B_FATIGUE_RUN"}:
+            for wt in HARD_OR_LONG_TYPES | {"B2B_FATIGUE_RUN", "MEDIUM_LONG_RUN"}:
                 blocked.setdefault(wt, "Post-race musculoskeletal recovery gate active")
 
         # PIN_EASY restricts to easy/strides/rest
@@ -937,6 +968,34 @@ def select_optimal_workout(
                     f"Weekly budget cap: {comp_wk_km:.1f} km completed + 70m B2B ({min_b2b_70m_km:.1f} km) exceeds {eff_week_target_km:.1f} km weekly target",
                 )
 
+        # Midweek Medium-Long Run (MLR) eligibility gates:
+        # Steady aerobic Z2 durability (60-80m) for >=21.1 km in Base/Build/Peak on AUTO or PIN_EASY days,
+        # >=60m day cap, 48h clear of LONG_RUN, at most once/week (days_since_mlr >= 6),
+        # and not protecting tomorrow's pinned Long Run or Speedwork.
+        d_mlr_rec = int(rec.get("days_since_mlr", 30))
+        if dist_km < 21.1:
+            blocked.setdefault("MEDIUM_LONG_RUN", f"Requires >= 21.1 km race target (current {dist_km:g} km)")
+        elif phase_bucket not in ("BASE", "BUILD", "PEAK") or is_deload:
+            blocked.setdefault("MEDIUM_LONG_RUN", f"Requires Base/Build/Peak non-deload phase (current {phase_bucket})")
+        elif day_role not in ("AUTO", "PIN_EASY"):
+            blocked.setdefault("MEDIUM_LONG_RUN", f"Requires AUTO or PIN_EASY day (current {day_role})")
+        elif max_dur_min < 60:
+            blocked.setdefault("MEDIUM_LONG_RUN", f"Day cap {max_dur_min}m < 60m minimum for Medium-Long Run")
+        elif rec["days_since_long_run"] < 2:
+            blocked.setdefault("MEDIUM_LONG_RUN", "48h spacing after yesterday's Long Run")
+        elif d_mlr_rec < 6:
+            blocked.setdefault("MEDIUM_LONG_RUN", f"MLR weekly limit ({d_mlr_rec}d since last MLR < 6d)")
+        elif tomorrow_role in ("PIN_LONG_RUN", "PIN_SPEEDWORK"):
+            blocked.setdefault("MEDIUM_LONG_RUN", f"1-day lookahead protecting tomorrow's {tomorrow_role}")
+        else:
+            min_mlr_60m_km = (60.0 * 60.0) / max(180.0, z2_sec_km_sel)
+            comp_wk_km = float(wp_raw.get("completed_km") or 0.0)
+            if eff_week_target_km is not None and comp_wk_km > 0 and (comp_wk_km + min_mlr_60m_km) > (eff_week_target_km * 1.05):
+                blocked.setdefault(
+                    "MEDIUM_LONG_RUN",
+                    f"Weekly budget cap: {comp_wk_km:.1f} km completed + 60m MLR ({min_mlr_60m_km:.1f} km) exceeds {eff_week_target_km:.1f} km weekly target",
+                )
+
     # Check if user's soft pin was overridden by a hard gate
     if day_role == "PIN_LONG_RUN" and all(wt in blocked for wt in LONG_TYPES):
         pin_override_reason = f"Long Run pin overridden: {blocked.get('LONG_RUN', 'safety gate')}"
@@ -962,7 +1021,7 @@ def select_optimal_workout(
         elif day_role == "PIN_SPEEDWORK" and wt in SPEEDWORK_TYPES:
             score += 40.0
             reasons.append("+40 Pinned Speedwork day")
-        elif day_role == "PIN_EASY" and wt in EASY_TYPES:
+        elif day_role == "PIN_EASY" and wt in (EASY_TYPES | {"MEDIUM_LONG_RUN"}):
             score += 22.0
             reasons.append("+22 Pinned Easy day")
 
@@ -1027,6 +1086,15 @@ def select_optimal_workout(
             else:
                 reasons.append("+14 Aerobic base + neuromuscular touch")
 
+        elif wt == "MEDIUM_LONG_RUN":
+            d_mlr_s = int(rec.get("days_since_mlr", 30))
+            if d_mlr_s >= 7:
+                score += 26.0
+                reasons.append(f"+26 Midweek aerobic durability due ({d_mlr_s}d since MLR)")
+            else:
+                score += 22.0
+                reasons.append(f"+22 Midweek aerobic durability eligible ({d_mlr_s}d since MLR)")
+
         elif wt == "B2B_FATIGUE_RUN":
             score += 56.0
             reasons.append(f"+56 Road-Ultra Back-to-Back Day 2 ({dist_km:g} km {phase_bucket}; autonomic green)")
@@ -1069,23 +1137,33 @@ def select_optimal_workout(
         if phase_bucket == "BASE":
             phase_adj = {
                 "EASY_STRIDES": 10.0, "HILL_REPS": 10.0, "TEMPO_Z3": 8.0, "LONG_RUN": 6.0,
-                "THRESHOLD": 2.0, "VO2MAX": -8.0, "RACE_PACE_LONG": -10.0,
+                "MEDIUM_LONG_RUN": 10.0, "THRESHOLD": 2.0, "VO2MAX": -8.0, "RACE_PACE_LONG": -10.0,
             }.get(wt, 0.0)
         elif phase_bucket == "BUILD":
-            phase_adj = {
-                "THRESHOLD": 12.0, "VO2MAX": 8.0, "HILL_REPS": 6.0, "LONG_RUN": 8.0,
-                "TEMPO_Z3": 4.0, "RACE_PACE_LONG": 2.0 if dist_km >= 21.1 else -6.0,
-            }.get(wt, 0.0)
+            if dist_km >= 35.0:
+                # Casado (2022) / Maunder (2021): Pyramidal durability weighting for marathon & ultra
+                phase_adj = {
+                    "THRESHOLD": 12.0, "TEMPO_Z3": 10.0, "MEDIUM_LONG_RUN": 10.0,
+                    "LONG_RUN": 8.0, "HILL_REPS": 6.0, "RACE_PACE_LONG": 2.0,
+                    "VO2MAX": 2.0,
+                }.get(wt, 0.0)
+            else:
+                phase_adj = {
+                    "THRESHOLD": 12.0, "VO2MAX": 8.0, "HILL_REPS": 6.0, "LONG_RUN": 8.0,
+                    "TEMPO_Z3": 4.0, "MEDIUM_LONG_RUN": 6.0 if dist_km >= 21.1 else 0.0,
+                    "RACE_PACE_LONG": 2.0 if dist_km >= 21.1 else -6.0,
+                }.get(wt, 0.0)
         elif phase_bucket == "PEAK":
             if dist_km >= 35.0:
                 phase_adj = {
-                    "RACE_PACE_LONG": 14.0, "THRESHOLD": 12.0, "TEMPO_Z3": 6.0,
-                    "LONG_RUN": 4.0, "VO2MAX": 0.0, "HILL_REPS": -6.0,
+                    "RACE_PACE_LONG": 14.0, "THRESHOLD": 12.0, "MEDIUM_LONG_RUN": 8.0,
+                    "TEMPO_Z3": 6.0, "LONG_RUN": 4.0, "VO2MAX": 0.0, "HILL_REPS": -6.0,
                 }.get(wt, 0.0)
             else:
                 phase_adj = {
                     "THRESHOLD": 12.0, "VO2MAX": 12.0, "RACE_PACE_LONG": 8.0,
-                    "LONG_RUN": 4.0, "HILL_REPS": -4.0,
+                    "LONG_RUN": 4.0, "MEDIUM_LONG_RUN": 4.0 if dist_km >= 21.1 else 0.0,
+                    "HILL_REPS": -4.0,
                 }.get(wt, 0.0)
         elif phase_bucket == "TAPER":
             phase_adj = {
@@ -1136,7 +1214,7 @@ def select_optimal_workout(
         pin_honored = False
     elif day_role == "PIN_SPEEDWORK" and chosen_type not in SPEEDWORK_TYPES:
         pin_honored = False
-    elif day_role == "PIN_EASY" and chosen_type not in (EASY_TYPES | {"REST"}):
+    elif day_role == "PIN_EASY" and chosen_type not in (EASY_TYPES | {"MEDIUM_LONG_RUN", "REST"}):
         pin_honored = False
 
     # Build human-readable 1-line rationale
@@ -1252,6 +1330,8 @@ def estimate_workout_load_and_tid(workout_type: str, duration_min: float) -> Tup
         return round(dur * 0.85, 1), round(dur * 0.80, 1), (round(dur * 0.95, 1), round(dur * 0.05, 1), 0.0)
     if wt == "EASY_STRIDES":
         return round(dur * 0.92, 1), round(dur * 0.88, 1), (round(dur * 0.90, 1), round(dur * 0.05, 1), round(dur * 0.05, 1))
+    if wt == "MEDIUM_LONG_RUN":
+        return round(dur * 0.89, 1), round(dur * 0.88, 1), (round(dur * 0.90, 1), round(dur * 0.10, 1), 0.0)
     if wt == "TEMPO_Z3":
         return round(dur * 1.15, 1), round(dur * 1.05, 1), (round(dur * 0.50, 1), round(dur * 0.42, 1), round(dur * 0.08, 1))
     if wt == "SUSTAINED_CLIMB":

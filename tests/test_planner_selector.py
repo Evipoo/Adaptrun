@@ -338,7 +338,11 @@ def test_v41_strides_do_not_loop_consecutively():
 
     for phase in ("General Base", "Taper"):
         ad = select_optimal_workout(today, sv, green_m, [green_m], zones, cfg, macrocycle_phase=phase)
-        assert ad["adapted_type"] == "EASY_AEROBIC"
+        assert ad["adapted_type"] != "EASY_STRIDES"
+        if phase == "Taper":
+            assert ad["adapted_type"] == "EASY_AEROBIC"
+        else:
+            assert ad["adapted_type"] in ("EASY_AEROBIC", "MEDIUM_LONG_RUN")
 
 
 def test_v42_daily_workouts_scale_with_week_target_km_and_ultra_caps():

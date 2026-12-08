@@ -132,7 +132,7 @@ function dayTypeClass(d) {
   const wtUp = String(d.workout_type || "").toUpperCase();
   if (wtUp === "REST") return "rest";
   if (wtUp === "RACE_EXECUTION" || (d.races && d.races.length)) return "race";
-  if (wtUp === "LONG_RUN" || wtUp === "RACE_PACE_LONG" || wtUp === "B2B_FATIGUE_RUN") return "type-long";
+  if (wtUp === "LONG_RUN" || wtUp === "RACE_PACE_LONG" || wtUp === "B2B_FATIGUE_RUN" || wtUp === "MEDIUM_LONG_RUN") return "type-long";
   if (wtUp === "THRESHOLD" || wtUp === "VO2MAX" || wtUp === "TEMPO_Z3") return "type-quality";
   if (wtUp === "HILL_REPS" || wtUp === "SUSTAINED_CLIMB" || wtUp === "DOWNHILL_CONDITIONING") return "type-hills";
   return "type-easy";
@@ -328,7 +328,7 @@ export function calBadgeClass(wt) {
   if (wt === "RACE_EXECUTION") return "purple";
   if (wt === "REST") return "green";
   if (wt === "COMPLETED_RUN" || wt === "CROSS_TRAIN") return "green";
-  if (wt === "EASY_AEROBIC" || wt === "EASY_STRIDES") return "blue";
+  if (wt === "EASY_AEROBIC" || wt === "EASY_STRIDES" || wt === "MEDIUM_LONG_RUN") return "blue";
   if (wt === "VO2MAX" || wt === "THRESHOLD") return "red";
   return "amber";
 }
@@ -339,6 +339,7 @@ export function calShortType(wt) {
     CROSS_TRAIN: "X-TRAIN",
     EASY_AEROBIC: "EASY",
     EASY_STRIDES: "STRIDES",
+    MEDIUM_LONG_RUN: "MLR",
     TEMPO_Z3: "TEMPO",
     HILL_REPS: "HILLS",
     SUSTAINED_CLIMB: "CLIMBS",
@@ -489,7 +490,7 @@ export function renderCalendar(cal) {
       const wtUp = String(d.workout_type || "").toUpperCase();
       if (wtUp === "REST") clsParts.push("rest");
       else if (wtUp === "RACE_EXECUTION" || (d.races && d.races.length)) clsParts.push("race");
-      else if (wtUp === "LONG_RUN" || wtUp === "RACE_PACE_LONG" || wtUp === "B2B_FATIGUE_RUN") clsParts.push("type-long");
+      else if (wtUp === "LONG_RUN" || wtUp === "RACE_PACE_LONG" || wtUp === "B2B_FATIGUE_RUN" || wtUp === "MEDIUM_LONG_RUN") clsParts.push("type-long");
       else if (wtUp === "THRESHOLD" || wtUp === "VO2MAX" || wtUp === "TEMPO_Z3") clsParts.push("type-quality");
       else if (wtUp === "HILL_REPS" || wtUp === "SUSTAINED_CLIMB" || wtUp === "DOWNHILL_CONDITIONING") clsParts.push("type-hills");
       else clsParts.push("type-easy");
