@@ -16,7 +16,7 @@ import statistics
 from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
 
-from .config import EngineConfig, resolve_day_constraint
+from .config import MIN_LT1_LT2_GAP_BPM, EngineConfig, resolve_day_constraint
 from .gpx_pacing import _minetti_cost_ratio
 from .models import (
     ActivityIn, PrescriptionRecord, SanitizedActivity, VALID_RUN_SPORTS, WellnessDay,
@@ -1558,7 +1558,7 @@ def build_empirical_lt1_lt2_zones(
       - Z5: LT2 + 1 .. max(MaxHR, LT2 + 5)
     """
     lt2_i = max(120, int(round(lt2_bpm)))
-    lt1_i = min(lt2_i - 7, max(85, int(round(lt1_bpm))))
+    lt1_i = min(lt2_i - MIN_LT1_LT2_GAP_BPM, max(85, int(round(lt1_bpm))))
     rhr_i = max(30, int(round(rhr_base)))
 
     z1_max = int(round(lt1_i * 0.90))
@@ -1729,7 +1729,7 @@ def evaluate_hr_zones_full(
         lt1_source = cand_lt1["source"]
         lt1_locked = False
 
-    active_lt1 = min(active_lt2 - 7, active_lt1)
+    active_lt1 = min(active_lt2 - MIN_LT1_LT2_GAP_BPM, active_lt1)
 
     if (conf_lt2 > 0 or conf_lt1 > 0) and conf_max > 0:
         active_max_hr = max(conf_max, int(cfg.max_hr_default))
@@ -1769,19 +1769,21 @@ def evaluate_hr_zones_full(
         lt1_qualifies = False
     elif model_name != "EMPIRICAL_LT1_LT2":
         lt1_qualifies = lt2_qualifies = False
-    # Genuine sustained Max HR rise (clean streams / HR Curves / test anchors) above the active Max HR
+    # Genuine sustained Max HR rise (clean streams / HR Curves / test anchors) above the active Max HR.
+    # A peak the athlete already rejected by lowering Max HR never re-proposes; only a higher new peak does.
     max_delta = int(sustained_max_hr) - int(active_max_hr)
-    max_qualifies = max_delta >= 2
+    rejected_max = int(getattr(cfg, "rejected_max_hr_bpm", 0) or 0)
+    max_qualifies = max_delta >= 2 and int(sustained_max_hr) > rejected_max
 
     pending_proposal = {"has_proposal": False}
     if lt2_qualifies or lt1_qualifies or max_qualifies:
         prop_lt2 = cand_lt2["lt2_bpm"] if lt2_qualifies else active_lt2
         prop_lt1 = cand_lt1["lt1_bpm"] if lt1_qualifies else active_lt1
-        prop_lt1 = min(prop_lt2 - 7, prop_lt1)
-        prop_max = max(active_max_hr, sustained_max_hr)
+        prop_lt1 = min(prop_lt2 - MIN_LT1_LT2_GAP_BPM, prop_lt1)
+        prop_max = int(sustained_max_hr) if max_qualifies else active_max_hr
         if model_name != "EMPIRICAL_LT1_LT2" and not lt1_locked:
             _, derived_zones = build_zones_for_model(model_name, prop_lt1, prop_lt2, prop_max, rhr_base)
-            prop_lt1 = min(prop_lt2 - 7, int(derived_zones[1]["hr_max"]))
+            prop_lt1 = min(prop_lt2 - MIN_LT1_LT2_GAP_BPM, int(derived_zones[1]["hr_max"]))
 
         dismissed = getattr(cfg, "dismissed_zone_proposal", None)
         is_suppressed = False

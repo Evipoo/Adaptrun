@@ -369,3 +369,137 @@ def test_save_settings_runs_inside_begin_immediate(tmp_path, monkeypatch):
     with pytest.raises(TypeError):
         DB.save_settings({"a": 5, "bad": object()}, db_path=db)
     assert DB.load_settings(db_path=db)["a"] == 1
+
+
+# ---------------------------------------------------------------- Review fixes: rejected Max HR & effective-gap parity
+
+def _confirmed_with_max(extra_curve, conf_max=192, rejected=0, lt2_offset=0):
+    base = EngineConfig(max_hr_default=conf_max, resting_hr_default=48)
+    pre = evaluate_hr_zones_full(ACTS, WELL, base, hr_curve_points=LT2_CURVE + extra_curve, reference_date=TODAY)
+    lt2 = pre["candidate_lt2_bpm"] - lt2_offset
+    cfg = EngineConfig(
+        max_hr_default=conf_max, resting_hr_default=48,
+        confirmed_lt1_bpm=min(pre["candidate_lt1_bpm"], lt2 - 7), confirmed_lt2_bpm=lt2,
+        confirmed_max_hr_bpm=conf_max, rejected_max_hr_bpm=rejected,
+        lt1_source="CONFIRMED", lthr_source="CONFIRMED",
+    )
+    return evaluate_hr_zones_full(ACTS, WELL, cfg, hr_curve_points=LT2_CURVE + extra_curve, reference_date=TODAY)
+
+
+def _peak(bpm):
+    return [{"window_days": 90, "duration_sec": 20, "bpm": float(bpm), "fetched_date": TODAY.isoformat()}]
+
+
+def test_rejected_sustained_max_hr_does_not_repropose_but_new_higher_peak_does():
+    res = _confirmed_with_max(_peak(204), conf_max=192, rejected=204)
+    assert res["max_hr_used"] == 192
+    assert res["pending_proposal"]["has_proposal"] is False
+
+    res_new = _confirmed_with_max(_peak(207), conf_max=192, rejected=204)
+    prop = res_new["pending_proposal"]
+    assert prop["has_proposal"] is True
+    assert prop["proposed_max_hr_bpm"] == 207
+
+
+@pytest.mark.parametrize("peak,rejected", [(204, 204), (193, 0)])
+def test_lt2_only_proposal_does_not_bundle_non_qualifying_max_hr(peak, rejected):
+    res = _confirmed_with_max(_peak(peak), conf_max=192, rejected=rejected, lt2_offset=6)
+    prop = res["pending_proposal"]
+    assert prop["has_proposal"] is True
+    assert prop["proposed_lt2_bpm"] != prop["current_lt2_bpm"]
+    assert prop["proposed_max_hr_bpm"] == 192
+    assert prop["max_hr_delta_bpm"] == 0
+    assert not any("Max HR" in r for r in prop["reasons"])
+
+
+def _save_peak(db_path, bpm):
+    DB.save_hr_curve_points(
+        [{"window_days": 90, "duration_sec": 20, "bpm": float(bpm), "fetched_date": date.today().isoformat()}],
+        db_path=db_path,
+    )
+    M._invalidate_state_cache()
+
+
+def _zones():
+    return M._get_engine_state(M.snapshot_config(M.cfg))[3]
+
+
+def test_lab_calibration_lowering_max_hr_rejects_current_sustained_peak(api_env):
+    _save_peak(api_env, 205)
+    _confirm(conf_max=205)
+    with M.CFG_LOCK:
+        M.cfg.max_hr_default = 205
+    M._invalidate_state_cache()
+    assert _zones()["sustained_max_hr_bpm"] == 205
+
+    M.update_calibration(_cal_req(max_hr_default=192))
+    zones = _zones()
+    assert zones["max_hr_used"] == 192
+    prop = zones["pending_proposal"]
+    assert not prop.get("has_proposal") or prop["proposed_max_hr_bpm"] == 192
+    assert M.cfg.rejected_max_hr_bpm == 205
+    assert DB.load_settings(api_env)["rejected_max_hr_bpm"] == 205
+
+    # LT-only apply leaves the lowered Max HR untouched
+    M.apply_zone_proposal(M.ZoneProposalApplyRequest(lt1_bpm=150, lt2_bpm=175))
+    assert M.cfg.confirmed_max_hr_bpm == 192
+    assert _zones()["max_hr_used"] == 192
+
+    # A genuinely new, higher sustained peak proposes again
+    _save_peak(api_env, 209)
+    prop_new = _zones()["pending_proposal"]
+    assert prop_new["has_proposal"] is True
+    assert prop_new["proposed_max_hr_bpm"] == 209
+
+    # Reset-to-AUTO for Max HR forgets the rejection
+    M.reset_zones_to_auto(M.ZoneResetRequest(lt1=False, lt2=False, max_hr=True))
+    assert M.cfg.rejected_max_hr_bpm == 0
+
+
+def test_apply_without_max_change_keeps_confirmed_max_hr(api_env):
+    _save_peak(api_env, 205)
+    _confirm(conf_max=192)
+    with M.CFG_LOCK:
+        M.cfg.max_hr_default = 192
+        M.cfg.rejected_max_hr_bpm = 205
+    M._invalidate_state_cache()
+    M.apply_zone_proposal(M.ZoneProposalApplyRequest(lt1_bpm=150, lt2_bpm=175))
+    assert M.cfg.confirmed_max_hr_bpm == 192
+    # An explicit Max HR in the request is still honoured
+    M.apply_zone_proposal(M.ZoneProposalApplyRequest(lt1_bpm=150, lt2_bpm=175, max_hr_bpm=196))
+    assert M.cfg.confirmed_max_hr_bpm == 196
+
+
+def test_calibration_single_override_validated_against_active_auto_threshold(api_env):
+    zones = _zones()
+    auto_lt1, auto_lt2 = zones["lt1_bpm"], zones["lt2_bpm"]
+    assert M.cfg.confirmed_lt1_bpm == 0 and M.cfg.confirmed_lt2_bpm == 0
+    with pytest.raises(HTTPException) as exc:
+        M.update_calibration(_cal_req(lthr_override_bpm=max(110, auto_lt1 + M.MIN_LT1_LT2_GAP_BPM - 1)))
+    assert exc.value.status_code == 400
+    with pytest.raises(HTTPException) as exc:
+        M.update_calibration(_cal_req(lt1_override_bpm=auto_lt2 - M.MIN_LT1_LT2_GAP_BPM + 1))
+    assert exc.value.status_code == 400
+    assert M.cfg.lthr_override_bpm == 0 and M.cfg.lt1_override_bpm == 0
+    res = M.update_calibration(_cal_req(lthr_override_bpm=auto_lt1 + M.MIN_LT1_LT2_GAP_BPM))
+    assert res["calibration"]["lthr_override_bpm"] == auto_lt1 + M.MIN_LT1_LT2_GAP_BPM
+
+
+def test_hr_test_logging_single_threshold_validated_against_active_opposite(api_env):
+    zones = _zones()
+    act_lt1, act_lt2 = zones["lt1_bpm"], zones["lt2_bpm"]
+    with pytest.raises(HTTPException) as exc:
+        M.log_hr_test_anchor(M.HrTestCreateRequest(test_date=date.today(), lt2_bpm=max(110, act_lt1 + 3)))
+    assert exc.value.status_code == 400
+    with pytest.raises(HTTPException) as exc:
+        M.log_hr_test_anchor(M.HrTestCreateRequest(test_date=date.today(), lt1_bpm=act_lt2 - 3))
+    assert exc.value.status_code == 400
+    assert not M.cfg.hr_test_anchors
+    res = M.log_hr_test_anchor(M.HrTestCreateRequest(test_date=date.today(), lt2_bpm=act_lt1 + M.MIN_LT1_LT2_GAP_BPM))
+    assert res["status"] == "LOGGED"
+
+
+def test_gap_constant_is_shared():
+    from backend import config, hr_zones
+    assert M.MIN_LT1_LT2_GAP_BPM is config.MIN_LT1_LT2_GAP_BPM
+    assert hr_zones.MIN_LT1_LT2_GAP_BPM == 7

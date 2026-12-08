@@ -18,7 +18,7 @@ from .config import (
     snapshot_config, resolve_day_constraint, normalize_date_overrides, VALID_SHOE_ROLES,
     normalize_next_quality_tss_modifier, VALID_HR_ZONE_MODELS, VALID_HR_TEST_TYPES,
     VALID_CALIBRATION_TEST_TYPES, normalize_hr_test_anchors, normalize_dismissed_zone_proposal,
-    normalize_scheduled_calibration_test, normalize_dismissed_calibration_prompts,
+    normalize_scheduled_calibration_test, normalize_dismissed_calibration_prompts, MIN_LT1_LT2_GAP_BPM,
 )
 from .models import DailyOverride, BacktestRequest, WellnessDay, RaceGoal, VALID_STATE_TAGS
 from .database import (
@@ -286,9 +286,6 @@ class ZoneResetRequest(BaseModel):
     max_hr: bool = True
 
 
-MIN_LT1_LT2_GAP_BPM = 7
-
-
 def _validate_lt1_lt2_pair(lt1: Optional[int], lt2: Optional[int]) -> None:
     """Unified LT1/LT2 guardrail for calibration, proposal apply, and HR test logging (HTTP 400)."""
     if lt1 is None or lt2 is None or int(lt1) <= 0 or int(lt2) <= 0:
@@ -298,6 +295,13 @@ def _validate_lt1_lt2_pair(lt1: Optional[int], lt2: Optional[int]) -> None:
             status_code=400,
             detail=f"LT2 ({int(lt2)} bpm) must be at least {MIN_LT1_LT2_GAP_BPM} bpm higher than LT1 ({int(lt1)} bpm).",
         )
+
+
+def _auto_threshold(zones: dict, key: str, override: int, confirmed: int) -> int:
+    """Automatic (non-override, non-confirmed) LT1/LT2 ('lt1' | 'lt2') from engine zone state."""
+    if int(override or 0) <= 0 and int(confirmed or 0) <= 0:
+        return int(zones.get(f"{key}_bpm") or 0)
+    return int(zones.get(f"candidate_{key}_bpm") or 0)
 
 
 def _reset_zone_baselines_locked(lt1: bool = True, lt2: bool = True, max_hr: bool = True) -> None:
@@ -312,6 +316,7 @@ def _reset_zone_baselines_locked(lt1: bool = True, lt2: bool = True, max_hr: boo
         cfg.lthr_source = "AUTO"
     if max_hr:
         cfg.confirmed_max_hr_bpm = 0
+        cfg.rejected_max_hr_bpm = 0
     if int(cfg.confirmed_lt1_bpm or 0) == 0 and int(cfg.confirmed_lt2_bpm or 0) == 0 and int(cfg.confirmed_max_hr_bpm or 0) == 0:
         cfg.confirmed_zones_updated_at = ""
     cfg.dismissed_zone_proposal = None
@@ -1323,6 +1328,15 @@ def simulate_today(req: SimulationRequest):
 
 @app.post("/api/calibration")
 def update_calibration(req: CalibrationRequest):
+    # Current engine state is needed to validate a single override against the active opposite threshold
+    # and to record the sustained peak a lowered Max HR rejects (computed outside CFG_LOCK, like apply).
+    needs_state = (not req.reset_zones_to_auto) and (
+        (req.lthr_override_bpm or 0) > 0
+        or (req.lt1_override_bpm or 0) > 0
+        or (req.lt1_override_bpm is None and int(cfg.lt1_override_bpm or 0) > 0)
+        or max(140, min(220, int(req.max_hr_default))) != int(cfg.max_hr_default)
+    )
+    cur_zones = _get_engine_state()[3] if needs_state else {}
     with CFG_LOCK:
         new_max_hr = max(140, min(220, int(req.max_hr_default)))
         max_hr_changed = new_max_hr != int(cfg.max_hr_default)
@@ -1335,9 +1349,12 @@ def update_calibration(req: CalibrationRequest):
             else:
                 new_lt1_ov = max(90, min(195, int(req.lt1_override_bpm))) if req.lt1_override_bpm > 0 else 0
             if new_lt1_ov > 0 or new_lt2_ov > 0:
+                # Validate against the effective opposite threshold: override > confirmed > active automatic
+                conf_lt1 = int(cfg.confirmed_lt1_bpm or 0)
+                conf_lt2 = int(cfg.confirmed_lt2_bpm or 0)
                 _validate_lt1_lt2_pair(
-                    new_lt1_ov or int(cfg.confirmed_lt1_bpm or 0),
-                    new_lt2_ov or int(cfg.confirmed_lt2_bpm or 0),
+                    new_lt1_ov or conf_lt1 or _auto_threshold(cur_zones, "lt1", cfg.lt1_override_bpm, conf_lt1),
+                    new_lt2_ov or conf_lt2 or _auto_threshold(cur_zones, "lt2", cfg.lthr_override_bpm, conf_lt2),
                 )
             if new_lt2_ov > 0:
                 cfg.lthr_source = "MANUAL"
@@ -1356,8 +1373,12 @@ def update_calibration(req: CalibrationRequest):
         cfg.max_hr_default = new_max_hr
         # An explicit Lab Calibration Max HR edit replaces the confirmed Max HR so lowering a bad optical
         # Max HR immediately updates active zones (confirmed Max HR otherwise wins via max(confirmed, default)).
+        # The sustained peak above the new value is remembered as rejected so it cannot re-propose.
         if max_hr_changed and (int(cfg.confirmed_lt1_bpm or 0) > 0 or int(cfg.confirmed_lt2_bpm or 0) > 0):
             cfg.confirmed_max_hr_bpm = new_max_hr
+            rejected_peak = int(cur_zones.get("sustained_max_hr_bpm") or 0)
+            if rejected_peak > new_max_hr:
+                cfg.rejected_max_hr_bpm = max(int(cfg.rejected_max_hr_bpm or 0), rejected_peak)
         zm = (req.hr_zone_model or "EMPIRICAL_LT1_LT2").strip().upper()
         cfg.hr_zone_model = zm if zm in VALID_HR_ZONE_MODELS else "EMPIRICAL_LT1_LT2"
         cfg.metabolic_chronic_floor = max(5.0, min(50.0, req.metabolic_chronic_floor))
@@ -1997,11 +2018,18 @@ def apply_zone_proposal(req: Optional[ZoneProposalApplyRequest] = None):
 
     raw_lt1 = payload.lt1_bpm if payload.lt1_bpm is not None else (prop.get("proposed_lt1_bpm") or cur_zones.get("candidate_lt1_bpm") or cur_zones.get("lt1_bpm"))
     raw_lt2 = payload.lt2_bpm if payload.lt2_bpm is not None else (prop.get("proposed_lt2_bpm") or cur_zones.get("candidate_lt2_bpm") or cur_zones.get("lt2_bpm"))
-    raw_max = payload.max_hr_bpm if payload.max_hr_bpm is not None else (prop.get("proposed_max_hr_bpm") or cur_zones.get("sustained_max_hr_bpm") or cur_zones.get("max_hr_used"))
+    # Max HR changes only when explicitly requested or when the proposal carries a qualifying Max HR change;
+    # an LT1/LT2-only apply must not restore a sustained peak the athlete rejected.
+    if payload.max_hr_bpm is not None:
+        raw_max = payload.max_hr_bpm
+    elif prop.get("has_proposal") and int(prop.get("max_hr_delta_bpm") or 0) != 0:
+        raw_max = prop.get("proposed_max_hr_bpm")
+    else:
+        raw_max = None
 
     lt1_val = int(round(float(raw_lt1)))
     lt2_val = int(round(float(raw_lt2)))
-    max_val = int(round(float(raw_max)))
+    max_val = int(round(float(raw_max))) if raw_max is not None else None
     if not (90 <= lt1_val <= 195) or not (110 <= lt2_val <= 215):
         raise HTTPException(status_code=400, detail="Invalid LT1/LT2 thresholds (require LT1 90..195 and LT2 110..215 bpm).")
     _validate_lt1_lt2_pair(lt1_val, lt2_val)
@@ -2028,7 +2056,12 @@ def apply_zone_proposal(req: Optional[ZoneProposalApplyRequest] = None):
         _validate_lt1_lt2_pair(lt1_ov or lt1_val, lt2_ov or lt2_val)
         cfg.confirmed_lt1_bpm = lt1_val
         cfg.confirmed_lt2_bpm = lt2_val
-        cfg.confirmed_max_hr_bpm = max(cfg.max_hr_default, min(225, max_val))
+        if max_val is not None:
+            cfg.confirmed_max_hr_bpm = max(cfg.max_hr_default, min(225, max_val))
+        elif int(cfg.confirmed_max_hr_bpm or 0) == 0:
+            # First confirmation: freeze the Max HR the active zones already use
+            frozen = int(cur_zones.get("max_hr_used") or cfg.max_hr_default)
+            cfg.confirmed_max_hr_bpm = max(cfg.max_hr_default, min(225, frozen))
         cfg.confirmed_zones_updated_at = date.today().isoformat()
         if lt1_ov == 0:
             cfg.lt1_source = "CONFIRMED"
@@ -2133,7 +2166,15 @@ def log_hr_test_anchor(req: HrTestCreateRequest):
         raise HTTPException(status_code=400, detail="LT1 must be between 90 and 195 bpm.")
     if req.lt2_bpm is not None and not (110 <= int(req.lt2_bpm) <= 215):
         raise HTTPException(status_code=400, detail="LT2 must be between 110 and 215 bpm.")
-    _validate_lt1_lt2_pair(req.lt1_bpm, req.lt2_bpm)
+    if req.lt1_bpm is not None and req.lt2_bpm is not None:
+        _validate_lt1_lt2_pair(req.lt1_bpm, req.lt2_bpm)
+    else:
+        # Single-threshold entry: check against the active opposite threshold (override > confirmed > auto)
+        cur_zones = _get_engine_state()[3]
+        _validate_lt1_lt2_pair(
+            req.lt1_bpm if req.lt1_bpm is not None else cur_zones.get("lt1_bpm"),
+            req.lt2_bpm if req.lt2_bpm is not None else cur_zones.get("lt2_bpm"),
+        )
 
     entry = {
         "id": f"test_{uuid.uuid4().hex[:8]}",

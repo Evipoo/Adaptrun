@@ -4,6 +4,9 @@ from dataclasses import dataclass, asdict, replace
 
 CFG_LOCK = threading.RLock()
 
+# Minimum LT1 -> LT2 separation (bpm) enforced by the zone engine and every zone-mutating API endpoint
+MIN_LT1_LT2_GAP_BPM = 7
+
 VALID_DAY_ROLES = {"AUTO", "PIN_LONG_RUN", "PIN_SPEEDWORK", "PIN_EASY", "UNAVAILABLE"}
 
 DEFAULT_DAY_CONSTRAINTS = {
@@ -28,6 +31,7 @@ PERSISTED_KEYS = {
     "confirmed_lt1_bpm",
     "confirmed_lt2_bpm",
     "confirmed_max_hr_bpm",
+    "rejected_max_hr_bpm",
     "confirmed_zones_updated_at",
     "dismissed_zone_proposal",
     "hr_test_anchors",
@@ -408,6 +412,7 @@ class EngineConfig:
     confirmed_lt1_bpm: int = 0              # Last explicitly confirmed active LT1 (propose-and-confirm)
     confirmed_lt2_bpm: int = 0              # Last explicitly confirmed active LT2 (propose-and-confirm)
     confirmed_max_hr_bpm: int = 0           # Last confirmed sustained Max HR
+    rejected_max_hr_bpm: int = 0            # Sustained peak the athlete rejected by lowering Max HR (only higher peaks re-propose)
     confirmed_zones_updated_at: str = ""    # ISO date when active zones were last confirmed
     dismissed_zone_proposal: dict = None    # {"lt1_bpm", "lt2_bpm", "dismissed_at"}
     hr_test_anchors: list = None            # Logged/detected lab & field HR tests
