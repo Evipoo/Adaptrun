@@ -343,6 +343,20 @@ def compute_athlete_state_vector(
                     last_quality_failed = True
                     break
 
+    max_run_30d_km = round(
+        max(
+            (
+                float(a.distance_km or 0.0)
+                for a in sanitized_activities
+                if a.sport_type in VALID_RUN_SPORTS
+                and a.activity_date < target_day
+                and 1 <= (target_day - a.activity_date).days <= 30
+            ),
+            default=0.0,
+        ),
+        2,
+    )
+
     week_prog = compute_week_progress(
         target_day, sanitized_activities, cfg,
         week_target_km=week_target_km,
@@ -354,6 +368,7 @@ def compute_athlete_state_vector(
     latest_m = upto_m[-1] if upto_m else (daily_metrics[-1] if daily_metrics else {})
     return {
         "target_day": target_day.isoformat(),
+        "max_run_30d_km": max_run_30d_km,
         "week_progress": week_prog,
         "stimulus_recency": {
             "days_since_long_run": d_long,
@@ -483,6 +498,19 @@ def select_optimal_workout(
     heavy_str_yest = bool(today_metrics.get("heavy_strength_yesterday", False)) and bool(getattr(cfg, "enable_heavy_strength_guard", True))
     last_q_failed = bool(fat.get("last_quality_failed", False))
 
+    # Proactive Frandsen (2025) 30-day single-session distance cap
+    spike_pct = float(getattr(cfg, "single_session_spike_pct", 0.15))
+    spike_min_km = float(getattr(cfg, "single_session_spike_min_km", 10.0))
+    raw_max_30d = state_vector.get("max_run_30d_km")
+    if raw_max_30d is None and today_metrics.get("prior_30d_max_run_km") is not None:
+        raw_max_30d = today_metrics.get("prior_30d_max_run_km")
+    if raw_max_30d is not None:
+        max_run_30d_km_val: Optional[float] = round(max(0.0, float(raw_max_30d)), 2)
+        max_single_session_km: Optional[float] = round(max(spike_min_km, max_run_30d_km_val * (1.0 + spike_pct)), 2)
+    else:
+        max_run_30d_km_val = None
+        max_single_session_km = None
+
     # Scheduled A/B Race Day lock & 48h pre-race shakeout (v4.2)
     ab_races = [r for r in (races or []) if str(getattr(r, "priority", "")).upper() in ("A", "B")]
     race_today = next((r for r in ab_races if r.race_date == target_day), None)
@@ -587,6 +615,8 @@ def select_optimal_workout(
             indoor_treadmill=indoor_treadmill,
             heat_acclimation_pct=heat_acclimation_pct,
             quality_tss_scale=quality_tss_scale if chosen in SPEEDWORK_TYPES else 1.0,
+            max_single_session_km=max_single_session_km,
+            max_run_30d_km=max_run_30d_km_val,
         )
         adaptation["tid_7d"] = tid_7d
         adaptation["week_progress"] = state_vector.get("week_progress")
@@ -1031,6 +1061,8 @@ def select_optimal_workout(
         indoor_treadmill=indoor_treadmill,
         heat_acclimation_pct=heat_acclimation_pct,
         quality_tss_scale=quality_tss_scale,
+        max_single_session_km=max_single_session_km,
+        max_run_30d_km=max_run_30d_km_val,
     )
     adaptation["week_progress"] = week_prog
 

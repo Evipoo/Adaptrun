@@ -2019,6 +2019,31 @@ def _weather_for_sim_day(weather_info: Optional[dict], sim_day: date) -> Optiona
     }
 
 
+def _init_rolling_max_run_hist(
+    today: date,
+    acts_by_day: Dict[date, List[SanitizedActivity]],
+    state_vector: Optional[dict],
+) -> List[float]:
+    """Builds the 30-day rolling daily max single-run distance history strictly prior to `today`."""
+    hist: List[float] = []
+    for back in range(30, 0, -1):
+        d_prev = today - timedelta(days=back)
+        day_max_km = max(
+            (
+                float(a.distance_km or 0.0)
+                for a in acts_by_day.get(d_prev, [])
+                if a.sport_type in VALID_RUN_SPORTS
+            ),
+            default=0.0,
+        )
+        hist.append(day_max_km)
+    if max(hist, default=0.0) == 0.0 and isinstance(state_vector, dict):
+        sv_max = state_vector.get("max_run_30d_km")
+        if sv_max is not None and float(sv_max) > 0.0:
+            hist[-1] = round(float(sv_max), 2)
+    return hist
+
+
 def build_14day_schedule(
     today_adaptation: dict,
     zones_info: dict,
@@ -2101,6 +2126,10 @@ def build_14day_schedule(
     acts_by_day: Dict[date, List[SanitizedActivity]] = {}
     for a in (sanitized_activities or []):
         acts_by_day.setdefault(a.activity_date, []).append(a)
+    daily_max_run_hist = _init_rolling_max_run_hist(today, acts_by_day, state_vector)
+    races_by_date_14d: Dict[date, List[RaceGoal]] = {}
+    for r in (races or []):
+        races_by_date_14d.setdefault(r.race_date, []).append(r)
     for back in range(7, 0, -1):
         d_prev = today - timedelta(days=back)
         l_m = m_m = h_m = 0.0
@@ -2162,8 +2191,10 @@ def build_14day_schedule(
             sim_loss_acwr = round(loss_ac7 / max(loss_ch21, 35.7), 2)
 
             sim_tid_7d = _tid_from_daily_deque(daily_tid_hist)
+            sim_max_run_30d_km = round(max(daily_max_run_hist[-30:], default=0.0), 2)
             sim_state = {
                 "target_day": d.isoformat(),
+                "max_run_30d_km": sim_max_run_30d_km,
                 "week_progress": day_wp,
                 "stimulus_recency": dict(sim_rec),
                 "tid_7d": sim_tid_7d,
@@ -2200,6 +2231,7 @@ def build_14day_schedule(
                 "ctl_ramp_7d": 2.0,
                 "ctl_ramp_exceeded": False,
                 "vol_ramp_exceeded": False,
+                "prior_30d_max_run_km": sim_max_run_30d_km,
                 "heavy_strength_yesterday": bool(i == 1 and today.isoformat() in set(getattr(sim_cfg, "strength_completed_dates", None) or [])),
                 "pa_hr_valid_pct": None,
                 "rtr_gate_active": sim_rtr_active,
@@ -2244,13 +2276,21 @@ def build_14day_schedule(
             sim_q_scale = 1.0
 
         est_tss, est_mech, est_tid = estimate_workout_load_and_tid(wtype, wo.get("duration_min", 0))
-        est_day_km = round((float(wo.get("duration_min", 0)) * 60.0) / max(200.0, sim_z2_sec_km), 1) if wtype not in ("REST", "COMPLETED_RUN") else 0.0
+        day_races_14d = races_by_date_14d.get(d, [])
+        race_dist_14d = day_races_14d[0].distance_km if day_races_14d else None
+        est_day_km = (
+            _estimate_workout_distance_km(wtype, wo.get("duration_min", 0), zones_info, race_distance_km=race_dist_14d)
+            if wtype not in ("REST", "COMPLETED_RUN")
+            else 0.0
+        )
         logged_today_runs = (
             [a for a in acts_by_day.get(d, []) if a.sport_type in VALID_RUN_SPORTS and float(a.duration_min or 0.0) > 0 and not str(a.activity_id or "").startswith("rpe_")]
             if i == 0 else []
         )
         if i == 0 and logged_today_runs:
             logged_today_km = round(sum(float(a.distance_km or 0.0) for a in logged_today_runs), 1)
+            logged_today_max_km = max((float(a.distance_km or 0.0) for a in logged_today_runs), default=0.0)
+            daily_max_run_hist.append(logged_today_max_km)
             sim_week_completed_km += logged_today_km
             act_l = act_m = act_h = 0.0
             for a in logged_today_runs:
@@ -2270,6 +2310,7 @@ def build_14day_schedule(
                 vert_hist.append(act_vert)
                 loss_hist.append(act_loss)
         else:
+            daily_max_run_hist.append(est_day_km)
             sim_week_completed_km += est_day_km
             if i == 0 and str(latest_m.get("date") or "") == d.isoformat():
                 # latest_m already decayed today with 0 logged runs: add est_tss without double-decaying or duplicating slot
@@ -2463,6 +2504,7 @@ def build_training_calendar(
         return 0.45 if day_n <= half_pt else 0.70
 
     daily_tid_hist: List[tuple] = []
+    daily_max_run_hist = _init_rolling_max_run_hist(today, acts_by_day, state_vector)
     for back in range(7, 0, -1):
         d_prev = today - timedelta(days=back)
         l_m = m_m = h_m = 0.0
@@ -2522,8 +2564,10 @@ def build_training_calendar(
             sim_loss_acwr = round(loss_ac7 / max(loss_ch21, 35.7), 2)
 
             sim_tid_7d = _tid_from_daily_deque(daily_tid_hist)
+            sim_max_run_30d_km = round(max(daily_max_run_hist[-30:], default=0.0), 2)
             sim_state = {
                 "target_day": d.isoformat(),
+                "max_run_30d_km": sim_max_run_30d_km,
                 "week_progress": day_wp,
                 "stimulus_recency": dict(sim_rec),
                 "tid_7d": sim_tid_7d,
@@ -2560,6 +2604,7 @@ def build_training_calendar(
                 "ctl_ramp_7d": 2.0,
                 "ctl_ramp_exceeded": False,
                 "vol_ramp_exceeded": False,
+                "prior_30d_max_run_km": sim_max_run_30d_km,
                 "heavy_strength_yesterday": bool(i == 1 and today.isoformat() in set(getattr(sim_cfg, "strength_completed_dates", None) or [])),
                 "pa_hr_valid_pct": None,
                 "rtr_gate_active": sim_rtr_active,
@@ -2615,6 +2660,8 @@ def build_training_calendar(
         )
         if i == 0 and logged_today_runs:
             logged_today_km = round(sum(float(a.distance_km or 0.0) for a in logged_today_runs), 1)
+            logged_today_max_km = max((float(a.distance_km or 0.0) for a in logged_today_runs), default=0.0)
+            daily_max_run_hist.append(logged_today_max_km)
             sim_week_completed_km += logged_today_km
             act_l = act_m = act_h = 0.0
             for a in logged_today_runs:
@@ -2633,6 +2680,7 @@ def build_training_calendar(
                 vert_hist.append(act_vert)
                 loss_hist.append(act_loss)
         else:
+            daily_max_run_hist.append(est_km if wtype not in ("REST", "COMPLETED_RUN") else 0.0)
             sim_week_completed_km += est_km
             if i == 0 and str(latest_m.get("date") or "") == d.isoformat():
                 sim_ctl = sim_ctl + alpha_ctl * est_tss

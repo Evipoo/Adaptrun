@@ -674,7 +674,7 @@ def compute_daily_metrics(
         spike_min_km = float(getattr(cfg, "single_session_spike_min_km", 10.0))
         long_run_spike_exceeded = (
             (prior_30d_max_run_km > 0.0)
-            and (today_max_run_km >= spike_min_km)
+            and (today_max_run_km > spike_min_km)
             and (today_max_run_km > prior_30d_max_run_km * (1.0 + spike_pct))
         )
         long_run_spike_recent = long_run_spike_exceeded or (idx > 0 and bool(rows[-1].get("long_run_spike_exceeded", False)))

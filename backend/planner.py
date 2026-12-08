@@ -330,6 +330,8 @@ def evaluate_daily_adaptation(
     indoor_treadmill: bool = False,
     heat_acclimation_pct: float = 0.0,
     quality_tss_scale: float = 1.0,
+    max_single_session_km: Optional[float] = None,
+    max_run_30d_km: Optional[float] = None,
 ) -> dict:
     """
     Core deterministic daily adaptation engine (v4.2).
@@ -506,6 +508,9 @@ def evaluate_daily_adaptation(
         else (int(cfg.max_weekday_run_min) if is_weekday else default_max_cap)
     )
     current_ctl = float(today_metrics["run_ctl"]) if today_metrics.get("run_ctl") is not None else float(today_metrics.get("ctl", 50.0))
+    eff_ref_30d_km = max_run_30d_km
+    if eff_ref_30d_km is None and max_single_session_km is not None and today_metrics.get("prior_30d_max_run_km") is not None:
+        eff_ref_30d_km = float(today_metrics["prior_30d_max_run_km"])
     workout = build_structured_workout(
         workout_type=adapted_type,
         zones_info=zones_info,
@@ -529,10 +534,33 @@ def evaluate_daily_adaptation(
         indoor_treadmill=indoor_treadmill,
         quality_tss_scale=quality_tss_scale,
         ctl_scale=CtlVolumeScale.from_config(cfg),
+        max_single_session_km=max_single_session_km,
+        max_run_30d_km=eff_ref_30d_km,
     )
-    if (workout.get("scaling") or {}).get("quality_tss_applied"):
-        pct_red = int(round((1.0 - float((workout["scaling"].get("quality_tss_scale") or 1.0))) * 100.0))
+    wo_scaling = workout.get("scaling") or {}
+    if wo_scaling.get("quality_tss_applied"):
+        pct_red = int(round((1.0 - float((wo_scaling.get("quality_tss_scale") or 1.0))) * 100.0))
         triggers.append(f"Quality Load Adjustment (-{pct_red}% Target TSS from Rep-Split Debrief applied to main set).")
+    if wo_scaling.get("frandsen_cap_applied"):
+        cap_km = wo_scaling.get("frandsen_max_session_km")
+        ref_km = wo_scaling.get("frandsen_ref_30d_km")
+        uncapped_m = wo_scaling.get("frandsen_uncapped_min")
+        capped_m = workout.get("duration_min")
+        if ref_km is not None and float(ref_km) > 0:
+            triggers.append(
+                f"Frandsen 30d Single-Session Cap: trimmed {adapted_type} from {uncapped_m}m to {capped_m}m "
+                f"(<= {float(cap_km):.1f} km vs {float(ref_km):.1f} km 30d longest run)."
+            )
+        elif ref_km is not None:
+            triggers.append(
+                f"Frandsen 30d Single-Session Cap: trimmed {adapted_type} from {uncapped_m}m to {capped_m}m "
+                f"(<= {float(cap_km):.1f} km cold-start floor; 0.0 km 30d longest run)."
+            )
+        else:
+            triggers.append(
+                f"Frandsen 30d Single-Session Cap: trimmed {adapted_type} from {uncapped_m}m to {capped_m}m "
+                f"(<= {float(cap_km):.1f} km proactive single-session cap)."
+            )
     return {
         "date": today_metrics["date"],
         "planned_type": planned_type,
@@ -675,6 +703,8 @@ def build_structured_workout(
     indoor_treadmill: bool = False,
     quality_tss_scale: float = 1.0,
     ctl_scale: Optional[CtlVolumeScale] = None,
+    max_single_session_km: Optional[float] = None,
+    max_run_30d_km: Optional[float] = None,
 ) -> dict:
     wo = _build_structured_workout_core(
         workout_type=workout_type,
@@ -699,6 +729,8 @@ def build_structured_workout(
         indoor_treadmill=indoor_treadmill,
         quality_tss_scale=quality_tss_scale,
         ctl_scale=ctl_scale,
+        max_single_session_km=max_single_session_km,
+        max_run_30d_km=max_run_30d_km,
     )
     if indoor_treadmill and (workout_type or "").upper() != "REST":
         wtype_u = (workout_type or "").upper()
@@ -745,6 +777,8 @@ def _build_structured_workout_core(
     indoor_treadmill: bool = False,
     quality_tss_scale: float = 1.0,
     ctl_scale: Optional[CtlVolumeScale] = None,
+    max_single_session_km: Optional[float] = None,
+    max_run_30d_km: Optional[float] = None,
 ) -> dict:
     """
     CTL-, Macrocycle-Volume-, Race-Distance-, Phase-, and Heat-Scaled Dynamic Workout Generator (v4.2).
@@ -833,6 +867,9 @@ def _build_structured_workout_core(
             scaled = reps_val - 1
         return max(min_r, scaled)
 
+    frandsen_cap_km = float(max_single_session_km) if (max_single_session_km is not None and float(max_single_session_km) > 0) else None
+    frandsen_ref_30d_km = round(max(0.0, float(max_run_30d_km)), 2) if max_run_30d_km is not None else None
+
     scaling_meta = {
         "current_ctl": round(current_ctl, 1),
         "target_race_distance_km": round(dist_km, 1),
@@ -848,7 +885,24 @@ def _build_structured_workout_core(
         "target_race_terrain": (target_race_terrain or "ROAD").upper(),
         "quality_tss_scale": round(q_tss_scale, 2),
         "quality_tss_applied": q_tss_applicable,
+        "frandsen_cap_applied": False,
+        "frandsen_max_session_km": round(frandsen_cap_km, 2) if frandsen_cap_km is not None else None,
+        "frandsen_ref_30d_km": frandsen_ref_30d_km,
     }
+
+    def _apply_frandsen_cap(uncapped_min: int, eff_pace_sec_km: float) -> int:
+        if frandsen_cap_km is None or wtype not in ("LONG_RUN", "RACE_PACE_LONG", "B2B_FATIGUE_RUN"):
+            return uncapped_min
+        raw_cap_min = km_to_min(frandsen_cap_km, max(180.0, eff_pace_sec_km))
+        # Floor to 5-min increment so prescribed distance stays <= max_single_session_km
+        cap_min_5 = max(20, int(raw_cap_min // 5) * 5)
+        if uncapped_min > cap_min_5:
+            scaling_meta["frandsen_cap_applied"] = True
+            scaling_meta["frandsen_max_session_km"] = round(frandsen_cap_km, 2)
+            scaling_meta["frandsen_ref_30d_km"] = frandsen_ref_30d_km
+            scaling_meta["frandsen_uncapped_min"] = int(uncapped_min)
+            return cap_min_5
+        return uncapped_min
 
     is_trail_focus = (
         (
@@ -1230,6 +1284,7 @@ def _build_structured_workout_core(
         base_b2b = 115.0 if dist_km >= 66.0 else 90.0
         b2b_hi = 150 if dist_km >= 66.0 else 115
         total_min = _round5(base_b2b * max(0.85, min(1.25, week_vol_factor)), 70, min(b2b_hi, dur_cap))
+        total_min = _apply_frandsen_cap(total_min, z2_sec_km)
         wu_min = 5 if total_min <= 35 else 10
         main_min = max(15, total_min - wu_min)
         total_min = wu_min + main_min
@@ -1261,6 +1316,8 @@ def _build_structured_workout_core(
             total_min = _round5(km_to_min(float(day_target_km), blend_p), 50, min(lr_ceiling, dur_cap))
         else:
             total_min = _round5(base_long * ctl_factor * phase_mult * week_vol_factor, 65, min(lr_ceiling, dur_cap))
+        rpl_cap_pace = z2_sec_km * 0.65 + z3_sec_km * 0.35
+        total_min = _apply_frandsen_cap(total_min, rpl_cap_pace)
         mp_zone = "Z3" if dist_km >= 35.0 else "Z4"
         if dist_km >= 35.0 and total_min >= 110:
             blocks = 3 if (dist_km >= 55.0 and total_min >= 150) else 2
@@ -1322,6 +1379,16 @@ def _build_structured_workout_core(
         total_min = _round5(km_to_min(float(day_target_km), z2_sec_km), 45, min(lr_ceiling, dur_cap))
     else:
         total_min = _round5(base_long * ctl_factor * phase_mult * week_vol_factor, 60, min(lr_ceiling, dur_cap))
+
+    is_prog_lr = phase_bucket in ("BUILD", "PEAK") and not is_deload and dist_km >= 18.0 and total_min >= 85
+    lr_cap_pace = (z2_sec_km * 0.80 + z3_sec_km * 0.20) if is_prog_lr else z2_sec_km
+    capped_lr_min = _apply_frandsen_cap(total_min, lr_cap_pace)
+    if is_prog_lr and capped_lr_min < 85:
+        scaling_meta["frandsen_cap_applied"] = False
+        scaling_meta.pop("frandsen_uncapped_min", None)
+        total_min = _apply_frandsen_cap(total_min, z2_sec_km)
+    else:
+        total_min = capped_lr_min
 
     if phase_bucket in ("BUILD", "PEAK") and not is_deload and dist_km >= 18.0 and total_min >= 85:
         z3_min = 30 if (phase_bucket == "PEAK" and dist_km >= 35.0 and total_min >= 115) else (20 if phase_bucket == "PEAK" else 15)
