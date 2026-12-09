@@ -266,25 +266,45 @@ VENV_PIP="$VENV_DIR/bin/pip"
 
 "$VENV_PY" -m pip install --upgrade pip wheel
 
+# Pure-Python runtime deps only: requirements.txt asks for uvicorn[standard],
+# whose uvloop/httptools/watchfiles have no Android wheels and fail to build.
+# Keep in sync with requirements-termux.txt (used when the clone predates it).
+TERMUX_FALLBACK_DEPS=("fastapi>=0.112.0" "uvicorn>=0.30.0" "pydantic>=2.7.0" "python-multipart>=0.0.9")
+PIP_CONSTRAINTS="$VENV_DIR/termux-constraints.txt"
+
+# $1 = "pin" to hold pydantic-core at the prebuilt TUR version (if installed),
+# so pip picks a pydantic release that matches it instead of compiling a new core.
 install_python_deps() {
   local pip_args=(install --prefer-binary)
   if [ -n "${ADAPTRUN_WHEEL_INDEX:-}" ]; then
     pip_args+=(--extra-index-url "$ADAPTRUN_WHEEL_INDEX")
   fi
-  if [ -f "$APP_DIR/requirements.txt" ]; then
-    "$VENV_PIP" "${pip_args[@]}" -r "$APP_DIR/requirements.txt"
+  if [ "${1:-}" = "pin" ]; then
+    local core_version
+    core_version="$("$VENV_PY" -c 'import pydantic_core; print(pydantic_core.__version__)' 2>/dev/null || true)"
+    if [ -n "$core_version" ]; then
+      log "Using prebuilt pydantic-core $core_version from Termux."
+      printf 'pydantic-core==%s\n' "$core_version" >"$PIP_CONSTRAINTS"
+      pip_args+=(-c "$PIP_CONSTRAINTS")
+    fi
+  fi
+  if [ -f "$APP_DIR/requirements-termux.txt" ]; then
+    "$VENV_PIP" "${pip_args[@]}" -r "$APP_DIR/requirements-termux.txt"
   else
-    "$VENV_PIP" "${pip_args[@]}" fastapi uvicorn python-multipart pydantic
+    "$VENV_PIP" "${pip_args[@]}" "${TERMUX_FALLBACK_DEPS[@]}"
   fi
 }
 
 log "Installing Python dependencies (preferring prebuilt packages/wheels)..."
-if ! install_python_deps; then
-  warn "Prebuilt install failed (likely pydantic-core build needed). Installing Rust toolchain fallback..."
+if ! install_python_deps pin; then
+  warn "Prebuilt install failed (pydantic-core needs compiling). Installing Rust toolchain fallback (this can take a while)..."
   pkg install -y rust binutils clang make pkg-config
   export ANDROID_API_LEVEL
   ANDROID_API_LEVEL="$(getprop ro.build.version.sdk 2>/dev/null || echo 24)"
-  install_python_deps
+  if ! install_python_deps; then
+    err "Python dependency install failed. Scroll up to the first 'Building wheel for <package>' error to see which package could not be built."
+    exit 1
+  fi
 fi
 
 # 6. Auto-import database from Android Downloads
@@ -566,8 +586,16 @@ cd "$APP_DIR"
 git fetch --all --prune
 git pull --ff-only
 
-if [ -f "$APP_DIR/requirements.txt" ]; then
-  "$APP_DIR/.venv/bin/pip" install --prefer-binary -r "$APP_DIR/requirements.txt"
+# Termux-safe deps only (see requirements-termux.txt); hold the prebuilt
+# pydantic-core so an update never triggers a Rust build.
+pip_args=(install --prefer-binary)
+core_version="$("$APP_DIR/.venv/bin/python" -c 'import pydantic_core; print(pydantic_core.__version__)' 2>/dev/null || true)"
+if [ -n "$core_version" ]; then
+  printf 'pydantic-core==%s\n' "$core_version" >"$APP_DIR/.venv/termux-constraints.txt"
+  pip_args+=(-c "$APP_DIR/.venv/termux-constraints.txt")
+fi
+if [ -f "$APP_DIR/requirements-termux.txt" ]; then
+  "$APP_DIR/.venv/bin/pip" "${pip_args[@]}" -r "$APP_DIR/requirements-termux.txt"
 fi
 
 "$APP_DIR/.venv/bin/python" -c "import backend.main"
