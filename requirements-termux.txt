@@ -1,0 +1,13 @@
+# Runtime dependencies for Termux/Android (used by install-termux.sh).
+# PyPI publishes no Android wheels for compiled packages, so anything with a
+# C/Rust extension has to build on the phone. Keep this list pure-Python:
+#   - plain `uvicorn`, not `uvicorn[standard]` (uvloop/httptools/watchfiles
+#     don't build on Termux and AdaptRun uses none of them)
+#   - fastapi>=0.112: 0.111.x pulled uvicorn[standard] back in via fastapi-cli
+#   - pydantic-core comes prebuilt from Termux's TUR repo; the installer pins
+#     it with a constraint so pip picks a pydantic that matches it
+# Keep in sync with TERMUX_FALLBACK_DEPS in install-termux.sh.
+fastapi>=0.112.0
+uvicorn>=0.30.0
+pydantic>=2.7.0
+python-multipart>=0.0.9
