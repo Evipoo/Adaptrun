@@ -1,6 +1,6 @@
 # Tasks: Stretches Section Rework
 
-Source plan: `tasks/plan.md` | Source spec: `docs/stretches-rework-design.md`
+Source plan: `docs/archive/stretches-rework-plan.md` | Source spec: `docs/stretches-rework-design.md`
 
 ---
 
