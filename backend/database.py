@@ -13,6 +13,16 @@ from .models import ActivityIn, WellnessDay, RaceGoal, PrescriptionRecord, VALID
 
 DB_PATH = os.getenv("ADAPTRUN_DB_PATH", "adaptrun.db")
 
+
+def resolve_db_path(db_path: Optional[str] = None) -> str:
+    """Return `db_path`, or the module's current DB_PATH when None.
+
+    Defaults are resolved at call time (not import time) so tests and tools that
+    repoint `database.DB_PATH` after import are honoured by every helper.
+    """
+    return DB_PATH if db_path is None else db_path
+
+
 _DB_VERSION_LOCK = threading.RLock()
 _DB_VERSION = 0
 
@@ -26,14 +36,16 @@ def _bump_db_version() -> int:
         _DB_VERSION += 1
         return _DB_VERSION
 
-def get_conn(db_path: str = DB_PATH) -> sqlite3.Connection:
+def get_conn(db_path: Optional[str] = None) -> sqlite3.Connection:
+    db_path = resolve_db_path(db_path)
     conn = sqlite3.connect(db_path, timeout=15.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=15000;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     return conn
 
-def init_db(db_path: str = DB_PATH) -> None:
+def init_db(db_path: Optional[str] = None) -> None:
+    db_path = resolve_db_path(db_path)
     parent = os.path.dirname(os.path.abspath(db_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -257,7 +269,7 @@ def _upsert_activities_cur(cur: sqlite3.Cursor, activities: List[ActivityIn], ov
     return saved_count
 
 
-def save_activities(activities: List[ActivityIn], db_path: str = DB_PATH, overwrite_feedback: bool = False) -> int:
+def save_activities(activities: List[ActivityIn], db_path: Optional[str] = None, overwrite_feedback: bool = False) -> int:
     """
     Upserts activities with:
     - Local RPE/expected_rpe/failed_workout/injury_flag/[niggle] preservation when overwrite_feedback=False.
@@ -265,6 +277,7 @@ def save_activities(activities: List[ActivityIn], db_path: str = DB_PATH, overwr
     - Cross-source fuzzy deduplication (same date + sport + duration ±5%/1.5m + distance ±5%/0.25km),
       preferring native Intervals.icu IDs over `csv_*` IDs.
     """
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         cur = conn.cursor()
@@ -278,7 +291,8 @@ def save_activities(activities: List[ActivityIn], db_path: str = DB_PATH, overwr
     _bump_db_version()
     return saved_count
 
-def load_activities(db_path: str = DB_PATH) -> List[ActivityIn]:
+def load_activities(db_path: Optional[str] = None) -> List[ActivityIn]:
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         rows = conn.execute("SELECT payload FROM activities ORDER BY activity_date ASC").fetchall()
@@ -315,7 +329,7 @@ def _upsert_wellness_cur(cur: sqlite3.Cursor, days: List[WellnessDay], overwrite
         )
     return len(days)
 
-def save_wellness(days: List[WellnessDay], db_path: str = DB_PATH, overwrite_tags: bool = False) -> int:
+def save_wellness(days: List[WellnessDay], db_path: Optional[str] = None, overwrite_tags: bool = False) -> int:
     """
     Upserts wellness days into SQLite.
     Merges non-None fields onto any existing row so partial patches never clobber existing HRV/RHR/sleep.
@@ -323,6 +337,7 @@ def save_wellness(days: List[WellnessDay], db_path: str = DB_PATH, overwrite_tag
     existing non-NORMAL state_tag (INJURY, ILLNESS, TRAVEL, OFF_SEASON, SYNC_GAP) and notes
     if the incoming row carries state_tag='NORMAL'. Explicit /api/state-tag calls pass overwrite_tags=True.
     """
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         cur = conn.cursor()
@@ -336,8 +351,9 @@ def save_wellness(days: List[WellnessDay], db_path: str = DB_PATH, overwrite_tag
     _bump_db_version()
     return n
 
-def set_state_tag_atomic(target_day: date, state_tag: str, notes: str = "", db_path: str = DB_PATH) -> WellnessDay:
+def set_state_tag_atomic(target_day: date, state_tag: str, notes: str = "", db_path: Optional[str] = None) -> WellnessDay:
     """Atomically updates state_tag and notes on a wellness day inside BEGIN IMMEDIATE without losing biometric fields."""
+    db_path = resolve_db_path(db_path)
     day_iso = target_day.isoformat()
     clean_tag = (state_tag or "NORMAL").strip().upper()
     conn = get_conn(db_path)
@@ -364,7 +380,8 @@ def set_state_tag_atomic(target_day: date, state_tag: str, notes: str = "", db_p
     _bump_db_version()
     return w
 
-def load_wellness(db_path: str = DB_PATH) -> List[WellnessDay]:
+def load_wellness(db_path: Optional[str] = None) -> List[WellnessDay]:
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         rows = conn.execute("SELECT payload FROM wellness ORDER BY day ASC").fetchall()
@@ -372,7 +389,8 @@ def load_wellness(db_path: str = DB_PATH) -> List[WellnessDay]:
         conn.close()
     return [WellnessDay.model_validate_json(r["payload"]) for r in rows]
 
-def save_races(races: List[RaceGoal], db_path: str = DB_PATH) -> None:
+def save_races(races: List[RaceGoal], db_path: Optional[str] = None) -> None:
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         cur = conn.cursor()
@@ -389,8 +407,9 @@ def save_races(races: List[RaceGoal], db_path: str = DB_PATH) -> None:
         conn.close()
     _bump_db_version()
 
-def prune_missing_icu_races(oldest_date: date, newest_date: date, kept_race_ids: set, db_path: str = DB_PATH) -> int:
+def prune_missing_icu_races(oldest_date: date, newest_date: date, kept_race_ids: set, db_path: Optional[str] = None) -> int:
     """Removes stale `icu_race_*` rows inside `[oldest_date, newest_date]` that were deleted upstream."""
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     deleted = 0
     try:
@@ -421,7 +440,8 @@ def prune_missing_icu_races(oldest_date: date, newest_date: date, kept_race_ids:
         _bump_db_version()
     return deleted
 
-def load_races(db_path: str = DB_PATH) -> List[RaceGoal]:
+def load_races(db_path: Optional[str] = None) -> List[RaceGoal]:
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         rows = conn.execute("SELECT payload FROM races").fetchall()
@@ -431,7 +451,8 @@ def load_races(db_path: str = DB_PATH) -> List[RaceGoal]:
     races.sort(key=lambda r: r.race_date)
     return races
 
-def get_race(race_id: str, db_path: str = DB_PATH) -> Optional[RaceGoal]:
+def get_race(race_id: str, db_path: Optional[str] = None) -> Optional[RaceGoal]:
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         row = conn.execute("SELECT payload FROM races WHERE race_id = ?", (race_id,)).fetchone()
@@ -441,7 +462,8 @@ def get_race(race_id: str, db_path: str = DB_PATH) -> Optional[RaceGoal]:
         return None
     return RaceGoal.model_validate_json(row["payload"])
 
-def delete_race(race_id: str, db_path: str = DB_PATH) -> None:
+def delete_race(race_id: str, db_path: Optional[str] = None) -> None:
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         conn.execute("DELETE FROM races WHERE race_id = ?", (race_id,))
@@ -458,7 +480,8 @@ def delete_race(race_id: str, db_path: str = DB_PATH) -> None:
     _bump_db_version()
 
 
-def save_race_course(race_id: str, course_payload: dict, db_path: str = DB_PATH) -> None:
+def save_race_course(race_id: str, course_payload: dict, db_path: Optional[str] = None) -> None:
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         conn.execute(
@@ -477,7 +500,8 @@ def save_race_course(race_id: str, course_payload: dict, db_path: str = DB_PATH)
     _bump_db_version()
 
 
-def load_race_course(race_id: str, db_path: str = DB_PATH) -> Optional[dict]:
+def load_race_course(race_id: str, db_path: Optional[str] = None) -> Optional[dict]:
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         row = conn.execute("SELECT payload FROM race_courses WHERE race_id = ?", (str(race_id),)).fetchone()
@@ -493,7 +517,8 @@ def load_race_course(race_id: str, db_path: str = DB_PATH) -> Optional[dict]:
         return None
 
 
-def delete_race_course(race_id: str, db_path: str = DB_PATH) -> None:
+def delete_race_course(race_id: str, db_path: Optional[str] = None) -> None:
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         conn.execute("DELETE FROM race_courses WHERE race_id = ?", (str(race_id),))
@@ -507,8 +532,9 @@ def delete_race_course(race_id: str, db_path: str = DB_PATH) -> None:
         conn.close()
     _bump_db_version()
 
-def save_settings(settings_dict: dict, db_path: str = DB_PATH) -> None:
+def save_settings(settings_dict: dict, db_path: Optional[str] = None) -> None:
     """Persists all settings keys atomically inside one BEGIN IMMEDIATE write transaction."""
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -526,7 +552,8 @@ def save_settings(settings_dict: dict, db_path: str = DB_PATH) -> None:
         conn.close()
     _bump_db_version()
 
-def load_settings(db_path: str = DB_PATH) -> dict:
+def load_settings(db_path: Optional[str] = None) -> dict:
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         rows = conn.execute("SELECT key, value FROM settings").fetchall()
@@ -547,8 +574,9 @@ def log_post_run_feedback(
     failed_workout: bool = False,
     injury_flag: bool = False,
     niggle_notes: str = "",
-    db_path: str = DB_PATH,
+    db_path: Optional[str] = None,
 ) -> dict:
+    db_path = resolve_db_path(db_path)
     day_iso = target_date.isoformat()
     conn = get_conn(db_path)
     try:
@@ -607,7 +635,8 @@ def log_post_run_feedback(
     _bump_db_version()
     return {"updated_activity_id": updated_id, "date": day_iso}
 
-def save_prescriptions(prescriptions: List[PrescriptionRecord], db_path: str = DB_PATH) -> int:
+def save_prescriptions(prescriptions: List[PrescriptionRecord], db_path: Optional[str] = None) -> int:
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         cur = conn.cursor()
@@ -625,7 +654,8 @@ def save_prescriptions(prescriptions: List[PrescriptionRecord], db_path: str = D
     _bump_db_version()
     return len(prescriptions)
 
-def load_prescriptions(db_path: str = DB_PATH) -> List[PrescriptionRecord]:
+def load_prescriptions(db_path: Optional[str] = None) -> List[PrescriptionRecord]:
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         rows = conn.execute("SELECT payload FROM prescriptions ORDER BY day ASC").fetchall()
@@ -635,8 +665,9 @@ def load_prescriptions(db_path: str = DB_PATH) -> List[PrescriptionRecord]:
 
 
 
-def save_pace_curve_points(points: List[dict], db_path: str = DB_PATH) -> int:
+def save_pace_curve_points(points: List[dict], db_path: Optional[str] = None) -> int:
     """Replaces persisted Intervals.icu pace-curve anchor points in SQLite."""
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     saved = 0
     try:
@@ -666,7 +697,8 @@ def save_pace_curve_points(points: List[dict], db_path: str = DB_PATH) -> int:
     _bump_db_version()
     return saved
 
-def load_pace_curve_points(db_path: str = DB_PATH) -> List[dict]:
+def load_pace_curve_points(db_path: Optional[str] = None) -> List[dict]:
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         rows = conn.execute(
@@ -689,7 +721,8 @@ def load_pace_curve_points(db_path: str = DB_PATH) -> List[dict]:
 
 def save_hr_curve_points(points: List[dict], db_path: Optional[str] = None) -> int:
     """Replaces persisted Intervals.icu HR-curve anchor points in SQLite."""
-    conn = get_conn(DB_PATH if db_path is None else db_path)
+    db_path = resolve_db_path(db_path)
+    conn = get_conn(db_path)
     saved = 0
     try:
         cur = conn.cursor()
@@ -731,7 +764,8 @@ def save_hr_curve_points(points: List[dict], db_path: Optional[str] = None) -> i
 
 
 def load_hr_curve_points(db_path: Optional[str] = None) -> List[dict]:
-    conn = get_conn(DB_PATH if db_path is None else db_path)
+    db_path = resolve_db_path(db_path)
+    conn = get_conn(db_path)
     try:
         rows = conn.execute(
             "SELECT window_days, duration_sec, bpm, activity_id, fetched_date FROM hr_curves ORDER BY window_days ASC, duration_sec ASC"
@@ -758,9 +792,10 @@ def save_activity_streams(streams: List[dict], db_path: Optional[str] = None) ->
     Items carrying a numeric `pa_hr_decoupling` (stream-computed) also fill the stored activity row's missing
     `pa_hr_decoupling` in the same transaction; existing upstream values are never overwritten.
     """
+    db_path = resolve_db_path(db_path)
     if not streams:
         return 0
-    conn = get_conn(DB_PATH if db_path is None else db_path)
+    conn = get_conn(db_path)
     saved = 0
     try:
         cur = conn.cursor()
@@ -825,7 +860,8 @@ def _fill_missing_pahr_cur(cur: sqlite3.Cursor, activity_id: str, pa_hr_pct: flo
 
 def load_activity_streams(cutoff_date: Optional[date] = None, db_path: Optional[str] = None) -> Dict[str, dict]:
     """Returns `{activity_id: stream_payload_dict}` for cached status='OK' streams."""
-    conn = get_conn(DB_PATH if db_path is None else db_path)
+    db_path = resolve_db_path(db_path)
+    conn = get_conn(db_path)
     try:
         if cutoff_date is not None:
             rows = conn.execute(
@@ -853,7 +889,8 @@ def load_activity_streams(cutoff_date: Optional[date] = None, db_path: Optional[
 
 def load_cached_stream_ids(db_path: Optional[str] = None, include_unavailable: bool = True) -> set:
     """Returns activity IDs already cached (optionally filtering out UNAVAILABLE negative markers)."""
-    conn = get_conn(DB_PATH if db_path is None else db_path)
+    db_path = resolve_db_path(db_path)
+    conn = get_conn(db_path)
     try:
         if include_unavailable:
             rows = conn.execute("SELECT activity_id FROM activity_streams").fetchall()
@@ -868,9 +905,10 @@ def load_cached_stream_ids(db_path: Optional[str] = None, include_unavailable: b
 
 def prune_old_activity_streams(keep_days: int = STREAM_RETENTION_DAYS, db_path: Optional[str] = None, today_ref: Optional[date] = None) -> int:
     """Deletes cached streams older than `keep_days` to bound SQLite storage."""
+    db_path = resolve_db_path(db_path)
     ref_d = today_ref or date.today()
     cutoff = (ref_d - timedelta(days=max(30, int(keep_days)))).isoformat()
-    conn = get_conn(DB_PATH if db_path is None else db_path)
+    conn = get_conn(db_path)
     deleted = 0
     try:
         cur = conn.execute("DELETE FROM activity_streams WHERE activity_date < ?", (cutoff,))
@@ -888,12 +926,13 @@ def prune_old_activity_streams(keep_days: int = STREAM_RETENTION_DAYS, db_path: 
         _bump_db_version()
     return deleted
 
-def create_sqlite_backup(dest_path: str, db_path: str = DB_PATH, scrub_secrets: bool = True) -> str:
+def create_sqlite_backup(dest_path: str, db_path: Optional[str] = None, scrub_secrets: bool = True) -> str:
     """
     Creates a WAL-safe atomic SQLite snapshot using sqlite3.Connection.backup().
     When scrub_secrets=True (default), removes plaintext credentials (intervals_api_key,
     notification_webhook_url) from the backup copy's settings table so exported/archived DBs never leak secrets.
     """
+    db_path = resolve_db_path(db_path)
     parent = os.path.dirname(os.path.abspath(dest_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -939,7 +978,7 @@ def inspect_sqlite_counts(db_path: str) -> dict:
 def restore_sqlite_from_path(
     src_path: str,
     backup_dir: str,
-    db_path: str = DB_PATH,
+    db_path: Optional[str] = None,
     source_label: Optional[str] = None,
 ) -> dict:
     """
@@ -952,6 +991,7 @@ def restore_sqlite_from_path(
     4. Atomically copies the backup via `sqlite3.Connection.backup()`, ensures WAL & newer tables
        via `init_db(db_path)`, and bumps `_DB_VERSION`.
     """
+    db_path = resolve_db_path(db_path)
     if not src_path or not os.path.isfile(src_path):
         raise FileNotFoundError(f"Backup file '{source_label or src_path}' not found.")
     if db_path and os.path.abspath(src_path) == os.path.abspath(db_path):
@@ -1033,13 +1073,14 @@ def restore_sqlite_from_path(
 def restore_sqlite_backup(
     backup_filename: str,
     backup_dir: str,
-    db_path: str = DB_PATH,
+    db_path: Optional[str] = None,
 ) -> dict:
     """
     Safely restores a rolling SQLite backup into `db_path`:
     1. Rejects path traversal; resolves strictly inside `backup_dir`.
     2. Delegates validation, safety snapshot, secret preservation, and atomic copy to `restore_sqlite_from_path`.
     """
+    db_path = resolve_db_path(db_path)
     clean_name = os.path.basename(str(backup_filename or "").strip())
     if not clean_name or clean_name != str(backup_filename or "").strip() or not clean_name.endswith(".db"):
         raise ValueError("Invalid backup filename.")
@@ -1053,9 +1094,10 @@ def create_rolling_backup(
     backup_dir: str,
     keep: int = 4,
     prefix: str = "backup",
-    db_path: str = DB_PATH,
+    db_path: Optional[str] = None,
 ) -> Optional[str]:
     """Writes a timestamped atomic SQLite backup (via .tmp + os.replace) and prunes oldest backups beyond `keep`."""
+    db_path = resolve_db_path(db_path)
     if not db_path or not os.path.exists(db_path):
         return None
     os.makedirs(backup_dir, exist_ok=True)
@@ -1094,8 +1136,9 @@ def create_rolling_backup(
 _SEED_ACT_RE = re.compile(r"^act_\d+_(ride|str|thr|easy|long)$")
 _SEED_RACE_IDS = {"r1", "r2", "r3"}
 
-def has_only_seed_data(db_path: str = DB_PATH) -> bool:
+def has_only_seed_data(db_path: Optional[str] = None) -> bool:
     """Returns True if the database contains only synthetic seed records (no user/synced data)."""
+    db_path = resolve_db_path(db_path)
     if not db_path or not os.path.exists(db_path):
         return False
     conn = get_conn(db_path)
@@ -1117,7 +1160,8 @@ def has_only_seed_data(db_path: str = DB_PATH) -> bool:
         return False
     return True
 
-def clear_all_training_data(db_path: str = DB_PATH, clear_seed_races: bool = False) -> None:
+def clear_all_training_data(db_path: Optional[str] = None, clear_seed_races: bool = False) -> None:
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         cur = conn.cursor()
@@ -1143,10 +1187,11 @@ def clear_all_training_data(db_path: str = DB_PATH, clear_seed_races: bool = Fal
 def replace_all_training_data(
     activities: List[ActivityIn],
     wellness: List[WellnessDay],
-    db_path: str = DB_PATH,
+    db_path: Optional[str] = None,
     clear_seed_races: bool = False,
 ) -> Tuple[int, int]:
     """Atomically replaces activities, wellness, and pace_curves in a single BEGIN IMMEDIATE transaction."""
+    db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -1173,7 +1218,8 @@ def replace_all_training_data(
     _bump_db_version()
     return n_act, n_well
 
-def seed_realistic_dataset(db_path: str = DB_PATH, days: int = 730) -> Tuple[int, int]:
+def seed_realistic_dataset(db_path: Optional[str] = None, days: int = 730) -> Tuple[int, int]:
+    db_path = resolve_db_path(db_path)
     rng = random.Random(42)
     end_day = date.today()
     start_day = end_day - timedelta(days=days - 1)

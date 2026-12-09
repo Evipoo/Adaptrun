@@ -385,7 +385,7 @@ def test_v551_morning_first_ux_wcag_contrast_and_chart_clarity():
     assert "function restoreRtrGate(" in js
     assert "maintainAspectRatio: false" in js
     assert 'Pa:Hr: ${l.pa_hr_valid_pct ?? "Gated"}%' not in js
-    assert "Pa:Hr: ${pahrDisplay}" in js
+    assert 'Pa:Hr${infoTip("pahr")}: ${pahrDisplay}' in js
     assert "window.confirm(" in js
     assert "has_only_seed_data" in js
     assert "rhr_z_alert" in js
