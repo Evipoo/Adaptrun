@@ -26,7 +26,20 @@ FastAPI + SQLite + vanilla ES-module running coach (`Evipoo/Adaptrun`) synced wi
   - `js/`: tab modules (`today.js`, `calendar.js`, `charts.js`, `hr_zones.js`, `plan.js`, `mobility.js`, `system.js`, `lab.js`), `state.js`, `api.js`
   - `vendor/`: third-party bundles (exclude from searches and reads)
 - `tests/` — pytest modules named by feature/version (e.g., `test_v5120_empirical_hr_zones.py`, `test_periodization_calendar.py`, `test_physiology_sanitizer.py`, `test_planner_selector.py`, `test_sync_database_scheduler.py`, `test_api_integration.py`)
-- `docs/` — design specs (`lthr-hr-zones-design.md`, `audit/physiology-evidence.md`), `adr/`, `agents/`; root `GLOSSARY.md` and `FEATURES.md` (46 KB)
+- `docs/` — design specs (`lthr-hr-zones-design.md`, `audit/physiology-evidence.md`), `adr/`, `agents/`; root `GLOSSARY.md` and `FEATURES.md` (46 KB). `docs/archive/` is finished history — don't read it as current behaviour.
+
+## Read before editing
+
+| Touching | Read first |
+| --- | --- |
+| Heat, WBGT, acclimation, weather ingest (`weather.py`, heat paths in `planner.py` / `hr_zones.py`) | `docs/adr/0003-true-hadley-wbgt-heat-model.md` (supersedes ADR-0001) |
+| HR zones, LT1/LT2, Pa:Hr decoupling (`hr_zones.py`, `frontend/js/hr_zones.js`) | `docs/lthr-hr-zones-design.md` |
+| Physiology metrics, CS, load caps (`physiology.py`, `periodization.py`, `sanitizer.py`) | `docs/audit/physiology-evidence.md` |
+| Rep-split debrief, quality-load (TSS) modifier | `docs/adr/0002-rep-split-debrief-opt-in-tss-modifier.md` |
+| Stretches / mobility (`mobility.py`, `frontend/js/mobility.js`, `stretch_*.js`) | `docs/stretches-rework-design.md`; `.agents/skills/stretch-pose-diagrams/SKILL.md` for poses |
+| Drawers, info tooltips, glossary UI (`frontend/js/glossary.js`, `app.js`, `styles.css`) | `docs/ui-progressive-disclosure-spec.md` |
+
+Tests: the non-browser suite runs in ~10s, so run all of it (`pytest -q -m "not browser"`) instead of guessing a subset; `-m browser` (~18s) after frontend changes.
 
 ## Context & file-reading guidelines
 

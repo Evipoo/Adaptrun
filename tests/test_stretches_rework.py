@@ -150,14 +150,18 @@ def _stretches_server():
         stderr=subprocess.PIPE,
     )
     url = f"http://127.0.0.1:{port}"
-    deadline = time.time() + 20
+    deadline = time.time() + 60
     while time.time() < deadline:
+        if proc.poll() is not None:
+            pytest.fail(f"uvicorn exited early: {proc.stderr.read().decode(errors='replace')[-2000:]}")
         try:
-            with urllib.request.urlopen(f"{url}/api/health", timeout=1) as r:
-                if r.status == 200:
-                    break
+            urllib.request.urlopen(f"{url}/api/calendar?weeks=2&past_weeks=1", timeout=5).read()
+            break
         except Exception:
             time.sleep(0.2)
+    else:
+        proc.terminate()
+        pytest.fail("uvicorn did not become ready within 60s")
     yield url
     proc.terminate()
     try:

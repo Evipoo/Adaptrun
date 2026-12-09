@@ -40,7 +40,8 @@ def test_api_smoke_dashboard_cold_start_swaps_shoes_and_backup_restore():
             # 1. Auth middleware rejects unauthenticated /api/* and /docs
             assert client.get("/api/dashboard").status_code == 401
             assert client.get("/docs").status_code == 401
-            assert client.get("//api/dashboard").status_code == 401
+            # Absolute URL: httpx treats a bare "//api/..." as a host named "api" and drops it from the path.
+            assert client.get("http://testserver//api/dashboard").status_code == 401
 
             headers = {"Authorization": "Bearer smoke-secret-token"}
 
@@ -77,10 +78,11 @@ def test_api_smoke_dashboard_cold_start_swaps_shoes_and_backup_restore():
             r_str = client.get("/api/strength", headers=headers)
             assert r_str.status_code == 200 and len(r_str.json()["exercises"]) >= 3
             r_str_done = client.post("/api/strength/complete", json={"completed": True}, headers=headers)
-            assert r_str_done.status_code == 200 and r_str_done.json()["strength"]["completed_today"] is True
+            assert r_str_done.status_code == 200 and r_str_done.json()["strength_prehab"]["completed_today"] is True
 
             r_wk = client.get("/api/weekly-review", headers=headers)
-            assert r_wk.status_code == 200 and "weekly_review" in r_wk.json()
+            # Endpoint returns compute_weekly_review() unwrapped: null on a fresh DB with too little history.
+            assert r_wk.status_code == 200 and (r_wk.json() is None or isinstance(r_wk.json(), dict))
 
             # Create an A-race and upload/clear a synthetic GPX course
             r_race = client.post(
@@ -97,13 +99,17 @@ def test_api_smoke_dashboard_cold_start_swaps_shoes_and_backup_restore():
                 headers=headers,
             )
             assert r_race.status_code == 200
-            rid = r_race.json()["race_id"]
+            rid = r_race.json()["race"]["race_id"]
             pts = "\n".join(
                 f'<trkpt lat="{-33.90 + i * 0.0045:.5f}" lon="18.42"><ele>{100 + (i % 10) * 15}</ele></trkpt>'
                 for i in range(45)
             )
             gpx_xml = f'<?xml version="1.0"?><gpx version="1.1"><trk><trkseg>{pts}</trkseg></trk></gpx>'
-            r_gpx = client.post(f"/api/races/{rid}/gpx", json={"filename": "hill.gpx", "gpx_xml": gpx_xml}, headers=headers)
+            r_gpx = client.post(
+                f"/api/races/{rid}/gpx",
+                files={"file": ("hill.gpx", gpx_xml.encode(), "application/gpx+xml")},
+                headers=headers,
+            )
             assert r_gpx.status_code == 200 and r_gpx.json()["course"]["distance_km"] > 5.0
             r_gpx_del = client.delete(f"/api/races/{rid}/gpx", headers=headers)
             assert r_gpx_del.status_code == 200 and r_gpx_del.json()["status"] == "DELETED"

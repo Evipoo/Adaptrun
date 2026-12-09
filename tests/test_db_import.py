@@ -268,7 +268,7 @@ def test_api_import_backup_round_trip_auth_and_validation():
                     "intervals_athlete_id": "i999",
                     "intervals_api_key": "KEEP_THIS_API_KEY",
                     "auto_sync_hour": 6,
-                    "training_modality": "RUN_ONLY",
+                    "training_modality": "PACE_ONLY",
                 },
                 headers=headers,
             )
@@ -366,7 +366,7 @@ def test_api_import_backup_round_trip_auth_and_validation():
 
             races_after = DB.load_races(test_db)
             assert len(races_after) == 1 and races_after[0].name == "Baseline Race"
-            assert M.cfg.training_modality == "RUN_ONLY"
+            assert M.cfg.training_modality == "PACE_ONLY"
             assert M.cfg.auto_sync_hour == 6
             assert M.cfg.intervals_api_key == "KEEP_THIS_API_KEY"
             assert DB.load_settings(test_db).get("intervals_api_key") == "KEEP_THIS_API_KEY"

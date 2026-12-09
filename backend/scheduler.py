@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta
 from typing import List, Optional
 from .config import EngineConfig, CFG_LOCK, snapshot_config
 from .database import (
-    DB_PATH, load_activities, load_wellness, load_races, load_prescriptions,
+    resolve_db_path, load_activities, load_wellness, load_races, load_prescriptions,
     save_activities, save_wellness, save_races, prune_missing_icu_races, save_prescriptions, save_settings,
     save_pace_curve_points, load_pace_curve_points, save_hr_curve_points, load_hr_curve_points,
     load_activity_streams, STREAM_RETENTION_DAYS, STREAM_BACKFILL_WINDOW_DAYS, create_rolling_backup, inspect_sqlite_counts
@@ -92,11 +92,13 @@ def update_scheduler_hour(hour: int) -> None:
 def _snapshot_cfg(cfg: EngineConfig) -> EngineConfig:
     return snapshot_config(cfg)
 
-def _default_backup_dir(db_path: str = DB_PATH) -> str:
+def _default_backup_dir(db_path: Optional[str] = None) -> str:
+    db_path = resolve_db_path(db_path)
     return os.path.join(os.path.dirname(os.path.abspath(db_path)) or ".", "backups")
 
-def get_backup_status(db_path: str = DB_PATH, backup_dir: Optional[str] = None) -> dict:
+def get_backup_status(db_path: Optional[str] = None, backup_dir: Optional[str] = None) -> dict:
     """Inspects rolling SQLite backups directory and returns latest timestamp, count, filename, and snapshot diff list."""
+    db_path = resolve_db_path(db_path)
     bdir = backup_dir or _default_backup_dir(db_path)
     cur_counts = inspect_sqlite_counts(db_path) if (db_path and os.path.isfile(db_path)) else None
     if not bdir or not os.path.isdir(bdir):
@@ -274,7 +276,7 @@ def send_weekly_digest_webhook(
     return {"status": "SENT", "http_status": code, "message": body_text}
 
 def maybe_run_weekly_backup(
-    db_path: str = DB_PATH,
+    db_path: Optional[str] = None,
     backup_dir: Optional[str] = None,
     keep: int = 4,
     now_ts: Optional[float] = None,
@@ -283,6 +285,7 @@ def maybe_run_weekly_backup(
     Creates an automated WAL-safe rolling weekly backup (`adaptrun-weekly-*.db`) whenever
     no weekly backup exists or the latest weekly backup is >= 7 days old.
     """
+    db_path = resolve_db_path(db_path)
     if not db_path or not os.path.exists(db_path):
         return None
     bdir = backup_dir or _default_backup_dir(db_path)
@@ -307,11 +310,12 @@ def maybe_run_weekly_backup(
         add_system_log("INFO", "backup", f"Created weekly rolling SQLite backup: {os.path.basename(created)}")
     return created
 
-def clear_completed_calibration_schedule(cfg: EngineConfig, activities, today: date, db_path: str = DB_PATH) -> bool:
+def clear_completed_calibration_schedule(cfg: EngineConfig, activities, today: date, db_path: Optional[str] = None) -> bool:
     """
     Clears and persists a completed (matching test synced) or expired (date passed) opt-in calibration
     test schedule. Shared by morning sync and focus-sync; manual sync applies the same rule.
     """
+    db_path = resolve_db_path(db_path)
     with CFG_LOCK:
         sched = getattr(cfg, "scheduled_calibration_test", None)
         if not should_clear_scheduled_calibration_test(sched, activities, today):
@@ -328,7 +332,7 @@ def run_focus_delta_sync(
     min_interval_sec: int = FOCUS_SYNC_COOLDOWN_SEC,
     now: Optional[datetime] = None,
     force: bool = False,
-    db_path: str = DB_PATH,
+    db_path: Optional[str] = None,
 ) -> dict:
     """
     Pull-only 3-day Intervals.icu delta sync triggered automatically when the app opens or regains focus (v5.6.3).
@@ -337,6 +341,7 @@ def run_focus_delta_sync(
     - Reports exact `changed` status so the UI refreshes only when new/updated data arrives.
     """
     global _focus_sync_in_progress, _last_focus_sync_ts
+    db_path = resolve_db_path(db_path)
     now_dt = now or datetime.now()
     now_ts = now_dt.timestamp()
     cfg_snap = _snapshot_cfg(cfg)
@@ -508,7 +513,7 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
         try:
             hc_pts = fetch_hr_curves_logged(client, "scheduler")
             if hc_pts:
-                save_hr_curve_points(hc_pts, db_path=DB_PATH)
+                save_hr_curve_points(hc_pts)
         except Exception as exc:
             add_system_log("WARN", "scheduler", f"HR curve save failed: {exc}")
         if cfg_snap.sync_intervals_races:
@@ -532,7 +537,7 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
                 backfill_activity_streams(
                     client,
                     raw_all,
-                    db_path=DB_PATH,
+                    db_path=resolve_db_path(),
                     max_per_sync=15,
                     window_days=STREAM_BACKFILL_WINDOW_DAYS,
                     sleep_sec=0.1,
@@ -542,8 +547,8 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
             except Exception as exc:
                 add_system_log("WARN", "scheduler", f"Morning stream backfill error: {exc}")
         pace_curves = load_pace_curve_points()
-        hr_curves = load_hr_curve_points(db_path=DB_PATH)
-        act_streams = load_activity_streams(cutoff_date=today - timedelta(days=STREAM_RETENTION_DAYS), db_path=DB_PATH)
+        hr_curves = load_hr_curve_points()
+        act_streams = load_activity_streams(cutoff_date=today - timedelta(days=STREAM_RETENTION_DAYS))
         prefit_pace = estimate_threshold_pace_prefit(raw_all, cfg_snap, pace_curve_points=pace_curves)
         act_streams = presanitize_activity_streams(act_streams, threshold_pace_sec_km=prefit_pace)
         raw_enriched = enrich_activities_with_stream_pahr(raw_all, act_streams)
@@ -665,7 +670,7 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
             _scheduler_state["last_status"] = f"{push_resp.get('action', 'PUSHED')}: {adaptation['workout']['title']}{bio_note}"
 
         try:
-            maybe_run_weekly_backup(DB_PATH)
+            maybe_run_weekly_backup()
         except Exception as bak_exc:
             add_system_log("WARN", "backup", f"Weekly rolling backup skipped: {bak_exc}")
 
