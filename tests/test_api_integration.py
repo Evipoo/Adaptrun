@@ -120,6 +120,35 @@ def test_api_smoke_dashboard_cold_start_swaps_shoes_and_backup_restore():
             fname = r_bak.json()["filename"]
             r_res = client.post("/api/system/restore-backup", json={"filename": fname}, headers=headers)
             assert r_res.status_code == 200 and r_res.json()["status"] == "RESTORED"
+
+            # 8. Probabilistic injury risk & 5-level risk_tolerance API contract
+            r_cal = client.post("/api/calibration", json={"risk_tolerance": "HIGH"}, headers=headers)
+            assert r_cal.status_code == 200 and r_cal.json()["calibration"]["risk_tolerance"] == "HIGH"
+            r_dash2 = client.get("/api/dashboard", headers=headers)
+            assert r_dash2.status_code == 200
+            d2 = r_dash2.json()
+            assert d2["calibration"]["risk_tolerance"] == "HIGH"
+            assert d2["adaptation"]["injury_risk"]["caution_threshold_pct"] == 35.0
+            assert "risk_pct" in d2["adaptation"]["injury_risk"]
+            assert "drivers" in d2["adaptation"]["injury_risk"]
+
+            r_sim = client.post(
+                "/api/simulate",
+                json={
+                    "hrv_z": 0.0, "hrv_cv": 3.0, "rhr_z": 0.0,
+                    "sys_acwr": 1.0, "mech_acwr": 1.0,
+                    "single_session_spike_ratio": 1.8, "foster_monotony_7d": 2.5,
+                    "risk_tolerance": "VERY_LOW",
+                },
+                headers=headers,
+            )
+            assert r_sim.status_code == 200
+            sim_ir = r_sim.json()["adaptation"]["injury_risk"]
+            assert sim_ir["risk_tolerance"] == "VERY_LOW"
+            assert sim_ir["risk_pct"] >= 22.0
+
+            r_th = client.post("/api/thresholds", json={"risk_tolerance": "LOW"}, headers=headers)
+            assert r_th.status_code == 200 and r_th.json()["thresholds"]["risk_tolerance"] == "LOW"
         finally:
             DB.DB_PATH = orig_db_path
             M.DB_PATH = orig_main_db

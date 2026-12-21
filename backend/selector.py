@@ -1120,7 +1120,7 @@ def select_optimal_workout(
             elif taper_budget_met:
                 score += 45.0
                 reasons.append("+45 Taper weekly mileage target reached (rest to preserve freshness)")
-            elif rec["days_since_rest"] >= 6:
+            elif rec["days_since_rest"] >= 7:
                 score += 24.0
                 reasons.append(f"+24 Proactive rest ({rec['days_since_rest']}d streak)")
             else:

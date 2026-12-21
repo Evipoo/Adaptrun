@@ -173,8 +173,9 @@ def test_v43_backtester_matches_live_readiness_engine():
     # Day 31: sleep deficit 5.0h -> live readiness flags severity=1 (previously ignored by old backtester!)
     metrics[31]["sleep_hours"] = 5.0
     metrics[31]["negative_outcome"] = True
-    # Day 32: CTL ramp exceeded -> live readiness flags severity=1
-    metrics[32]["ctl_ramp_exceeded"] = True
+    # Day 32: Acute single-session spike + high monotony -> live readiness flags severity>=1
+    metrics[32]["recent_spike_ratio"] = 1.9
+    metrics[32]["foster_monotony_7d"] = 2.8
     # Day 33: green
     # Day 34: HRV Z = -1.4 -> live readiness flags severity=1
     metrics[34]["hrv_z"] = -1.4
@@ -194,7 +195,7 @@ def test_v43_backtester_matches_live_readiness_engine():
 
     assert flagged_dates == expected_flagged
     assert metrics[31]["date"] in flagged_dates  # Sleep deficit flagged via unified engine
-    assert metrics[32]["date"] in flagged_dates  # CTL ramp flagged via unified engine
+    assert metrics[32]["date"] in flagged_dates  # Continuous load risk flagged via unified engine
     assert metrics[34]["date"] in flagged_dates  # HRV Z flagged via unified engine
     assert metrics[30]["date"] not in flagged_dates
 
@@ -207,17 +208,17 @@ def test_v44_backtester_inherits_live_calibration_config():
         metrics.append({
             "date": (base + timedelta(days=i)).isoformat(),
             "state_tag": "NORMAL", "hrv_z": 0.1, "hrv_cv": 5.0, "rhr_z": 0.0,
-            "sleep_hours": 6.2, "sys_acwr": 1.0, "mech_acwr": 1.0, "ctl_ramp_7d": 1.0,
+            "sleep_hours": 6.0, "sys_acwr": 1.0, "mech_acwr": 1.0, "ctl_ramp_7d": 1.0,
             "ctl_ramp_exceeded": False, "vol_ramp_exceeded": False,
             "pa_hr_valid_pct": None, "negative_outcome": False,
         })
     metrics[32]["negative_outcome"] = True
 
-    # With default sleep_downgrade_hours=5.5, 6.2h sleep is NOT flagged
+    # With default sleep_downgrade_hours=5.5, 6.0h sleep is NOT flagged
     res_default = evaluate_thresholds(metrics, -1.2, 10.0, 1.5, 1.35, start_idx=30, end_idx=35, cfg=EngineConfig(sleep_downgrade_hours=5.5))
     assert len(res_default["sample_flagged_days"]) == 0
 
-    # With athlete's live sleep_downgrade_hours=6.5, 6.2h sleep IS flagged via inherited cfg
+    # With athlete's live sleep_downgrade_hours=6.5, 6.0h sleep IS flagged via inherited cfg
     res_custom = evaluate_thresholds(metrics, -1.2, 10.0, 1.5, 1.35, start_idx=30, end_idx=35, cfg=EngineConfig(sleep_downgrade_hours=6.5))
     assert len(res_custom["sample_flagged_days"]) == 5
 
@@ -331,7 +332,38 @@ def test_v545_backtester_causality_onset_and_unbiased_fold_selection():
         )
         wf = run_walk_forward_backtest(m_full, BacktestRequest(run_grid_search=True, walk_forward=True))
         assert wf["num_folds"] >= 5
-        assert wf["recommended_thresholds"] == wf["folds"][-1]["learned_thresholds"]
+        assert wf["recommended_risk_tolerance"] == wf["folds"][-1]["learned_risk_tolerance"]
+        assert wf["oos_roc_auc"] is None or (0.0 <= wf["oos_roc_auc"] <= 1.0)
+        assert wf["oos_brier_score"] is None or (0.0 <= wf["oos_brier_score"] <= 1.0)
+    finally:
+        if os.path.exists(db_path):
+            os.remove(db_path)
+
+
+def test_probabilistic_backtester_auc_brier_and_5level_sweep():
+    from backend.backtester import _compute_brier_score, _compute_roc_auc
+    from backend.config import VALID_RISK_TOLERANCES
+
+    assert _compute_roc_auc([0.1, 0.2, 0.8, 0.9], [0, 0, 1, 1]) == 1.0
+    assert _compute_roc_auc([0.9, 0.8, 0.2, 0.1], [0, 0, 1, 1]) == 0.0
+    assert _compute_roc_auc([0.5, 0.5, 0.5, 0.5], [0, 0, 1, 1]) == 0.5
+    assert _compute_roc_auc([0.2, 0.4], [0, 0]) is None
+    assert _compute_brier_score([0.0, 1.0], [0, 1]) == 0.0
+    assert _compute_brier_score([0.5, 0.5], [0, 1]) == 0.25
+
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+        db_path = tf.name
+    try:
+        seed_realistic_dataset(db_path=db_path, days=360)
+        m_full = compute_daily_metrics(
+            load_wellness(db_path),
+            [sanitize_activity(a, EngineConfig()) for a in load_activities(db_path)],
+            EngineConfig(),
+        )
+        bt = run_backtest(m_full, BacktestRequest(risk_tolerance="NORMAL", run_grid_search=True, walk_forward=True))
+        assert [s["risk_tolerance"] for s in bt["tolerance_sweep"]] == list(VALID_RISK_TOLERANCES)
+        assert bt["recommended_ruleset"]["risk_tolerance"] in VALID_RISK_TOLERANCES
+        assert bt["walk_forward"]["oos_brier_score"] is not None
     finally:
         if os.path.exists(db_path):
             os.remove(db_path)

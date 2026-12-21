@@ -140,6 +140,7 @@ class DailyOverride(BaseModel):
     notes: str = ""
 
 class BacktestRequest(BaseModel):
+    risk_tolerance: Optional[str] = None
     hrv_z_downgrade: float = -0.75
     hrv_cv_alert: float = 6.0
     rhr_z_alert: float = 1.0

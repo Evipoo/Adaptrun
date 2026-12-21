@@ -471,4 +471,4 @@ def test_backtester_walk_forward_never_falls_back_to_insample_full_history():
         rows[idx + 1]["negative_outcome"] = True
     req = BacktestRequest(hrv_z_downgrade=-1.0, hrv_cv_alert=10.0, rhr_z_alert=1.5, acwr_caution=1.35, train_window_days=120, test_window_days=50, step_days=60)
     res = run_backtest(rows, req, cfg=EngineConfig())
-    assert res["recommended_ruleset"]["thresholds"] == res["walk_forward"]["recommended_thresholds"]
+    assert res["recommended_ruleset"]["risk_tolerance"] == res["walk_forward"]["recommended_risk_tolerance"]

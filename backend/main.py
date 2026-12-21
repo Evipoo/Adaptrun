@@ -21,6 +21,7 @@ from .config import (
     VALID_CALIBRATION_TEST_TYPES, normalize_hr_test_anchors, normalize_dismissed_zone_proposal,
     normalize_scheduled_calibration_test, normalize_dismissed_calibration_prompts, MIN_LT1_LT2_GAP_BPM,
     MAX_WEEKLY_RUN_HOURS_MIN, MAX_WEEKLY_RUN_HOURS_MAX, normalize_mobility_prefs,
+    normalize_risk_tolerance,
 )
 from .models import DailyOverride, BacktestRequest, WellnessDay, RaceGoal, VALID_STATE_TAGS
 from .database import (
@@ -126,6 +127,10 @@ class SimulationRequest(BaseModel):
     rhr_z: float
     sys_acwr: float
     mech_acwr: float
+    single_session_spike_ratio: float = 1.0
+    foster_monotony_7d: float = 1.2
+    high_intensity_share_7d: float = 0.12
+    risk_tolerance: Optional[str] = None
     sleep_hours: float = 7.5
     pa_hr_valid_pct: Optional[float] = None
     heavy_strength_yesterday: bool = False
@@ -172,6 +177,7 @@ class CalibrationRequest(BaseModel):
     strength_nm_fallback_threshold: Optional[float] = None
     enable_heavy_strength_guard: Optional[bool] = None
     assume_generic_strength_is_lower_body: Optional[bool] = None
+    risk_tolerance: Optional[str] = None
 
 class WeeklyScheduleRequest(BaseModel):
     day_constraints: Optional[Dict[str, Dict[str, Any]]] = None
@@ -179,6 +185,7 @@ class WeeklyScheduleRequest(BaseModel):
     max_weekday_run_min: int = 75
 
 class ThresholdsRequest(BaseModel):
+    risk_tolerance: Optional[str] = None
     hrv_z_downgrade: float = -0.75
     hrv_cv_alert: float = 6.0
     rhr_z_alert: float = 1.0
@@ -725,8 +732,10 @@ def get_dashboard(
             "strength_nm_fallback_threshold": cfg_snap.strength_nm_fallback_threshold,
             "enable_heavy_strength_guard": cfg_snap.enable_heavy_strength_guard,
             "assume_generic_strength_is_lower_body": cfg_snap.assume_generic_strength_is_lower_body,
+            "risk_tolerance": cfg_snap.risk_tolerance,
         },
         "thresholds": {
+            "risk_tolerance": cfg_snap.risk_tolerance,
             "hrv_z_downgrade": cfg_snap.hrv_z_downgrade,
             "hrv_cv_alert": cfg_snap.hrv_cv_alert,
             "rhr_z_alert": cfg_snap.rhr_z_alert,
@@ -1297,6 +1306,8 @@ def download_db_backup():
 @app.post("/api/simulate")
 def simulate_today(req: SimulationRequest):
     cfg_snap = snapshot_config(cfg)
+    if req.risk_tolerance is not None:
+        cfg_snap.risk_tolerance = normalize_risk_tolerance(req.risk_tolerance)
     req_mod = (req.modality or cfg_snap.training_modality or "HYBRID").upper()
     sanitized, _, metrics, zones, _, deload = _get_engine_state(cfg_snap)
     if not metrics:
@@ -1334,6 +1345,10 @@ def simulate_today(req: SimulationRequest):
         "rhr_z": req.rhr_z,
         "sys_acwr": req.sys_acwr,
         "mech_acwr": req.mech_acwr,
+        "single_session_spike_ratio": max(0.0, float(req.single_session_spike_ratio)),
+        "recent_spike_ratio": max(0.0, float(req.single_session_spike_ratio)),
+        "foster_monotony_7d": max(0.0, float(req.foster_monotony_7d)),
+        "high_intensity_share_7d": max(0.0, min(1.0, float(req.high_intensity_share_7d))),
         "sleep_hours": req.sleep_hours,
         "pa_hr_valid_pct": req.pa_hr_valid_pct,
         "heavy_strength_yesterday": req.heavy_strength_yesterday,
@@ -1501,6 +1516,8 @@ def update_calibration(req: CalibrationRequest):
             cfg.enable_heavy_strength_guard = bool(req.enable_heavy_strength_guard)
         if req.assume_generic_strength_is_lower_body is not None:
             cfg.assume_generic_strength_is_lower_body = bool(req.assume_generic_strength_is_lower_body)
+        if req.risk_tolerance is not None:
+            cfg.risk_tolerance = normalize_risk_tolerance(req.risk_tolerance)
         save_settings(cfg.export_persisted())
         cal_out = {
             "tau1_fitness": cfg.tau1_fitness,
@@ -1539,16 +1556,19 @@ def update_calibration(req: CalibrationRequest):
             "strength_nm_fallback_threshold": cfg.strength_nm_fallback_threshold,
             "enable_heavy_strength_guard": cfg.enable_heavy_strength_guard,
             "assume_generic_strength_is_lower_body": cfg.assume_generic_strength_is_lower_body,
+            "risk_tolerance": cfg.risk_tolerance,
         }
     add_system_log(
         "INFO", "calibration",
-        f"Saved calibration (tau1={cal_out['tau1_fitness']}, tau2={cal_out['tau2_fatigue']}, LTHR={cal_out['lthr_override_bpm'] or 'AUTO'}, model={cal_out['hr_zone_model']}, floors={cal_out['metabolic_chronic_floor']}/{cal_out['mechanical_chronic_floor']}, ctl_ramp={cal_out['max_ctl_ramp_per_week']})."
+        f"Saved calibration (tau1={cal_out['tau1_fitness']}, tau2={cal_out['tau2_fatigue']}, LTHR={cal_out['lthr_override_bpm'] or 'AUTO'}, model={cal_out['hr_zone_model']}, floors={cal_out['metabolic_chronic_floor']}/{cal_out['mechanical_chronic_floor']}, ctl_ramp={cal_out['max_ctl_ramp_per_week']}, risk_tolerance={cal_out['risk_tolerance']})."
     )
     return {"status": "PERSISTED", "calibration": cal_out}
 
 @app.post("/api/thresholds")
 def apply_thresholds(req: ThresholdsRequest):
     with CFG_LOCK:
+        if req.risk_tolerance is not None:
+            cfg.risk_tolerance = normalize_risk_tolerance(req.risk_tolerance)
         cfg.hrv_z_downgrade = float(req.hrv_z_downgrade)
         cfg.hrv_z_rest = min(cfg.hrv_z_rest, round(cfg.hrv_z_downgrade - 0.3, 2))
         cfg.hrv_cv_alert = float(req.hrv_cv_alert)
@@ -1557,6 +1577,7 @@ def apply_thresholds(req: ThresholdsRequest):
         cfg.acwr_danger = max(cfg.acwr_danger, round(cfg.acwr_caution + 0.15, 2))
         save_settings(cfg.export_persisted())
         out_th = {
+            "risk_tolerance": cfg.risk_tolerance,
             "hrv_z_downgrade": cfg.hrv_z_downgrade,
             "hrv_z_rest": cfg.hrv_z_rest,
             "hrv_cv_alert": cfg.hrv_cv_alert,
@@ -1564,7 +1585,7 @@ def apply_thresholds(req: ThresholdsRequest):
             "acwr_caution": cfg.acwr_caution,
             "acwr_danger": cfg.acwr_danger,
         }
-    add_system_log("INFO", "backtester", f"Applied backtester thresholds (HRV Z={out_th['hrv_z_downgrade']}, CV={out_th['hrv_cv_alert']}%, ACWR={out_th['acwr_caution']}/{out_th['acwr_danger']}).")
+    add_system_log("INFO", "backtester", f"Applied backtester settings (tolerance={out_th['risk_tolerance']}, HRV Z={out_th['hrv_z_downgrade']}, CV={out_th['hrv_cv_alert']}%, ACWR={out_th['acwr_caution']}/{out_th['acwr_danger']}).")
     return {"status": "PERSISTED", "thresholds": out_th}
 
 @app.post("/api/log-rpe")
