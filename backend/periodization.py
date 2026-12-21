@@ -2,7 +2,7 @@ import math
 import statistics
 from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
-from .config import EngineConfig, normalize_day_constraints, resolve_day_constraint
+from .config import EngineConfig, RISK_TOLERANCE_PRESETS, normalize_day_constraints, normalize_risk_tolerance, resolve_day_constraint
 from .models import RaceGoal, SanitizedActivity, VALID_RUN_SPORTS, name_has, STRICT_EASY_NAME_TOKENS, strip_phase_tag
 from .planner import normalize_phase
 from .selector import (
@@ -144,7 +144,22 @@ def _build_completed_today_adaptation(
         "adapted_type": "COMPLETED_RUN",
         "status": "COMPLETED_TODAY",
         "severity": 0,
-        "strain_points": 0,
+        "injury_risk": {
+            "risk_pct": 0.0,
+            "prob_7d": 0.0,
+            "band": "LOW",
+            "severity": 0,
+            "hard_override": False,
+            "hard_override_reason": None,
+            "risk_tolerance": "NORMAL",
+            "risk_tolerance_label": RISK_TOLERANCE_PRESETS["NORMAL"]["label"],
+            "caution_threshold_pct": float(RISK_TOLERANCE_PRESETS["NORMAL"]["caution_pct"]),
+            "rest_threshold_pct": float(RISK_TOLERANCE_PRESETS["NORMAL"]["rest_pct"]),
+            "limited_biometrics": False,
+            "drivers": [],
+            "triggers": [],
+            "notes": [],
+        },
         "completed_today": True,
         "logged_activities": [
             {
@@ -2204,6 +2219,80 @@ def _init_rolling_max_run_hist(
     return hist
 
 
+def _init_sim_load_histories(
+    today: date,
+    acts_by_day: Dict[date, List[SanitizedActivity]],
+    zones_info: Optional[dict],
+) -> tuple:
+    """Seeds 7d TSS, 7d HI km, and 28d run km rolling lists prior to `today`."""
+    tss_hist: List[float] = []
+    hi_km_hist: List[float] = []
+    run_km_hist: List[float] = []
+    for back in range(28, 0, -1):
+        d_prev = today - timedelta(days=back)
+        d_acts = acts_by_day.get(d_prev, [])
+        d_tss = sum(float(a.sanitized_tss or 0.0) for a in d_acts)
+        d_km = sum(float(a.distance_km or 0.0) for a in d_acts if a.sport_type in VALID_RUN_SPORTS)
+        d_hi = 0.0
+        for a in d_acts:
+            if a.sport_type not in VALID_RUN_SPORTS:
+                continue
+            al, am, ah = _classify_activity_zones_min(a, zones_info)
+            tot_z = al + am + ah
+            if tot_z > 0.0:
+                d_hi += float(a.distance_km or 0.0) * ((am + ah) / tot_z)
+            elif a.is_interval_or_race:
+                d_hi += float(a.distance_km or 0.0)
+        run_km_hist.append(d_km)
+        if back <= 7:
+            tss_hist.append(d_tss)
+            hi_km_hist.append(d_hi)
+    return tss_hist, hi_km_hist, run_km_hist
+
+
+def _compute_sim_risk_features(
+    tss_hist: List[float],
+    hi_km_hist: List[float],
+    run_km_hist: List[float],
+    consec_hard: int,
+    max_run_30d_km: float,
+    prev_day_km: float,
+    prev_spike_ratio: float,
+    spike_min_km: float = 10.0,
+) -> dict:
+    """Computes continuous Phase 1 load/spike/monotony features for simulated future days."""
+    loads_7d = tss_hist[-7:]
+    if sum(1 for x in loads_7d if x > 0.0) >= 3:
+        monotony = round(min(10.0, statistics.mean(loads_7d) / max(statistics.stdev(loads_7d), 1.0)), 2)
+    else:
+        monotony = 0.0
+    vol_7d = sum(run_km_hist[-7:])
+    hi_7d = sum(hi_km_hist[-7:])
+    hi_share = round(max(0.0, min(1.0, hi_7d / max(vol_7d, 1.0))), 3) if vol_7d >= 5.0 else 0.0
+    vol_14d = sum(run_km_hist[-14:])
+    prior_slice = run_km_hist[-28:-14] if len(run_km_hist) >= 28 else []
+    prior_14d = sum(prior_slice)
+    prior_active_days = sum(1 for x in prior_slice if x > 0.0)
+    vol_ramp_2w = (
+        round(vol_14d / max(prior_14d, 1.0), 3)
+        if (vol_7d > 20.0 and prior_14d >= 20.0 and prior_active_days >= 6)
+        else 1.0
+    )
+    cur_spike = (
+        round(prev_day_km / max_run_30d_km, 3)
+        if (max_run_30d_km > 0.0 and prev_day_km > spike_min_km)
+        else (1.0 if prev_day_km > 0.0 else 0.0)
+    )
+    return {
+        "single_session_spike_ratio": cur_spike,
+        "recent_spike_ratio": round(max(cur_spike, prev_spike_ratio), 3),
+        "foster_monotony_7d": monotony,
+        "high_intensity_share_7d": hi_share,
+        "consecutive_hard_days": consec_hard,
+        "vol_ramp_2w_ratio": vol_ramp_2w,
+    }
+
+
 def build_14day_schedule(
     today_adaptation: dict,
     zones_info: dict,
@@ -2287,6 +2376,9 @@ def build_14day_schedule(
     for a in (sanitized_activities or []):
         acts_by_day.setdefault(a.activity_date, []).append(a)
     daily_max_run_hist = _init_rolling_max_run_hist(today, acts_by_day, state_vector)
+    sim_tss_hist, sim_hi_km_hist, sim_run_km_hist = _init_sim_load_histories(today, acts_by_day, zones_info)
+    sim_consec_hard = 0
+    sim_prev_spike_ratio = 0.0
     races_by_date_14d: Dict[date, List[RaceGoal]] = {}
     for r in (races or []):
         races_by_date_14d.setdefault(r.race_date, []).append(r)
@@ -2399,6 +2491,16 @@ def build_14day_schedule(
                 "ctl_ramp_exceeded": False,
                 "vol_ramp_exceeded": False,
                 "prior_30d_max_run_km": sim_max_run_30d_km,
+                **_compute_sim_risk_features(
+                    sim_tss_hist,
+                    sim_hi_km_hist,
+                    sim_run_km_hist,
+                    sim_consec_hard,
+                    sim_max_run_30d_km,
+                    sim_yesterday_run_km,
+                    sim_prev_spike_ratio,
+                    float(getattr(sim_cfg, "single_session_spike_min_km", 10.0)),
+                ),
                 "heavy_strength_yesterday": bool(i == 1 and today.isoformat() in set(getattr(sim_cfg, "strength_completed_dates", None) or [])),
                 "pa_hr_valid_pct": None,
                 "rtr_gate_active": sim_rtr_active,
@@ -2499,6 +2601,17 @@ def build_14day_schedule(
                 loss_hist.append(est_day_vert if wtype != "SUSTAINED_CLIMB" else est_day_vert * 0.5)
             daily_tid_hist.append(est_tid)
             sim_rec = _advance_recency(sim_rec, wtype)
+            est_tot_z = max(1e-6, est_tid[0] + est_tid[1] + est_tid[2])
+            est_hi_km = est_day_km * ((est_tid[1] + est_tid[2]) / est_tot_z) if wtype not in ("REST", "COMPLETED_RUN") else 0.0
+            sim_tss_hist.append(est_tss)
+            sim_hi_km_hist.append(est_hi_km)
+            sim_run_km_hist.append(est_day_km if wtype not in ("REST", "COMPLETED_RUN") else 0.0)
+            sim_consec_hard = (sim_consec_hard + 1) if (est_hi_km >= 2.0 or wtype in SPEEDWORK_TYPES or est_tss >= 75.0) else 0
+            sim_prev_spike_ratio = (
+                round(est_day_km / max(daily_max_run_hist[-30:-1], default=0.0), 3)
+                if (max(daily_max_run_hist[-30:-1], default=0.0) > 0.0 and est_day_km > float(getattr(sim_cfg, "single_session_spike_min_km", 10.0)))
+                else 0.0
+            )
 
         # Advance RTR & Post-Race Recovery gates for next simulated day (i + 1)
         if sim_rtr_active:
@@ -2675,6 +2788,9 @@ def build_training_calendar(
 
     daily_tid_hist: List[tuple] = []
     daily_max_run_hist = _init_rolling_max_run_hist(today, acts_by_day, state_vector)
+    sim_tss_hist, sim_hi_km_hist, sim_run_km_hist = _init_sim_load_histories(today, acts_by_day, zones_info)
+    sim_consec_hard = 0
+    sim_prev_spike_ratio = 0.0
     for back in range(7, 0, -1):
         d_prev = today - timedelta(days=back)
         l_m = m_m = h_m = 0.0
@@ -2782,6 +2898,16 @@ def build_training_calendar(
                 "ctl_ramp_exceeded": False,
                 "vol_ramp_exceeded": False,
                 "prior_30d_max_run_km": sim_max_run_30d_km,
+                **_compute_sim_risk_features(
+                    sim_tss_hist,
+                    sim_hi_km_hist,
+                    sim_run_km_hist,
+                    sim_consec_hard,
+                    sim_max_run_30d_km,
+                    sim_yesterday_run_km,
+                    sim_prev_spike_ratio,
+                    float(getattr(sim_cfg, "single_session_spike_min_km", 10.0)),
+                ),
                 "heavy_strength_yesterday": bool(i == 1 and today.isoformat() in set(getattr(sim_cfg, "strength_completed_dates", None) or [])),
                 "pa_hr_valid_pct": None,
                 "rtr_gate_active": sim_rtr_active,
@@ -2879,6 +3005,17 @@ def build_training_calendar(
                 loss_hist.append(est_day_vert if wtype != "SUSTAINED_CLIMB" else est_day_vert * 0.5)
             daily_tid_hist.append(est_tid)
             sim_rec = _advance_recency(sim_rec, wtype)
+            est_tot_z = max(1e-6, est_tid[0] + est_tid[1] + est_tid[2])
+            est_hi_km = sim_day_run_km * ((est_tid[1] + est_tid[2]) / est_tot_z) if wtype not in ("REST", "COMPLETED_RUN") else 0.0
+            sim_tss_hist.append(est_tss)
+            sim_hi_km_hist.append(est_hi_km)
+            sim_run_km_hist.append(sim_day_run_km)
+            sim_consec_hard = (sim_consec_hard + 1) if (est_hi_km >= 2.0 or wtype in SPEEDWORK_TYPES or est_tss >= 75.0) else 0
+            sim_prev_spike_ratio = (
+                round(sim_day_run_km / max(daily_max_run_hist[-30:-1], default=0.0), 3)
+                if (max(daily_max_run_hist[-30:-1], default=0.0) > 0.0 and sim_day_run_km > float(getattr(sim_cfg, "single_session_spike_min_km", 10.0)))
+                else 0.0
+            )
 
         if sim_rtr_active:
             if sim_rtr_day < sim_rtr_total:

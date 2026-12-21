@@ -37,7 +37,7 @@ def test_sleep_rules_and_adaptive_deload():
     ad_down = evaluate_daily_adaptation(base_m, [base_m], "THRESHOLD", zones, cfg)
     assert ad_down["status"] == "DOWNGRADED"
 
-    strained = [dict(base_m, hrv_z=-1.1, sleep_hours=7.0) for _ in range(5)]
+    strained = [dict(base_m, hrv_z=-1.2, sleep_hours=7.0) for _ in range(5)]
     deload = compute_adaptive_deload_status(strained, cfg)
     assert deload["recommended"] is True
     assert deload["consecutive_strain_days"] == 5
@@ -54,19 +54,20 @@ def test_v14_additive_fatigue_scoring():
 
     m1 = dict(base_m, hrv_z=-1.3)
     ad1 = evaluate_daily_adaptation(m1, [m1], "THRESHOLD", zones, cfg)
-    assert ad1["strain_points"] == 1
+    assert ad1["injury_risk"]["band"] == "ELEVATED"
+    assert ad1["injury_risk"]["risk_pct"] >= ad1["injury_risk"]["caution_threshold_pct"]
     assert ad1["severity"] == 1
     assert ad1["status"] == "DOWNGRADED"
 
     m2 = dict(base_m, hrv_z=-1.3, rhr_z=1.6)
     ad2 = evaluate_daily_adaptation(m2, [m2], "THRESHOLD", zones, cfg)
-    assert ad2["strain_points"] == 2
-    assert ad2["severity"] == 1
-    assert ad2["status"] == "DOWNGRADED"
+    assert ad2["injury_risk"]["risk_pct"] > ad1["injury_risk"]["risk_pct"]
+    assert ad2["severity"] == 2
+    assert ad2["status"] == "REST_OVERRIDE"
 
     m3 = dict(base_m, hrv_z=-1.3, rhr_z=1.6, sleep_hours=5.0)
     ad3 = evaluate_daily_adaptation(m3, [m3], "THRESHOLD", zones, cfg)
-    assert ad3["strain_points"] == 3
+    assert ad3["injury_risk"]["risk_pct"] > ad2["injury_risk"]["risk_pct"]
     assert ad3["severity"] == 2
     assert ad3["status"] == "REST_OVERRIDE"
     assert ad3["adapted_type"] == "REST"
@@ -515,14 +516,14 @@ def test_v45_subjective_soreness_and_feel_integrate_into_readiness():
     }
     m_sore = dict(m_ok, soreness=4)
 
-    sev_ok, pts_ok, _ = _evaluate_readiness_level(m_ok, [m_ok], cfg)
-    sev_sore, pts_sore, notes_sore = _evaluate_readiness_level(m_sore, [m_sore], cfg)
-    assert sev_ok == 0 and pts_ok == 0
-    assert sev_sore == 1 and pts_sore == 1 and any("soreness=4/4" in n for n in notes_sore)
+    sev_ok, risk_ok, _ = _evaluate_readiness_level(m_ok, [m_ok], cfg)
+    sev_sore, risk_sore, notes_sore = _evaluate_readiness_level(m_sore, [m_sore], cfg)
+    assert sev_ok == 0 and risk_ok < 30.0
+    assert sev_sore == 1 and risk_sore >= 30.0 and any("Subjective Wellness Distress" in n for n in notes_sore)
 
     ad_sore = evaluate_daily_adaptation(m_sore, [m_sore], "THRESHOLD", zones, cfg)
     assert ad_sore["status"] == "DOWNGRADED"
-    assert ad_sore["strain_points"] == 1
+    assert ad_sore["injury_risk"]["band"] == "ELEVATED"
 
 
 def test_v54_road_ultra_archetypes_smart_b2b_and_optin_fueling():

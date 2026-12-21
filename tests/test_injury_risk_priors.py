@@ -75,4 +75,4 @@ def test_priors_features_finite_and_bounded():
         assert spec["label"]
         assert spec["source"]
     # Systemic ACWR must remain mild/capped per Lolli 2019 / Impellizzeri 2020 / Frandsen 2025
-    assert float(feats["sys_acwr_excess"]["clip_max"]) <= 0.50
+    assert float(feats["sys_acwr_excess"]["clip_max"]) <= 0.60

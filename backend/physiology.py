@@ -14,7 +14,12 @@ from .models import (
     name_has,
     strip_phase_tag,
 )
-from .config import EngineConfig, normalize_next_quality_tss_modifier
+from .config import (
+    EngineConfig,
+    RISK_TOLERANCE_PRESETS,
+    normalize_next_quality_tss_modifier,
+    normalize_risk_tolerance,
+)
 from .injury_risk import evaluate_injury_risk
 from .weather import compute_heat_adjustment, compute_wbgt_shade_c
 
@@ -1503,42 +1508,75 @@ def estimate_lthr_and_zones(
 
 def compute_adaptive_deload_status(daily_metrics: List[dict], cfg: EngineConfig) -> dict:
     """
-    Detects sustained multi-day autonomic/sleep strain (`adaptive_deload_streak_days`, default 4+ consecutive days)
+    Detects sustained elevated probabilistic injury risk (scaled by 5-level `risk_tolerance`)
     and recommends an Adaptive Deload Week overriding the fixed 3:1 build/deload cycle.
+    Triggers when EITHER:
+    - Trailing consecutive days with `injury_risk_pct >= caution_threshold_pct` (or hard override)
+      reaches `adaptive_deload_streak_days` (default 4), OR
+    - Rolling 7-day mean `injury_risk_pct >= 0.90 * caution_threshold_pct` with >= 3 elevated days in 7d.
     """
+    tol_key = normalize_risk_tolerance(getattr(cfg, "risk_tolerance", "NORMAL"))
+    caution_pct = float(RISK_TOLERANCE_PRESETS[tol_key]["caution_pct"])
     if not daily_metrics:
-        return {"recommended": False, "consecutive_strain_days": 0, "reasons": []}
+        return {
+            "recommended": False,
+            "consecutive_strain_days": 0,
+            "rolling_7d_risk_pct": 0.0,
+            "caution_threshold_pct": caution_pct,
+            "risk_tolerance": tol_key,
+            "reasons": [],
+        }
 
-    hrv_thresh = float(getattr(cfg, "hrv_z_downgrade", -0.75))
-    rhr_thresh = float(getattr(cfg, "rhr_z_alert", 1.0))
     min_streak = max(2, int(getattr(cfg, "adaptive_deload_streak_days", 4)))
+    window = daily_metrics[-14:]
+    window_evals: List[tuple] = []
+    for idx, m in enumerate(window):
+        recent_slice = window[max(0, idx - 2): idx + 1]
+        risk_eval = evaluate_injury_risk(m, recent_slice, cfg)
+        # Re-evaluate against active cfg when risk_tolerance may differ from computation time;
+        # fall back to cached injury_risk_pct only when caller provides precomputed values without raw fields.
+        pct = float(risk_eval["risk_pct"])
+        if m.get("injury_risk_pct") is not None and risk_eval["risk_pct"] <= 10.1 and float(m["injury_risk_pct"]) > 10.1:
+            pct = float(m["injury_risk_pct"])
+        elevated = bool(risk_eval["hard_override"]) or (pct >= caution_pct)
+        window_evals.append((pct, elevated, risk_eval))
 
     streak = 0
-    reasons = set()
-    for m in reversed(daily_metrics[-14:]):
-        day_strained = False
-        if m["hrv_z"] <= hrv_thresh:
-            day_strained = True
-            reasons.add(f"Suppressed HRV trend (Z <= {hrv_thresh:g})")
-        if m["rhr_z"] >= rhr_thresh:
-            day_strained = True
-            reasons.add(f"Elevated RHR trend (Z >= +{rhr_thresh:g})")
-        if m["hrv_cv"] >= cfg.hrv_cv_alert and m["hrv_z"] < 0:
-            day_strained = True
-            reasons.add(f"High HRV volatility (CV >= {cfg.hrv_cv_alert}%)")
-        if m.get("sleep_hours") is not None and m["sleep_hours"] < cfg.sleep_downgrade_hours:
-            day_strained = True
-            reasons.add(f"Sleep debt (< {cfg.sleep_downgrade_hours}h)")
-
-        if day_strained:
+    reasons_set = set()
+    for pct, elevated, risk_eval in reversed(window_evals):
+        if elevated:
             streak += 1
+            for d in risk_eval.get("drivers", [])[:2]:
+                if float(d.get("delta_pct", 0.0)) > 0:
+                    reasons_set.add(d["label"])
+            if risk_eval.get("hard_override_reason"):
+                reasons_set.add("Hard safety/medical override")
         else:
             break
 
+    last_7 = window_evals[-7:]
+    rolling_7d_risk_pct = round(sum(x[0] for x in last_7) / len(last_7), 1) if last_7 else 0.0
+    elevated_7d_days = sum(1 for x in last_7 if x[1])
+    if elevated_7d_days >= 3 and rolling_7d_risk_pct >= 0.90 * caution_pct:
+        for _, elevated, risk_eval in last_7:
+            if elevated:
+                for d in risk_eval.get("drivers", [])[:2]:
+                    if float(d.get("delta_pct", 0.0)) > 0:
+                        reasons_set.add(d["label"])
+
+    recommended = (streak >= min_streak) or (
+        rolling_7d_risk_pct >= 0.90 * caution_pct and elevated_7d_days >= 3
+    )
+    if recommended and not reasons_set:
+        reasons_set.add(f"Sustained risk >= {caution_pct:.0f}% ({RISK_TOLERANCE_PRESETS[tol_key]['label']} budget)")
+
     return {
-        "recommended": streak >= min_streak,
+        "recommended": recommended,
         "consecutive_strain_days": streak,
-        "reasons": sorted(reasons) if streak >= min_streak else [],
+        "rolling_7d_risk_pct": rolling_7d_risk_pct,
+        "caution_threshold_pct": caution_pct,
+        "risk_tolerance": tol_key,
+        "reasons": sorted(reasons_set) if recommended else [],
     }
 
 

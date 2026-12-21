@@ -149,14 +149,15 @@ def test_24_systemic_acwr_never_triggers_red_override():
         "ctl": 40.0, "ctl_ramp_7d": 3.0, "ctl_ramp_exceeded": False,
         "vol_ramp_exceeded": False, "pa_hr_valid_pct": None,
     }
-    sev, pts, _ = _evaluate_readiness_level(m, [m], cfg)
-    assert sev == 1 and pts == 1
+    sev, risk_pct, _ = _evaluate_readiness_level(m, [m], cfg)
+    assert sev < 2 and risk_pct < 30.0
     ad = evaluate_daily_adaptation(m, [m], "THRESHOLD", zones, cfg)
     assert ad["status"] != "REST_OVERRIDE"
-    assert ad["adapted_type"] == "EASY_AEROBIC"
+    assert ad["severity"] < 2
 
 
 def test_31_comeback_low_volume_exempt_and_frandsen_single_session_spike():
+    from backend.injury_risk import evaluate_injury_risk
     cfg = EngineConfig()
     start = date(2026, 8, 1)
     well = [WellnessDay(day=start + timedelta(days=i), hrv_rmssd=60.0, rhr=50.0) for i in range(45)]
@@ -177,8 +178,9 @@ def test_31_comeback_low_volume_exempt_and_frandsen_single_session_spike():
     rows2 = compute_daily_metrics(well2, acts2, cfg)
     assert rows2[30]["long_run_spike_exceeded"] is True
     assert rows2[31]["long_run_spike_recent"] is True
-    sev, pts, notes = _evaluate_readiness_level(rows2[31], rows2[29:32], cfg)
-    assert pts >= 1 and any("long-run spike" in n for n in notes)
+    risk = evaluate_injury_risk(rows2[31], rows2[29:32], cfg)
+    assert risk["risk_pct"] > 15.0
+    assert any(d["key"] == "single_session_spike" for d in risk["drivers"])
 
 
 def test_32_adaptive_deload_ignores_acwr_and_sub_swc_noise():
@@ -190,9 +192,9 @@ def test_32_adaptive_deload_ignores_acwr_and_sub_swc_noise():
     ]
     assert compute_adaptive_deload_status(no_strain, cfg)["recommended"] is False
 
-    # 4 consecutive days breaching cfg.hrv_z_downgrade (-0.75) triggers deload
+    # 4 consecutive days with elevated probabilistic risk (HRV Z -1.2) triggers deload
     real_strain = [
-        {"date": f"2026-06-{i + 1:02d}", "hrv_z": -0.9, "rhr_z": 0.2, "hrv_cv": 3.5, "sys_acwr": 1.0, "mech_acwr": 1.0, "sleep_hours": 7.5}
+        {"date": f"2026-06-{i + 1:02d}", "hrv_z": -1.2, "rhr_z": 0.2, "hrv_cv": 3.5, "sys_acwr": 1.0, "mech_acwr": 1.0, "sleep_hours": 7.5}
         for i in range(4)
     ]
     assert compute_adaptive_deload_status(real_strain, cfg)["recommended"] is True

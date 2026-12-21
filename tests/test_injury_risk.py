@@ -194,4 +194,6 @@ def test_compute_daily_metrics_populates_continuous_risk_fields():
     assert spike_day["foster_strain_7d"] > 0.0
     assert spike_day["high_intensity_km_7d"] > 0.0
     assert 0.0 < spike_day["high_intensity_share_7d"] <= 1.0
-    assert spike_day["injury_risk_pct"] > rows[25]["injury_risk_pct"]
+    spike_eval = evaluate_injury_risk(spike_day, rows[36:39], cfg)
+    assert spike_eval["drivers"][0]["key"] == "single_session_spike"
+    assert spike_eval["drivers"][0]["delta_pct"] > 5.0

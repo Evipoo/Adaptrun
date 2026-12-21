@@ -125,19 +125,21 @@ def test_v590_rank3_subjective_cardiac_cost_treadmill_compliance_and_niggle_repl
     zones = estimate_lthr_and_zones([], [], cfg)
     d0 = date(2026, 7, 1)
 
-    # 1. sleep_quality=4 triggers +1 pt when sleep_hours is normal, but does NOT double-count when sleep_hours < downgrade
+    # 1. sleep_quality=4 triggers Elevated risk when sleep_hours is normal, and does NOT double-count when sleep_hours < downgrade
     m_sq_ok = {"state_tag": "NORMAL", "hrv_z": 0.0, "hrv_cv": 4.0, "rhr_z": 0.0, "sleep_hours": 7.5, "sleep_quality": 4, "sys_acwr": 1.0, "mech_acwr": 1.0}
-    sev1, pts1, _ = _evaluate_readiness_level(m_sq_ok, [m_sq_ok], cfg)
-    assert sev1 == 1 and pts1 == 1
+    sev1, risk1, _ = _evaluate_readiness_level(m_sq_ok, [m_sq_ok], cfg)
+    assert sev1 == 1 and risk1 >= 30.0
 
     m_sq_short = {**m_sq_ok, "sleep_hours": 5.0}
-    sev2, pts2, _ = _evaluate_readiness_level(m_sq_short, [m_sq_short], cfg)
-    assert pts2 == 1  # Only 1 pt from short sleep, NOT double-counted by sleep_quality=4
+    m_sq_short_okq = {**m_sq_ok, "sleep_hours": 5.0, "sleep_quality": 1}
+    sev2, risk2, _ = _evaluate_readiness_level(m_sq_short, [m_sq_short], cfg)
+    _, risk2_okq, _ = _evaluate_readiness_level(m_sq_short_okq, [m_sq_short_okq], cfg)
+    assert sev2 == 1 and risk2 == risk2_okq  # sleep_quality=4 ignored when sleep_hours already flagged
 
-    # 2. cardiac_cost_elevated triggers +1 pt when pa_hr_valid_pct is None
+    # 2. cardiac_cost_elevated triggers Elevated risk when pa_hr_valid_pct is None
     m_cc = {**m_sq_ok, "sleep_quality": 1, "pa_hr_valid_pct": None, "cardiac_cost_elevated": True}
-    sev_cc, pts_cc, _ = _evaluate_readiness_level(m_cc, [m_cc], cfg)
-    assert sev_cc == 1 and pts_cc == 1
+    sev_cc, risk_cc, _ = _evaluate_readiness_level(m_cc, [m_cc], cfg)
+    assert sev_cc == 1 and risk_cc >= 30.0
 
     # 3. Treadmill DOWNHILL_CONDITIONING waives elevation_loss < 80m penalty
     rx_tm = PrescriptionRecord(

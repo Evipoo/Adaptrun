@@ -3,7 +3,8 @@ from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
 from .config import EngineConfig, normalize_day_constraints, resolve_day_constraint
 from .models import SanitizedActivity, VALID_RUN_SPORTS, name_has, EASY_NAME_TOKENS, STRICT_EASY_NAME_TOKENS, strip_phase_tag
-from .planner import evaluate_base_readiness_strain, evaluate_daily_adaptation, normalize_phase
+from .injury_risk import evaluate_injury_risk
+from .planner import evaluate_daily_adaptation, normalize_phase
 
 ALL_CANDIDATES = (
     "REST",
@@ -503,21 +504,14 @@ def compute_athlete_state_vector(
     }
 
 
-def _evaluate_readiness_level(today_metrics: dict, recent_metrics: List[dict], cfg: EngineConfig) -> Tuple[int, int, List[str]]:
+def _evaluate_readiness_level(today_metrics: dict, recent_metrics: List[dict], cfg: EngineConfig) -> Tuple[int, float, List[str]]:
     """
-    Lightweight readiness pre-check sharing `evaluate_base_readiness_strain` with planner.py
-    so the candidate scorer knows whether today is Green (0), Caution (1), or Red (2).
+    Lightweight readiness pre-check sharing `evaluate_injury_risk` with planner.py
+    so the candidate scorer knows whether today is Green (0), Caution (1), or Red (2)
+    along with the continuous 7-day injury risk percentage.
     """
-    res = evaluate_base_readiness_strain(today_metrics, recent_metrics, cfg)
-    red_override = bool(res["red_override"])
-    strain_points = int(res["strain_points"])
-    notes = res["notes"]
-
-    if red_override or strain_points >= 3:
-        return 2, strain_points, notes
-    if strain_points >= 1:
-        return 1, strain_points, notes
-    return 0, strain_points, notes
+    risk_eval = evaluate_injury_risk(today_metrics, recent_metrics, cfg)
+    return int(risk_eval["severity"]), float(risk_eval["risk_pct"]), list(risk_eval["notes"])
 
 
 def _has_autonomic_or_medical_strain(today_metrics: dict, recent_metrics: List[dict], cfg: EngineConfig) -> bool:
