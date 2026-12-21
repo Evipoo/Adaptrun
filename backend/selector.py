@@ -567,6 +567,7 @@ def evaluate_day_candidates(
     prev_week_phase: Optional[str] = None,
     use_horizon_lookahead: bool = False,
     allow_lr_week_shift: bool = False,
+    assessment_candidate: Optional[str] = None,
 ) -> dict:
     """
     Pure candidate evaluator shared by standalone `select_optimal_workout()` and the
@@ -1119,6 +1120,17 @@ def evaluate_day_candidates(
                 score += 8.0
                 reasons.append("+8 Controlled step-down after recent quality struggle")
 
+        # 6. Phase 3 v_m vs. E_l bottleneck profile nudges (0 when BALANCED / INSUFFICIENT_DATA)
+        bp = state_vector.get("bottleneck_profile")
+        if isinstance(bp, dict):
+            bp_nudges = bp.get("nudges") or {}
+            if wt in bp_nudges:
+                b_nudge = float(bp_nudges[wt])
+                if b_nudge != 0.0:
+                    score += b_nudge
+                    b_lbl = str(bp.get("label") or bp.get("bottleneck") or "Bottleneck")
+                    reasons.append(f"{b_nudge:+.0f} {b_lbl} focus")
+
         scored.append({
             "workout_type": wt,
             "score": round(score, 1),
@@ -1126,6 +1138,28 @@ def evaluate_day_candidates(
             "pin_bonus": round(pin_bonus, 1),
             "reasons": reasons,
         })
+
+    # Optional Phase 3 automated assessment candidate (only injected when due & GREEN)
+    if assessment_candidate in ("ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS"):
+        if (
+            day_role in ("AUTO", "PIN_SPEEDWORK")
+            and readiness_sev == 0
+            and max_dur_min >= 45
+            and not rtr_active
+            and not deload_rec
+            and not bool(today_metrics.get("post_race_recovery_active", False))
+            and phase_bucket not in ("TAPER", "RECOVERY")
+            and rec["days_since_hard_or_long"] >= 2
+            and not heavy_str_yest
+        ):
+            a_pin = 36.0 if day_role == "PIN_SPEEDWORK" else 0.0
+            scored.append({
+                "workout_type": assessment_candidate,
+                "score": round(92.0 + a_pin, 1),
+                "base_no_pin_score": 92.0,
+                "pin_bonus": a_pin,
+                "reasons": [f"+92 Stale model anchor calibration ({assessment_candidate})"],
+            })
 
     scored.sort(key=lambda x: (-x["score"], x["workout_type"]))
     base_out.update({
@@ -1166,6 +1200,7 @@ def select_optimal_workout(
     horizon_meta: Optional[dict] = None,
     use_horizon_lookahead: bool = False,
     allow_lr_week_shift: bool = False,
+    assessment_candidate: Optional[str] = None,
 ) -> dict:
     """
     v4.0 Constraint-Aware Autonomous Workout Selector.
@@ -1193,6 +1228,7 @@ def select_optimal_workout(
         prev_week_phase=prev_week_phase,
         use_horizon_lookahead=use_horizon_lookahead or (forced_workout_type is not None),
         allow_lr_week_shift=allow_lr_week_shift or bool(horizon_meta and horizon_meta.get("allow_lr_week_shift")),
+        assessment_candidate=assessment_candidate,
     )
     day_role = ev["day_role"]
     max_dur_min = ev["max_dur_min"]
@@ -1304,6 +1340,7 @@ def select_optimal_workout(
             quality_tss_scale=quality_tss_scale if chosen in SPEEDWORK_TYPES else 1.0,
             max_single_session_km=max_single_session_km,
             max_run_30d_km=max_run_30d_km_val,
+            progression_memory=state_vector.get("progression_memory"),
         )
         adaptation["tid_7d"] = tid_7d
         adaptation["week_progress"] = state_vector.get("week_progress")
@@ -1471,6 +1508,7 @@ def select_optimal_workout(
         quality_tss_scale=quality_tss_scale,
         max_single_session_km=max_single_session_km,
         max_run_30d_km=max_run_30d_km_val,
+        progression_memory=state_vector.get("progression_memory"),
     )
     adaptation["week_progress"] = week_prog
 
@@ -1501,6 +1539,8 @@ def select_optimal_workout(
     }
     if horizon_meta is not None:
         rationale_out["horizon_plan"] = horizon_meta
+    if isinstance(state_vector.get("bottleneck_profile"), dict):
+        rationale_out["bottleneck_profile"] = state_vector["bottleneck_profile"]
     adaptation["selection_rationale"] = rationale_out
     return adaptation
 
@@ -1539,6 +1579,10 @@ def estimate_workout_load_and_tid(workout_type: str, duration_min: float) -> Tup
         return round(dur * 1.38, 1), round(dur * 1.30, 1), (round(dur * 0.58, 1), round(dur * 0.08, 1), round(dur * 0.34, 1))
     if wt == "CALIBRATION_LTHR_30M":
         return round(dur * 1.35, 1), round(dur * 1.25, 1), (round(dur * 0.45, 1), round(dur * 0.05, 1), round(dur * 0.50, 1))
+    if wt == "ASSESSMENT_6M_MAS":
+        return round(dur * 1.35, 1), round(dur * 1.28, 1), (round(dur * 0.65, 1), round(dur * 0.10, 1), round(dur * 0.25, 1))
+    if wt == "ASSESSMENT_3K_CS":
+        return round(dur * 1.40, 1), round(dur * 1.32, 1), (round(dur * 0.55, 1), round(dur * 0.15, 1), round(dur * 0.30, 1))
     if wt == "CALIBRATION_AET_60M":
         return round(dur * 0.90, 1), round(dur * 0.90, 1), (round(dur * 0.94, 1), round(dur * 0.06, 1), 0.0)
     if wt == "RACE_PACE_LONG":

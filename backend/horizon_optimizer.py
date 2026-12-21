@@ -223,11 +223,11 @@ def _advance_rec_tuple(rec_t: Tuple[int, ...], wtype: str) -> Tuple[int, ...]:
         d["days_since_long_run"] = 1
     if wt == "MEDIUM_LONG_RUN":
         d["days_since_mlr"] = 1
-    if wt in SPEEDWORK_TYPES or wt in ("RACE_EXECUTION", "CALIBRATION_LTHR_30M"):
+    if wt in SPEEDWORK_TYPES or wt in ("RACE_EXECUTION", "CALIBRATION_LTHR_30M", "ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS"):
         d["days_since_high_intensity"] = 1
-    if wt in ("THRESHOLD", "CALIBRATION_LTHR_30M"):
+    if wt in ("THRESHOLD", "CALIBRATION_LTHR_30M", "ASSESSMENT_3K_CS"):
         d["days_since_threshold"] = 1
-    elif wt == "VO2MAX":
+    elif wt in ("VO2MAX", "ASSESSMENT_6M_MAS"):
         d["days_since_vo2max"] = 1
     elif wt in ("HILL_REPS", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING"):
         d["days_since_hills"] = 1

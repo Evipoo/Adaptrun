@@ -2116,11 +2116,11 @@ def _advance_recency(rec: dict, executed_type: str) -> dict:
         nxt["days_since_long_run"] = 1
     if wt == "MEDIUM_LONG_RUN":
         nxt["days_since_mlr"] = 1
-    if wt in HIGH_INTENSITY_TYPES or wt in ("TEMPO_Z3", "RACE_EXECUTION", "DOWNHILL_CONDITIONING", "CALIBRATION_LTHR_30M"):
+    if wt in HIGH_INTENSITY_TYPES or wt in ("TEMPO_Z3", "RACE_EXECUTION", "DOWNHILL_CONDITIONING", "CALIBRATION_LTHR_30M", "ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS"):
         nxt["days_since_high_intensity"] = 1
-    if wt in ("THRESHOLD", "CALIBRATION_LTHR_30M"):
+    if wt in ("THRESHOLD", "CALIBRATION_LTHR_30M", "ASSESSMENT_3K_CS"):
         nxt["days_since_threshold"] = 1
-    elif wt == "VO2MAX":
+    elif wt in ("VO2MAX", "ASSESSMENT_6M_MAS"):
         nxt["days_since_vo2max"] = 1
     elif wt in ("HILL_REPS", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING"):
         nxt["days_since_hills"] = 1
