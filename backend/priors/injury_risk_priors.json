@@ -1,0 +1,253 @@
+{
+  "version": "1.0.0",
+  "fitted_at": "2026-12-21T18:42:52Z",
+  "provenance": {
+    "dataset_doi": "10.34894/UWU9PV",
+    "dataset_file": "day_approach_maskedID_timeseries.csv",
+    "n_rows": 42766,
+    "n_athletes": 74,
+    "n_injuries": 583,
+    "injury_rate": 0.01363,
+    "cv_folds": 5,
+    "cv_grouping": "Athlete ID",
+    "fold_roc_aucs": [
+      0.6177,
+      0.62,
+      0.6257,
+      0.5786,
+      0.6272
+    ],
+    "oos_roc_auc": 0.6114,
+    "oos_brier": 0.013452,
+    "lovdal_raw_standardized_betas": {
+      "high_intensity_share_7d": 0.3071,
+      "foster_monotony_7d": 0.1461,
+      "consecutive_hard_days": -0.1229,
+      "vol_ramp_ratio_7d": 0.0984,
+      "subjective_distress_score": -0.0364
+    },
+    "lovdal_feature_means": {
+      "high_intensity_share_7d": 0.1664,
+      "foster_monotony_7d": 1.2735,
+      "consecutive_hard_days": 0.3956,
+      "vol_ramp_ratio_7d": 1.1203,
+      "subjective_distress_score": 0.5039
+    },
+    "lovdal_feature_stds": {
+      "high_intensity_share_7d": 0.1433,
+      "foster_monotony_7d": 0.7427,
+      "consecutive_hard_days": 0.9083,
+      "vol_ramp_ratio_7d": 0.5343,
+      "subjective_distress_score": 0.1559
+    },
+    "lovdal_subjective_ranges": {
+      "exertion": [
+        0.0,
+        1.0
+      ],
+      "success": [
+        0.0,
+        1.0
+      ],
+      "recovery": [
+        0.0,
+        1.0
+      ]
+    },
+    "citations": [
+      "Lovdal, S. S., den Hartigh, R. J. R., & Azzopardi, G. (2021). Injury Prediction in Competitive Runners With Machine Learning. IJSPP. doi:10.34894/UWU9PV",
+      "Frandsen, J. S. B., Hulme, A., Parner, E. T., et al. (2025). How much running is too much? Identifying high-risk running sessions in a 5200-person cohort study. BJSM, 59(17), 1203-1210. doi:10.1136/bjsports-2024-109380",
+      "Foster, C. (1998). Monitoring training in athletes with reference to overtraining syndrome. MSSE, 30(7), 1164-1168.",
+      "Plews, D. J., Laursen, P. B., Stanley, J., Kilding, A. E., & Buchheit, M. (2013). Sports Medicine, 43(9), 773-781.",
+      "Flatt, A. A., & Esco, M. R. (2015, 2016). Smartphone-derived ln(RMSSD) CV%. IJSPP / JSCR.",
+      "Doma, K., Deakin, G. B., & Bentley, D. J. (2017). Sports Medicine, 47(11), 2187-2200.",
+      "Walsh, N. P., et al. (2021). Sleep and the athlete. BJSM, 55(7), 356-368.",
+      "Lolli, L., et al. (2019) / Impellizzeri, F. M., et al. (2020). ACWR methodological critiques."
+    ]
+  },
+  "base_log_odds": -2.1972,
+  "frandsen_spike_knots": [
+    [
+      1.0,
+      0.0
+    ],
+    [
+      1.1,
+      0.0
+    ],
+    [
+      1.3,
+      0.4947
+    ],
+    [
+      2.0,
+      0.8242
+    ],
+    [
+      2.5,
+      0.95
+    ]
+  ],
+  "features": {
+    "high_intensity_share_7d": {
+      "weight": 0.2571,
+      "raw_lovdal_beta": 0.3071,
+      "center": 0.18,
+      "scale": 0.12,
+      "excess_only": true,
+      "clip_min": 0.0,
+      "clip_max": 1.2,
+      "domain": "load",
+      "label": "7d High-Intensity Share",
+      "source": "lovdal_2021"
+    },
+    "foster_monotony_7d": {
+      "weight": 0.0984,
+      "raw_lovdal_beta": 0.1461,
+      "center": 1.5,
+      "scale": 0.5,
+      "excess_only": true,
+      "clip_min": 0.0,
+      "clip_max": 1.2,
+      "domain": "load",
+      "label": "Foster Monotony (7d)",
+      "source": "lovdal_2021+foster_1998"
+    },
+    "consecutive_hard_days": {
+      "weight": 0.05,
+      "raw_lovdal_beta": -0.1229,
+      "center": 1.0,
+      "scale": 1.0,
+      "excess_only": true,
+      "clip_min": 0.0,
+      "clip_max": 1.2,
+      "domain": "load",
+      "label": "Consecutive Hard Days",
+      "source": "lovdal_2021"
+    },
+    "vol_ramp_2w_ratio": {
+      "weight": 0.05,
+      "raw_lovdal_beta": 0.0984,
+      "center": 1.15,
+      "scale": 0.15,
+      "excess_only": true,
+      "clip_min": 0.0,
+      "clip_max": 1.2,
+      "domain": "load",
+      "label": "2w Volume Ramp Ratio",
+      "source": "lovdal_2021+nielsen_2014"
+    },
+    "subjective_distress_score": {
+      "weight": 0.05,
+      "raw_lovdal_beta": -0.0364,
+      "center": 0.35,
+      "scale": 0.3,
+      "excess_only": true,
+      "clip_min": 0.0,
+      "clip_max": 1.4,
+      "domain": "subjective",
+      "label": "Subjective Wellness Distress",
+      "source": "lovdal_2021"
+    },
+    "hrv_z": {
+      "weight": 0.55,
+      "center": -0.5,
+      "scale": 0.5,
+      "excess_only": true,
+      "protective_min": -0.2,
+      "clip_min": -0.2,
+      "clip_max": 1.8,
+      "domain": "biometric",
+      "label": "HRV Z-Score (lnRMSSD)",
+      "source": "plews_2013+buchheit_2014"
+    },
+    "hrv_cv": {
+      "weight": 0.45,
+      "center": 6.0,
+      "scale": 2.0,
+      "excess_only": true,
+      "clip_min": 0.0,
+      "clip_max": 1.2,
+      "domain": "biometric",
+      "label": "HRV Volatility (CV%)",
+      "source": "flatt_esco_2015_2016"
+    },
+    "rhr_z": {
+      "weight": 0.45,
+      "center": 0.75,
+      "scale": 0.5,
+      "excess_only": true,
+      "clip_min": 0.0,
+      "clip_max": 1.4,
+      "domain": "biometric",
+      "label": "Resting HR Z-Score",
+      "source": "plews_2013+buchheit_2014"
+    },
+    "sleep_deficit_h": {
+      "weight": 0.5,
+      "center": 0.0,
+      "scale": 1.0,
+      "excess_only": true,
+      "clip_min": 0.0,
+      "clip_max": 1.5,
+      "domain": "biometric",
+      "label": "Sleep Deficit",
+      "source": "walsh_2021+milewski_2014"
+    },
+    "pa_hr_excess": {
+      "weight": 0.4,
+      "center": 0.0,
+      "scale": 2.5,
+      "excess_only": true,
+      "clip_min": 0.0,
+      "clip_max": 1.1,
+      "domain": "biometric",
+      "label": "Aerobic Decoupling (Pa:Hr)",
+      "source": "friel_convention"
+    },
+    "cardiac_cost_elevated": {
+      "weight": 0.45,
+      "center": 0.0,
+      "scale": 1.0,
+      "excess_only": true,
+      "clip_min": 0.0,
+      "clip_max": 0.45,
+      "domain": "biometric",
+      "label": "Cardiac Cost Drift",
+      "source": "buchheit_2014_heuristic"
+    },
+    "heavy_strength_yesterday": {
+      "weight": 0.55,
+      "center": 0.0,
+      "scale": 1.0,
+      "excess_only": true,
+      "clip_min": 0.0,
+      "clip_max": 0.55,
+      "domain": "neuromuscular",
+      "label": "Heavy Lower-Body Strength (24h)",
+      "source": "doma_2017"
+    },
+    "mech_acwr_excess": {
+      "weight": 0.35,
+      "center": 0.0,
+      "scale": 0.25,
+      "excess_only": true,
+      "clip_min": 0.0,
+      "clip_max": 0.9,
+      "domain": "load",
+      "label": "Mechanical Load Ratio (ACWR)",
+      "source": "adaptrun_heuristic"
+    },
+    "sys_acwr_excess": {
+      "weight": 0.2,
+      "center": 0.0,
+      "scale": 0.3,
+      "excess_only": true,
+      "clip_min": 0.0,
+      "clip_max": 0.45,
+      "domain": "load",
+      "label": "Systemic Load Ratio (ACWR)",
+      "source": "lolli_2019+impellizzeri_2020_caution_only"
+    }
+  }
+}

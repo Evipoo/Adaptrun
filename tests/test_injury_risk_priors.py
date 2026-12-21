@@ -1,0 +1,78 @@
+"""Validation tests for committed probabilistic injury-risk priors (no network / data/ required)."""
+
+import json
+import math
+from pathlib import Path
+
+PRIORS_PATH = Path(__file__).resolve().parent.parent / "backend" / "priors" / "injury_risk_priors.json"
+
+REQUIRED_FEATURES = {
+    "high_intensity_share_7d",
+    "foster_monotony_7d",
+    "consecutive_hard_days",
+    "vol_ramp_2w_ratio",
+    "subjective_distress_score",
+    "hrv_z",
+    "hrv_cv",
+    "rhr_z",
+    "sleep_deficit_h",
+    "pa_hr_excess",
+    "cardiac_cost_elevated",
+    "heavy_strength_yesterday",
+    "mech_acwr_excess",
+    "sys_acwr_excess",
+}
+
+
+def test_priors_json_schema_and_provenance():
+    assert PRIORS_PATH.exists(), f"Missing committed priors artifact: {PRIORS_PATH}"
+    data = json.loads(PRIORS_PATH.read_text(encoding="utf-8"))
+
+    assert data["version"]
+    assert data["fitted_at"]
+
+    prov = data["provenance"]
+    assert prov["dataset_doi"] == "10.34894/UWU9PV"
+    assert prov["n_rows"] > 40000
+    assert prov["n_athletes"] >= 70
+    assert prov["n_injuries"] > 0
+    assert prov["cv_folds"] == 5
+    assert prov["cv_grouping"] == "Athlete ID"
+    assert math.isfinite(prov["oos_roc_auc"])
+    assert 0.5 < prov["oos_roc_auc"] < 1.0
+    assert math.isfinite(prov["oos_brier"])
+    assert 0.0 < prov["oos_brier"] < 0.25
+    assert len(prov["citations"]) >= 3
+
+
+def test_priors_baseline_and_frandsen_knots():
+    data = json.loads(PRIORS_PATH.read_text(encoding="utf-8"))
+    base = float(data["base_log_odds"])
+    base_prob = 1.0 / (1.0 + math.exp(-base))
+    assert 0.08 <= base_prob <= 0.12
+
+    knots = data["frandsen_spike_knots"]
+    assert len(knots) >= 3
+    for i in range(1, len(knots)):
+        assert knots[i][0] > knots[i - 1][0], "Frandsen ratios must be strictly increasing"
+        assert knots[i][1] >= knots[i - 1][1], "Frandsen log-HRR must be monotonically non-decreasing"
+    knot_map = {round(r, 2): v for r, v in knots}
+    assert knot_map[1.10] == 0.0
+    assert abs(knot_map[1.30] - math.log(1.64)) < 0.01
+    assert abs(knot_map[2.00] - math.log(2.28)) < 0.01
+
+
+def test_priors_features_finite_and_bounded():
+    data = json.loads(PRIORS_PATH.read_text(encoding="utf-8"))
+    feats = data["features"]
+    assert REQUIRED_FEATURES.issubset(set(feats.keys()))
+    for name, spec in feats.items():
+        w = float(spec["weight"])
+        assert math.isfinite(w) and w > 0.0, f"{name} weight must be positive & finite"
+        assert math.isfinite(float(spec["center"]))
+        assert math.isfinite(float(spec["scale"])) and float(spec["scale"]) > 0.0
+        assert spec["domain"] in ("load", "subjective", "biometric", "neuromuscular")
+        assert spec["label"]
+        assert spec["source"]
+    # Systemic ACWR must remain mild/capped per Lolli 2019 / Impellizzeri 2020 / Frandsen 2025
+    assert float(feats["sys_acwr_excess"]["clip_max"]) <= 0.50
