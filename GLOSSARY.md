@@ -80,3 +80,15 @@ _Avoid_: Weakness score
 **Automated Fitness Assessment (`ASSESSMENT_6M_MAS` / `ASSESSMENT_3K_CS`)**:
 Horizon-scheduled `6-Minute MAS` or `3.2 km CS` calibration test triggered only when short or long CS model anchors exceed `45d` staleness for an established (`>=8` runs in 45d, `CTL >= 25`) GREEN runner outside Taper/Deload/Recovery and `>14d` from A/B races (`auto_schedule_assessments`, opt-out in Lab).
 _Avoid_: Surprise time trial
+
+**Busso (2003) Fatigue-Gain Ratio (`k₂` ratio)**:
+Nonlinear variable dose-response ratio `k_{2,t} / k_{2,0}` calibrated offline on 1,021 GoldenCheetah OpenData runners (192,560 runs) tracking how strongly additional training load increases fatigue under sustained accumulation (`backend/macrocycle_optimizer.py`).
+_Avoid_: Fixed fatigue multiplier
+
+**Adaptive Taper & Deload**:
+Risk-bounded recovery-week multiplier (`0.72–0.84×`) and coordinate-search 2w/3w taper optimizer replacing rigid 3:1 `0.78×` deloads and static taper tables while preserving `>= 95%` intensity-adjusted fitness retention (Mujika & Padilla 2003).
+_Avoid_: Fixed 3:1 table
+
+**Emig–Peltonen (2020) Endurance Factor ($E_l$)**:
+Dimensionless aerobic durability metric `E_l = exp(0.1 / gamma_l)` derived from volume, 90-day `Pa:Hr` drift, CTL, and taper freshness; surfaced on Plan & Races race-day projections alongside strictly anchored Critical Speed (`cs_gain_pct == 0.0`).
+_Avoid_: Speculative CTL-to-CS boost
