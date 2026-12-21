@@ -471,6 +471,29 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
     </div>
   ` : "";
 
+  const hp = ad.selection_rationale && ad.selection_rationale.horizon_plan;
+  const horizonBoxHtml = hp ? `
+    <div class="horizon-shift-box">
+      <div class="horizon-shift-head">
+        <span><strong>Horizon Optimizer</strong> ${infoTip("horizon_optimizer")}</span>
+        ${hp.horizon_shifted
+          ? `<span><span class="badge amber">SHIFTED</span> ${infoTip("soft_pin_shift")}</span>`
+          : `<span class="kpi-sub">7-day horizon aligned</span>`}
+      </div>
+      ${hp.horizon_shifted && hp.shift_reason ? `<div class="kpi-sub" style="margin-top:4px;">${escHtml(hp.shift_reason)}</div>` : ""}
+      ${Array.isArray(hp.sequence_7d) && hp.sequence_7d.length ? `
+        <div class="horizon-strip">
+          ${hp.sequence_7d.map(item => `
+            <span class="horizon-pill${item.is_today ? " today" : ""}${item.shifted ? " shifted" : ""}" title="${escHtml(item.date + " • " + item.workout_type)}">
+              <span class="hp-day">${escHtml(item.weekday)}</span>
+              <span class="hp-code mono">${escHtml(item.code || item.workout_type)}</span>
+            </span>
+          `).join("")}
+        </div>
+      ` : ""}
+    </div>
+  ` : "";
+
   const triggerCount = Array.isArray(ad.triggers) ? ad.triggers.length : 0;
   const whyGatesLabel = isDoneToday
     ? `Session Status &amp; Adaptation (${triggerCount})`
@@ -480,6 +503,7 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
       <summary class="hero-drawer-pill">${whyGatesLabel}</summary>
       <div class="hero-drawer-body">
         ${riskBreakdownHtml}
+        ${horizonBoxHtml}
         ${ad.selection_rationale ? `<div class="rationale-box" style="margin:0 0 10px;"><strong>${isDoneToday ? "Session Status:" : "Why This Workout:"}</strong> ${escHtml(ad.selection_rationale.summary)}${ad.selection_rationale.top_alternative ? ` <span class="kpi-sub">(Next best: ${escHtml(ad.selection_rationale.top_alternative.workout_type)} [${ad.selection_rationale.top_alternative.score}])</span>` : ""}${sb}</div>` : ""}
         <div class="kpi-label" style="margin-bottom:5px;">${isDoneToday ? "Today's Summary &amp; Next-Day Adaptation" : "Trigger Reasons &amp; Physiological Gates"}</div>
         <ul class="trigger-list" style="margin-bottom:0;">${(ad.triggers || []).map(t => `<li>${escHtml(t)}</li>`).join("")}</ul>

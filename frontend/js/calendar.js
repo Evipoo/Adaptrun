@@ -173,6 +173,7 @@ export function toDayRow(d, weatherByDate) {
     duration: d.duration_fmt,
     race: race ? { name: race.name, priority: race.priority } : null,
     swapped: !!d.is_date_override,
+    shifted: !!d.horizon_shifted,
     weather: weatherFlag(weatherByDate[d.date]),
   };
 }
@@ -197,7 +198,7 @@ function toWeekRow(wk) {
 export function buildCalendarViewModel(cal, { mode = "rolling", focusWeek = null } = {}) {
   const weeks = (cal && Array.isArray(cal.weeks)) ? cal.weeks : [];
   const weatherByDate = {};
-  ((cal && cal.weather_forecast_5d) || []).forEach(w => { if (w && w.date) weatherByDate[w.date] = w; });
+  ((cal && (cal.weather_forecast_7d || cal.weather_forecast_5d)) || []).forEach(w => { if (w && w.date) weatherByDate[w.date] = w; });
   const allDays = weeks.flatMap(wk => wk.days || []);
   const cur = weeks.find(wk => wk.is_current_week);
   const summary = cur ? {
@@ -245,6 +246,7 @@ function renderDayRowHtml(r, expanded, detailHtml) {
   const markers = [
     r.race ? `<span class="badge purple">${escHtml(r.race.priority)}-Race: ${escHtml(r.race.name)}</span>` : "",
     r.swapped ? `<span class="badge amber cal-row-mark">SWAPPED</span>` : "",
+    r.shifted ? `<span class="badge amber cal-row-mark">SHIFTED</span>` : "",
     r.weather ? `<span class="badge ${r.weather.severe ? "red" : "amber"} cal-row-mark cal-row-weather" title="${escHtml(r.weather.label)}">${escHtml(r.weather.label)}</span>` : "",
   ].join("");
   const metrics = r.isRest
@@ -425,8 +427,9 @@ export function renderWeatherForecastStrip(days) {
 export function renderCalendar(cal) {
   state.lastCalendarData = cal;
   state.calDaysByDate = {};
-  if (cal && Array.isArray(cal.weather_forecast_5d)) {
-    renderWeatherForecastStrip(cal.weather_forecast_5d);
+  const calWx = cal && (Array.isArray(cal.weather_forecast_7d) && cal.weather_forecast_7d.length ? cal.weather_forecast_7d : cal.weather_forecast_5d);
+  if (calWx && Array.isArray(calWx)) {
+    renderWeatherForecastStrip(calWx);
   }
   const sumEl = document.getElementById("calSummaryGrid");
   const boardEl = document.getElementById("calendarBoard");
@@ -517,6 +520,9 @@ export function renderCalendar(cal) {
       const swapChip = d.is_date_override
         ? `<span class="badge amber" style="font-size:0.62rem;padding:1px 5px;">SWAPPED</span>`
         : "";
+      const shiftChip = d.horizon_shifted
+        ? `<span class="badge amber" style="font-size:0.62rem;padding:1px 5px;">SHIFTED</span>`
+        : "";
       const doneTag = d.workout_type === "COMPLETED_RUN" ? "DONE" : shortLbl;
 
       return `
@@ -526,7 +532,7 @@ export function renderCalendar(cal) {
               <strong><span class="cal-dow-mobile">${escHtml(d.weekday)}</span>${escHtml(d.date.slice(5))}</strong>
               <span class="badge ${bCls}">${d.is_today ? "TODAY • " : ""}${escHtml(doneTag)}</span>
             </div>
-            <div class="cal-day-title" style="margin-top:5px;">${escHtml(d.title)} ${swapChip}</div>
+            <div class="cal-day-title" style="margin-top:5px;">${escHtml(d.title)} ${swapChip} ${shiftChip}</div>
             ${raceChip}
           </div>
           <div>
@@ -560,9 +566,11 @@ export function calendarDayDetailHtml(day, { inline = false } = {}) {
     ? `<button type="button" class="secondary sm" data-fill-swap="${escHtml(day.date)}">Use in Swap</button>`
     : "";
   const closeBtn = inline ? "" : `<button type="button" class="secondary sm" onclick="closeCalendarDayDetail()">Close</button>`;
+  const shiftBadge = day.horizon_shifted ? `<span class="badge amber">SHIFTED</span>` : "";
   const heading = inline
     ? `<div class="cal-row-detail-head">
          <span class="badge ${bCls}">${escHtml(day.workout_type)}</span>
+         ${shiftBadge}
          <span class="badge blue">${day.estimated_km} km &bull; ${escHtml(day.duration_fmt)} &bull; ~${day.estimated_tss} TSS</span>
          ${swapActionBtn}
        </div>`
@@ -570,6 +578,7 @@ export function calendarDayDetailHtml(day, { inline = false } = {}) {
       <span>${escHtml(day.weekday)} ${escHtml(day.date)} &mdash; ${escHtml(day.title)}</span>
       <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
         <span class="badge ${bCls}">${escHtml(day.workout_type)}</span>
+        ${shiftBadge}
         <span class="badge blue">${day.estimated_km} km &bull; ${escHtml(day.duration_fmt)} &bull; ~${day.estimated_tss} TSS</span>
         ${swapActionBtn}
         ${closeBtn}
@@ -579,7 +588,7 @@ export function calendarDayDetailHtml(day, { inline = false } = {}) {
     ${heading}
     <p style="margin:0 0 6px;">${escHtml(day.summary)}</p>
     ${stepBarHtml}
-    <div class="kpi-sub">${escHtml(day.note || "")}${day.logged_today_km ? ` &bull; Logged today: ${day.logged_today_km} km (${day.logged_today_min}m)` : ""}</div>
+    <div class="kpi-sub">${escHtml(day.shift_reason || day.note || "")}${day.logged_today_km ? ` &bull; Logged today: ${day.logged_today_km} km (${day.logged_today_min}m)` : ""}</div>
     ${day.rep_debrief ? renderRepDebriefBox(day.rep_debrief, day.date || "", null, { compact: true }) : ""}
     ${syntaxHtml}
   `;

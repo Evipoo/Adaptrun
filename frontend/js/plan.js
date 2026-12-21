@@ -83,7 +83,8 @@ export function renderSchedule(list) {
   }
   const preview7 = list.slice(0, 7);
   grid.innerHTML = preview7.map(d => {
-    const cls = d.day_offset === 0 ? "today" : (d.note.includes("Rescheduled") ? "rescheduled" : "");
+    const isShifted = !!(d.horizon_shifted || (d.note && d.note.includes("Rescheduled")));
+    const cls = d.day_offset === 0 ? "today" : (isShifted ? "rescheduled" : "");
     const bCls = d.workout_type === "RACE_EXECUTION" ? "purple" : ((d.workout_type === "REST" || d.workout_type === "COMPLETED_RUN") ? "green" : ((d.workout_type.startsWith("EASY") || d.workout_type === "MEDIUM_LONG_RUN") ? "blue" : "amber"));
     return `
       <div class="day-card ${cls}">
@@ -92,10 +93,11 @@ export function renderSchedule(list) {
           <span class="badge ${bCls}">${d.workout_type}</span>
           ${d.day_role && d.day_role !== "AUTO" ? `<span class="badge purple">${d.day_role.replace("PIN_", "")}</span>` : ""}
           ${d.is_date_override ? `<span class="badge amber">SWAPPED</span>` : ""}
+          ${d.horizon_shifted ? `<span class="badge amber">SHIFTED</span>` : ""}
         </div>
         <div style="font-weight:700;font-size:0.9rem;margin-bottom:4px;">${escHtml(d.title)}</div>
         <div class="kpi-sub" style="margin-bottom:6px;">${escHtml(d.summary)}</div>
-        <div style="font-size:0.74rem;color:var(--text-soft);">${escHtml(d.note)}</div>
+        <div style="font-size:0.74rem;color:var(--text-soft);">${escHtml(d.shift_reason || d.note)}</div>
       </div>
     `;
   }).join("");

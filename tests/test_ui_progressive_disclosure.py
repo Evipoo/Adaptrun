@@ -236,9 +236,21 @@ if pytest is not None:
             assert "RISK" in hero_text or "LOGGED" in hero_text or "SAFETY" in hero_text
             why_drawer = page.locator("#heroTodayCard details.hero-drawer").first
             assert not why_drawer.evaluate("el => el.open")
+            assert not why_drawer.locator(".horizon-shift-box").is_visible()
             why_drawer.locator("summary.hero-drawer-pill").first.click()
             assert why_drawer.evaluate("el => el.open")
             assert why_drawer.locator(".risk-breakdown-box").count() in (0, 1)
+            assert why_drawer.locator(".horizon-shift-box").is_visible()
+            assert why_drawer.locator(".horizon-pill").count() == 7
+            why_drawer.locator('.info-tip-btn[data-term="horizon_optimizer"]').first.click()
+            assert pop.is_visible()
+            page.keyboard.press("Escape")
+
+            # Verify Plan and Calendar tabs render without errors
+            page.locator('.tab-btn[data-tab="plan"]').click()
+            page.wait_for_selector("#scheduleGrid")
+            page.locator('.tab-btn[data-tab="calendar"]').click()
+            page.wait_for_selector("#calendarBoard")
 
             page.locator('.tab-btn[data-tab="lab"]').click()
             opts = page.locator("#calRiskTolerance option").all_text_contents()

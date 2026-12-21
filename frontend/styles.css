@@ -3199,3 +3199,49 @@ a.btn:active {
 .risk-driver-val.pos { color: var(--amber); }
 .risk-driver-val.pos-high { color: var(--red); }
 .risk-driver-val.neg { color: var(--green); }
+
+/* Phase 2 Rolling Horizon Optimizer progressive-disclosure box */
+.horizon-shift-box {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 9px 12px;
+  margin-bottom: 10px;
+}
+.horizon-shift-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.84rem;
+}
+.horizon-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 8px;
+}
+.horizon-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 0.72rem;
+  color: var(--text-soft);
+}
+.horizon-pill .hp-code {
+  color: var(--text);
+  font-weight: 700;
+}
+.horizon-pill.today {
+  border-color: var(--accent, var(--blue));
+  color: var(--text);
+}
+.horizon-pill.shifted {
+  border-color: var(--amber);
+  background: rgba(245, 158, 11, 0.14);
+}

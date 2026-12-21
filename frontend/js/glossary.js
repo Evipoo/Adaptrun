@@ -102,6 +102,16 @@ export const GLOSSARY = {
     body: "Sets your personal 5-level injury-risk budget (Very Low 22%/42% through Very High 40%/70% for Caution/Rest). Hard safety stops (injury/illness tags, critical HRV, severe sleep loss) always apply.",
     cue: "Lower if injury-prone or returning from break · Normal suits most consistent runners",
   },
+  horizon_optimizer: {
+    title: "Rolling Horizon Optimizer",
+    body: "Chained 7-day beam-search planner that looks up to 14 days ahead to jointly balance training stimulus, 7-day WBGT/storm forecasts, recovery spacing, and injury risk — keeping Today, Calendar, and Intervals.icu in sync.",
+    cue: "Automatically re-optimizes whenever your logged runs, readiness, or weather forecast change",
+  },
+  soft_pin_shift: {
+    title: "Soft-Flexible Pin Shift",
+    body: "Your pinned Speedwork and Long Run days stay anchored under normal weather and low risk. When RED/BLACK WBGT heat, heavy storms, ≥3°C cooler relief, or elevated injury risk hit a pinned day, AdaptRun may shift it to an eligible AUTO day in the same week.",
+    cue: "SHIFTED marks automatic horizon moves · SWAPPED marks manual one-off date overrides",
+  },
 };
 
 export function infoTip(termKey, ariaLabel = "") {
