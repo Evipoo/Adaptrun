@@ -64,3 +64,19 @@ _Avoid_: Greedy daily scheduler, black-box solver
 **Soft-Flexible Pin Shift**:
 An automatic horizon-level move of a user-pinned `PIN_SPEEDWORK` or `PIN_LONG_RUN` day to an eligible `AUTO` day within the same Mon–Sun week when severe weather (outdoor `RED`/`BLACK` WBGT, heavy rain/storm, or `>= 3.0°C` cooler relief from `>= 24.0°C` WBGT) or elevated injury risk makes the pinned day suboptimal; strictly anchored under normal conditions and surfaced as `SHIFTED` (distinct from manual `SWAPPED` date overrides).
 _Avoid_: Manual swap, hard pin override
+
+**Block Progression Memory**:
+Rolling 28-day quality execution tracker (`backend/progression.py`) per workout family (`THRESHOLD`, `VO2MAX`, `TEMPO_Z3`, `HILL_REPS`) that steps volume up `+12%` (`STEP_UP`) on clean execution, holds (`HOLD`) on borderline sessions, or consolidates `-10%` (`CONSOLIDATE`) on fade/cut-short/high-drift runs — coordinated via `min()` with any opt-in ADR-0002 `quality_tss_scale`.
+_Avoid_: CTL cutoff tiers, manual progression bump
+
+**Skiba $D'$ ($W'_{\text{bal}}$) Interval Sizing**:
+Individualized rep and recovery jog sizing for `VO2MAX` (`3–5m` reps) and `HILL_REPS` (`45–75s` reps) targeting `~50%` anaerobic reserve ($D'$) depletion when `cs_model == "HYPERBOLIC_2P"` is empirically fitted; neutral fallback when uncalibrated.
+_Avoid_: Fixed 4x4m template
+
+**$v_m$ vs. $E_l$ Bottleneck Profile**:
+Endurance (`E_l`) vs. aerobic speed/power (`v_m`) limiter classification combining 90-day steady `Pa:Hr` drift, heat-adjusted EF trend, and 28-day volume relative to target race distance, feeding bounded nudges into workout selection.
+_Avoid_: Weakness score
+
+**Automated Fitness Assessment (`ASSESSMENT_6M_MAS` / `ASSESSMENT_3K_CS`)**:
+Horizon-scheduled `6-Minute MAS` or `3.2 km CS` calibration test triggered only when short or long CS model anchors exceed `45d` staleness for an established (`>=8` runs in 45d, `CTL >= 25`) GREEN runner outside Taper/Deload/Recovery and `>14d` from A/B races (`auto_schedule_assessments`, opt-out in Lab).
+_Avoid_: Surprise time trial
