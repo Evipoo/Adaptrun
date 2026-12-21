@@ -39,6 +39,7 @@ PERSISTED_KEYS = {
     "hr_test_anchors",
     "scheduled_calibration_test",
     "dismissed_calibration_prompts",
+    "auto_schedule_assessments",
     "hr_zone_model",
     "metabolic_chronic_floor",
     "mechanical_chronic_floor",
@@ -513,6 +514,7 @@ class EngineConfig:
     hr_test_anchors: list = None            # Logged/detected lab & field HR tests
     scheduled_calibration_test: dict = None # Opt-in scheduled calibration test swap
     dismissed_calibration_prompts: dict = None  # {"LTHR_30M": "YYYY-MM-DD", "AET_DRIFT_60M": "YYYY-MM-DD"}
+    auto_schedule_assessments: bool = True      # Phase 3: auto-schedule stale 6m MAS / 3.2k CS assessments when GREEN
     hr_zone_model: str = "EMPIRICAL_LT1_LT2"  # EMPIRICAL_LT1_LT2 | FRIEL_LTHR | KARVONEN_HRR | PCT_MAX_HR
     cadence_lock_hr_pct: float = 0.92       # >92% MaxHR during easy GAP triggers flag
     max_plausible_speed_ms: float = 7.5     # GPS spike guard (2:13/km)

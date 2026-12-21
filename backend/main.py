@@ -178,6 +178,7 @@ class CalibrationRequest(BaseModel):
     enable_heavy_strength_guard: Optional[bool] = None
     assume_generic_strength_is_lower_body: Optional[bool] = None
     risk_tolerance: Optional[str] = None
+    auto_schedule_assessments: Optional[bool] = None
 
 class WeeklyScheduleRequest(BaseModel):
     day_constraints: Optional[Dict[str, Dict[str, Any]]] = None
@@ -734,6 +735,7 @@ def get_dashboard(
             "enable_heavy_strength_guard": cfg_snap.enable_heavy_strength_guard,
             "assume_generic_strength_is_lower_body": cfg_snap.assume_generic_strength_is_lower_body,
             "risk_tolerance": cfg_snap.risk_tolerance,
+            "auto_schedule_assessments": cfg_snap.auto_schedule_assessments,
         },
         "thresholds": {
             "risk_tolerance": cfg_snap.risk_tolerance,
@@ -1547,6 +1549,8 @@ def update_calibration(req: CalibrationRequest):
             cfg.assume_generic_strength_is_lower_body = bool(req.assume_generic_strength_is_lower_body)
         if req.risk_tolerance is not None:
             cfg.risk_tolerance = normalize_risk_tolerance(req.risk_tolerance)
+        if req.auto_schedule_assessments is not None:
+            cfg.auto_schedule_assessments = bool(req.auto_schedule_assessments)
         save_settings(cfg.export_persisted())
         cal_out = {
             "tau1_fitness": cfg.tau1_fitness,
@@ -1586,6 +1590,7 @@ def update_calibration(req: CalibrationRequest):
             "enable_heavy_strength_guard": cfg.enable_heavy_strength_guard,
             "assume_generic_strength_is_lower_body": cfg.assume_generic_strength_is_lower_body,
             "risk_tolerance": cfg.risk_tolerance,
+            "auto_schedule_assessments": cfg.auto_schedule_assessments,
         }
     add_system_log(
         "INFO", "calibration",
