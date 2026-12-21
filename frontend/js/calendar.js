@@ -198,7 +198,10 @@ function toWeekRow(wk) {
 export function buildCalendarViewModel(cal, { mode = "rolling", focusWeek = null } = {}) {
   const weeks = (cal && Array.isArray(cal.weeks)) ? cal.weeks : [];
   const weatherByDate = {};
-  ((cal && (cal.weather_forecast_7d || cal.weather_forecast_5d)) || []).forEach(w => { if (w && w.date) weatherByDate[w.date] = w; });
+  const wxList = (cal && Array.isArray(cal.weather_forecast_7d) && cal.weather_forecast_7d.length)
+    ? cal.weather_forecast_7d
+    : ((cal && Array.isArray(cal.weather_forecast_5d)) ? cal.weather_forecast_5d : []);
+  wxList.forEach(w => { if (w && w.date) weatherByDate[w.date] = w; });
   const allDays = weeks.flatMap(wk => wk.days || []);
   const cur = weeks.find(wk => wk.is_current_week);
   const summary = cur ? {
