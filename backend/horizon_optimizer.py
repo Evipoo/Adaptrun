@@ -33,6 +33,8 @@ from .selector import (
 _WEATHER_SENSITIVITY: Dict[str, float] = {
     "VO2MAX": 1.0,
     "THRESHOLD": 1.0,
+    "ASSESSMENT_6M_MAS": 1.0,
+    "ASSESSMENT_3K_CS": 1.0,
     "HILL_REPS": 0.95,
     "SUSTAINED_CLIMB": 0.95,
     "DOWNHILL_CONDITIONING": 0.85,
@@ -63,6 +65,8 @@ _SHORT_CODES: Dict[str, str] = {
     "RACE_EXECUTION": "RACE",
     "CALIBRATION_LTHR_30M": "CAL",
     "CALIBRATION_AET_60M": "CAL",
+    "ASSESSMENT_6M_MAS": "6mT",
+    "ASSESSMENT_3K_CS": "3.2k",
     "COMPLETED_RUN": "DONE",
 }
 
@@ -135,6 +139,7 @@ class HorizonState:
     week_mlr_done: bool
     cum_score: float
     actions: Tuple[HorizonStepAction, ...]
+    horizon_assessment_done: bool = False
 
 
 def compute_weather_penalty(
@@ -352,6 +357,8 @@ def _estimate_fast_day_load(
                 "EASY_AEROBIC": 45.0,
                 "CALIBRATION_LTHR_30M": 50.0,
                 "CALIBRATION_AET_60M": 75.0,
+                "ASSESSMENT_6M_MAS": 36.0,
+                "ASSESSMENT_3K_CS": 42.0,
             }.get(wt, 45.0)
             est_dur = min(float(max_dur_min), default_dur)
         est_dur = max(20.0, round(est_dur / 5.0) * 5.0) if max_dur_min >= 20 else float(max_dur_min)
@@ -469,6 +476,7 @@ def _pick_top_k_diverse(scored: List[dict], max_branch: int = 4) -> List[dict]:
             seen.add(item["workout_type"])
 
     _add(scored[0])
+    _add(next((s for s in scored if s["workout_type"] in ("ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS")), None))
     _add(next((s for s in scored if s["workout_type"] in (EASY_TYPES | {"REST"})), None))
     _add(next((s for s in scored if s["workout_type"] in SPEEDWORK_TYPES), None))
     _add(next((s for s in scored if s["workout_type"] in (LONG_TYPES | {"MEDIUM_LONG_RUN", "B2B_FATIGUE_RUN"})), None))
@@ -612,6 +620,7 @@ def solve_horizon_window(
     beam_width: int = 16,
     max_branch: int = 4,
     is_first_window: bool = True,
+    assessment_due_type: Optional[str] = None,
 ) -> HorizonState:
     """Solves a 7-day window via beam search MPC with dominance deduplication."""
     alpha_ctl = 1.0 - math.exp(-1.0 / cfg.tau1_fitness)
@@ -790,6 +799,7 @@ def solve_horizon_window(
                     week_mlr_done=wk_mlr_done,
                     cum_score=st.cum_score,
                     actions=st.actions + (act,),
+                    horizon_assessment_done=st.horizon_assessment_done,
                 ))
                 continue
 
@@ -812,6 +822,7 @@ def solve_horizon_window(
                 prev_week_phase=d_ctx["prev_phase"],
                 use_horizon_lookahead=True,
                 allow_lr_week_shift=allow_lr_shift,
+                assessment_candidate=(assessment_due_type if (is_first_window and assessment_due_type and not st.horizon_assessment_done) else None),
             )
             day_role = ev["day_role"]
             max_dur_min = ev["max_dur_min"]
@@ -871,14 +882,15 @@ def solve_horizon_window(
                 day_wx_stressed = _is_weather_stressed(day_weather, indoor_treadmill=indoor_treadmill)
                 day_risk_stressed = node_risk_pct >= caution_pct
                 mpc_pin_bonus = 0.0
+                is_assess = wt in ("ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS")
                 if day_role == "PIN_LONG_RUN" and wt in LONG_TYPES:
                     mpc_pin_bonus = 18.0 if allow_lr_shift else 42.0
-                elif day_role == "PIN_SPEEDWORK" and wt in SPEEDWORK_TYPES:
+                elif day_role == "PIN_SPEEDWORK" and (wt in SPEEDWORK_TYPES or is_assess):
                     mpc_pin_bonus = 18.0 if (day_wx_stressed or day_risk_stressed) else 36.0
                 elif day_role == "PIN_EASY" and wt in (EASY_TYPES | {"MEDIUM_LONG_RUN"}):
                     mpc_pin_bonus = 22.0
 
-                wk_sw_pen = 18.0 if (wt in SPEEDWORK_TYPES and wk_sw_cnt >= 2) else 0.0
+                wk_sw_pen = 18.0 if ((wt in SPEEDWORK_TYPES or is_assess) and wk_sw_cnt >= 2) else 0.0
                 # Mild penalty for putting a non-pinned LONG_RUN on an AUTO day unless it beats the pinned day
                 step_score = round(
                     float(cand.get("base_no_pin_score", cand["score"]))
@@ -994,10 +1006,11 @@ def solve_horizon_window(
                     week_monday=d_mon,
                     week_completed_km=wk_comp + sim_day_run_km,
                     week_long_run_done=(wk_lr_done or (wt in LONG_TYPES)),
-                    week_speedwork_count=(wk_sw_cnt + (1 if wt in SPEEDWORK_TYPES else 0)),
+                    week_speedwork_count=(wk_sw_cnt + (1 if (wt in SPEEDWORK_TYPES or is_assess) else 0)),
                     week_mlr_done=(wk_mlr_done or (wt == "MEDIUM_LONG_RUN")),
                     cum_score=round(n_cum, 3),
                     actions=st.actions + (act,),
+                    horizon_assessment_done=(st.horizon_assessment_done or is_assess),
                 ))
 
         # Dominance deduplication: keep top 2 per physiological bucket, then top beam_width overall
@@ -1012,6 +1025,7 @@ def solve_horizon_window(
                 min(2, s.week_speedwork_count),
                 min(2, s.consec_hard),
                 s.rtr_active or s.pr_active,
+                s.horizon_assessment_done,
             )
             cnt = buckets.get(key, 0)
             if cnt < 2:
@@ -1037,6 +1051,7 @@ def solve_horizon_window(
                     week_monday=s.week_monday, week_completed_km=s.week_completed_km, week_long_run_done=s.week_long_run_done,
                     week_speedwork_count=s.week_speedwork_count, week_mlr_done=s.week_mlr_done,
                     cum_score=round(s.cum_score + adj, 3), actions=s.actions,
+                    horizon_assessment_done=s.horizon_assessment_done,
                 )
             scored_final.append(s)
         scored_final.sort(key=lambda s: -s.cum_score)
@@ -1292,6 +1307,8 @@ def solve_14day_horizon(
 
     c_prof = (periodization or {}).get("target_race_course_profile", "FLAT")
     day7_role = resolve_day_constraint(cfg, days_14[7])["role"]
+    ar_info = state_vector.get("assessment_readiness") if isinstance(state_vector, dict) else None
+    assess_due = ar_info.get("recommended_type") if (isinstance(ar_info, dict) and ar_info.get("due")) else None
     win1_state = solve_horizon_window(
         initial_state=init_state,
         window_days=days_14[:7],
@@ -1315,6 +1332,7 @@ def solve_14day_horizon(
         beam_width=beam_width,
         max_branch=max_branch,
         is_first_window=True,
+        assessment_due_type=assess_due,
     )
 
     win2_state = solve_horizon_window(

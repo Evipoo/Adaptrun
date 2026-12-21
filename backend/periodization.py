@@ -296,6 +296,37 @@ def assemble_adaptation_bundle(
     heat_acc = compute_heat_acclimation(sanitized, ref_day=today, max_dampening_pct=cfg_snap.max_heat_dampening_pct)
     active_q_mod = get_active_quality_tss_modifier(cfg_snap, today, sanitized, zones)
     q_scale_val = float(active_q_mod["scale"]) if active_q_mod else 1.0
+
+    from .physiology import compute_aerobic_efficiency_trend
+    from .progression import (
+        ASSESSMENT_TYPES,
+        compute_assessment_readiness,
+        compute_bottleneck_profile,
+        compute_progression_memory,
+    )
+    from .injury_risk import evaluate_injury_risk
+
+    progression_memory = compute_progression_memory(today, sanitized, prescriptions or [], zones)
+    ef_trend_b = compute_aerobic_efficiency_trend(eff_metrics, sanitized, zones, lookback_days=90)
+    dur_prof_b = compute_durability_profile(eff_metrics)
+    bottleneck_profile = compute_bottleneck_profile(ef_trend_b, dur_prof_b, zones, target_race_distance_km=target_dist)
+    d0_ir_b = evaluate_injury_risk(today_m_row, eff_metrics[-7:], cfg_snap) if today_m_row else {"severity": 0}
+    assessment_readiness = compute_assessment_readiness(
+        today=today,
+        sanitized_activities=sanitized,
+        zones_info=zones,
+        cfg=cfg_snap,
+        races=races,
+        macrocycle_phase=active_phase,
+        readiness_sev=int(d0_ir_b.get("severity", 0)),
+        rtr_active=bool(today_m_row.get("rtr_gate_active", False)),
+        post_race_active=bool(today_m_row.get("post_race_recovery_active", False)),
+        current_ctl=float(today_m_row.get("ctl", 50.0) or 50.0),
+    )
+    state_vec["progression_memory"] = progression_memory
+    state_vec["bottleneck_profile"] = bottleneck_profile
+    state_vec["assessment_readiness"] = assessment_readiness
+
     from .horizon_optimizer import solve_14day_horizon
 
     completed_runs_arg = today_runs if (is_auto_mode and today_runs) else None
@@ -359,6 +390,7 @@ def assemble_adaptation_bundle(
             horizon_meta=day0_h["horizon_meta"] if day0_h else None,
             use_horizon_lookahead=bool(day0_h and is_auto_mode),
             allow_lr_week_shift=bool(day0_h and day0_h.get("allow_lr_week_shift")),
+            assessment_candidate=day0_h["workout_type"] if (day0_h and is_auto_mode and day0_h["workout_type"] in ASSESSMENT_TYPES) else None,
         )
     return {
         "req_mod": req_mod,
@@ -375,6 +407,9 @@ def assemble_adaptation_bundle(
         "active_quality_tss_modifier": active_q_mod,
         "adaptation": adaptation,
         "precomputed_horizon": precomputed_horizon,
+        "progression_memory": progression_memory,
+        "bottleneck_profile": bottleneck_profile,
+        "assessment_readiness": assessment_readiness,
     }
 
 def resolve_planned_workout_for_day(
@@ -2664,6 +2699,7 @@ def build_14day_schedule(
                 horizon_meta=h_day["horizon_meta"] if h_day else None,
                 use_horizon_lookahead=(h_day is not None),
                 allow_lr_week_shift=bool(h_day and h_day.get("allow_lr_week_shift")),
+                assessment_candidate=h_day["workout_type"] if (h_day and h_day["workout_type"] in ("ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS")) else None,
             )
             wtype = ad["adapted_type"]
             wo = ad["workout"]
@@ -3108,6 +3144,7 @@ def build_training_calendar(
                 horizon_meta=h_day_cal["horizon_meta"] if h_day_cal else None,
                 use_horizon_lookahead=(h_day_cal is not None),
                 allow_lr_week_shift=bool(h_day_cal and h_day_cal.get("allow_lr_week_shift")),
+                assessment_candidate=h_day_cal["workout_type"] if (h_day_cal and h_day_cal["workout_type"] in ("ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS")) else None,
             )
             wtype = ad["adapted_type"]
             wo = ad["workout"]
