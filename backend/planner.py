@@ -197,6 +197,7 @@ def evaluate_daily_adaptation(
     quality_tss_scale: float = 1.0,
     max_single_session_km: Optional[float] = None,
     max_run_30d_km: Optional[float] = None,
+    progression_memory: Optional[dict] = None,
 ) -> dict:
     """
     Core deterministic daily adaptation engine (v4.2).
@@ -217,7 +218,7 @@ def evaluate_daily_adaptation(
 
     # Heavy Lower-Body Strength Yesterday Guard (Neuromuscular Interference flag preserved for UI/metadata)
     heavy_strength_yest = bool(today_metrics.get("heavy_strength_yesterday", False)) and bool(getattr(cfg, "enable_heavy_strength_guard", True))
-    quality_types = {"THRESHOLD", "VO2MAX", "HILL_REPS", "TEMPO_Z3", "RACE_PACE_LONG", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING", "CALIBRATION_LTHR_30M"}
+    quality_types = {"THRESHOLD", "VO2MAX", "HILL_REPS", "TEMPO_Z3", "RACE_PACE_LONG", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING", "CALIBRATION_LTHR_30M", "ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS"}
     downgradable_types = quality_types | {"LONG_RUN", "MEDIUM_LONG_RUN", "CALIBRATION_AET_60M"}
 
     # 8. Progressive Return-to-Run Gate (7-14d post INJURY/ILLNESS ramp-in) & Verified Post-Race Gate
@@ -296,7 +297,7 @@ def evaluate_daily_adaptation(
     heat_adj = None
     cond_adv = None
     effective_heat_penalty = 0.0
-    interval_heat_scale = 0.5 if adapted_type in ("THRESHOLD", "VO2MAX", "HILL_REPS", "EASY_STRIDES") else 1.0
+    interval_heat_scale = 0.5 if adapted_type in ("THRESHOLD", "VO2MAX", "HILL_REPS", "EASY_STRIDES", "ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS") else 1.0
     if indoor_treadmill:
         triggers.append("Indoor / Treadmill mode active: outdoor heat/humidity pace adjustment skipped; hill grades mapped to treadmill incline.")
     elif weather_info:
@@ -338,7 +339,7 @@ def evaluate_daily_adaptation(
                     f"consider switching to Indoor / Treadmill mode."
                 )
             if cond_adv.get("suggest_wind_hr_cue") and adapted_type in (
-                "TEMPO_Z3", "HILL_REPS", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING", "THRESHOLD", "VO2MAX"
+                "TEMPO_Z3", "HILL_REPS", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING", "THRESHOLD", "VO2MAX", "ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS"
             ):
                 triggers.append(
                     f"Condition Advisory: Strong wind ({cond_adv.get('wind_kph', 0)} km/h) — "
@@ -380,6 +381,7 @@ def evaluate_daily_adaptation(
         ctl_scale=CtlVolumeScale.from_config(cfg),
         max_single_session_km=max_single_session_km,
         max_run_30d_km=eff_ref_30d_km,
+        progression_memory=progression_memory,
     )
     wo_scaling = workout.get("scaling") or {}
     if wo_scaling.get("quality_tss_applied"):
@@ -549,6 +551,7 @@ def build_structured_workout(
     ctl_scale: Optional[CtlVolumeScale] = None,
     max_single_session_km: Optional[float] = None,
     max_run_30d_km: Optional[float] = None,
+    progression_memory: Optional[dict] = None,
 ) -> dict:
     wo = _build_structured_workout_core(
         workout_type=workout_type,
@@ -575,6 +578,7 @@ def build_structured_workout(
         ctl_scale=ctl_scale,
         max_single_session_km=max_single_session_km,
         max_run_30d_km=max_run_30d_km,
+        progression_memory=progression_memory,
     )
     if indoor_treadmill and (workout_type or "").upper() != "REST":
         wtype_u = (workout_type or "").upper()
@@ -623,6 +627,7 @@ def _build_structured_workout_core(
     ctl_scale: Optional[CtlVolumeScale] = None,
     max_single_session_km: Optional[float] = None,
     max_run_30d_km: Optional[float] = None,
+    progression_memory: Optional[dict] = None,
 ) -> dict:
     """
     CTL-, Macrocycle-Volume-, Race-Distance-, Phase-, and Heat-Scaled Dynamic Workout Generator (v4.2).
@@ -703,13 +708,35 @@ def _build_structured_workout_core(
     q_tss_scale = max(0.65, min(1.0, float(quality_tss_scale or 1.0)))
     q_tss_applicable = (q_tss_scale < 0.99) and (wtype in ("TEMPO_Z3", "HILL_REPS", "THRESHOLD", "VO2MAX", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING"))
 
+    # Phase 3: Block Progression Memory (coordinated via min() with opt-in quality_tss_scale to prevent double-cut)
+    fam_prog = ((progression_memory or {}).get("families") or {}).get(wtype) if isinstance(progression_memory, dict) else None
+    prog_has_hist = bool(fam_prog and fam_prog.get("has_history"))
+    prog_status = str(fam_prog.get("status") or "BASELINE").upper() if prog_has_hist else "BASELINE"
+    prog_scale_raw = float(fam_prog.get("scale", 1.0)) if prog_has_hist else 1.0
+    prog_scale_clamped = max(0.75, min(1.35, prog_scale_raw))
+    if q_tss_applicable:
+        eff_q_scale = min(prog_scale_clamped, q_tss_scale) if prog_scale_clamped < 1.0 else q_tss_scale
+        prog_applied = prog_has_hist and prog_scale_clamped < 1.0 and prog_scale_clamped <= q_tss_scale
+    else:
+        eff_q_scale = prog_scale_clamped if (prog_has_hist and wtype in ("TEMPO_Z3", "HILL_REPS", "THRESHOLD", "VO2MAX")) else 1.0
+        prog_applied = prog_has_hist and wtype in ("TEMPO_Z3", "HILL_REPS", "THRESHOLD", "VO2MAX") and abs(eff_q_scale - 1.0) >= 0.01
+
     def _apply_q_rep_scale(reps_val: int, min_r: int) -> int:
-        if not q_tss_applicable or reps_val <= min_r:
-            return reps_val
-        scaled = int(round(reps_val * q_tss_scale))
-        if scaled >= reps_val:
-            scaled = reps_val - 1
-        return max(min_r, scaled)
+        if q_tss_applicable:
+            if reps_val <= min_r:
+                return reps_val
+            scaled = int(round(reps_val * eff_q_scale))
+            if scaled >= reps_val:
+                scaled = reps_val - 1
+            return max(min_r, scaled)
+        if prog_applied and abs(eff_q_scale - 1.0) >= 0.01:
+            if eff_q_scale > 1.0:
+                return min(10, reps_val + 1)
+            return max(min_r, reps_val - 1)
+        return reps_val
+
+    from .progression import compute_d_prime_interval_sizing
+    d_sizing = compute_d_prime_interval_sizing(wtype, zones_info, phase_bucket) if wtype in ("VO2MAX", "HILL_REPS") else {"applied": False}
 
     frandsen_cap_km = float(max_single_session_km) if (max_single_session_km is not None and float(max_single_session_km) > 0) else None
     frandsen_ref_30d_km = round(max(0.0, float(max_run_30d_km)), 2) if max_run_30d_km is not None else None
@@ -728,6 +755,13 @@ def _build_structured_workout_core(
         "target_vert_m": int(round(target_vert_m)) if (target_vert_m and target_vert_m > 0) else 0,
         "target_race_terrain": (target_race_terrain or "ROAD").upper(),
         "quality_tss_scale": round(q_tss_scale, 2),
+        "progression_memory": {
+            "status": prog_status,
+            "scale": round(prog_scale_clamped, 2),
+            "effective_scale": round(eff_q_scale, 2),
+            "applied": prog_applied,
+        } if prog_has_hist else None,
+        "d_prime_sizing": d_sizing if d_sizing.get("applied") else None,
         "quality_tss_applied": q_tss_applicable,
         "frandsen_cap_applied": False,
         "frandsen_max_session_km": round(frandsen_cap_km, 2) if frandsen_cap_km is not None else None,
@@ -914,13 +948,63 @@ def _build_structured_workout_core(
             "scaling": scaling_meta,
         }
 
+    if wtype == "ASSESSMENT_6M_MAS":
+        wu_min, str_min, test_min, cd_min = 15, 3, 6, 10
+        if dur_cap < 36:
+            wu_min = max(10, wu_min - (36 - dur_cap))
+        total_min = wu_min + str_min + test_min + cd_min
+        title = "6-Minute MAS Assessment"
+        return {
+            "title": title,
+            "duration_min": total_min,
+            "quality_min": 6.0,
+            "summary": (
+                f"{wu_min}m WU @ {target_str('Z2')} + 3x20s strides | "
+                f"6m all-out even-paced effort @ {target_str('Z5')} (calibrates v_m / MAS & D') | "
+                f"{cd_min}m CD @ {target_str('Z1')}"
+            ),
+            "intervals_icu_syntax": with_header_notes(
+                f"Warmup\n- {wu_min}m {icu_target('Z2')}\n\n"
+                f"Activation Strides 3x\n- 20s {icu_target('Z5')}\n- 40s {icu_target('Z1')}\n\n"
+                f"6m MAS Assessment\n- 6m {icu_target('Z5')}\n\n"
+                f"Cooldown\n- {cd_min}m {icu_target('Z1')}",
+                "Protocol: Evenly paced 6-minute all-out effort on flat track/road to calibrate v_m (MAS) & D'",
+            ),
+            "scaling": scaling_meta,
+        }
+
+    if wtype == "ASSESSMENT_3K_CS":
+        wu_min, str_min, test_min, cd_min = 15, 3, 14, 10
+        if dur_cap < 42:
+            wu_min = max(10, wu_min - (42 - dur_cap))
+        total_min = wu_min + str_min + test_min + cd_min
+        title = "3.2 km Critical Speed Assessment"
+        return {
+            "title": title,
+            "duration_min": total_min,
+            "quality_min": float(test_min),
+            "summary": (
+                f"{wu_min}m WU @ {target_str('Z2')} + 3x20s strides | "
+                f"3.2 km (~{test_min}m) steady maximal TT @ {target_str('Z4')} (calibrates CS & E_l) | "
+                f"{cd_min}m CD @ {target_str('Z1')}"
+            ),
+            "intervals_icu_syntax": with_header_notes(
+                f"Warmup\n- {wu_min}m {icu_target('Z2')}\n\n"
+                f"Activation Strides 3x\n- 20s {icu_target('Z5')}\n- 40s {icu_target('Z1')}\n\n"
+                f"3.2 km CS Assessment\n- 3.2km {icu_target('Z4')}\n\n"
+                f"Cooldown\n- {cd_min}m {icu_target('Z1')}",
+                "Protocol: Flat 3.2 km (2 mi) steady maximal effort to calibrate Critical Speed (CS) & endurance",
+            ),
+            "scaling": scaling_meta,
+        }
+
     if wtype == "TEMPO_Z3":
         base_tempo = 15 if phase_bucket in ("TAPER", "RECOVERY") else (30 if (phase_bucket == "PEAK" and dist_km >= 21.1) else 20)
         tempo_min = _round5(base_tempo * week_vol_factor, 12, 45)
         if is_deload:
             tempo_min = max(12, tempo_min - 5)
-        if q_tss_applicable:
-            tempo_min = max(10, int(round(tempo_min * q_tss_scale)))
+        if q_tss_applicable or prog_applied:
+            tempo_min = max(10, min(50, int(round(tempo_min * eff_q_scale))))
         wu_min, cd_min = 10, 10
         if dur_cap < wu_min + tempo_min + cd_min and dur_cap < 40:
             wu_min = cd_min = 5
@@ -944,7 +1028,8 @@ def _build_structured_workout_core(
             reps -= 2
         reps = _apply_q_rep_scale(reps, 3)
         wu_min, cd_min = 15, 10
-        rep_s, jog_m = 45, 2
+        rep_s = int(d_sizing["rep_sec"]) if d_sizing.get("applied") else 45
+        jog_m = int(d_sizing["jog_m"]) if d_sizing.get("applied") else 2
         def _hill_total(n: int) -> int:
             return wu_min + int(round((n * rep_s) / 60.0)) + n * jog_m + cd_min
         while _hill_total(reps) > dur_cap and reps > 3:
@@ -956,15 +1041,16 @@ def _build_structured_workout_core(
         while _hill_total(reps) > dur_cap and wu_min > 5:
             wu_min -= 1
         total_min = _hill_total(reps)
-        title = f"Hill Repeats {reps}x45s ({phase_bucket.title()})"
+        title = f"Hill Repeats {reps}x{rep_s}s ({phase_bucket.title()})"
+        dp_hill_note = f" | {d_sizing['rationale']}" if d_sizing.get("applied") else ""
         return {
             "title": title,
             "duration_min": total_min,
             "quality_min": round((reps * rep_s) / 60.0, 2),
-            "summary": f"{wu_min}m WU @ {target_str('Z2')} | {reps}x45s uphill @ {target_str('Z4')} ({jog_m}m jog down) | {cd_min}m CD @ {target_str('Z1')}{vert_cue(0.25)}",
+            "summary": f"{wu_min}m WU @ {target_str('Z2')} | {reps}x{rep_s}s uphill @ {target_str('Z4')} ({jog_m}m jog down) | {cd_min}m CD @ {target_str('Z1')}{vert_cue(0.25)}{dp_hill_note}",
             "intervals_icu_syntax": with_header_notes(
                 f"Warmup\n- {wu_min}m {icu_target('Z2')}\n\n"
-                f"Hill Repeats {reps}x\n- 45s {icu_target('Z4')}\n- {jog_m}m {icu_target('Z1')}\n\n"
+                f"Hill Repeats {reps}x\n- {rep_s}s {icu_target('Z4')}\n- {jog_m}m {icu_target('Z1')}\n\n"
                 f"Cooldown\n- {cd_min}m {icu_target('Z1')}",
                 vert_note(0.25),
             ),
@@ -1034,6 +1120,12 @@ def _build_structured_workout_core(
         else:
             reps, rep_min, rec_min = (5, 4, 3) if ctl_clamped >= 55 else (4, 4, 3)
 
+        if d_sizing.get("applied"):
+            target_q = reps * rep_min
+            rep_min = int(d_sizing["rep_min"])
+            rec_min = int(d_sizing["rec_min"])
+            reps = max(3, min(7, int(round(target_q / max(1, rep_min)))))
+
         if week_vol_factor >= 1.25 and phase_bucket in ("BUILD", "PEAK") and not is_deload:
             reps = min(7, reps + 1)
         elif week_vol_factor <= 0.78 and reps > 3:
@@ -1053,13 +1145,14 @@ def _build_structured_workout_core(
         )
 
         title = f"VO2max Repeats {reps}x{rep_min}m ({phase_bucket.title()})"
+        dp_vo2_note = f" | {d_sizing['rationale']}" if d_sizing.get("applied") else ""
         return {
             "title": title,
             "duration_min": total_min,
             "quality_min": float(reps * rep_min),
             "summary": (
                 f"{wu_min}m WU @ {target_str('Z2')} | {reps}x{rep_min}m @ {target_str('Z5')} "
-                f"({rec_min}m jog) | {cd_min}m CD @ {target_str('Z1')} (~{total_min} min)"
+                f"({rec_min}m jog) | {cd_min}m CD @ {target_str('Z1')} (~{total_min} min){dp_vo2_note}"
             ),
             "intervals_icu_syntax": (
                 f"Warmup\n- {wu_min}m {icu_target('Z2')}\n\n"
@@ -1322,6 +1415,12 @@ def build_prescription_record(adaptation: dict, zones_info: dict) -> Prescriptio
     elif wtype == "CALIBRATION_LTHR_30M":
         target_z = "Z4"
         q_min = float(explicit_q) if explicit_q is not None else 30.0
+    elif wtype == "ASSESSMENT_6M_MAS":
+        target_z = "Z5"
+        q_min = float(explicit_q) if explicit_q is not None else 6.0
+    elif wtype == "ASSESSMENT_3K_CS":
+        target_z = "Z4"
+        q_min = float(explicit_q) if explicit_q is not None else 14.0
     elif wtype == "RACE_PACE_LONG":
         target_z = "Z4" if scaling_d <= 25.0 else "Z3"
         q_min = float(explicit_q) if explicit_q is not None else max(12.0, float(wo.get("duration_min", 60)) * 0.25)
