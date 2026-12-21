@@ -105,12 +105,27 @@ PERSISTED_KEYS = {
     "weekly_schedule",
     "max_weekday_run_min",
     "max_weekly_run_hours",
+    "risk_tolerance",
 }
 
 VALID_SHOE_ROLES = {"DAILY", "TEMPO", "LONG_RACE", "TRAIL"}
 VALID_HR_ZONE_MODELS = {"EMPIRICAL_LT1_LT2", "FRIEL_LTHR", "KARVONEN_HRR", "PCT_MAX_HR"}
 VALID_HR_TEST_TYPES = {"LAB_LACTATE", "LTHR_30M", "AET_DRIFT_60M"}
 VALID_CALIBRATION_TEST_TYPES = {"LTHR_30M", "AET_DRIFT_60M"}
+VALID_RISK_TOLERANCES = ("VERY_LOW", "LOW", "NORMAL", "HIGH", "VERY_HIGH")
+RISK_TOLERANCE_PRESETS = {
+    "VERY_LOW": {"multiplier": 0.75, "caution_pct": 22.0, "rest_pct": 42.0, "label": "Very Low"},
+    "LOW": {"multiplier": 0.88, "caution_pct": 26.0, "rest_pct": 48.0, "label": "Low"},
+    "NORMAL": {"multiplier": 1.00, "caution_pct": 30.0, "rest_pct": 55.0, "label": "Normal"},
+    "HIGH": {"multiplier": 1.12, "caution_pct": 35.0, "rest_pct": 62.0, "label": "High"},
+    "VERY_HIGH": {"multiplier": 1.25, "caution_pct": 40.0, "rest_pct": 70.0, "label": "Very High"},
+}
+
+
+def normalize_risk_tolerance(raw) -> str:
+    """Normalizes 5-level TrainAsONE-style risk tolerance; invalid values fall back to NORMAL."""
+    val = str(raw or "NORMAL").strip().upper()
+    return val if val in VALID_RISK_TOLERANCES else "NORMAL"
 MAX_WEEKLY_RUN_HOURS_MIN = 2.0
 MAX_WEEKLY_RUN_HOURS_MAX = 20.0
 
@@ -449,6 +464,7 @@ class EngineConfig:
     b2b_min_weekly_km: float = 60.0         # minimum weekly target km required before B2B_FATIGUE_RUN unlocks
     b2b_max_weekend_share: float = 0.50     # max combined 48h share (Sat Long Run + Sun B2B) of week_target_km
     adaptive_deload_streak_days: int = 4    # consecutive strain days to trigger adaptive deload
+    risk_tolerance: str = "NORMAL"          # 5-level TrainAsONE-style scale: VERY_LOW | LOW | NORMAL | HIGH | VERY_HIGH
     macrocycle_ramp_pct: float = 0.08       # macrocycle weekly progression ramp target
     compliance_min_score_pct: float = 75.0  # heuristic 14d adherence warning/throttle threshold
     compliance_max_easy_creep_pct: float = 15.0  # heuristic 14d easy-day Z3-Z5 creep threshold
@@ -570,6 +586,7 @@ class EngineConfig:
         self.dismissed_calibration_prompts = normalize_dismissed_calibration_prompts(self.dismissed_calibration_prompts)
         zm = str(self.hr_zone_model or "EMPIRICAL_LT1_LT2").strip().upper()
         self.hr_zone_model = zm if zm in VALID_HR_ZONE_MODELS else "EMPIRICAL_LT1_LT2"
+        self.risk_tolerance = normalize_risk_tolerance(self.risk_tolerance)
         self.mobility_completed_dates = sorted({str(d)[:10] for d in (self.mobility_completed_dates or []) if len(str(d)) >= 10})[-90:]
         self.mobility_prefs = normalize_mobility_prefs(self.mobility_prefs)
         self.strength_completed_dates = sorted({str(d)[:10] for d in (self.strength_completed_dates or []) if len(str(d)) >= 10})[-90:]
@@ -650,6 +667,7 @@ class EngineConfig:
             self.max_weekly_run_hours = normalize_max_weekly_run_hours(data.get("max_weekly_run_hours"))
         zm = str(self.hr_zone_model or "EMPIRICAL_LT1_LT2").strip().upper()
         self.hr_zone_model = zm if zm in VALID_HR_ZONE_MODELS else "EMPIRICAL_LT1_LT2"
+        self.risk_tolerance = normalize_risk_tolerance(self.risk_tolerance)
         # Migrate legacy Intervals.icu profile LTHR lock into confirmed baseline so sync no longer overwrites it
         if (
             str(self.lthr_source or "").upper() == "INTERVALS_ICU"

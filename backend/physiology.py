@@ -15,6 +15,7 @@ from .models import (
     strip_phase_tag,
 )
 from .config import EngineConfig, normalize_next_quality_tss_modifier
+from .injury_risk import evaluate_injury_risk
 from .weather import compute_heat_adjustment, compute_wbgt_shade_c
 
 MEDICAL_BREAK_TAGS = {"INJURY", "ILLNESS"}
@@ -410,6 +411,10 @@ def compute_daily_metrics(
     loss_history: List[float] = []
     run_km_history: List[float] = []
     max_run_km_history: List[float] = []
+    systemic_tss_history: List[float] = []
+    hi_km_history: List[float] = []
+    consecutive_hard_days = 0
+    prev_spike_ratio = 0.0
     ctl_history: List[float] = []
     post_race_days_remaining = 0
     post_race_total_days = 0
@@ -694,6 +699,73 @@ def compute_daily_metrics(
         )
         long_run_spike_recent = long_run_spike_exceeded or (idx > 0 and bool(rows[-1].get("long_run_spike_exceeded", False)))
 
+        # Continuous Phase 1 probabilistic injury-risk features
+        if prior_30d_max_run_km > 0.0 and today_max_run_km > spike_min_km:
+            single_session_spike_ratio = round(today_max_run_km / prior_30d_max_run_km, 3)
+        elif today_max_run_km > 0.0:
+            single_session_spike_ratio = 1.0
+        else:
+            single_session_spike_ratio = 0.0
+        recent_spike_ratio = round(max(single_session_spike_ratio, prev_spike_ratio), 3)
+        prev_spike_ratio = single_session_spike_ratio
+
+        systemic_tss_history.append(systemic_tss)
+        loads_7d = systemic_tss_history[max(0, idx - 6): idx + 1]
+        if sum(1 for x in loads_7d if x > 0.0) >= 3:
+            foster_monotony_7d = round(
+                min(10.0, statistics.mean(loads_7d) / max(statistics.stdev(loads_7d), 1.0)),
+                2,
+            )
+        else:
+            foster_monotony_7d = 0.0
+        foster_strain_7d = round(sum(loads_7d) * foster_monotony_7d, 1)
+
+        hi_km_today = 0.0
+        has_interval_run = False
+        for a in day_acts:
+            if a.sport_type not in VALID_RUN_SPORTS:
+                continue
+            if a.is_interval_or_race:
+                has_interval_run = True
+            tiz = a.time_in_zones_min or {}
+            tot_z = sum(float(v or 0.0) for v in tiz.values())
+            if tot_z > 0.0:
+                hi_min = float(tiz.get("Z3") or 0.0) + float(tiz.get("Z4") or 0.0) + float(tiz.get("Z5") or 0.0)
+                hi_frac = max(0.0, min(1.0, hi_min / tot_z))
+            else:
+                hi_frac = 1.0 if a.is_interval_or_race else 0.0
+            hi_km_today += float(a.distance_km or 0.0) * hi_frac
+        hi_km_history.append(hi_km_today)
+        high_intensity_km_7d = round(sum(hi_km_history[max(0, idx - 6): idx + 1]), 2)
+        high_intensity_share_7d = (
+            round(max(0.0, min(1.0, high_intensity_km_7d / max(vol_this_7d, 1.0))), 3)
+            if vol_this_7d >= 5.0
+            else 0.0
+        )
+
+        is_hard_day_today = (
+            hi_km_today >= 2.0
+            or has_interval_run
+            or run_tss >= 75.0
+            or today_max_run_km >= max(16.0, 0.28 * max(vol_this_7d, 20.0))
+        )
+        consecutive_hard_days = (consecutive_hard_days + 1) if is_hard_day_today else 0
+        vol_ramp_2w_ratio = (
+            round(vol_this_14d / max(vol_ref_14d, 1.0), 3)
+            if (idx >= 14 and vol_this_7d > low_vol_floor)
+            else 1.0
+        )
+
+        _subj_scale = {1: 0.0, 2: 0.15, 3: 0.50, 4: 1.0}
+        _sleep_flagged = w.sleep_hours is not None and float(w.sleep_hours) < float(cfg.sleep_downgrade_hours)
+        _subj_vals: List[float] = []
+        for _sv in (w.soreness, w.fatigue, w.feel, w.mood):
+            if _sv is not None and int(_sv) in _subj_scale:
+                _subj_vals.append(_subj_scale[int(_sv)])
+        if w.sleep_quality is not None and not _sleep_flagged and int(w.sleep_quality) in _subj_scale:
+            _subj_vals.append(_subj_scale[int(w.sleep_quality)])
+        subjective_distress_score = round(max(_subj_vals), 3) if _subj_vals else 0.0
+
         # 4. Log-transformed HRV (ln(RMSSD)) CV% & 60d daily-SD Z-score, plus RHR 60d daily-SD Z-score
         hrv_7 = [x for x in hrv_history[max(0, idx - 6): idx + 1] if x is not None]
         mean7_hrv = statistics.mean(hrv_7) if len(hrv_7) >= 3 else None
@@ -884,6 +956,15 @@ def compute_daily_metrics(
             "today_max_run_km": round(today_max_run_km, 2),
             "long_run_spike_exceeded": long_run_spike_exceeded,
             "long_run_spike_recent": long_run_spike_recent,
+            "single_session_spike_ratio": single_session_spike_ratio,
+            "recent_spike_ratio": recent_spike_ratio,
+            "foster_monotony_7d": foster_monotony_7d,
+            "foster_strain_7d": foster_strain_7d,
+            "high_intensity_km_7d": high_intensity_km_7d,
+            "high_intensity_share_7d": high_intensity_share_7d,
+            "consecutive_hard_days": consecutive_hard_days,
+            "vol_ramp_2w_ratio": vol_ramp_2w_ratio,
+            "subjective_distress_score": subjective_distress_score,
             "ctl": round(ctl, 1),
             "run_ctl": round(run_ctl, 1),
             "atl": round(atl, 1),
@@ -932,6 +1013,9 @@ def compute_daily_metrics(
                 ] if flag
             ],
         })
+        risk_eval = evaluate_injury_risk(rows[-1], rows[-3:], cfg)
+        rows[-1]["injury_risk_pct"] = risk_eval["risk_pct"]
+        rows[-1]["injury_risk_band"] = risk_eval["band"]
 
     return rows
 
