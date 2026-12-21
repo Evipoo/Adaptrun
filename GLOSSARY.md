@@ -41,3 +41,18 @@ _Avoid_: Quality downgrade, auto-stepdown
 - **LT2 (Second Lactate Threshold / LTHR)**: Maximal Lactate Steady State / lactate turnpoint separating tempo endurance from supra-threshold work (Zone 4 ceiling). Derived via a 4-tier hierarchy: recent formal lab/field test (`<= 90d`) > sustained `90d` peak HR (`max(0.95*20m, 0.98*30m, 1.00*60m)`) > `365d` stale fallback > `88%` Heart Rate Reserve cold start.
 - **HR Curve**: Best sustained average heart-rate duration profile ingested from Intervals.icu (`/athlete/{id}/hr-curves`) and cross-checked with compacted local stream rolling windows (`15s`, `30s`, `20m`, `30m`, `60m`).
 - **Pa:Hr Decoupling**: Ratio comparing second-half vs first-half aerobic efficiency (`GAP m/s` divided by heart rate) after trimming the first `10 min` warmup and skipping stationary samples (`< 1.0 m/s`), used to gate endurance durability and pinpoint `LT1`. In activity sanitization, outdoor runs at shade `WBGT >= 22.3°C` (`YELLOW`+) whose decoupling exceeds the `5%` alert are **heat-confounded** (`pa_hr_valid = False`, `pa_hr_heat_confounded = True`) and add no readiness strain (neither the Pa:Hr nor the cardiac-cost fallback point); stable `<= 5%` warm runs stay valid.
+
+
+## Readiness & Probabilistic Injury Risk
+
+**Injury Risk Score**:
+The estimated 7-day probability (`0–100%`) of overload or overuse injury computed by `backend/injury_risk.py` from continuous single-session spike ratios (Frandsen 2025), 7-day high-intensity share, Foster monotony/strain, consecutive hard days, volume ramp ratio, subjective distress (Lövdal 2021 priors), and autonomic/sleep/neuromuscular biometrics; replaces legacy additive `+1` strain points.
+_Avoid_: Strain points, binary readiness score
+
+**Risk Tolerance**:
+A 5-level persisted athlete preference (`VERY_LOW`, `LOW`, `NORMAL`, `HIGH`, `VERY_HIGH`) that sets the Caution and Rest injury-risk thresholds (`22%/42%` through `40%/70%`) without relaxing hard medical, critical-HRV, severe-sleep, or mandatory post-race recovery stops.
+_Avoid_: Injury override, aggression multiplier
+
+**Foster Monotony & Strain**:
+A 7-day training variability measure (`mean / max(stdev, 1.0)` on daily systemic load when `>= 3` active days, capped at `10.0`) paired with cumulative strain (`sum(7d load) * monotony`), capturing flat, repetitive loading that elevates overtraining and injury risk (Foster 1998).
+_Avoid_: Load variance, weekly fatigue ratio
