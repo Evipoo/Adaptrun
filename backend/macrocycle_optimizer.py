@@ -29,11 +29,25 @@ def _clamp(val: float, lo: float, hi: float) -> float:
     return lo if val < lo else (hi if val > hi else val)
 
 
+_RISK_TOLERANCE_ALIASES = {
+    "very_low": "ultra_conservative",
+    "ultra_conservative": "ultra_conservative",
+    "low": "conservative",
+    "conservative": "conservative",
+    "normal": "balanced",
+    "balanced": "balanced",
+    "high": "assertive",
+    "assertive": "assertive",
+    "very_high": "aggressive",
+    "aggressive": "aggressive",
+}
+
+
 def _normalize_risk_tolerance(level: Optional[str]) -> str:
     if not level:
         return "balanced"
     s = str(level).strip().lower().replace("-", "_").replace(" ", "_")
-    return s if s in RISK_TOLERANCE_LEVELS else "balanced"
+    return _RISK_TOLERANCE_ALIASES.get(s, "balanced")
 
 
 def _validate_priors(data: dict) -> dict:

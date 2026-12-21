@@ -23,6 +23,16 @@ from .physiology import (
     get_active_quality_tss_modifier,
     compute_rep_split_debrief,
 )
+from .macrocycle_optimizer import (
+    compute_adaptive_deload_multiplier,
+    compute_busso_build_modulation,
+    compute_emig_endurance_factor,
+    optimize_taper_multipliers,
+    seed_busso_state_from_metrics,
+    steady_state_busso_state,
+    step_busso_day_state,
+    step_busso_week,
+)
 
 DEFAULT_WEEKLY_SCHEDULE = {
     0: "EASY_STRIDES",
@@ -259,6 +269,7 @@ def assemble_adaptation_bundle(
         starting_weekly_km_override=cfg_snap.starting_weekly_km_override,
         today=today,
         max_weekly_run_hours=cfg_snap.max_weekly_run_hours,
+        risk_tolerance=getattr(cfg_snap, "risk_tolerance", "balanced"),
     )
     primary_race = get_primary_upcoming_race(races, today=today)
     target_dist = float(primary_race.distance_km) if primary_race is not None else 21.1
@@ -1664,14 +1675,15 @@ def build_periodization_plan(
     starting_weekly_km_override: Optional[float] = None,
     today: Optional[date] = None,
     max_weekly_run_hours: Optional[float] = None,
+    risk_tolerance: str = "NORMAL",
 ) -> dict:
     """
-    Individualized Progressive 104-week Multi-Goal Periodization Engine (v4.2).
+    Individualized Progressive 104-week Multi-Goal Periodization Engine (Phase 4 Busso Cutover).
     - Anchors Week 1 to actual 28-day rolling running volume (floored at 20.0 km),
       protected against deload-window drag and single-week dips.
     - Uses personal 60-day median `run_tss / run_km` (fallback 6.8) for weekly `target_tss`.
-    - Ramps weekly mileage progressively (+5-8%/wk with 3:1 deload step-backs) toward
-      race-distance physiological peak envelopes.
+    - Modulates build step size, adaptive deload depth (0.72-0.84x), and coordinate-search
+      taper multipliers via the pure-Python Busso (2003) variable dose-response optimizer.
     """
     today = today or date.today()
     monday = today - timedelta(days=today.weekday())
@@ -1786,6 +1798,21 @@ def build_periodization_plan(
         peak_reached_km = time_ceiling_km
         time_ceiling_capped = True
     build_weeks_in_cycle = estimate_cycle_position(daily_metrics, monday)
+    _rt_alias = {
+        "ULTRA_CONSERVATIVE": "VERY_LOW",
+        "CONSERVATIVE": "LOW",
+        "BALANCED": "NORMAL",
+        "ASSERTIVE": "HIGH",
+        "AGGRESSIVE": "VERY_HIGH",
+    }
+    _raw_rt = str(risk_tolerance or "NORMAL").strip().upper().replace("-", "_").replace(" ", "_")
+    eff_risk_tolerance = normalize_risk_tolerance(_rt_alias.get(_raw_rt, _raw_rt))
+    busso_state = (
+        seed_busso_state_from_metrics(daily_metrics, fallback_daily_tss=(initial_km * personal_tss_ratio) / 7.0)
+        if daily_metrics
+        else steady_state_busso_state((initial_km * personal_tss_ratio) / 7.0)
+    )
+    taper_plan_by_a_race: Dict[int, dict] = {}
     pre_qual_base_by_week: Dict[int, float] = {}
     weeks = []
 
@@ -1839,16 +1866,26 @@ def build_periodization_plan(
 
         same_week_past_a = (w == 0 and 0 in a_race_week_map and a_race_week_map[0].race_date < today)
         same_week_past_q = (w == 0 and 0 in qualifier_b_map and qualifier_b_map[0].race_date < today)
+        next_a_idx = next_a_list[0] if next_a_list else None
+        busso_k2_pre = float(busso_state.get("busso_k2_ratio", 1.0))
+        optimizer_mode = "build"
+        busso_multiplier: Optional[float] = None
+        busso_rationale = ""
+        reset_cycle_busso = False
 
         is_deload = False
         if any(r.priority == "A" for r in w_races):
             phase = "Race Week (A)"
+            optimizer_mode = "race"
+            busso_multiplier = 0.50
             target_km = round(peak_reached_km * 0.50, 1)
             focus = "Race execution, neuromuscular sharpness, full glycogen loading."
             key_sessions = "2x 20m easy + strides | A-Race Execution"
+            busso_rationale = f"Race week shakeout (k₂ {busso_k2_pre:.2f}×): sharpen freshness for execution."
             build_weeks_in_cycle = 0
         elif post_a or same_week_past_a:
             phase = "Post-Race Recovery"
+            optimizer_mode = "recovery"
             if same_week_past_a:
                 rec_len = 3 if float(a_race_week_map[0].distance_km) > 65.0 else 2
                 off = 1
@@ -1858,23 +1895,37 @@ def build_periodization_plan(
                 rec_mult = 0.35 if off == 1 else (0.55 if off == 2 else 0.72)
             else:
                 rec_mult = 0.42 if off == 1 else 0.62
+            busso_multiplier = rec_mult
             target_km = round(peak_reached_km * rec_mult, 1)
             focus = "Tissue repair, autonomic rebound, zero structured intensity."
             key_sessions = "Easy Z1-Z2 jogging / cross-training only"
+            busso_rationale = f"Post-race recovery step ({int(round(rec_mult * 100))}%, k₂ {busso_k2_pre:.2f}×)."
             if not same_week_past_a and off == rec_len:
                 running_base_km = max(20.0, round(peak_reached_km * 0.72, 1))
                 peak_reached_km = running_base_km
                 start_km = running_base_km
+                reset_cycle_busso = True
             build_weeks_in_cycle = 0
         elif weeks_to_a is not None and weeks_to_a <= taper_len:
             phase = "Taper"
-            if taper_len == 3:
-                taper_mult = 0.80 if weeks_to_a == 3 else (0.65 if weeks_to_a == 2 else 0.50)
-            else:
-                taper_mult = 0.74 if weeks_to_a == 2 else 0.58
+            optimizer_mode = "taper"
+            tp_key = next_a_idx if next_a_idx is not None else -1
+            if tp_key not in taper_plan_by_a_race:
+                taper_plan_by_a_race[tp_key] = optimize_taper_multipliers(
+                    peak_weekly_km=peak_reached_km,
+                    tss_per_km=personal_tss_ratio,
+                    taper_weeks=taper_len,
+                    pre_taper_busso=busso_state,
+                    risk_tolerance=eff_risk_tolerance,
+                )
+            tp = taper_plan_by_a_race[tp_key]
+            taper_idx = max(0, min(len(tp["multipliers"]) - 1, taper_len - weeks_to_a))
+            taper_mult = float(tp["multipliers"][taper_idx])
+            busso_multiplier = taper_mult
             target_km = round(peak_reached_km * taper_mult, 1)
-            focus = "Reduce volume 20-50%, maintain brief race-pace touchpoints and fresh legs."
+            focus = "Reduce volume with intensity touchpoints to shed fatigue while retaining >=95% fitness."
             key_sessions = "Short Threshold touchpoint | Easy Z2 + Strides"
+            busso_rationale = str(tp["rationale"])
             build_weeks_in_cycle = 0
         else:
             if weeks_to_a is not None:
@@ -1972,11 +2023,20 @@ def build_periodization_plan(
                 build_weeks_in_cycle = 0
             elif build_weeks_in_cycle >= 3:
                 is_deload = True
+                optimizer_mode = "deload"
+                deload_mult = compute_adaptive_deload_multiplier(busso_k2_pre, eff_risk_tolerance)
+                busso_multiplier = deload_mult
                 phase = f"{phase} (Deload)"
-                target_km = round(running_base_km * 0.78, 1)
+                target_km = round(running_base_km * deload_mult, 1)
+                busso_rationale = (
+                    f"Adaptive deload ({deload_mult:.2f}×): Busso fatigue-gain k₂ {busso_k2_pre:.2f}× "
+                    f"at {eff_risk_tolerance.replace('_', ' ')} risk setting."
+                )
                 # Resume next block at 100% of pre-deload running_base_km (no artificial 6% detraining decay)
                 build_weeks_in_cycle = 0
             else:
+                optimizer_mode = "build"
+                busso_mod = compute_busso_build_modulation(busso_k2_pre, eff_risk_tolerance)
                 if not compliance_throttle:
                     if w == 1 and single_week_rebound_target_km is not None:
                         if (
@@ -1987,7 +2047,8 @@ def build_periodization_plan(
                             time_ceiling_capped = True
                         running_base_km = round(max(running_base_km, min(phase_cap, single_week_rebound_target_km)), 1)
                     elif w > 0 or build_weeks_in_cycle > 0:
-                        step_km = max(running_base_km * phase_step, 1.5 * ctl_ramp_scale)
+                        eff_phase_step = phase_step * busso_mod
+                        step_km = max(running_base_km * eff_phase_step, 1.5 * ctl_ramp_scale * min(1.0, busso_mod))
                         max_allowed_step = max(running_base_km * ramp_cap, abs_step_cap)
                         next_km = running_base_km + min(step_km, max_allowed_step)
                         if time_ceiling_active and cycle_peak_km < uncapped_cycle_peak_km - 0.05 and next_km > phase_cap + 0.05:
@@ -1998,9 +2059,19 @@ def build_periodization_plan(
                     time_ceiling_capped = True
                 target_km = round(running_base_km, 1)
                 peak_reached_km = max(peak_reached_km, target_km)
+                busso_rationale = (
+                    f"Busso build step ({busso_mod:.2f}× mod, k₂ {busso_k2_pre:.2f}×) "
+                    f"bounded by CTL/risk cap."
+                )
                 build_weeks_in_cycle += 1
 
         target_tss = int(round(target_km * personal_tss_ratio))
+        if reset_cycle_busso:
+            busso_state = steady_state_busso_state((running_base_km * personal_tss_ratio) / 7.0)
+        else:
+            busso_state = step_busso_week(busso_state, target_tss)
+        if not busso_rationale:
+            busso_rationale = f"Race-adjusted transition (k₂ {busso_state['busso_k2_ratio']:.2f}×)."
 
         # Weekly vertical gain target (m) for Trail/hilly A-races, tapering cleanly before race week
         if is_trail_or_hilly and eff_vert_ratio > 0:
@@ -2042,6 +2113,11 @@ def build_periodization_plan(
             "course_profile": course_profile,
             "focus": focus,
             "key_sessions": key_sessions,
+            "optimizer_mode": optimizer_mode,
+            "busso_multiplier": round(busso_multiplier, 3) if busso_multiplier is not None else None,
+            "busso_k2_ratio": round(float(busso_state.get("busso_k2_ratio", 1.0)), 3),
+            "busso_performance_index": round(float(busso_state.get("p", 0.0)), 2),
+            "busso_rationale": busso_rationale,
             "races": [{
                 "race_id": r.race_id, "name": r.name, "priority": r.priority,
                 "distance_km": r.distance_km, "elevation_gain_m": r.elevation_gain_m,
@@ -2099,6 +2175,8 @@ def build_periodization_plan(
 
     return {
         "horizon_weeks": horizon_weeks,
+        "optimizer_model": "busso_2003",
+        "risk_tolerance": eff_risk_tolerance,
         "starting_weekly_km": round(initial_km, 1),
         "auto_detected_weekly_km": round(auto_detected_km, 1),
         "starting_anchor_source": starting_anchor_source,

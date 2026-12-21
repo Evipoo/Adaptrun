@@ -579,6 +579,7 @@ def get_dashboard(
                 weekly_time_budget_km=compute_weekly_time_budget_km(cfg_snap, zones),
                 starting_weekly_km_override=cfg_snap.starting_weekly_km_override,
                 max_weekly_run_hours=cfg_snap.max_weekly_run_hours,
+                risk_tolerance=getattr(cfg_snap, "risk_tolerance", "balanced"),
             )
     race_day_projection = project_race_day_fitness_and_times(
         upcoming_a_race=upcoming_a,
@@ -1338,6 +1339,7 @@ def simulate_today(req: SimulationRequest):
         weekly_time_budget_km=compute_weekly_time_budget_km(cfg_snap, zones),
         starting_weekly_km_override=cfg_snap.starting_weekly_km_override,
         max_weekly_run_hours=cfg_snap.max_weekly_run_hours,
+        risk_tolerance=getattr(cfg_snap, "risk_tolerance", "balanced"),
     )
     target_dist = req.target_race_distance_km if req.target_race_distance_km is not None else get_target_race_distance_km(races)
     phase = req.macrocycle_phase if req.macrocycle_phase is not None else periodization["active_phase"]
