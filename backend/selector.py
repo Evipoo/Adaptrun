@@ -899,7 +899,7 @@ def evaluate_day_candidates(
             blocked.setdefault("MEDIUM_LONG_RUN", "48h spacing after yesterday's Long Run")
         elif d_mlr_rec < 6:
             blocked.setdefault("MEDIUM_LONG_RUN", f"MLR weekly limit ({d_mlr_rec}d since last MLR < 6d)")
-        elif (not use_horizon_lookahead) and tomorrow_role in ("PIN_LONG_RUN", "PIN_SPEEDWORK"):
+        elif tomorrow_role in ("PIN_LONG_RUN", "PIN_SPEEDWORK"):
             blocked.setdefault("MEDIUM_LONG_RUN", f"1-day lookahead protecting tomorrow's {tomorrow_role}")
         else:
             min_mlr_60m_km = (60.0 * 60.0) / max(180.0, z2_sec_km_sel)

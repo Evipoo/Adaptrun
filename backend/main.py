@@ -517,6 +517,7 @@ def get_dashboard(
         indoor_treadmill=indoor_treadmill,
         heat_acclimation_pct=ha_pct,
         quality_tss_scale=q_tss_scale,
+        precomputed_horizon=b.get("precomputed_horizon"),
     )
 
     flagged_acts = [
@@ -920,6 +921,7 @@ def get_calendar(
         heat_acclimation_pct=float((heat_acc or {}).get("acclimation_pct") or 0.0),
         quality_tss_scale=float(active_q_mod["scale"]) if active_q_mod else 1.0,
         prescriptions=b["prescriptions"],
+        precomputed_horizon=b.get("precomputed_horizon"),
     )
     w_info = b.get("weather_info") or {}
     cal["weather_forecast_5d"] = w_info.get("forecast_5d") or []
@@ -1374,6 +1376,27 @@ def simulate_today(req: SimulationRequest):
         macrocycle_phase=phase,
         prev_week_phase=sim_prev_phase,
     )
+    from backend.horizon_optimizer import solve_14day_horizon
+    from backend.periodization import _weather_for_horizon_day
+
+    is_sim_auto = (not req.planned_type) or (str(req.planned_type).strip().upper() in ("", "AUTO"))
+    sim_horizon = solve_14day_horizon(
+        today=today,
+        zones_info=zones,
+        cfg=cfg_snap,
+        daily_metrics=list(metrics[:-1]) + [sim_metrics],
+        sanitized_activities=sanitized,
+        state_vector=state_vec,
+        periodization=periodization,
+        macrocycle_phase=phase,
+        target_race_distance_km=target_dist,
+        races=races,
+        weather_info=sim_weather,
+        indoor_treadmill=bool(req.indoor_treadmill),
+        planned_override=None if is_sim_auto else req.planned_type,
+    )
+    sim_d0 = sim_horizon["days"][0] if sim_horizon.get("days") else None
+    sim_d0_weather = None if bool(req.indoor_treadmill) else (_weather_for_horizon_day(sim_weather, today, fallback_top_level=True) or sim_weather)
     adaptation = select_optimal_workout(
         target_day=today,
         state_vector=state_vec,
@@ -1383,7 +1406,7 @@ def simulate_today(req: SimulationRequest):
         cfg=cfg_snap,
         target_race_distance_km=target_dist,
         macrocycle_phase=phase,
-        weather_info=sim_weather,
+        weather_info=sim_d0_weather,
         modality_override=req_mod,
         planned_override=req.planned_type,
         week_target_km=periodization.get("active_week_target_km"),
@@ -1394,6 +1417,10 @@ def simulate_today(req: SimulationRequest):
         course_profile=periodization.get("target_race_course_profile", "FLAT"),
         indoor_treadmill=bool(req.indoor_treadmill),
         prev_week_phase=sim_prev_phase,
+        forced_workout_type=sim_d0["workout_type"] if (sim_d0 and is_sim_auto) else None,
+        horizon_meta=sim_d0["horizon_meta"] if sim_d0 else None,
+        use_horizon_lookahead=bool(sim_d0 and is_sim_auto),
+        allow_lr_week_shift=bool(sim_d0 and sim_d0.get("allow_lr_week_shift")),
     )
     schedule_14d = build_14day_schedule(
         today_adaptation=adaptation,
@@ -1411,6 +1438,7 @@ def simulate_today(req: SimulationRequest):
         races=races,
         weather_info=sim_weather,
         indoor_treadmill=bool(req.indoor_treadmill),
+        precomputed_horizon=sim_horizon,
     )
     return {"adaptation": adaptation, "schedule_14d": schedule_14d}
 
@@ -2065,6 +2093,8 @@ def push_today_to_intervals(planned_type: str = "AUTO", modality: str = "HYBRID"
             client = IntervalsClient(cfg_snap.intervals_athlete_id or "0", cfg_snap.intervals_api_key)
             push_days = int(cfg_snap.push_horizon_days) if int(cfg_snap.push_horizon_days) in (1, 3, 7) else 1
             if push_days > 1:
+                push_heat_acc = b.get("heat_acclimation")
+                push_q_mod = b.get("active_quality_tss_modifier")
                 sched_h = build_14day_schedule(
                     today_adaptation=adaptation,
                     zones_info=zones,
@@ -2081,6 +2111,9 @@ def push_today_to_intervals(planned_type: str = "AUTO", modality: str = "HYBRID"
                     races=races,
                     weather_info=b["weather_info"],
                     indoor_treadmill=indoor_treadmill,
+                    heat_acclimation_pct=float((push_heat_acc or {}).get("acclimation_pct") or 0.0),
+                    quality_tss_scale=float(push_q_mod["scale"]) if push_q_mod else 1.0,
+                    precomputed_horizon=b.get("precomputed_horizon"),
                 )[:push_days]
                 if already_done:
                     sched_h = sched_h[1:]

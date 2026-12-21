@@ -627,6 +627,8 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
         push_days = int(cfg_snap.push_horizon_days) if int(cfg_snap.push_horizon_days) in (1, 3, 7) else 1
         today_m = next((m for m in reversed(metrics) if m["date"] <= today_str), metrics[-1])
         if push_days > 1:
+            push_heat_acc = bundle.get("heat_acclimation")
+            push_q_mod = bundle.get("active_quality_tss_modifier")
             sched_horizon = build_14day_schedule(
                 today_adaptation=adaptation,
                 zones_info=zones,
@@ -642,6 +644,9 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
                 periodization=periodization,
                 races=races,
                 weather_info=weather_info,
+                heat_acclimation_pct=float((push_heat_acc or {}).get("acclimation_pct") or 0.0),
+                quality_tss_scale=float(push_q_mod["scale"]) if push_q_mod else 1.0,
+                precomputed_horizon=bundle.get("precomputed_horizon"),
             )[:push_days]
             if already_done:
                 sched_horizon = sched_horizon[1:]

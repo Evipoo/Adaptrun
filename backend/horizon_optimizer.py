@@ -214,38 +214,28 @@ def _rec_dict_to_tuple(rec_d: dict) -> Tuple[int, ...]:
 
 
 def _advance_rec_tuple(rec_t: Tuple[int, ...], wtype: str) -> Tuple[int, ...]:
+    """Advances recency counters to tomorrow's frame (matching `periodization._advance_recency`)."""
     wt = str(wtype or "REST").upper()
-    d = _rec_tuple_to_dict(rec_t)
-    for k in _RECENCY_KEYS:
-        d[k] = min(99, d[k] + 1)
+    d = {k: min(30, rec_t[i] + 1) for i, k in enumerate(_RECENCY_KEYS)}
     if wt == "REST":
-        d["days_since_rest"] = 0
-    elif wt in ("LONG_RUN", "RACE_PACE_LONG", "RACE_EXECUTION"):
-        d["days_since_long_run"] = 0
-        d["days_since_hard_or_long"] = 0
-        if wt in ("RACE_PACE_LONG", "RACE_EXECUTION"):
-            d["days_since_high_intensity"] = 0
-    elif wt == "B2B_FATIGUE_RUN":
-        d["days_since_hard_or_long"] = 0
-    elif wt == "MEDIUM_LONG_RUN":
-        d["days_since_mlr"] = 0
-    elif wt in SPEEDWORK_TYPES:
-        d["days_since_high_intensity"] = 0
-        d["days_since_hard_or_long"] = 0
-        if wt == "THRESHOLD":
-            d["days_since_threshold"] = 0
-        elif wt == "VO2MAX":
-            d["days_since_vo2max"] = 0
-        elif wt in ("HILL_REPS", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING"):
-            d["days_since_hills"] = 0
-        elif wt == "TEMPO_Z3":
-            d["days_since_tempo"] = 0
+        d["days_since_rest"] = 1
+    if wt in LONG_TYPES or wt in ("RACE_EXECUTION", "B2B_FATIGUE_RUN", "CALIBRATION_AET_60M"):
+        d["days_since_long_run"] = 1
+    if wt == "MEDIUM_LONG_RUN":
+        d["days_since_mlr"] = 1
+    if wt in SPEEDWORK_TYPES or wt in ("RACE_EXECUTION", "CALIBRATION_LTHR_30M"):
+        d["days_since_high_intensity"] = 1
+    if wt in ("THRESHOLD", "CALIBRATION_LTHR_30M"):
+        d["days_since_threshold"] = 1
+    elif wt == "VO2MAX":
+        d["days_since_vo2max"] = 1
+    elif wt in ("HILL_REPS", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING"):
+        d["days_since_hills"] = 1
+    elif wt == "TEMPO_Z3":
+        d["days_since_tempo"] = 1
     elif wt == "EASY_STRIDES":
-        d["days_since_strides"] = 0
-    elif wt == "CALIBRATION_LTHR_30M":
-        d["days_since_high_intensity"] = 0
-        d["days_since_hard_or_long"] = 0
-        d["days_since_threshold"] = 0
+        d["days_since_strides"] = 1
+    d["days_since_hard_or_long"] = min(d["days_since_long_run"], d["days_since_high_intensity"])
     return _rec_dict_to_tuple(d)
 
 
@@ -348,10 +338,10 @@ def _estimate_fast_day_load(
             est_dur = min(float(max_dur_min), (est_km * eff_pace) / 60.0)
         else:
             default_dur = {
-                "LONG_RUN": 90.0,
+                "LONG_RUN": 75.0,
                 "RACE_PACE_LONG": 95.0,
                 "B2B_FATIGUE_RUN": 75.0,
-                "MEDIUM_LONG_RUN": 65.0,
+                "MEDIUM_LONG_RUN": 60.0,
                 "THRESHOLD": 50.0,
                 "VO2MAX": 48.0,
                 "TEMPO_Z3": 50.0,
@@ -359,10 +349,10 @@ def _estimate_fast_day_load(
                 "SUSTAINED_CLIMB": 60.0,
                 "DOWNHILL_CONDITIONING": 55.0,
                 "EASY_STRIDES": 40.0,
-                "EASY_AEROBIC": 40.0,
+                "EASY_AEROBIC": 45.0,
                 "CALIBRATION_LTHR_30M": 50.0,
                 "CALIBRATION_AET_60M": 75.0,
-            }.get(wt, 40.0)
+            }.get(wt, 45.0)
             est_dur = min(float(max_dur_min), default_dur)
         est_dur = max(20.0, round(est_dur / 5.0) * 5.0) if max_dur_min >= 20 else float(max_dur_min)
         est_km = round((est_dur * 60.0) / eff_pace, 1)
@@ -452,12 +442,17 @@ def _risk_penalty(risk_pct: float, caution_pct: float, rest_pct: float, workout_
     if risk_pct >= rest_pct:
         return 80.0 + (risk_pct - rest_pct) * 2.0
     if risk_pct >= caution_pct:
-        if wt in HARD_OR_LONG_TYPES or wt in ("MEDIUM_LONG_RUN", "B2B_FATIGUE_RUN"):
+        if wt == "B2B_FATIGUE_RUN":
+            # Day-2 B2B is explicitly permitted under load-only caution when autonomic biometrics are green
+            return 4.0 + 0.5 * (risk_pct - caution_pct)
+        if wt in HARD_OR_LONG_TYPES or wt == "MEDIUM_LONG_RUN":
             return 38.0 + 2.0 * (risk_pct - caution_pct)
         return 4.0 + 0.5 * (risk_pct - caution_pct)
+    ratio = max(0.0, risk_pct / max(caution_pct, 1.0))
     if wt in HARD_OR_LONG_TYPES:
-        ratio = max(0.0, risk_pct / max(caution_pct, 1.0))
-        return round(8.0 * (ratio ** 2), 2)
+        return round(3.5 * (ratio ** 2), 2)
+    if wt == "MEDIUM_LONG_RUN":
+        return round(2.0 * (ratio ** 2), 2)
     return 0.0
 
 
@@ -870,14 +865,18 @@ def solve_horizon_window(
                 w_pen = compute_weather_penalty(day_weather, wt, indoor_treadmill=indoor_treadmill)
                 r_pen = _risk_penalty(node_risk_pct, caution_pct, rest_pct, wt)
 
-                # Soft-flexible MPC pin adherence bonus (weaker than severe RED/BLACK/storm penalties)
+                # Regime-aware soft-flexible MPC pin adherence bonus:
+                # strictly anchored under normal weather/risk (parity with selector.py),
+                # softly relaxed when weather- or risk-stressed so pins yield to cooler/safer days.
+                day_wx_stressed = _is_weather_stressed(day_weather, indoor_treadmill=indoor_treadmill)
+                day_risk_stressed = node_risk_pct >= caution_pct
                 mpc_pin_bonus = 0.0
                 if day_role == "PIN_LONG_RUN" and wt in LONG_TYPES:
-                    mpc_pin_bonus = 24.0
+                    mpc_pin_bonus = 18.0 if allow_lr_shift else 42.0
                 elif day_role == "PIN_SPEEDWORK" and wt in SPEEDWORK_TYPES:
-                    mpc_pin_bonus = 20.0
+                    mpc_pin_bonus = 18.0 if (day_wx_stressed or day_risk_stressed) else 36.0
                 elif day_role == "PIN_EASY" and wt in (EASY_TYPES | {"MEDIUM_LONG_RUN"}):
-                    mpc_pin_bonus = 16.0
+                    mpc_pin_bonus = 22.0
 
                 wk_sw_pen = 18.0 if (wt in SPEEDWORK_TYPES and wk_sw_cnt >= 2) else 0.0
                 # Mild penalty for putting a non-pinned LONG_RUN on an AUTO day unless it beats the pinned day
@@ -1027,7 +1026,7 @@ def solve_horizon_window(
     if next_window_day0_role in ("PIN_LONG_RUN", "PIN_SPEEDWORK") and not _is_weather_stressed(next_window_day0_weather, indoor_treadmill=indoor_treadmill):
         scored_final: List[HorizonState] = []
         for s in beam:
-            adj = -30.0 if s.rec[0] == 0 else 0.0
+            adj = -30.0 if s.rec[0] <= 1 else 0.0
             if adj != 0.0:
                 s = HorizonState(
                     ctl=s.ctl, atl=s.atl, mech_hist=s.mech_hist, vert_hist=s.vert_hist, loss_hist=s.loss_hist,

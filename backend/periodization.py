@@ -296,6 +296,27 @@ def assemble_adaptation_bundle(
     heat_acc = compute_heat_acclimation(sanitized, ref_day=today, max_dampening_pct=cfg_snap.max_heat_dampening_pct)
     active_q_mod = get_active_quality_tss_modifier(cfg_snap, today, sanitized, zones)
     q_scale_val = float(active_q_mod["scale"]) if active_q_mod else 1.0
+    from .horizon_optimizer import solve_14day_horizon
+
+    completed_runs_arg = today_runs if (is_auto_mode and today_runs) else None
+    precomputed_horizon = solve_14day_horizon(
+        today=today,
+        zones_info=zones,
+        cfg=cfg_snap,
+        daily_metrics=eff_metrics,
+        sanitized_activities=sanitized,
+        state_vector=state_vec,
+        periodization=periodization,
+        macrocycle_phase=active_phase,
+        target_race_distance_km=target_dist,
+        races=races,
+        weather_info=weather_info,
+        indoor_treadmill=indoor_treadmill,
+        planned_override=None if is_auto_mode else planned_type,
+        completed_today_runs=completed_runs_arg,
+    )
+    day0_h = precomputed_horizon["days"][0] if precomputed_horizon.get("days") else None
+
     if is_auto_mode and today_runs:
         adaptation = _build_completed_today_adaptation(
             today=today,
@@ -308,7 +329,10 @@ def assemble_adaptation_bundle(
             active_phase=active_phase,
             prescriptions=prescriptions,
         )
+        if day0_h and isinstance(adaptation.get("selection_rationale"), dict):
+            adaptation["selection_rationale"]["horizon_plan"] = precomputed_horizon["summary_7d"]
     else:
+        day0_weather = None if indoor_treadmill else (_weather_for_horizon_day(weather_info, today, fallback_top_level=True) or weather_info)
         adaptation = select_optimal_workout(
             target_day=today,
             state_vector=state_vec,
@@ -318,7 +342,7 @@ def assemble_adaptation_bundle(
             cfg=cfg_snap,
             target_race_distance_km=target_dist,
             macrocycle_phase=active_phase,
-            weather_info=weather_info,
+            weather_info=day0_weather,
             modality_override=req_mod,
             planned_override=planned_type,
             week_target_km=active_week_km,
@@ -331,6 +355,10 @@ def assemble_adaptation_bundle(
             heat_acclimation_pct=float(heat_acc.get("acclimation_pct") or 0.0),
             quality_tss_scale=q_scale_val,
             prev_week_phase=active_prev_phase,
+            forced_workout_type=day0_h["workout_type"] if (day0_h and is_auto_mode) else None,
+            horizon_meta=day0_h["horizon_meta"] if day0_h else None,
+            use_horizon_lookahead=bool(day0_h and is_auto_mode),
+            allow_lr_week_shift=bool(day0_h and day0_h.get("allow_lr_week_shift")),
         )
     return {
         "req_mod": req_mod,
@@ -346,6 +374,7 @@ def assemble_adaptation_bundle(
         "heat_acclimation": heat_acc,
         "active_quality_tss_modifier": active_q_mod,
         "adaptation": adaptation,
+        "precomputed_horizon": precomputed_horizon,
     }
 
 def resolve_planned_workout_for_day(
@@ -2382,6 +2411,7 @@ def build_14day_schedule(
     indoor_treadmill: bool = False,
     heat_acclimation_pct: float = 0.0,
     quality_tss_scale: float = 1.0,
+    precomputed_horizon: Optional[dict] = None,
 ) -> List[dict]:
     """
     v4.2 Phase- & Race-Aware Rolling 14-Day Forward Simulator.
@@ -2474,6 +2504,32 @@ def build_14day_schedule(
 
     schedule: List[dict] = []
     sim_q_scale = max(0.65, min(1.0, float(quality_tss_scale or 1.0)))
+
+    if precomputed_horizon is None:
+        from .horizon_optimizer import solve_14day_horizon
+
+        is_done_d0 = today_adaptation.get("status") == "COMPLETED_TODAY"
+        done_runs_d0 = (
+            [a for a in acts_by_day.get(today, []) if a.sport_type in VALID_RUN_SPORTS and float(a.duration_min or 0.0) > 0 and not str(a.activity_id or "").startswith("rpe_")]
+            if is_done_d0 else None
+        )
+        precomputed_horizon = solve_14day_horizon(
+            today=today,
+            zones_info=zones_info,
+            cfg=sim_cfg,
+            daily_metrics=eff_dm,
+            sanitized_activities=sanitized_activities or [],
+            state_vector=state_vector,
+            periodization=periodization,
+            macrocycle_phase=macrocycle_phase,
+            target_race_distance_km=target_race_distance_km,
+            races=races,
+            weather_info=weather_info,
+            indoor_treadmill=indoor_treadmill,
+            locked_day0_type=None if is_done_d0 else today_adaptation.get("adapted_type"),
+            completed_today_runs=done_runs_d0,
+        )
+    h_days_14 = list((precomputed_horizon or {}).get("days") or [])
 
     for i in range(14):
         d = today + timedelta(days=i)
@@ -2583,6 +2639,7 @@ def build_14day_schedule(
                 "post_race_volume_cap_pct": _sim_pr_cap(sim_pr_day, sim_pr_total) if sim_pr_active else 1.0,
             }
             sim_day_weather = None if indoor_treadmill else _weather_for_sim_day(weather_info, d)
+            h_day = h_days_14[i] if i < len(h_days_14) else None
             ad = select_optimal_workout(
                 target_day=d,
                 state_vector=sim_state,
@@ -2603,6 +2660,10 @@ def build_14day_schedule(
                 heat_acclimation_pct=heat_acclimation_pct,
                 quality_tss_scale=sim_q_scale,
                 prev_week_phase=day_prev_phase,
+                forced_workout_type=h_day["workout_type"] if h_day else None,
+                horizon_meta=h_day["horizon_meta"] if h_day else None,
+                use_horizon_lookahead=(h_day is not None),
+                allow_lr_week_shift=bool(h_day and h_day.get("allow_lr_week_shift")),
             )
             wtype = ad["adapted_type"]
             wo = ad["workout"]
@@ -2701,6 +2762,9 @@ def build_14day_schedule(
                 sim_pr_day = 1
                 sim_pr_active = True
 
+        h_item = h_days_14[i] if i < len(h_days_14) else None
+        h_shifted = bool(h_item and h_item.get("horizon_shifted")) if i > 0 else bool(h_item and h_item.get("shifted_from") or (h_item and h_item.get("shifted_to")))
+        h_reason = (h_item.get("shift_reason") if h_shifted else None) if h_item else None
         schedule.append({
             "day_offset": i,
             "date": d.isoformat(),
@@ -2718,6 +2782,8 @@ def build_14day_schedule(
             "intervals_icu_syntax": wo["intervals_icu_syntax"],
             "note": note,
             "pin_honored": rationale.get("pin_honored", True),
+            "horizon_shifted": h_shifted,
+            "shift_reason": h_reason,
         })
 
     return schedule
@@ -2780,6 +2846,7 @@ def build_training_calendar(
     heat_acclimation_pct: float = 0.0,
     quality_tss_scale: float = 1.0,
     prescriptions: Optional[list] = None,
+    precomputed_horizon: Optional[dict] = None,
 ) -> dict:
     """
     Builds a Monday-Sunday training calendar combining:
@@ -2881,6 +2948,32 @@ def build_training_calendar(
 
     projected_by_date: Dict[date, dict] = {}
     sim_q_scale_cal = max(0.65, min(1.0, float(quality_tss_scale or 1.0)))
+
+    if precomputed_horizon is None:
+        from .horizon_optimizer import solve_14day_horizon
+
+        is_done_d0_cal = today_adaptation.get("status") == "COMPLETED_TODAY"
+        done_runs_d0_cal = (
+            [a for a in acts_by_day.get(today, []) if a.sport_type in VALID_RUN_SPORTS and float(a.duration_min or 0.0) > 0 and not str(a.activity_id or "").startswith("rpe_")]
+            if is_done_d0_cal else None
+        )
+        precomputed_horizon = solve_14day_horizon(
+            today=today,
+            zones_info=zones_info,
+            cfg=sim_cfg,
+            daily_metrics=eff_dm,
+            sanitized_activities=sanitized_activities or [],
+            state_vector=state_vector,
+            periodization=periodization,
+            macrocycle_phase=macrocycle_phase,
+            target_race_distance_km=target_race_distance_km,
+            races=races,
+            weather_info=weather_info,
+            indoor_treadmill=indoor_treadmill,
+            locked_day0_type=None if is_done_d0_cal else today_adaptation.get("adapted_type"),
+            completed_today_runs=done_runs_d0_cal,
+        )
+    h_days_cal = list((precomputed_horizon or {}).get("days") or [])
     for i in range(max(0, future_days_count)):
         d = today + timedelta(days=i)
         d_monday = d - timedelta(days=d.weekday())
@@ -2990,6 +3083,7 @@ def build_training_calendar(
                 "post_race_volume_cap_pct": _sim_pr_cap(sim_pr_day, sim_pr_total) if sim_pr_active else 1.0,
             }
             cal_day_weather = None if indoor_treadmill else _weather_for_sim_day(weather_info, d)
+            h_day_cal = h_days_cal[i] if i < len(h_days_cal) else None
             ad = select_optimal_workout(
                 target_day=d,
                 state_vector=sim_state,
@@ -3010,6 +3104,10 @@ def build_training_calendar(
                 heat_acclimation_pct=heat_acclimation_pct,
                 quality_tss_scale=sim_q_scale_cal,
                 prev_week_phase=day_prev_phase,
+                forced_workout_type=h_day_cal["workout_type"] if h_day_cal else None,
+                horizon_meta=h_day_cal["horizon_meta"] if h_day_cal else None,
+                use_horizon_lookahead=(h_day_cal is not None),
+                allow_lr_week_shift=bool(h_day_cal and h_day_cal.get("allow_lr_week_shift")),
             )
             wtype = ad["adapted_type"]
             wo = ad["workout"]
@@ -3057,7 +3155,7 @@ def build_training_calendar(
             sim_day_run_km = est_km if wtype not in ("REST", "COMPLETED_RUN") else 0.0
             daily_max_run_hist.append(sim_day_run_km)
             sim_yesterday_run_km = sim_day_run_km
-            sim_week_completed_km += est_km
+            sim_week_completed_km += sim_day_run_km
             if i == 0 and str(latest_m.get("date") or "") == d.isoformat():
                 sim_ctl = sim_ctl + alpha_ctl * est_tss
                 sim_atl = sim_atl + alpha_atl * est_tss
@@ -3103,6 +3201,9 @@ def build_training_calendar(
                 sim_pr_day = 1
                 sim_pr_active = True
 
+        h_cal_item = h_days_cal[i] if i < len(h_days_cal) else None
+        h_cal_shifted = bool(h_cal_item and h_cal_item.get("horizon_shifted")) if i > 0 else bool(h_cal_item and (h_cal_item.get("shifted_from") or h_cal_item.get("shifted_to")))
+        h_cal_reason = (h_cal_item.get("shift_reason") if h_cal_shifted else None) if h_cal_item else None
         projected_by_date[d] = {
             "date": d.isoformat(),
             "weekday": d.strftime("%a"),
@@ -3124,6 +3225,8 @@ def build_training_calendar(
             "note": note,
             "compliance_score": None,
             "races": [{"name": r.name, "priority": r.priority, "distance_km": r.distance_km} for r in day_races],
+            "horizon_shifted": h_cal_shifted,
+            "shift_reason": h_cal_reason,
         }
 
     # Assemble Monday-Sunday week rows
