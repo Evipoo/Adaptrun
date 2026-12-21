@@ -56,3 +56,11 @@ _Avoid_: Injury override, aggression multiplier
 **Foster Monotony & Strain**:
 A 7-day training variability measure (`mean / max(stdev, 1.0)` on daily systemic load when `>= 3` active days, capped at `10.0`) paired with cumulative strain (`sum(7d load) * monotony`), capturing flat, repetitive loading that elevates overtraining and injury risk (Foster 1998).
 _Avoid_: Load variance, weekly fatigue ratio
+
+**Rolling Horizon Optimizer (Beam-Search MPC)**:
+Pure-Python chained 7-day beam-search Model Predictive Controller (`backend/horizon_optimizer.py`, `W=16, K=4`) that jointly optimizes training stimulus, 7-day Open-Meteo WBGT/storm/wind forecasts, Phase 1 probabilistic injury risk, recovery spacing, and soft-flexible user pins across Days `0..13` as the single source of truth for Today, 14-day schedule, Calendar, What-If Simulator, and Intervals.icu 1/3/7-day push.
+_Avoid_: Greedy daily scheduler, black-box solver
+
+**Soft-Flexible Pin Shift**:
+An automatic horizon-level move of a user-pinned `PIN_SPEEDWORK` or `PIN_LONG_RUN` day to an eligible `AUTO` day within the same Mon–Sun week when severe weather (outdoor `RED`/`BLACK` WBGT, heavy rain/storm, or `>= 3.0°C` cooler relief from `>= 24.0°C` WBGT) or elevated injury risk makes the pinned day suboptimal; strictly anchored under normal conditions and surfaced as `SHIFTED` (distinct from manual `SWAPPED` date overrides).
+_Avoid_: Manual swap, hard pin override
