@@ -1388,7 +1388,14 @@ def single_missed_week_baseline_km(daily_metrics: Optional[List[dict]], current_
         return None
     if min(w1, w2) < 0.45 * max(w1, w2):
         return None
-    ref_prior = (w1 + w2) / 2.0
+    w1_deload = _is_deload_week(weeks_km, latest_i - 1)
+    w2_deload = _is_deload_week(weeks_km, latest_i - 2)
+    if w1_deload and not w2_deload:
+        ref_prior = w2
+    elif w2_deload and not w1_deload:
+        ref_prior = w1
+    else:
+        ref_prior = (w1 + w2) / 2.0
     if not (weeks_km[latest_i] < 15.0 or weeks_km[latest_i] < 0.45 * ref_prior):
         return None
 
@@ -1662,8 +1669,8 @@ def build_periodization_plan(
             pre_break_km = single_missed_week_baseline_km(daily_metrics, monday)
             if pre_break_km is not None:
                 step_in_km = round(max(20.0, pre_break_km * 0.85), 1)
-                if step_in_km > initial_km:
-                    initial_km = step_in_km
+                if pre_break_km > initial_km:
+                    initial_km = max(initial_km, step_in_km)
                     single_week_rebound_target_km = pre_break_km
                     starting_anchor_source = "SINGLE_WEEK_RETURN"
             elif initial_km >= 20.0:
