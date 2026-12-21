@@ -487,8 +487,21 @@
 
           <div class="cal-group">
             <div class="cal-group-title">Recovery &amp; Ramp Guardrails</div>
+            <div class="form-row" style="margin-bottom:6px;">
+              <div class="form-group" style="flex:1;">
+                <label>Risk Tolerance <button type="button" class="info-tip-btn" data-term="risk_tolerance" aria-label="Explain Risk Tolerance" aria-expanded="false">i</button></label>
+                <select id="calRiskTolerance">
+                  <option value="VERY_LOW">Very Low (0.75&times; &bull; 22% / 42%)</option>
+                  <option value="LOW">Low (0.88&times; &bull; 26% / 48%)</option>
+                  <option value="NORMAL" selected>Normal (1.00&times; &bull; 30% / 55%)</option>
+                  <option value="HIGH">High (1.12&times; &bull; 35% / 62%)</option>
+                  <option value="VERY_HIGH">Very High (1.25&times; &bull; 40% / 70%)</option>
+                </select>
+              </div>
+            </div>
+            <div id="calRiskToleranceHint" class="cal-field-hint">Normal (1.00&times;): Caution at 30% risk, Rest at 55% risk.</div>
             <div class="slider-row"><span>Min Sleep (h)</span><input id="calSleepMin" type="range" min="4.5" max="7.5" step="0.5" value="5.5"><strong id="calSleepMinVal">5.5h</strong></div>
-            <div class="cal-field-hint">Sleeping below this adds +1 strain point and downgrades hard or long sessions to easy.</div>
+            <div class="cal-field-hint">Sleeping below this raises injury risk and downgrades hard or long sessions to easy.</div>
             <div class="slider-row"><span>Max Weekly CTL <button type="button" class="info-tip-btn" data-term="ctl" aria-label="Explain Fitness (CTL)" aria-expanded="false">i</button> Ramp</span><input id="calCtlRamp" type="range" min="2.5" max="10.0" step="0.5" value="6.0"><strong id="calCtlRampVal">+6.0/wk</strong></div>
             <div class="cal-field-hint">Max safe 7-day fitness (CTL) increase before load-ramp caution triggers.</div>
             <div class="form-row" style="margin-bottom:4px;">
@@ -531,6 +544,8 @@
           <div class="slider-row"><span>Sleep (hours)</span><input id="simSleep" type="range" min="3.5" max="10.0" step="0.5" value="7.5"><strong id="simSleepVal">7.5h</strong></div>
           <div class="slider-row"><span>Systemic ACWR <button type="button" class="info-tip-btn" data-term="sys_acwr" aria-label="Explain Cardio Load Ratio (ACWR)" aria-expanded="false">i</button></span><input id="simSysAcwr" type="range" min="0.5" max="1.9" step="0.05" value="1.05"><strong id="simSysAcwrVal">1.05</strong></div>
           <div class="slider-row"><span>Mech ACWR <button type="button" class="info-tip-btn" data-term="mech_acwr" aria-label="Explain Leg Impact Ratio (Mech ACWR)" aria-expanded="false">i</button></span><input id="simMechAcwr" type="range" min="0.5" max="1.9" step="0.05" value="1.02"><strong id="simMechAcwrVal">1.02</strong></div>
+          <div class="slider-row"><span>Single-Session Spike</span><input id="simSpikeRatio" type="range" min="0.8" max="2.2" step="0.05" value="1.0"><strong id="simSpikeRatioVal">1.00x</strong></div>
+          <div class="slider-row"><span>Foster Monotony (7d) <button type="button" class="info-tip-btn" data-term="monotony" aria-label="Explain Monotony / Strain" aria-expanded="false">i</button></span><input id="simMonotony" type="range" min="0.5" max="3.0" step="0.1" value="1.2"><strong id="simMonotonyVal">1.2</strong></div>
           <div class="slider-row"><span>Steady Pa:Hr % <button type="button" class="info-tip-btn" data-term="pahr" aria-label="Explain Cardiac Drift (Pa:Hr)" aria-expanded="false">i</button></span><input id="simPaHr" type="range" min="0" max="10" step="0.5" value="3.0"><strong id="simPaHrVal">3.0%</strong></div>
           <div class="slider-row"><span>Simulated CTL <button type="button" class="info-tip-btn" data-term="ctl" aria-label="Explain Fitness (CTL)" aria-expanded="false">i</button></span><input id="simCtl" type="range" min="20" max="95" step="5" value="50"><strong id="simCtlVal">50</strong></div>
           <div class="slider-row"><span>Temp (&deg;C)</span><input id="simTempC" type="range" min="5" max="40" step="1" value="18"><strong id="simTempCVal">18&deg;C</strong></div>
@@ -545,8 +560,17 @@
       </div>
 
       <div class="card">
-        <h3>Walk-Forward Historical Backtester (730-Day Out-of-Sample CV)</h3>
+        <h3>Walk-Forward Historical Backtester (Probabilistic 7d Risk CV)</h3>
         <div class="form-row">
+          <div class="form-group"><label>Risk Tolerance</label>
+            <select id="btRiskTolerance">
+              <option value="VERY_LOW">Very Low</option>
+              <option value="LOW">Low</option>
+              <option value="NORMAL" selected>Normal</option>
+              <option value="HIGH">High</option>
+              <option value="VERY_HIGH">Very High</option>
+            </select>
+          </div>
           <div class="form-group"><label>HRV Z-Score</label><input id="btHrvZ" type="number" step="0.05" value="-0.75" style="width:85px"/></div>
           <div class="form-group"><label>ln(HRV) CV%</label><input id="btHrvCv" type="number" step="0.5" value="6" style="width:85px"/></div>
           <div class="form-group"><label>RHR Z-Score</label><input id="btRhrZ" type="number" step="0.1" value="1.0" style="width:85px"/></div>
@@ -556,7 +580,7 @@
           <div class="form-group"><label>Test Fold (d)</label><input id="btTestDays" type="number" step="30" value="90" style="width:85px"/></div>
           <button type="button" id="runBacktestBtn">Run Walk-Forward CV</button>
         </div>
-        <div id="backtestResults" class="empty-state"><strong>Ready to Backtest</strong>Click "Run Walk-Forward CV" to evaluate thresholds out-of-sample against logged RPE excess, compliance failures, and injuries.</div>
+        <div id="backtestResults" class="empty-state"><strong>Ready to Backtest</strong>Click "Run Walk-Forward CV" to evaluate the probabilistic injury-risk model (ROC-AUC, Brier score, F1/FPR) across all 5 risk tolerance levels out-of-sample.</div>
       </div>
     </section>
 

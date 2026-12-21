@@ -92,6 +92,16 @@ export const GLOSSARY = {
     body: "Measures whether every day's training load looks the same instead of alternating hard and easy days.",
     cue: "Good: varied hard/easy days keep monotony low · Watch out: flat daily load raises overtraining risk",
   },
+  injury_risk: {
+    title: "7-Day Injury Risk",
+    body: "Estimated probability (0–100%) of overload or overuse injury over the next 7 days, combining single-session spikes (Frandsen 2025), monotony & intensity clustering (Lövdal 2021), and biometrics (HRV, RHR, sleep, Pa:Hr).",
+    cue: "Low (green): train as planned · Elevated (amber): downgrade hard/long runs · High (red): rest & recover",
+  },
+  risk_tolerance: {
+    title: "Risk Tolerance",
+    body: "Sets your personal 5-level injury-risk budget (Very Low 22%/42% through Very High 40%/70% for Caution/Rest). Hard safety stops (injury/illness tags, critical HRV, severe sleep loss) always apply.",
+    cue: "Lower if injury-prone or returning from break · Normal suits most consistent runners",
+  },
 };
 
 export function infoTip(termKey, ariaLabel = "") {

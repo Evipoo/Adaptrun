@@ -276,8 +276,21 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
     ? `<button type="button" class="secondary sm" onclick="restoreRtrGate()">Restore RTR Gate</button>`
     : "";
 
+  const isDoneToday = ad.status === "COMPLETED_TODAY";
+  const ir = ad.injury_risk || {};
+  const riskPct = Number(ir.risk_pct ?? 0);
+  const bandRaw = String(ir.band || "LOW").toUpperCase();
+  const bandLabel = bandRaw === "HIGH" ? "High" : (bandRaw === "ELEVATED" ? "Elevated" : "Low");
+  const tolLabel = ir.risk_tolerance_label || "Normal";
+  const cautionPct = Number(ir.caution_threshold_pct ?? 30);
+  const restPct = Number(ir.rest_threshold_pct ?? 55);
+
   const metaItems = [];
-  metaItems.push(`<span class="hero-meta-item"><strong>${escHtml(ad.modality)}</strong> &bull; ${ad.strain_points ?? 0} Strain Pts</span>`);
+  if (isDoneToday) {
+    metaItems.push(`<span class="hero-meta-item"><strong>${escHtml(ad.modality)}</strong> &bull; Completed</span>`);
+  } else {
+    metaItems.push(`<span class="hero-meta-item"><strong>${escHtml(ad.modality)}</strong> &bull; ${Math.round(riskPct)}% Risk (${bandLabel})${infoTip("injury_risk")} &bull; Tolerance: ${escHtml(tolLabel)}</span>`);
+  }
   if (ad.indoor_treadmill || scaling.indoor_treadmill) {
     metaItems.push(`<span class="hero-meta-item"><strong>Indoor / Treadmill</strong> (Heat Adj Skipped)</span>`);
   }
@@ -331,7 +344,6 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
     }
   }
 
-  const isDoneToday = ad.status === "COMPLETED_TODAY";
   if (isDoneToday && ad.compliance && ad.compliance.score != null) {
     metaItems.unshift(`<span class="hero-meta-item">Compliance <strong>${ad.compliance.score}%</strong> (${escHtml(ad.compliance.status || "")})</span>`);
   }
@@ -431,6 +443,34 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
        </details>`
     : "";
 
+  const riskDrivers = Array.isArray(ir.drivers) ? ir.drivers : [];
+  const driverRowsHtml = riskDrivers.length
+    ? `<div class="risk-driver-list">${riskDrivers.map(d => {
+        const dp = Number(d.delta_pct || 0);
+        const cls = dp >= 0 ? (dp >= 10 ? "pos-high" : "pos") : "neg";
+        const barW = Math.min(100, Math.max(6, Math.round(Math.abs(dp) * 3.5)));
+        return `<div class="risk-driver-row">
+          <div class="risk-driver-meta"><strong>${escHtml(d.label)}</strong> <span class="kpi-sub">${escHtml(d.detail || "")}</span></div>
+          <div class="risk-driver-bar-wrap">
+            <div class="risk-driver-bar-track"><div class="risk-driver-bar ${cls}" style="width:${barW}%;"></div></div>
+            <span class="mono risk-driver-val ${cls}">${dp >= 0 ? "+" : ""}${dp.toFixed(1)}%</span>
+          </div>
+        </div>`;
+      }).join("")}</div>`
+    : `<div class="kpi-sub" style="margin-top:4px;">No elevated load or biometric drivers active today.</div>`;
+  const riskBreakdownHtml = !isDoneToday ? `
+    <div class="risk-breakdown-box">
+      <div class="risk-breakdown-head">
+        <span><strong>Injury Risk:</strong> ${riskPct.toFixed(1)}% (${escHtml(bandRaw)}) ${infoTip("injury_risk")}</span>
+        <span class="kpi-sub mono">Budget: &le;${Math.round(cautionPct)}% Caution / &le;${Math.round(restPct)}% Rest (${escHtml(tolLabel)})</span>
+      </div>
+      ${ir.hard_override_reason ? `<div style="margin-top:6px;"><span class="badge red">Hard Safety Override</span> <span class="kpi-sub">${escHtml(ir.hard_override_reason)}</span></div>` : ""}
+      ${ir.limited_biometrics ? `<div class="kpi-sub" style="margin-top:4px;">Limited biometrics &mdash; using load &amp; cohort priors.</div>` : ""}
+      <div class="kpi-label" style="margin:8px 0 4px;">Top Risk Drivers</div>
+      ${driverRowsHtml}
+    </div>
+  ` : "";
+
   const triggerCount = Array.isArray(ad.triggers) ? ad.triggers.length : 0;
   const whyGatesLabel = isDoneToday
     ? `Session Status &amp; Adaptation (${triggerCount})`
@@ -439,6 +479,7 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
     <details class="hero-drawer">
       <summary class="hero-drawer-pill">${whyGatesLabel}</summary>
       <div class="hero-drawer-body">
+        ${riskBreakdownHtml}
         ${ad.selection_rationale ? `<div class="rationale-box" style="margin:0 0 10px;"><strong>${isDoneToday ? "Session Status:" : "Why This Workout:"}</strong> ${escHtml(ad.selection_rationale.summary)}${ad.selection_rationale.top_alternative ? ` <span class="kpi-sub">(Next best: ${escHtml(ad.selection_rationale.top_alternative.workout_type)} [${ad.selection_rationale.top_alternative.score}])</span>` : ""}${sb}</div>` : ""}
         <div class="kpi-label" style="margin-bottom:5px;">${isDoneToday ? "Today's Summary &amp; Next-Day Adaptation" : "Trigger Reasons &amp; Physiological Gates"}</div>
         <ul class="trigger-list" style="margin-bottom:0;">${(ad.triggers || []).map(t => `<li>${escHtml(t)}</li>`).join("")}</ul>
@@ -453,13 +494,15 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
        </details>`
     : lockedRxHtml;
 
-  const strainPts = Number(ad.strain_points ?? 0);
-  const ringFrac = isDoneToday ? 1.0 : (ad.severity === 0 ? 0.96 : (ad.severity === 1 ? Math.max(0.45, 0.72 - strainPts * 0.1) : 0.22));
+  const ringFrac = isDoneToday ? 1.0 : (ir.hard_override ? 0.15 : Math.max(0.15, Math.min(0.98, 1.0 - riskPct / 100.0)));
   const ringCirc = 2 * Math.PI * 28;
   const ringOffset = +(ringCirc * (1 - ringFrac)).toFixed(1);
-  const ringSub = isDoneToday ? "LOGGED" : `${strainPts}/3 STR`;
+  const ringSub = isDoneToday ? "LOGGED" : (ir.hard_override ? "SAFETY" : `${Math.round(riskPct)}% RISK`);
+  const ringTitle = isDoneToday
+    ? "Readiness Ring • Run completed today"
+    : (ir.hard_override ? `Readiness Ring • Hard safety/medical override` : `Readiness Ring • ${riskPct.toFixed(1)}% 7-day risk (${tolLabel} tolerance)`);
   const readinessRingHtml = `
-    <div class="readiness-ring ${sm.pill}" title="Readiness Ring • ${sm.label} (${isDoneToday ? "Run completed today" : `${strainPts}/3 caution strain points`})">
+    <div class="readiness-ring ${sm.pill}" title="${escHtml(ringTitle)}">
       <svg viewBox="0 0 68 68" aria-hidden="true">
         <circle class="rr-track" cx="34" cy="34" r="28"></circle>
         <circle class="rr-fill" cx="34" cy="34" r="28" stroke-dasharray="${ringCirc.toFixed(1)}" stroke-dashoffset="${ringOffset}"></circle>

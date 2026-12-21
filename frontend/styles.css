@@ -3138,3 +3138,64 @@ a.btn:active {
   color: var(--green);
   font-weight: 600;
 }
+
+/* Phase 1 Probabilistic Injury Risk Breakdown */
+.risk-breakdown-box {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+.risk-breakdown-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.84rem;
+}
+.risk-driver-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.risk-driver-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.78rem;
+}
+.risk-driver-meta {
+  min-width: 0;
+  flex: 1;
+}
+.risk-driver-bar-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.risk-driver-bar-track {
+  width: 68px;
+  height: 6px;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 99px;
+  overflow: hidden;
+}
+.risk-driver-bar {
+  height: 100%;
+  border-radius: 99px;
+}
+.risk-driver-bar.pos { background: var(--amber); }
+.risk-driver-bar.pos-high { background: var(--red); }
+.risk-driver-bar.neg { background: var(--green); }
+.risk-driver-val {
+  min-width: 44px;
+  text-align: right;
+  font-weight: 600;
+}
+.risk-driver-val.pos { color: var(--amber); }
+.risk-driver-val.pos-high { color: var(--red); }
+.risk-driver-val.neg { color: var(--green); }

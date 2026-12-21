@@ -34,7 +34,7 @@ import {
 } from "./js/mobility.js";
 import {
   renderSandboxAdaptation, renderDurabilityLog, renderNigglePatterns, syncSliders, runSimulation, applyPreset,
-  saveCalibration, applySuggestedFloors, applyRecommendedThresholds, initLabListeners,
+  saveCalibration, applySuggestedFloors, applyRecommendedThresholds, initLabListeners, updateRiskToleranceHint,
 } from "./js/lab.js";
 import {
   renderLabHrZonesSection, renderCalibrationPromptBanner,
@@ -190,12 +190,15 @@ async function refreshDashboard() {
   const deloadEl = document.getElementById("deloadBanner");
   if (data.adaptive_deload && data.adaptive_deload.recommended) {
     deloadEl.style.display = "block";
-    deloadEl.innerHTML = `<strong>⚠ Adaptive Deload Recommended (${data.adaptive_deload.consecutive_strain_days} consecutive strain days):</strong> ${escHtml(data.adaptive_deload.reasons.join(" • "))}. Consider cutting volume 25–35% this week.`;
+    const r7 = data.adaptive_deload.rolling_7d_risk_pct != null ? ` • 7d Avg Risk ${data.adaptive_deload.rolling_7d_risk_pct}% vs ${Math.round(data.adaptive_deload.caution_threshold_pct ?? 30)}%` : "";
+    deloadEl.innerHTML = `<strong>⚠ Adaptive Deload Recommended (${data.adaptive_deload.consecutive_strain_days} consecutive elevated days${r7}):</strong> ${escHtml(data.adaptive_deload.reasons.join(" • "))}. Consider cutting volume 25–35% this week.`;
   } else {
     deloadEl.style.display = "none";
   }
 
   if (data.thresholds) {
+    const btTolEl = document.getElementById("btRiskTolerance");
+    if (btTolEl) btTolEl.value = data.thresholds.risk_tolerance || (data.calibration && data.calibration.risk_tolerance) || "NORMAL";
     document.getElementById("btHrvZ").value = data.thresholds.hrv_z_downgrade;
     document.getElementById("btHrvCv").value = data.thresholds.hrv_cv_alert;
     const btRhrEl = document.getElementById("btRhrZ");
@@ -203,7 +206,7 @@ async function refreshDashboard() {
     document.getElementById("btAcwr").value = data.thresholds.acwr_caution;
   }
 
-  syncSliders(l.hrv_z, l.hrv_cv, l.rhr_z, l.sleep_hours ?? 7.5, l.sys_acwr, l.mech_acwr, l.pa_hr_valid_pct ?? 2.5);
+  syncSliders(l.hrv_z, l.hrv_cv, l.rhr_z, l.sleep_hours ?? 7.5, l.sys_acwr, l.mech_acwr, l.pa_hr_valid_pct ?? 2.5, l.recent_spike_ratio ?? 1.0, l.foster_monotony_7d ?? 1.2);
 
   const rpeExpEl = document.getElementById("rpeExpected");
   if (rpeExpEl && data.adaptation) {
@@ -416,6 +419,11 @@ async function refreshDashboard() {
   const startOvEl = document.getElementById("calStartKmOverride");
   if (startOvEl) startOvEl.value = c.starting_weekly_km_override ?? 0;
   document.getElementById("calSleepMin").value = c.sleep_downgrade_hours; document.getElementById("calSleepMinVal").innerText = `${c.sleep_downgrade_hours}h`;
+  const calTolEl = document.getElementById("calRiskTolerance");
+  if (calTolEl) {
+    calTolEl.value = c.risk_tolerance || "NORMAL";
+    updateRiskToleranceHint();
+  }
   state.lastCalibrationSuggestions = data.calibration_suggestions || null;
   const csBox = document.getElementById("calSuggestionsBox");
   if (csBox) {

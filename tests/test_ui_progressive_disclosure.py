@@ -228,5 +228,22 @@ if pytest is not None:
             box = pop.bounding_box()
             assert box is not None
             assert box["x"] >= 0 and (box["x"] + box["width"]) <= 390
+            page.keyboard.press("Escape")
+
+            # Phase 1 probabilistic injury-risk assertions
+            hero_text = page.locator("#heroTodayCard").inner_text()
+            assert "Strain Pts" not in hero_text
+            assert "RISK" in hero_text or "LOGGED" in hero_text or "SAFETY" in hero_text
+            why_drawer = page.locator("#heroTodayCard details.hero-drawer").first
+            assert not why_drawer.evaluate("el => el.open")
+            why_drawer.locator("summary.hero-drawer-pill").first.click()
+            assert why_drawer.evaluate("el => el.open")
+            assert why_drawer.locator(".risk-breakdown-box").count() in (0, 1)
+
+            page.locator('.tab-btn[data-tab="lab"]').click()
+            opts = page.locator("#calRiskTolerance option").all_text_contents()
+            assert len(opts) == 5
+            page.locator('.info-tip-btn[data-term="risk_tolerance"]').first.click()
+            assert pop.is_visible()
 
             browser.close()
