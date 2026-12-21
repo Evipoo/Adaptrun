@@ -798,7 +798,7 @@ def test_v565_pinned_long_run_not_hijacked_by_auto_weekdays():
 
     # Across a 4-week calendar, every LONG_RUN / RACE_PACE_LONG must land strictly on Saturday (PIN_LONG_RUN)
     races = [RaceGoal(race_id="r_lr", name="Comrades", race_date=mon + timedelta(weeks=20), distance_km=89.0, priority="A")]
-    plan = build_periodization_plan(races, horizon_weeks=24, current_weekly_km=55.0)
+    plan = build_periodization_plan(races, horizon_weeks=24, current_weekly_km=55.0, today=mon)
     hist_metrics = [
         dict(green_m, date=(mon - timedelta(days=27 - k)).isoformat(), mechanical_load=45.0, ctl=58.0, atl=58.0)
         for k in range(28)
