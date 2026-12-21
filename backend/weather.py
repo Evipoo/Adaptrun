@@ -243,7 +243,19 @@ def fetch_open_meteo_weather(
                 if payload_val is None:
                     return None
                 out = dict(payload_val)
-                if isinstance(out.get("forecast_5d"), list):
+                if isinstance(out.get("forecast_7d"), list):
+                    out["forecast_7d"] = [
+                        {
+                            **d,
+                            "force_hr_fallback": (
+                                (float(d.get("wbgt_c", 0.0)) >= wbgt_thr)
+                                or (float(d.get("heat_sum_c", 0.0)) > hr_thr_r)
+                            ),
+                        }
+                        for d in out["forecast_7d"]
+                    ]
+                    out["forecast_5d"] = out["forecast_7d"][:5]
+                elif isinstance(out.get("forecast_5d"), list):
                     out["forecast_5d"] = [
                         {
                             **d,
@@ -261,7 +273,7 @@ def fetch_open_meteo_weather(
         f"?latitude={lat_r}&longitude={lon_r}"
         f"&hourly=temperature_2m,dew_point_2m,relative_humidity_2m,precipitation,precipitation_probability,wind_speed_10m,wind_gusts_10m,weather_code"
         f"&current=temperature_2m,dew_point_2m,relative_humidity_2m,precipitation,wind_speed_10m,wind_gusts_10m,weather_code"
-        f"&forecast_days=5&timezone=auto"
+        f"&forecast_days=7&timezone=auto"
     )
     try:
         req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "AdaptRun/5.11.0"})
@@ -482,7 +494,8 @@ def fetch_open_meteo_weather(
                 "slots": today_day_slots,
             }
 
-        forecast_5d = [daily_run_hour[k] for k in sorted(daily_run_hour.keys())[:5]]
+        forecast_7d = [daily_run_hour[k] for k in sorted(daily_run_hour.keys())[:7]]
+        forecast_5d = forecast_7d[:5]
 
         if temp_val is None or dew_val is None:
             cur = payload.get("current") or {}
@@ -520,6 +533,7 @@ def fetch_open_meteo_weather(
             "heat_window": heat_window,
             "morning_window": heat_window,
             "forecast_5d": forecast_5d,
+            "forecast_7d": forecast_7d,
         }
         with _WEATHER_LOCK:
             _WEATHER_CACHE[key] = (now, result, True)

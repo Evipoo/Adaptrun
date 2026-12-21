@@ -785,15 +785,15 @@ def build_race_pacing_plan(
     total_carbs_g = int(round(mid_carbs * est_hours))
     est_gels = max(1, int(round(total_carbs_g / 25.0)))
 
-    # Prefer exact race-day entry from forecast_5d when race falls inside the 5-day weather window
+    # Prefer exact race-day entry from forecast_7d (or legacy forecast_5d) when race falls inside forecast window
     race_iso = race.race_date.isoformat()
     forecast_matched_race_day = False
     w_temp = None
     w_dew = None
     if isinstance(weather_info, dict):
-        f5d = weather_info.get("forecast_5d")
-        if isinstance(f5d, list):
-            for fday in f5d:
+        f_list = weather_info.get("forecast_7d") or weather_info.get("forecast_5d")
+        if isinstance(f_list, list):
+            for fday in f_list:
                 if isinstance(fday, dict) and str(fday.get("date") or "")[:10] == race_iso:
                     if fday.get("temp_c") is not None and fday.get("dew_point_c") is not None:
                         w_temp = fday.get("temp_c")
@@ -2152,46 +2152,115 @@ def _tid_from_daily_deque(daily_tid_list: List[tuple]) -> dict:
     }
 
 
-def _weather_for_sim_day(weather_info: Optional[dict], sim_day: date) -> Optional[dict]:
-    """Extracts a day-specific forecast dict from Open-Meteo `forecast_5d` for Days 1..4 simulation."""
+def _weather_for_horizon_day(
+    weather_info: Optional[dict],
+    sim_day: date,
+    fallback_top_level: bool = False,
+) -> Optional[dict]:
+    """Extracts a day-specific forecast dict from Open-Meteo `forecast_7d` / `forecast_5d` preserving WBGT & condition flags."""
     if not isinstance(weather_info, dict):
         return None
-    f5d = weather_info.get("forecast_5d")
-    if not isinstance(f5d, list) or not f5d:
-        return None
-    by_day = {
-        str(d.get("date") or "")[:10]: d
-        for d in f5d
-        if isinstance(d, dict) and d.get("date")
-    }
+    from .weather import compute_heat_adjustment, evaluate_condition_advisory
+
+    f_list = weather_info.get("forecast_7d") or weather_info.get("forecast_5d")
+    by_day = (
+        {
+            str(d.get("date") or "")[:10]: d
+            for d in f_list
+            if isinstance(d, dict) and d.get("date")
+        }
+        if isinstance(f_list, list)
+        else {}
+    )
     cur = by_day.get(sim_day.isoformat())
+    if (not cur or cur.get("temp_c") is None or cur.get("dew_point_c") is None) and fallback_top_level:
+        if weather_info.get("temp_c") is not None and weather_info.get("dew_point_c") is not None:
+            cur = weather_info
     if not cur or cur.get("temp_c") is None or cur.get("dew_point_c") is None:
         return None
-    cur_sum = float(cur.get("heat_sum_c") or (float(cur["temp_c"]) + float(cur["dew_point_c"])))
+
+    temp_c = float(cur["temp_c"])
+    dew_c = float(cur["dew_point_c"])
+    cur_sum = float(cur.get("heat_sum_c") if cur.get("heat_sum_c") is not None else (temp_c + dew_c))
+
+    if cur.get("wbgt_c") is not None and cur.get("wbgt_band"):
+        wbgt_c = float(cur["wbgt_c"])
+        wbgt_band = str(cur["wbgt_band"]).upper()
+        pace_pen = float(cur.get("pace_penalty_pct") or 0.0)
+        force_hr = bool(cur.get("force_hr_fallback", False))
+    else:
+        adj = compute_heat_adjustment(temp_c, dew_c)
+        wbgt_c = float(adj.get("wbgt_c") or 0.0)
+        wbgt_band = str(adj.get("wbgt_band") or adj.get("level") or "GREEN").upper()
+        pace_pen = float(adj.get("pace_penalty_pct") or 0.0)
+        force_hr = bool(cur.get("force_hr_fallback", adj.get("force_hr_fallback", False)))
+
+    raw_lvl = str(cur.get("level") or "").upper()
+    if raw_lvl in ("HOT", "EXTREME", "WARM", "COOL"):
+        level_out = raw_lvl
+    else:
+        level_out = wbgt_band
+
     nxt = by_day.get((sim_day + timedelta(days=1)).isoformat())
     cooler_ahead = False
     if nxt and nxt.get("temp_c") is not None and nxt.get("dew_point_c") is not None:
-        nxt_sum = float(nxt.get("heat_sum_c") or (float(nxt["temp_c"]) + float(nxt["dew_point_c"])))
-        cur_lvl = str(cur.get("level") or "").upper()
-        nxt_lvl = str(nxt.get("level") or "").upper()
-        if (cur_sum - nxt_sum) >= 4.0 or (cur_lvl in ("HOT", "EXTREME") and nxt_lvl in ("COOL", "WARM")):
+        nxt_temp = float(nxt["temp_c"])
+        nxt_dew = float(nxt["dew_point_c"])
+        nxt_sum = float(nxt.get("heat_sum_c") if nxt.get("heat_sum_c") is not None else (nxt_temp + nxt_dew))
+        if nxt.get("wbgt_c") is not None and nxt.get("wbgt_band"):
+            nxt_wbgt = float(nxt["wbgt_c"])
+            nxt_band = str(nxt["wbgt_band"]).upper()
+        else:
+            nxt_adj = compute_heat_adjustment(nxt_temp, nxt_dew)
+            nxt_wbgt = float(nxt_adj.get("wbgt_c") or 0.0)
+            nxt_band = str(nxt_adj.get("wbgt_band") or nxt_adj.get("level") or "GREEN").upper()
+        cur_lvl_u = raw_lvl or wbgt_band
+        nxt_lvl_u = str(nxt.get("level") or nxt_band).upper()
+        if (
+            (wbgt_c - nxt_wbgt) >= 2.5
+            or (wbgt_band in ("RED", "BLACK") and nxt_band in ("GREEN", "MODERATE"))
+            or (cur_sum - nxt_sum) >= 4.0
+            or (cur_lvl_u in ("HOT", "EXTREME") and nxt_lvl_u in ("COOL", "WARM"))
+        ):
             cooler_ahead = True
-    from .weather import evaluate_condition_advisory
+
+    c_adv_src = cur.get("condition_advisory") if isinstance(cur.get("condition_advisory"), dict) else cur
     c_adv = evaluate_condition_advisory(
-        precip_mm=cur.get("precip_mm", 0.0),
-        precip_prob=cur.get("precip_prob", 0.0),
-        wind_kph=cur.get("wind_kph", 0.0),
-        wind_gust_kph=cur.get("wind_gust_kph", 0.0),
-        weather_code=cur.get("weather_code", 0),
+        precip_mm=c_adv_src.get("precip_mm", 0.0),
+        precip_prob=c_adv_src.get("precip_prob", 0.0),
+        wind_kph=c_adv_src.get("wind_kph", 0.0),
+        wind_gust_kph=c_adv_src.get("wind_gust_kph", 0.0),
+        weather_code=c_adv_src.get("weather_code", 0),
     )
+    is_rainy = bool(cur.get("is_rainy", c_adv["is_rainy"]))
+    is_storm = bool(cur.get("is_heavy_rain_or_storm", c_adv["is_heavy_rain_or_storm"]))
+    is_wind = bool(cur.get("is_strong_wind", c_adv["is_strong_wind"]))
     return {
-        "temp_c": float(cur["temp_c"]),
-        "dew_point_c": float(cur["dew_point_c"]),
-        "heat_sum_c": cur_sum,
-        "level": str(cur.get("level") or "COOL").upper(),
+        "date": sim_day.isoformat(),
+        "temp_c": temp_c,
+        "dew_point_c": dew_c,
+        "heat_sum_c": round(cur_sum, 1),
+        "wbgt_c": round(wbgt_c, 1),
+        "wbgt_band": wbgt_band,
+        "pace_penalty_pct": round(pace_pen, 2),
+        "force_hr_fallback": force_hr,
+        "level": level_out,
         "cooler_day_ahead": cooler_ahead,
         "condition_advisory": c_adv,
+        "precip_mm": float(c_adv["precip_mm"]),
+        "precip_prob": float(c_adv["precip_prob"]),
+        "wind_kph": float(c_adv["wind_kph"]),
+        "wind_gust_kph": float(c_adv["wind_gust_kph"]),
+        "weather_code": int(c_adv["weather_code"]),
+        "is_rainy": is_rainy,
+        "is_heavy_rain_or_storm": is_storm,
+        "is_strong_wind": is_wind,
     }
+
+
+def _weather_for_sim_day(weather_info: Optional[dict], sim_day: date) -> Optional[dict]:
+    """Extracts a day-specific forecast dict from Open-Meteo `forecast_7d` / `forecast_5d` for forward simulation."""
+    return _weather_for_horizon_day(weather_info, sim_day, fallback_top_level=False)
 
 
 def _init_rolling_max_run_hist(

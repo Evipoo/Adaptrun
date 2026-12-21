@@ -923,6 +923,7 @@ def get_calendar(
     )
     w_info = b.get("weather_info") or {}
     cal["weather_forecast_5d"] = w_info.get("forecast_5d") or []
+    cal["weather_forecast_7d"] = w_info.get("forecast_7d") or cal["weather_forecast_5d"]
     return cal
 
 @app.post("/api/schedule/weekly")
