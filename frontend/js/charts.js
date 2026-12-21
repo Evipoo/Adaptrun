@@ -421,6 +421,11 @@ export function renderMacroChart(data, onInspectWeek) {
               const wk = pWeeks[items[0].dataIndex];
               if (!wk) return "";
               const lines = [`Phase: ${wk.phase}`, `Target Load: ~${wk.target_tss} rTSS`];
+              if (wk.busso_k2_ratio !== undefined && wk.busso_k2_ratio !== null) {
+                const pVal = Number(wk.busso_performance_index || 0);
+                lines.push(`Busso k₂: ${Number(wk.busso_k2_ratio).toFixed(2)}× | Perf: ${pVal >= 0 ? "+" : ""}${pVal.toFixed(1)}`);
+                if (wk.busso_rationale) lines.push(wk.busso_rationale);
+              }
               if (wk.target_loss_m && wk.target_loss_m !== wk.target_vert_m) lines.push(`Target Descent: -${wk.target_loss_m}m`);
               if (wk.races && wk.races.length) lines.push(`Race: ${wk.races.map(r => `${r.priority}-Race ${r.name}`).join(", ")}`);
               return lines;

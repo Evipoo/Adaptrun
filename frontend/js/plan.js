@@ -108,10 +108,27 @@ export function inspectWeek(idx) {
   const w = state.lastPeriodization.weeks[idx];
   if (!w) return;
   document.querySelectorAll(".week-tile").forEach((el, i) => el.classList.toggle("selected", i === idx));
+  const hasBusso = w.busso_k2_ratio !== undefined && w.busso_k2_ratio !== null;
+  const perfNum = Number(w.busso_performance_index || 0);
+  const perfTxt = `${perfNum >= 0 ? "+" : ""}${perfNum.toFixed(1)}`;
+  const modeLabel = (w.optimizer_mode === "deload" || w.optimizer_mode === "taper")
+    ? `<span class="badge amber">${w.optimizer_mode === "deload" ? "Adaptive Deload" : "Adaptive Taper"}${w.busso_multiplier != null ? ` ${Math.round(Number(w.busso_multiplier) * 100)}%` : ""}</span>${infoTip("adaptive_taper")}`
+    : (w.optimizer_mode ? `<span class="badge blue">${escHtml(w.optimizer_mode)}</span>` : "");
+  const bussoBox = hasBusso ? `
+    <div class="busso-meta-box">
+      <div class="busso-meta-row">
+        <span><strong>Busso k₂ ratio</strong>${infoTip("busso_model")}: <span class="mono">${Number(w.busso_k2_ratio).toFixed(2)}×</span></span>
+        <span><strong>Perf Index p<sub>t</sub></strong>: <span class="mono">${perfTxt}</span></span>
+        ${modeLabel}
+      </div>
+      ${w.busso_rationale ? `<div class="kpi-sub" style="margin-top:4px;">${escHtml(w.busso_rationale)}</div>` : ""}
+    </div>
+  ` : "";
   document.getElementById("weekDetail").innerHTML = `
     <strong>Week ${w.week_num} (${w.start_date}) — ${escHtml(w.phase)}</strong><br/>
     <span class="kpi-sub">Target: <strong>${w.target_km} km</strong>${w.target_vert_m ? ` &bull; <strong>+${w.target_vert_m}m vert</strong>` : ""} | ~${w.target_tss} rTSS${infoTip("rtss")} | Focus: ${escHtml(w.focus)}</span><br/>
     <span style="font-size:0.82rem;color:var(--text-soft);">Key Sessions: ${escHtml(w.key_sessions)}</span>
+    ${bussoBox}
     ${w.races.length ? `<div style="margin-top:6px;">${w.races.map(r => `<span class="badge purple">${escHtml(r.priority)}-Race: ${escHtml(r.name)} (${r.distance_km}km)</span>`).join(" ")}</div>` : ""}
   `;
 }
@@ -156,6 +173,24 @@ export function renderRaceDayProjection(proj) {
     fitBadge.innerText = `${proj.race_name} • ${proj.weeks_to_race}w out`;
   }
   const xtNote = proj.carried_daily_cross_train_tss > 0 ? ` • Includes ${proj.carried_daily_cross_train_tss} TSS/d avg cross-training` : "";
+  const hasBussoProj = s85.busso_performance_index != null || s100.busso_performance_index != null;
+  const fmtSignedPct = (v) => `${Number(v || 0) >= 0 ? "+" : ""}${Number(v || 0).toFixed(1)}%`;
+  const bussoStripHtml = hasBussoProj ? `
+    <div class="busso-projection-strip">
+      <div class="busso-proj-item">
+        <div class="kpi-label">Busso Readiness (85%) ${infoTip("busso_model")}</div>
+        <div class="mono"><strong>${fmtSignedPct(s85.busso_readiness_delta_pct)}</strong> <span class="kpi-sub">(p<sub>T</sub> ${Number(s85.busso_performance_index || 0).toFixed(1)}, k₂ ${Number(s85.busso_fatigue_gain_k2 || 1).toFixed(2)}×)</span></div>
+      </div>
+      <div class="busso-proj-item">
+        <div class="kpi-label">Busso Readiness (100%)</div>
+        <div class="mono"><strong>${fmtSignedPct(s100.busso_readiness_delta_pct)}</strong> <span class="kpi-sub">(p<sub>T</sub> ${Number(s100.busso_performance_index || 0).toFixed(1)}, k₂ ${Number(s100.busso_fatigue_gain_k2 || 1).toFixed(2)}×)</span></div>
+      </div>
+      <div class="busso-proj-item">
+        <div class="kpi-label">Emig–Peltonen E<sub>l</sub> ${infoTip("emig_endurance")}</div>
+        <div class="mono"><strong>${s85.emig_endurance_el != null ? Number(s85.emig_endurance_el).toFixed(3) : "-"}</strong> / <strong>${s100.emig_endurance_el != null ? Number(s100.emig_endurance_el).toFixed(3) : "-"}</strong> <span class="kpi-sub">(85%/100%)</span></div>
+      </div>
+    </div>
+  ` : "";
   fitEl.className = "";
   fitEl.innerHTML = `
     <div class="kpi-sub" style="margin-bottom:10px;">Forward Coggan PMC EWMA simulation to <strong>${escHtml(proj.race_date)}</strong> (${proj.days_to_race}d)${xtNote}. Pre-taper Peak CTL &amp; Peak 4-week volume drive race-day time projections.</div>
@@ -165,6 +200,7 @@ export function renderRaceDayProjection(proj) {
       <div class="card" style="margin-bottom:0;"><div class="kpi-label">100% Ceiling Peak &rarr; Race CTL</div><div class="kpi-val">${s100.peak_ctl} &rarr; ${s100.race_day_ctl}</div><div class="kpi-sub">Build ${s100.ctl_build_delta >= 0 ? "+" : ""}${s100.ctl_build_delta} CTL &bull; Race ATL ${infoTip("atl")} ${s100.race_day_atl}</div></div>
       <div class="card" style="margin-bottom:0;"><div class="kpi-label">Race-Day Taper Form (100%) ${infoTip("tsb")}</div><div class="kpi-val">${s100.race_day_tsb >= 0 ? "+" : ""}${s100.race_day_tsb} TSB</div><div class="kpi-sub"><span class="badge ${tsbCls(s100.taper_status)}">${tsbLabel(s100.taper_status)}</span></div></div>
     </div>
+    ${bussoStripHtml}
   `;
 
   const csPaceFmt = proj.current_cs_pace_fmt || s85.projected_cs_pace_fmt || s100.projected_cs_pace_fmt || "-";
@@ -172,7 +208,7 @@ export function renderRaceDayProjection(proj) {
     timesBadge.innerText = `Peak CTL ${s85.peak_ctl}/${s100.peak_ctl} • ${s85.peak_4wk_km}/${s100.peak_4wk_km} km/wk`;
   }
   if (timesMeta) {
-    timesMeta.innerHTML = `Current CS${infoTip("cs")} <span class="mono">${escHtml(csPaceFmt)}</span> &bull; <strong>85% Realistic:</strong> Peak CTL ${s85.peak_ctl}, ${s85.peak_4wk_km} km/wk &bull; <strong>100% Ceiling:</strong> Peak CTL ${s100.peak_ctl}, ${s100.peak_4wk_km} km/wk`;
+    timesMeta.innerHTML = `CS anchored${infoTip("cs")} <span class="mono">${escHtml(csPaceFmt)}</span> (0% speculative gain) &bull; <strong>85% Realistic:</strong> Peak CTL ${s85.peak_ctl}, ${s85.peak_4wk_km} km/wk &bull; <strong>100% Ceiling:</strong> Peak CTL ${s100.peak_ctl}, ${s100.peak_4wk_km} km/wk`;
   }
   const rows = proj.comparison_rows || [];
   timesTbl.innerHTML = `

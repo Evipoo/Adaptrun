@@ -132,6 +132,21 @@ export const GLOSSARY = {
     body: "Tracks how recently you logged a hard short (2.5–8m -> v_m / MAS) or sustained (10–35m -> CS / E_l) effort. When stale (>45d) with an established base and GREEN readiness, the horizon optimizer can schedule one assessment every 28+ days (opt-out in Lab).",
     cue: "Automatically blocked during Taper, Deload, Recovery, heatwaves, or within 14d of an A/B race",
   },
+  busso_model: {
+    title: "Busso (2003) Fatigue-Gain Model",
+    body: "Nonlinear variable dose-response model calibrated on 1,021 GoldenCheetah OpenData runners (192,560 runs). Unlike flat-multiplier Banister models, fatigue gain (k₂) rises under sustained heavy training and relaxes during recovery weeks.",
+    cue: "Higher k₂ ratio signals accumulating fatigue sensitivity — AdaptRun moderates build steps and deepens deloads",
+  },
+  emig_endurance: {
+    title: "Emig–Peltonen (2020) Endurance Factor (E_l)",
+    body: "Quantifies aerobic durability (E_l = exp(0.1 / γ_l)) from sustained running volume, cardiac drift (Pa:Hr), aerobic base (CTL), and taper freshness. Higher E_l reflects flatter speed decay at longer race durations.",
+    cue: "Critical Speed remains strictly anchored (0% speculative CTL→CS gain); E_l captures endurance readiness",
+  },
+  adaptive_taper: {
+    title: "Adaptive Busso Taper & Deload",
+    body: "Coordinate-search optimizer replaces rigid 3:1 (0.78×) deloads and fixed taper tables with risk-bounded recovery steps (0.72–0.84×) and progressive 2w/3w tapers targeting ≥95% intensity-preserved fitness retention (Mujika & Padilla 2003).",
+    cue: "More conservative risk tolerance or elevated Busso k₂ produces deeper deloads and fresher race-day form",
+  },
 };
 
 export function infoTip(termKey, ariaLabel = "") {

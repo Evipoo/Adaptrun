@@ -249,6 +249,27 @@ if pytest is not None:
             # Verify Plan and Calendar tabs render without errors
             page.locator('.tab-btn[data-tab="plan"]').click()
             page.wait_for_selector("#scheduleGrid")
+            # Phase 4 Busso week inspector & race-day projection cues
+            week_drawer = page.locator("details.section-drawer", has=page.locator("#weekStrip"))
+            if week_drawer.count() > 0:
+                week_drawer.locator("summary").first.click()
+                assert week_drawer.evaluate("el => el.open")
+                week_tiles = week_drawer.locator(".week-tile")
+                if week_tiles.count() > 0:
+                    week_tiles.first.click()
+                    page.wait_for_selector("#weekDetail .busso-meta-box")
+                    page.locator('#weekDetail .info-tip-btn[data-term="busso_model"]').first.click()
+                    assert pop.is_visible()
+                    page.keyboard.press("Escape")
+            proj_drawer = page.locator("#planRaceFitnessDrawer")
+            if proj_drawer.count() > 0:
+                proj_drawer.locator("summary").first.click()
+                assert proj_drawer.evaluate("el => el.open")
+                # Strip renders when an upcoming A-race is configured
+                if proj_drawer.locator(".busso-projection-strip").count() > 0:
+                    proj_drawer.locator('.info-tip-btn[data-term="emig_endurance"]').first.click()
+                    assert pop.is_visible()
+                    page.keyboard.press("Escape")
             page.locator('.tab-btn[data-tab="calendar"]').click()
             page.wait_for_selector("#calendarBoard")
 

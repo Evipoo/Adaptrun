@@ -3265,3 +3265,33 @@ a.btn:active {
   gap: 5px;
   margin-top: 5px;
 }
+
+/* Phase 4 Busso Macrocycle & Emig-Peltonen Projection UI */
+.busso-meta-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  font-size: 0.78rem;
+  color: var(--text-soft);
+}
+.busso-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.busso-projection-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+}
+.busso-proj-item {
+  font-size: 0.82rem;
+}
