@@ -641,10 +641,11 @@ def compute_daily_metrics(
         else:
             vol_prev_14d = vol_this_14d
 
-        # Grant rebound exemption only after a genuine planned cutback/deload or 2-week qualifier
-        # mini-taper + recovery (never after a 0-km layoff or a single-week outlier spike).
+        # Grant rebound exemption after a genuine planned cutback/deload, 2-week qualifier
+        # mini-taper + recovery, or a single non-injury/non-illness missed week (never after
+        # a >=2-week layoff, medical/post-race recovery break, or a single-week outlier spike).
         # Using the 2nd-highest of the prior 3-4 weeks defeats single-week outlier spikes while
-        # surviving both 1-week deloads and 2-week qualifier cutbacks.
+        # surviving 1-week deloads, 2-week qualifier cutbacks, and single-week non-injury breaks.
         vol_ref_14d = vol_prev_14d
         if idx >= 28:
             prev_wks: List[float] = []
@@ -658,12 +659,25 @@ def compute_daily_metrics(
                     prev_wks.append(sum(run_km_history[w_start:w_end]) * (7.0 / span_d))
             if len(prev_wks) >= 3:
                 cand_ref = sorted(prev_wks)[-2]
-                if (
-                    cand_ref >= 15.0
-                    and vol_prev_7d >= 0.45 * cand_ref
-                    and min(prev_wks) >= 0.35 * cand_ref
-                ):
-                    vol_ref_14d = max(vol_prev_14d, 2.0 * cand_ref)
+                if cand_ref >= 15.0 and vol_prev_7d >= 0.45 * cand_ref:
+                    if min(prev_wks) >= 0.35 * cand_ref:
+                        vol_ref_14d = max(vol_prev_14d, 2.0 * cand_ref)
+                    elif (
+                        len(prev_wks) >= 4
+                        and sum(1 for wk_km in prev_wks if wk_km < 0.35 * cand_ref) == 1
+                    ):
+                        recent_disruption = (
+                            (w.state_tag or "NORMAL").upper() in MEDICAL_BREAK_TAGS
+                            or post_race_days_remaining > 0
+                            or any(
+                                str(r.get("state_tag") or "").upper() in MEDICAL_BREAK_TAGS
+                                or bool(r.get("rtr_gate_active"))
+                                or bool(r.get("post_race_recovery_active"))
+                                for r in rows[max(0, idx - 27):idx]
+                            )
+                        )
+                        if not recent_disruption:
+                            vol_ref_14d = max(vol_prev_14d, 2.0 * cand_ref)
         low_vol_floor = float(getattr(cfg, "vol_ramp_low_vol_floor_km", 20.0))
         ramp_2w_pct = float(getattr(cfg, "vol_ramp_2w_pct", 0.25))
         allowed_14d = max(vol_ref_14d * (1.0 + ramp_2w_pct), vol_ref_14d + 2.0 * cfg.min_volume_ramp_km)
