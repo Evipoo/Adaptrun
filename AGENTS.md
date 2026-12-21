@@ -36,7 +36,7 @@ FastAPI + SQLite + vanilla ES-module running coach (`Evipoo/Adaptrun`) synced wi
 | HR zones, LT1/LT2, Pa:Hr decoupling (`hr_zones.py`, `frontend/js/hr_zones.js`) | `docs/lthr-hr-zones-design.md` |
 | Physiology metrics, CS, load caps (`physiology.py`, `periodization.py`, `sanitizer.py`) | `docs/audit/physiology-evidence.md` |
 | Rep-split debrief, quality-load (TSS) modifier | `docs/adr/0002-rep-split-debrief-opt-in-tss-modifier.md` |
-| Stretches / mobility (`mobility.py`, `frontend/js/mobility.js`, `stretch_*.js`) | `docs/stretches-rework-design.md`; `.agents/skills/stretch-pose-diagrams/SKILL.md` for poses |
+| Stretches / mobility (`mobility.py`, `frontend/js/mobility.js`, `stretch_*.js`) | `docs/stretches-rework-design.md` |
 | Drawers, info tooltips, glossary UI (`frontend/js/glossary.js`, `app.js`, `styles.css`) | `docs/ui-progressive-disclosure-spec.md` |
 
 Tests: the non-browser suite runs in ~10s, so run all of it (`pytest -q -m "not browser"`) instead of guessing a subset; `-m browser` (~18s) after frontend changes.

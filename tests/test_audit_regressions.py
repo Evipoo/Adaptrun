@@ -273,6 +273,39 @@ def test_volume_ramp_blocks_layoffs_and_outliers_but_allows_qualifier_rebound():
     assert _flags([80, 80, 80, 57.6, 44.0, 73.6])[-1] is False
 
 
+def test_volume_ramp_single_week_break_exemption_and_guards():
+    cfg = EngineConfig()
+
+    def _flags(weekly, week_tags=None):
+        start = date(2026, 1, 5)
+        acts, well = [], []
+        week_tags = week_tags or {}
+        for w, km in enumerate(weekly):
+            tag = week_tags.get(w, "NORMAL")
+            for d in range(7):
+                day = start + timedelta(weeks=w, days=d)
+                well.append(WellnessDay(day=day, hrv_rmssd=60, rhr=48, sleep_hours=7.5, state_tag=tag))
+                if km > 0 and d in (0, 1, 2, 3, 5):
+                    acts.append(_run(day, km / 5.0, km / 5.0 * 5.5))
+        rows = compute_daily_metrics(well, [sanitize_activity(a, cfg) for a in acts], cfg)
+        return [any(r["vol_ramp_exceeded"] for r in rows[w * 7:(w + 1) * 7]) for w in range(len(weekly))]
+
+    # 1. Single non-injury missed week -> 85% -> 100% -> 105% must not trigger vol_ramp_exceeded in Weeks 1-3 back
+    clean_return = _flags([60, 60, 60, 0, 51, 60, 63])
+    assert clean_return[4:7] == [False, False, False]
+
+    # 2. 2-week layoff -> rapid return must still trigger vol_ramp_exceeded
+    two_week_layoff = _flags([60, 60, 0, 0, 51, 60])
+    assert two_week_layoff[5] is True
+
+    # 3. Single missed week with INJURY or ILLNESS must still trigger vol_ramp_exceeded on rapid return
+    injury_return = _flags([60, 60, 60, 0, 51, 60], week_tags={3: "INJURY"})
+    assert injury_return[5] is True
+
+    illness_return = _flags([60, 60, 60, 0, 51, 60], week_tags={3: "ILLNESS"})
+    assert illness_return[5] is True
+
+
 def test_post_race_recovery_persists_day_after_race_and_volume_progresses():
     q = RaceGoal(race_id="q", name="Qualifier 42k", race_date=date(2026, 4, 12), distance_km=42.2, priority="B", is_qualifier=True)
     a = RaceGoal(race_id="a", name="Two Oceans 56k", race_date=date(2026, 6, 13), distance_km=56.0, priority="A")

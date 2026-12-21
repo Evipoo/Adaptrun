@@ -354,7 +354,11 @@ async function refreshDashboard() {
   const pWeeks = (data.periodization && data.periodization.weeks) ? data.periodization.weeks : [];
   const mmEl = document.getElementById("macroMetaLine");
   if (mmEl && data.periodization) {
-    const anchorTag = data.periodization.starting_anchor_source === "MANUAL_OVERRIDE" ? ' <span class="badge blue">Manual</span>' : "";
+    const anchorTag = data.periodization.starting_anchor_source === "MANUAL_OVERRIDE"
+      ? ' <span class="badge blue">Manual</span>'
+      : data.periodization.starting_anchor_source === "SINGLE_WEEK_RETURN"
+        ? ' <span class="badge amber" title="Single missed week detected: Week 1 anchored at 85% of pre-break volume, restoring 100% in Week 2">Return Step-In</span>'
+        : "";
     const timeCapTag = data.periodization.time_ceiling_capped && data.periodization.max_weekly_run_hours
       ? ` &bull; <span class="badge blue" title="${escHtml(data.periodization.time_ceiling_note || "")}">Time Cap: ${data.periodization.max_weekly_run_hours}h/wk (${data.periodization.weekly_time_budget_km ?? "-"} km)</span>`
       : "";
