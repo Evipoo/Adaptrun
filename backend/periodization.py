@@ -1374,6 +1374,47 @@ def pre_deload_baseline_km(daily_metrics: Optional[List[dict]], current_monday: 
     return None
 
 
+def single_missed_week_baseline_km(daily_metrics: Optional[List[dict]], current_monday: date) -> Optional[float]:
+    """When ONLY the latest completed Mon-Sun week was a non-injury/non-illness missed or very low week
+    (< 15.0 km or < 45% of prior 2-week mean) following two consistent, non-disrupted weeks (>= 15.0 km
+    each, neither < 45% of the other), returns the prior 2-week mean; otherwise None."""
+    weeks_km, disrupted = _completed_weeks(daily_metrics, current_monday, lookback_weeks=6)
+    latest_i = len(weeks_km) - 1
+    if latest_i < 2 or weeks_km[latest_i] < 0:
+        return None
+    w1 = weeks_km[latest_i - 1]
+    w2 = weeks_km[latest_i - 2]
+    if w1 < 15.0 or w2 < 15.0 or disrupted[latest_i - 1] or disrupted[latest_i - 2]:
+        return None
+    if min(w1, w2) < 0.45 * max(w1, w2):
+        return None
+    ref_prior = (w1 + w2) / 2.0
+    if not (weeks_km[latest_i] < 15.0 or weeks_km[latest_i] < 0.45 * ref_prior):
+        return None
+
+    # Require zero INJURY/ILLNESS/RTR/post-race days across the latest completed week
+    # (which also includes current_monday - 1 day).
+    by_date = {}
+    for m in (daily_metrics or []):
+        try:
+            by_date[date.fromisoformat(str(m["date"])[:10])] = m
+        except (KeyError, ValueError, TypeError):
+            continue
+    latest_start = current_monday - timedelta(weeks=1)
+    for d_off in range(7):
+        row = by_date.get(latest_start + timedelta(days=d_off))
+        if row is None:
+            return None
+        if (
+            str(row.get("state_tag") or "").upper() in ("INJURY", "ILLNESS")
+            or bool(row.get("rtr_gate_active"))
+            or bool(row.get("post_race_recovery_active"))
+        ):
+            return None
+
+    return round(ref_prior, 1)
+
+
 def robust_build_anchor_km(daily_metrics: Optional[List[dict]], current_monday: date) -> Optional[float]:
     """
     Returns a deload- & single-missed-week-resilient anchor (km/wk) from the last 4 completed
@@ -1604,6 +1645,7 @@ def build_periodization_plan(
         else (max(20.0, float(base_weekly_km)) if base_weekly_km is not None else 40.0)
     )
     starting_anchor_source = "AUTO_28D"
+    single_week_rebound_target_km: Optional[float] = None
     if current_weekly_km is not None:
         initial_km = max(15.0, float(current_weekly_km))
     elif starting_weekly_km_override is not None and float(starting_weekly_km_override) > 0:
@@ -1616,12 +1658,20 @@ def build_periodization_plan(
             # Last week was a planned deload: rebound to the pre-deload volume instead of anchoring
             # on a 28-day average that the deload itself dragged down.
             initial_km = min(rebound_km, round(initial_km * 1.25, 1))
-        elif initial_km >= 20.0:
-            # Prevent a planned deload still inside the 28-day window (Build W2/W3) or a sporadic
-            # missed-run week from dragging down the active build baseline.
-            robust_km = robust_build_anchor_km(daily_metrics, monday)
-            if robust_km is not None and robust_km > initial_km:
-                initial_km = min(robust_km, round(initial_km * 1.25, 1))
+        else:
+            pre_break_km = single_missed_week_baseline_km(daily_metrics, monday)
+            if pre_break_km is not None:
+                step_in_km = round(max(20.0, pre_break_km * 0.85), 1)
+                if step_in_km > initial_km:
+                    initial_km = step_in_km
+                    single_week_rebound_target_km = pre_break_km
+                    starting_anchor_source = "SINGLE_WEEK_RETURN"
+            elif initial_km >= 20.0:
+                # Prevent a planned deload still inside the 28-day window (Build W2/W3) or a sporadic
+                # missed-run week from dragging down the active build baseline.
+                robust_km = robust_build_anchor_km(daily_metrics, monday)
+                if robust_km is not None and robust_km > initial_km:
+                    initial_km = min(robust_km, round(initial_km * 1.25, 1))
 
     personal_tss_ratio = (
         round(max(4.5, min(11.0, float(tss_per_km))), 2)
@@ -1681,8 +1731,9 @@ def build_periodization_plan(
         eff_vert_ratio = max(next_a_vert_ratio, 18.0 if next_a_terrain == "TRAIL" else 10.0) if is_trail_or_hilly else 0.0
         eff_loss_ratio = max(next_a_loss_ratio, eff_vert_ratio) if is_trail_or_hilly else 0.0
         next_a_peak_override = getattr(next_a_obj, "target_peak_km", None) if next_a_obj is not None else None
+        peak_anchor_km = max(start_km, single_week_rebound_target_km or 0.0)
         cycle_peak_km = _peak_km_target_for_race(
-            start_km,
+            peak_anchor_km,
             next_a_dist,
             historical_peak_km=historical_peak_km,
             target_peak_km_override=next_a_peak_override,
@@ -1691,7 +1742,7 @@ def build_periodization_plan(
         uncapped_cycle_peak_km = cycle_peak_km
         if time_ceiling_active:
             uncapped_cycle_peak_km = _peak_km_target_for_race(
-                start_km,
+                peak_anchor_km,
                 next_a_dist,
                 historical_peak_km=historical_peak_km,
                 target_peak_km_override=next_a_peak_override,
@@ -1840,13 +1891,22 @@ def build_periodization_plan(
                 # Resume next block at 100% of pre-deload running_base_km (no artificial 6% detraining decay)
                 build_weeks_in_cycle = 0
             else:
-                if not compliance_throttle and (w > 0 or build_weeks_in_cycle > 0):
-                    step_km = max(running_base_km * phase_step, 1.5 * ctl_ramp_scale)
-                    max_allowed_step = max(running_base_km * ramp_cap, abs_step_cap)
-                    next_km = running_base_km + min(step_km, max_allowed_step)
-                    if time_ceiling_active and cycle_peak_km < uncapped_cycle_peak_km - 0.05 and next_km > phase_cap + 0.05:
-                        time_ceiling_capped = True
-                    running_base_km = round(max(running_base_km, min(phase_cap, next_km)), 1)
+                if not compliance_throttle:
+                    if w == 1 and single_week_rebound_target_km is not None:
+                        if (
+                            time_ceiling_active
+                            and cycle_peak_km < uncapped_cycle_peak_km - 0.05
+                            and single_week_rebound_target_km > phase_cap + 0.05
+                        ):
+                            time_ceiling_capped = True
+                        running_base_km = round(max(running_base_km, min(phase_cap, single_week_rebound_target_km)), 1)
+                    elif w > 0 or build_weeks_in_cycle > 0:
+                        step_km = max(running_base_km * phase_step, 1.5 * ctl_ramp_scale)
+                        max_allowed_step = max(running_base_km * ramp_cap, abs_step_cap)
+                        next_km = running_base_km + min(step_km, max_allowed_step)
+                        if time_ceiling_active and cycle_peak_km < uncapped_cycle_peak_km - 0.05 and next_km > phase_cap + 0.05:
+                            time_ceiling_capped = True
+                        running_base_km = round(max(running_base_km, min(phase_cap, next_km)), 1)
                 if time_ceiling_active and running_base_km > time_ceiling_km + 0.05:
                     running_base_km = time_ceiling_km
                     time_ceiling_capped = True
@@ -1923,7 +1983,7 @@ def build_periodization_plan(
     feasibility_warning = None
     if first_a_race is not None:
         goal_peak_km = _peak_km_target_for_race(
-            initial_km,
+            max(initial_km, single_week_rebound_target_km or 0.0),
             float(first_a_race.distance_km),
             historical_peak_km=historical_peak_km,
             target_peak_km_override=getattr(first_a_race, "target_peak_km", None),

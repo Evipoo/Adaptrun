@@ -1071,3 +1071,114 @@ def test_dashboard_race_day_projection_not_slower_with_gpx_and_zero_28d_volume(t
         assert row["ceiling_100_delta_sec"] <= row["realistic_85_delta_sec"], (
             f"100% projected slower than 85% for {row['event']}: {row}"
         )
+
+
+def test_single_week_break_volume_recovery_and_guards():
+    from backend.periodization import single_missed_week_baseline_km
+
+    mon = date(2026, 6, 1)  # Monday
+    race = RaceGoal(
+        race_id="mar_swr",
+        name="Autumn Marathon",
+        race_date=mon + timedelta(weeks=18),
+        distance_km=42.2,
+        priority="A",
+    )
+
+    def _make_weeks(week_kms, last_week_overrides=None):
+        rows = []
+        n = len(week_kms)
+        for w_idx, km in enumerate(week_kms):
+            w_start = mon - timedelta(weeks=n - w_idx)
+            for d_off in range(7):
+                row = {
+                    "date": (w_start + timedelta(days=d_off)).isoformat(),
+                    "run_km": km / 7.0,
+                    "state_tag": "NORMAL",
+                    "rtr_gate_active": False,
+                    "post_race_recovery_active": False,
+                }
+                if w_idx == n - 1 and last_week_overrides and d_off in last_week_overrides:
+                    row.update(last_week_overrides[d_off])
+                rows.append(row)
+        return rows
+
+    # 1. Single 0 km missed week after [60, 60, 60] -> Week 0 == 51.0, Week 1 == 60.0, Week 2 > 60.0, peak preserved
+    dm_single = _make_weeks([60.0, 60.0, 60.0, 0.0])
+    assert single_missed_week_baseline_km(dm_single, mon) == 60.0
+    plan_single = build_periodization_plan([race], horizon_weeks=20, daily_metrics=dm_single, today=mon)
+    assert plan_single["starting_anchor_source"] == "SINGLE_WEEK_RETURN"
+    assert plan_single["starting_weekly_km"] == 51.0
+    assert plan_single["weeks"][0]["target_km"] == 51.0
+    assert plan_single["weeks"][1]["target_km"] == 60.0
+    assert plan_single["weeks"][2]["target_km"] > 60.0
+
+    # Peak envelope matches continuous 60 km/wk athlete (not depressed by 51.0 km Week 1 step-in)
+    dm_cont = _make_weeks([60.0, 60.0, 60.0, 60.0])
+    plan_cont = build_periodization_plan([race], horizon_weeks=20, daily_metrics=dm_cont, today=mon)
+    assert plan_single["peak_feasibility"]["goal_peak_km"] == plan_cont["peak_feasibility"]["goal_peak_km"]
+
+    # 2. Two consecutive 0 km weeks -> multi-week layoff, no rebound
+    dm_multi = _make_weeks([60.0, 60.0, 0.0, 0.0])
+    assert single_missed_week_baseline_km(dm_multi, mon) is None
+    plan_multi = build_periodization_plan([race], horizon_weeks=20, daily_metrics=dm_multi, today=mon)
+    assert plan_multi["starting_anchor_source"] == "AUTO_28D"
+    assert plan_multi["weeks"][0]["target_km"] == 30.0
+    assert plan_multi["weeks"][1]["target_km"] < 40.0
+
+    # 3. Single missed week tagged INJURY or ILLNESS (even 1 day) or RTR/post-race -> no rebound
+    for override in (
+        {3: {"state_tag": "INJURY"}},
+        {3: {"state_tag": "ILLNESS"}},
+        {6: {"rtr_gate_active": True}},
+        {6: {"post_race_recovery_active": True}},
+    ):
+        dm_blocked = _make_weeks([60.0, 60.0, 60.0, 0.0], last_week_overrides=override)
+        assert single_missed_week_baseline_km(dm_blocked, mon) is None
+        plan_blocked = build_periodization_plan([race], horizon_weeks=20, daily_metrics=dm_blocked, today=mon)
+        assert plan_blocked["starting_anchor_source"] == "AUTO_28D"
+
+    # 4. compliance_throttle=True holds Week 1 flat at 51.0 km
+    plan_throttled = build_periodization_plan(
+        [race], horizon_weeks=20, daily_metrics=dm_single, today=mon, compliance_throttle=True
+    )
+    assert plan_throttled["starting_anchor_source"] == "SINGLE_WEEK_RETURN"
+    assert plan_throttled["weeks"][0]["target_km"] == 51.0
+    assert plan_throttled["weeks"][1]["target_km"] == 51.0
+
+    # 5. time_ceiling_km caps both Week 0 and Week 1 when active
+    plan_cap_low = build_periodization_plan(
+        [race],
+        horizon_weeks=20,
+        daily_metrics=dm_single,
+        today=mon,
+        max_weekly_run_hours=5.0,
+        weekly_time_budget_km=48.0,
+    )
+    assert plan_cap_low["weeks"][0]["target_km"] <= 48.0
+    assert plan_cap_low["weeks"][1]["target_km"] <= 48.0
+    assert plan_cap_low["time_ceiling_capped"] is True
+
+    plan_cap_mid = build_periodization_plan(
+        [race],
+        horizon_weeks=20,
+        daily_metrics=dm_single,
+        today=mon,
+        max_weekly_run_hours=5.5,
+        weekly_time_budget_km=55.0,
+    )
+    assert plan_cap_mid["weeks"][0]["target_km"] == 51.0
+    assert plan_cap_mid["weeks"][1]["target_km"] <= 55.0
+    assert plan_cap_mid["time_ceiling_capped"] is True
+
+    # 6. Manual starting_weekly_km_override always takes precedence
+    plan_manual = build_periodization_plan(
+        [race],
+        horizon_weeks=20,
+        daily_metrics=dm_single,
+        today=mon,
+        starting_weekly_km_override=42.0,
+    )
+    assert plan_manual["starting_anchor_source"] == "MANUAL_OVERRIDE"
+    assert plan_manual["starting_weekly_km"] == 42.0
+    assert plan_manual["weeks"][0]["target_km"] == 42.0
