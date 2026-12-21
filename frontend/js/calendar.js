@@ -334,7 +334,7 @@ export function calBadgeClass(wt) {
   if (wt === "REST") return "green";
   if (wt === "COMPLETED_RUN" || wt === "CROSS_TRAIN") return "green";
   if (wt === "EASY_AEROBIC" || wt === "EASY_STRIDES" || wt === "MEDIUM_LONG_RUN") return "blue";
-  if (wt === "VO2MAX" || wt === "THRESHOLD") return "red";
+  if (wt === "VO2MAX" || wt === "THRESHOLD" || wt === "ASSESSMENT_6M_MAS" || wt === "ASSESSMENT_3K_CS") return "red";
   return "amber";
 }
 
@@ -352,6 +352,8 @@ export function calShortType(wt) {
     B2B_FATIGUE_RUN: "B2B",
     THRESHOLD: "THR",
     VO2MAX: "VO2",
+    ASSESSMENT_6M_MAS: "6m TEST",
+    ASSESSMENT_3K_CS: "3.2k TEST",
     LONG_RUN: "LONG",
     RACE_PACE_LONG: "RP LONG",
     RACE_EXECUTION: "RACE",
@@ -507,7 +509,7 @@ export function renderCalendar(cal) {
       if (wtUp === "REST") clsParts.push("rest");
       else if (wtUp === "RACE_EXECUTION" || (d.races && d.races.length)) clsParts.push("race");
       else if (wtUp === "LONG_RUN" || wtUp === "RACE_PACE_LONG" || wtUp === "B2B_FATIGUE_RUN" || wtUp === "MEDIUM_LONG_RUN") clsParts.push("type-long");
-      else if (wtUp === "THRESHOLD" || wtUp === "VO2MAX" || wtUp === "TEMPO_Z3") clsParts.push("type-quality");
+      else if (wtUp === "THRESHOLD" || wtUp === "VO2MAX" || wtUp === "TEMPO_Z3" || wtUp === "ASSESSMENT_6M_MAS" || wtUp === "ASSESSMENT_3K_CS") clsParts.push("type-quality");
       else if (wtUp === "HILL_REPS" || wtUp === "SUSTAINED_CLIMB" || wtUp === "DOWNHILL_CONDITIONING") clsParts.push("type-hills");
       else clsParts.push("type-easy");
       if (state.selectedCalDate === d.date) clsParts.push("selected");

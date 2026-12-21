@@ -139,7 +139,7 @@ export function suggestExpectedRpe(adaptedType) {
   if (wt === "DOWNHILL_CONDITIONING") return 6.5;
   if (wt === "TEMPO_Z3" || wt === "SUSTAINED_CLIMB" || wt === "RACE_PACE_LONG") return 7.0;
   if (wt === "THRESHOLD" || wt === "HILL_REPS") return 8.0;
-  if (wt === "VO2MAX" || wt === "RACE_EXECUTION") return 9.0;
+  if (wt === "VO2MAX" || wt === "RACE_EXECUTION" || wt === "ASSESSMENT_6M_MAS" || wt === "ASSESSMENT_3K_CS") return 9.0;
   return 6.0;
 }
 

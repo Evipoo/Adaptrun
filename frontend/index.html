@@ -453,6 +453,11 @@
         </div>
       </div>
 
+      <div class="card" id="phase3DiagnosticsCard" style="margin-bottom:14px;">
+        <h3>Performance Bottleneck &amp; Assessments <span class="badge blue">v<sub>m</sub> / E<sub>l</sub> &bull; D' Sizing</span></h3>
+        <div id="phase3DiagnosticsContent"><div class="kpi-sub">Loading bottleneck &amp; assessment diagnostics...</div></div>
+      </div>
+
       <div class="grid-2">
         <div class="card">
           <h3>Long-Run Durability Log <span class="badge blue">Last 15 Steady Runs (&ge;45m)</span></h3>
@@ -508,6 +513,10 @@
               <div class="form-group"><label>Starting Weekly Volume Override (km/wk, 0 = Auto)</label><input id="calStartKmOverride" type="number" min="0" max="150" step="5" value="0" style="width:140px"/></div>
             </div>
             <div class="cal-field-hint">Leave at 0 for automatic recency-weighted Week 1 volume; set manually if recent down weeks anchor your macrocycle too low.</div>
+            <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:0.84rem;cursor:pointer;">
+              <input id="calAutoAssessments" type="checkbox" checked />
+              <span>Auto-schedule stale 6m MAS &amp; 3.2k CS assessments (&gt;45d, GREEN only) <button type="button" class="info-tip-btn" data-term="assessment_freshness" aria-label="Explain Assessment Freshness" aria-expanded="false">i</button></span>
+            </label>
           </div>
 
           <details class="cal-advanced">

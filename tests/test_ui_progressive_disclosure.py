@@ -253,9 +253,14 @@ if pytest is not None:
             page.wait_for_selector("#calendarBoard")
 
             page.locator('.tab-btn[data-tab="lab"]').click()
+            page.wait_for_selector("#phase3DiagnosticsContent .p3-diag-grid")
+            assert page.locator("#calAutoAssessments").is_visible()
             opts = page.locator("#calRiskTolerance option").all_text_contents()
             assert len(opts) == 5
             page.locator('.info-tip-btn[data-term="risk_tolerance"]').first.click()
+            assert pop.is_visible()
+            page.keyboard.press("Escape")
+            page.locator('#phase3DiagnosticsCard .info-tip-btn[data-term="bottleneck_profile"]').first.click()
             assert pop.is_visible()
 
             browser.close()

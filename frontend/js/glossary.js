@@ -112,6 +112,26 @@ export const GLOSSARY = {
     body: "Your pinned Speedwork and Long Run days stay anchored under normal weather and low risk. When RED/BLACK WBGT heat, heavy storms, ≥3°C cooler relief, or elevated injury risk hit a pinned day, AdaptRun may shift it to an eligible AUTO day in the same week.",
     cue: "SHIFTED marks automatic horizon moves · SWAPPED marks manual one-off date overrides",
   },
+  progression_memory: {
+    title: "Block Progression Memory",
+    body: "Tracks your rolling 28-day quality execution per workout family (Threshold, VO2max, Tempo, Hills). Clean sessions smoothly step up (+12%); faded, cut-short, or high-drift runs consolidate (-10%) instead of jumping at fixed CTL cutoffs.",
+    cue: "Coordinated with any opt-in Rep-Split TSS trim so volume is never double-cut",
+  },
+  d_prime_sizing: {
+    title: "Skiba D' (W'bal) Interval Sizing",
+    body: "Uses your empirically fitted Critical Speed (CS) and anaerobic reserve (D') to size VO2max (3–5m) and Hill Repeat (45–75s) durations and recovery jogs around ~50% D' depletion.",
+    cue: "Diesel (low D') runners get shorter reps & slightly longer floats · High D' runners get longer reps",
+  },
+  bottleneck_profile: {
+    title: "v_m vs. E_l Bottleneck Profile",
+    body: "Combines 90-day steady cardiac drift (Pa:Hr), heat-adjusted aerobic efficiency (EF), and recent volume relative to your race distance to detect whether endurance (E_l) or aerobic speed/power (v_m) is your limiting axis.",
+    cue: "Applies gentle bounded nudges in workout selection while keeping hard safety gates unchanged",
+  },
+  assessment_freshness: {
+    title: "Assessment Freshness (6m MAS & 3.2k CS)",
+    body: "Tracks how recently you logged a hard short (2.5–8m -> v_m / MAS) or sustained (10–35m -> CS / E_l) effort. When stale (>45d) with an established base and GREEN readiness, the horizon optimizer can schedule one assessment every 28+ days (opt-out in Lab).",
+    cue: "Automatically blocked during Taper, Deload, Recovery, heatwaves, or within 14d of an A/B race",
+  },
 };
 
 export function infoTip(termKey, ariaLabel = "") {

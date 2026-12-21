@@ -33,7 +33,7 @@ import {
   toggleMobilityCompletedToday, toggleStrengthCompletedToday,
 } from "./js/mobility.js";
 import {
-  renderSandboxAdaptation, renderDurabilityLog, renderNigglePatterns, syncSliders, runSimulation, applyPreset,
+  renderSandboxAdaptation, renderDurabilityLog, renderNigglePatterns, renderPhase3Diagnostics, syncSliders, runSimulation, applyPreset,
   saveCalibration, applySuggestedFloors, applyRecommendedThresholds, initLabListeners, updateRiskToleranceHint,
 } from "./js/lab.js";
 import {
@@ -338,6 +338,7 @@ async function refreshDashboard() {
   renderShoeMileage(data.shoe_mileage);
   renderDurabilityLog(data.durability_log);
   renderNigglePatterns(data.niggle_patterns);
+  renderPhase3Diagnostics(data.bottleneck_profile, data.assessment_readiness, data.progression_memory, data.zones);
   if (data.strength_prehab) {
     state.lastStrengthData = data.strength_prehab;
     if (state.mobilityMode === "strength") renderStrengthPrehab(data.strength_prehab);
@@ -424,6 +425,8 @@ async function refreshDashboard() {
     calTolEl.value = c.risk_tolerance || "NORMAL";
     updateRiskToleranceHint();
   }
+  const calAutoAssEl = document.getElementById("calAutoAssessments");
+  if (calAutoAssEl) calAutoAssEl.checked = c.auto_schedule_assessments !== false;
   state.lastCalibrationSuggestions = data.calibration_suggestions || null;
   const csBox = document.getElementById("calSuggestionsBox");
   if (csBox) {

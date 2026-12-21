@@ -494,6 +494,23 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
     </div>
   ` : "";
 
+  const sc = (ad.workout && ad.workout.scaling) || {};
+  const pmInfo = sc.progression_memory;
+  const dpInfo = sc.d_prime_sizing;
+  const bpInfo = ad.selection_rationale && ad.selection_rationale.bottleneck_profile;
+  const bpActive = bpInfo && (bpInfo.bottleneck === "ENDURANCE_LIMITED" || bpInfo.bottleneck === "SPEED_LIMITED");
+  const hasProgMeta = !isDoneToday && ((pmInfo && pmInfo.applied) || (dpInfo && dpInfo.applied) || bpActive);
+  const progressionMetaHtml = hasProgMeta ? `
+    <div class="progression-meta-box">
+      <div class="horizon-shift-head">
+        <span><strong>Progression &amp; Sizing</strong> ${infoTip("progression_memory")}</span>
+        ${bpActive ? `<span class="badge blue">${escHtml(bpInfo.label || bpInfo.bottleneck)} ${infoTip("bottleneck_profile")}</span>` : ""}
+      </div>
+      ${pmInfo && pmInfo.applied ? `<div class="kpi-sub" style="margin-top:4px;"><strong>${escHtml(pmInfo.status)}</strong> (${pmInfo.effective_scale >= 1 ? "+" : ""}${Math.round((Number(pmInfo.effective_scale) - 1) * 100)}% vs baseline)</div>` : ""}
+      ${dpInfo && dpInfo.applied ? `<div class="kpi-sub" style="margin-top:3px;"><strong>D' Sizing ${infoTip("d_prime_sizing")}:</strong> ${escHtml(dpInfo.rationale || dpInfo.profile_label)}</div>` : ""}
+    </div>
+  ` : "";
+
   const triggerCount = Array.isArray(ad.triggers) ? ad.triggers.length : 0;
   const whyGatesLabel = isDoneToday
     ? `Session Status &amp; Adaptation (${triggerCount})`
@@ -504,6 +521,7 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
       <div class="hero-drawer-body">
         ${riskBreakdownHtml}
         ${horizonBoxHtml}
+        ${progressionMetaHtml}
         ${ad.selection_rationale ? `<div class="rationale-box" style="margin:0 0 10px;"><strong>${isDoneToday ? "Session Status:" : "Why This Workout:"}</strong> ${escHtml(ad.selection_rationale.summary)}${ad.selection_rationale.top_alternative ? ` <span class="kpi-sub">(Next best: ${escHtml(ad.selection_rationale.top_alternative.workout_type)} [${ad.selection_rationale.top_alternative.score}])</span>` : ""}${sb}</div>` : ""}
         <div class="kpi-label" style="margin-bottom:5px;">${isDoneToday ? "Today's Summary &amp; Next-Day Adaptation" : "Trigger Reasons &amp; Physiological Gates"}</div>
         <ul class="trigger-list" style="margin-bottom:0;">${(ad.triggers || []).map(t => `<li>${escHtml(t)}</li>`).join("")}</ul>

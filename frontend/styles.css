@@ -3245,3 +3245,23 @@ a.btn:active {
   border-color: var(--amber);
   background: rgba(245, 158, 11, 0.14);
 }
+
+/* Phase 3 Progression Memory, D' Sizing & Bottleneck UI */
+.progression-meta-box {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 9px 12px;
+  margin-bottom: 10px;
+}
+.p3-diag-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+.p3-pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 5px;
+}

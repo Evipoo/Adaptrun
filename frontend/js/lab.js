@@ -5,6 +5,55 @@ import { infoTip } from "./glossary.js";
 
 let simDebounceTimer = null;
 
+export function renderPhase3Diagnostics(bp, ar, pm, zones) {
+  const el = document.getElementById("phase3DiagnosticsContent");
+  if (!el) return;
+  const bKey = (bp && bp.bottleneck) || "INSUFFICIENT_DATA";
+  const bLabel = (bp && bp.label) || "Insufficient Data";
+  const bCls = bKey === "ENDURANCE_LIMITED" ? "amber" : (bKey === "SPEED_LIMITED" ? "blue" : (bKey === "BALANCED" ? "green" : "purple"));
+  const bReasons = (bp && Array.isArray(bp.reasons) && bp.reasons.length) ? bp.reasons.join(" • ") : "";
+
+  const shortAge = ar && ar.short_age_days != null ? `${ar.short_age_days}d` : "None";
+  const longAge = ar && ar.long_age_days != null ? `${ar.long_age_days}d` : "None";
+  const sCls = ar && ar.short_stale ? "amber" : "green";
+  const lCls = ar && ar.long_stale ? "amber" : "green";
+  const arStatus = !ar ? "" : (ar.due ? `<span class="badge amber">Due: ${escHtml(ar.recommended_type === "ASSESSMENT_6M_MAS" ? "6m MAS" : "3.2k CS")}</span>` : (!ar.auto_enabled ? `<span class="badge purple">Auto-off</span>` : `<span class="badge green">${escHtml(ar.blocked_reason || "Fresh")}</span>`));
+  const dpTxt = zones && zones.cs_model === "HYPERBOLIC_2P" && zones.d_prime_m != null ? `D' ${Math.round(zones.d_prime_m)}m` : "D' Uncalibrated";
+
+  const fams = (pm && pm.families) || {};
+  const famLabels = { THRESHOLD: "THR", VO2MAX: "VO2", TEMPO_Z3: "TMP", HILL_REPS: "HILL" };
+  const famPills = Object.keys(famLabels).map(k => {
+    const f = fams[k] || { status: "BASELINE", scale: 1.0 };
+    const st = String(f.status || "BASELINE").toUpperCase();
+    const cls = st === "STEP_UP" ? "green" : (st === "CONSOLIDATE" ? "amber" : (st === "HOLD" ? "blue" : ""));
+    const delta = st === "STEP_UP" ? "↑+12%" : (st === "CONSOLIDATE" ? "↓-10%" : (st === "HOLD" ? "→0%" : "BASE"));
+    return `<span class="badge ${cls}" title="${escHtml(f.rationale || st)}">${famLabels[k]} ${delta}</span>`;
+  }).join(" ");
+
+  el.innerHTML = `
+    <div class="p3-diag-grid">
+      <div>
+        <div class="kpi-label">Bottleneck Axis ${infoTip("bottleneck_profile")}</div>
+        <div style="margin-top:4px;"><span class="badge ${bCls}">${escHtml(bLabel)}</span></div>
+        ${bReasons ? `<div class="kpi-sub" style="margin-top:4px;">${escHtml(bReasons)}</div>` : ""}
+      </div>
+      <div>
+        <div class="kpi-label">Model Freshness ${infoTip("assessment_freshness")}</div>
+        <div class="p3-pill-row">
+          <span class="badge ${sCls}">Short 6m: ${escHtml(shortAge)}</span>
+          <span class="badge ${lCls}">Long 3.2k: ${escHtml(longAge)}</span>
+          <span class="badge blue">${escHtml(dpTxt)}</span>
+          ${arStatus}
+        </div>
+      </div>
+      <div>
+        <div class="kpi-label">28d Progression Memory ${infoTip("progression_memory")}</div>
+        <div class="p3-pill-row">${famPills}</div>
+      </div>
+    </div>
+  `;
+}
+
 export function renderDurabilityLog(rows) {
   const tbl = document.getElementById("durabilityLogTable");
   if (!tbl) return;
@@ -232,6 +281,10 @@ export async function saveCalibration() {
       starting_weekly_km_override: parseFloat((document.getElementById("calStartKmOverride") || {}).value) || 0.0,
       sleep_downgrade_hours: parseFloat(document.getElementById("calSleepMin").value),
       risk_tolerance: tolEl ? tolEl.value : "NORMAL",
+      auto_schedule_assessments: (() => {
+        const el = document.getElementById("calAutoAssessments");
+        return el ? !!el.checked : true;
+      })(),
     };
     try {
       await apiFetch("/api/calibration", {
