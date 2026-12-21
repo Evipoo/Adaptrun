@@ -548,7 +548,7 @@ def _has_autonomic_or_medical_strain(today_metrics: dict, recent_metrics: List[d
     return False
 
 
-def select_optimal_workout(
+def evaluate_day_candidates(
     target_day: date,
     state_vector: dict,
     today_metrics: dict,
@@ -558,24 +558,22 @@ def select_optimal_workout(
     target_race_distance_km: float = 21.1,
     macrocycle_phase: str = "Build",
     weather_info: Optional[dict] = None,
-    modality_override: Optional[str] = None,
     planned_override: Optional[str] = None,
     week_target_km: Optional[float] = None,
     races: Optional[list] = None,
     target_vert_m: Optional[float] = None,
-    target_race_terrain: str = "ROAD",
-    adherence_profile: Optional[dict] = None,
     course_profile: str = "FLAT",
     indoor_treadmill: bool = False,
-    heat_acclimation_pct: float = 0.0,
-    quality_tss_scale: float = 1.0,
     prev_week_phase: Optional[str] = None,
+    use_horizon_lookahead: bool = False,
+    allow_lr_week_shift: bool = False,
 ) -> dict:
     """
-    v4.0 Constraint-Aware Autonomous Workout Selector.
-    Scores all 9 candidate archetypes against hard safety/availability gates, soft user pins,
-    stimulus deficits, macrocycle phase/race priorities, 80/20 TID polarization guard,
-    and recent quality failure context. Returns a full adaptation dict with `selection_rationale`.
+    Pure candidate evaluator shared by standalone `select_optimal_workout()` and the
+    multi-day beam-search MPC (`backend/horizon_optimizer.py`).
+
+    Returns locked-day metadata, hard-gate `blocked` reasons, and scored candidates
+    (each with `score`, `base_no_pin_score`, `pin_bonus`, and `reasons`).
     """
     day_cfg = resolve_day_constraint(cfg, target_day)
     day_role = day_cfg["role"]
@@ -607,43 +605,45 @@ def select_optimal_workout(
         max_run_30d_km_val = None
         max_single_session_km = None
 
+    base_out = {
+        "day_role": day_role,
+        "max_dur_min": max_dur_min,
+        "is_date_override": is_date_override,
+        "phase_bucket": phase_bucket,
+        "is_deload": is_deload,
+        "dist_km": dist_km,
+        "readiness_sev": readiness_sev,
+        "readiness_notes": readiness_notes,
+        "rtr_active": rtr_active,
+        "deload_rec": deload_rec,
+        "max_run_30d_km_val": max_run_30d_km_val,
+        "max_single_session_km": max_single_session_km,
+        "locked_kind": None,
+        "locked_type": None,
+        "locked_cap_min": None,
+        "locked_race": None,
+        "locked_days_out": None,
+        "locked_cal_type": None,
+        "deferred_cal_note": None,
+        "blocked": {},
+        "pin_override_reason": None,
+        "tid_guard_active": False,
+        "b2b_weekend_cap_km": None,
+        "b2b_weekend_cap_min": None,
+        "scored": [],
+    }
+
     # Scheduled A/B Race Day lock & 48h pre-race shakeout (v4.2)
     ab_races = [r for r in (races or []) if str(getattr(r, "priority", "")).upper() in ("A", "B")]
     race_today = next((r for r in ab_races if r.race_date == target_day), None)
     if race_today is not None and (not planned_override or planned_override.strip().upper() in ("", "AUTO")):
-        adaptation = evaluate_daily_adaptation(
-            today_metrics,
-            recent_metrics,
-            "RACE_EXECUTION",
-            zones_info,
-            cfg,
-            target_race_distance_km=float(race_today.distance_km),
-            macrocycle_phase=macrocycle_phase,
-            weather_info=weather_info,
-            modality_override=modality_override,
-            max_duration_cap_min=360,
-            week_target_km=week_target_km,
-            race_name=race_today.name,
-            race_priority=race_today.priority,
-            race_elevation_gain_m=float(getattr(race_today, "elevation_gain_m", 0.0) or 0.0),
-            course_profile=course_profile,
-        )
-        adaptation["tid_7d"] = tid_7d
-        adaptation["week_progress"] = state_vector.get("week_progress")
-        adaptation["selection_rationale"] = {
-            "selected_type": adaptation["adapted_type"],
-            "day_role": day_role,
-            "max_duration_min": max_dur_min,
-            "pin_honored": True,
-            "pin_override_reason": None,
-            "tid_guard_active": False,
-            "summary": f"Locked {race_today.priority}-Race execution: {race_today.name} ({race_today.distance_km:g} km).",
-            "score_breakdown": [{"workout_type": "RACE_EXECUTION", "score": 100.0, "reasons": [f"Scheduled {race_today.priority}-Race"]}],
-            "top_alternative": None,
-            "tid_7d": tid_7d,
-            "stimulus_recency": rec,
-        }
-        return adaptation
+        base_out.update({
+            "locked_kind": "RACE_EXECUTION",
+            "locked_type": "RACE_EXECUTION",
+            "locked_cap_min": 360,
+            "locked_race": race_today,
+        })
+        return base_out
 
     upcoming_ab = [
         ((r.race_date - target_day).days, r)
@@ -661,74 +661,24 @@ def select_optimal_workout(
         else:
             shakeout_type = "REST"
             shakeout_cap = 0
-        adaptation = evaluate_daily_adaptation(
-            today_metrics,
-            recent_metrics,
-            shakeout_type,
-            zones_info,
-            cfg,
-            target_race_distance_km=float(next_race.distance_km),
-            macrocycle_phase="Taper",
-            weather_info=weather_info,
-            modality_override=modality_override,
-            max_duration_cap_min=shakeout_cap if shakeout_cap > 0 else 30,
-            week_target_km=week_target_km,
-        )
-        adaptation["tid_7d"] = tid_7d
-        adaptation["week_progress"] = state_vector.get("week_progress")
-        adaptation["selection_rationale"] = {
-            "selected_type": adaptation["adapted_type"],
-            "day_role": day_role,
-            "max_duration_min": max_dur_min,
-            "pin_honored": False if day_role in ("PIN_LONG_RUN", "PIN_SPEEDWORK") else True,
-            "pin_override_reason": f"48h pre-race shakeout ({days_out}d before {next_race.priority}-Race: {next_race.name})",
-            "tid_guard_active": False,
-            "summary": f"48h pre-race shakeout ({days_out}d before {next_race.priority}-Race {next_race.name}): {adaptation['adapted_type']}.",
-            "score_breakdown": [{"workout_type": shakeout_type, "score": 95.0, "reasons": [f"Pre-race shakeout (-{days_out}d)"]}],
-            "top_alternative": None,
-            "tid_7d": tid_7d,
-            "stimulus_recency": rec,
-        }
-        return adaptation
+        base_out.update({
+            "locked_kind": "PRE_RACE_SHAKEOUT",
+            "locked_type": shakeout_type,
+            "locked_cap_min": shakeout_cap,
+            "locked_race": next_race,
+            "locked_days_out": days_out,
+        })
+        return base_out
 
     # Manual one-off session override from topbar
     if planned_override and planned_override.strip().upper() not in ("", "AUTO"):
         chosen = planned_override.strip().upper()
-        adaptation = evaluate_daily_adaptation(
-            today_metrics,
-            recent_metrics,
-            chosen,
-            zones_info,
-            cfg,
-            target_race_distance_km=dist_km,
-            macrocycle_phase=macrocycle_phase,
-            weather_info=weather_info,
-            modality_override=modality_override,
-            max_duration_cap_min=max_dur_min if max_dur_min > 0 else 180,
-            week_target_km=week_target_km,
-            target_vert_m=target_vert_m,
-            target_race_terrain=target_race_terrain,
-            indoor_treadmill=indoor_treadmill,
-            heat_acclimation_pct=heat_acclimation_pct,
-            quality_tss_scale=quality_tss_scale if chosen in SPEEDWORK_TYPES else 1.0,
-            max_single_session_km=max_single_session_km,
-            max_run_30d_km=max_run_30d_km_val,
-        )
-        adaptation["tid_7d"] = tid_7d
-        adaptation["week_progress"] = state_vector.get("week_progress")
-        adaptation["selection_rationale"] = {
-            "selected_type": adaptation["adapted_type"],
-            "day_role": day_role,
-            "max_duration_min": max_dur_min,
-            "pin_honored": True,
-            "pin_override_reason": None,
-            "summary": f"Manual override selected ({chosen}); adapted to {adaptation['adapted_type']} based on readiness.",
-            "score_breakdown": [{"workout_type": chosen, "score": 100.0, "reasons": ["Manual override"]}],
-            "top_alternative": None,
-            "tid_7d": tid_7d,
-            "stimulus_recency": rec,
-        }
-        return adaptation
+        base_out.update({
+            "locked_kind": "PLANNED_OVERRIDE",
+            "locked_type": chosen,
+            "locked_cap_min": max_dur_min if max_dur_min > 0 else 180,
+        })
+        return base_out
 
     # Opt-in scheduled HR/AeT calibration test swap (strictly gated to GREEN readiness outside Taper/Deload/Recovery)
     sched_cal = getattr(cfg, "scheduled_calibration_test", None)
@@ -740,37 +690,13 @@ def select_optimal_workout(
         blocked_cal_phase = phase_bucket in ("TAPER", "RECOVERY") or is_deload
         if cal_wt:
             if readiness_sev == 0 and day_role != "UNAVAILABLE" and max_dur_min >= 40 and not rtr_active and not post_race_on and not blocked_cal_phase:
-                adaptation = evaluate_daily_adaptation(
-                    today_metrics,
-                    recent_metrics,
-                    cal_wt,
-                    zones_info,
-                    cfg,
-                    target_race_distance_km=dist_km,
-                    macrocycle_phase=macrocycle_phase,
-                    weather_info=weather_info,
-                    modality_override=modality_override,
-                    max_duration_cap_min=max(max_dur_min, 80 if cal_wt == "CALIBRATION_AET_60M" else 55),
-                    week_target_km=week_target_km,
-                    indoor_treadmill=indoor_treadmill,
-                    heat_acclimation_pct=heat_acclimation_pct,
-                )
-                adaptation["tid_7d"] = tid_7d
-                adaptation["week_progress"] = state_vector.get("week_progress")
-                adaptation["selection_rationale"] = {
-                    "selected_type": adaptation["adapted_type"],
-                    "day_role": day_role,
-                    "max_duration_min": max_dur_min,
-                    "pin_honored": True,
-                    "pin_override_reason": None,
-                    "tid_guard_active": False,
-                    "summary": f"Scheduled opt-in calibration test ({adaptation['workout']['title']}) — readiness GREEN.",
-                    "score_breakdown": [{"workout_type": cal_wt, "score": 98.0, "reasons": ["Scheduled opt-in calibration test"]}],
-                    "top_alternative": None,
-                    "tid_7d": tid_7d,
-                    "stimulus_recency": rec,
-                }
-                return adaptation
+                base_out.update({
+                    "locked_kind": "CALIBRATION_TEST",
+                    "locked_type": cal_wt,
+                    "locked_cap_min": max(max_dur_min, 80 if cal_wt == "CALIBRATION_AET_60M" else 55),
+                    "locked_cal_type": t_type,
+                })
+                return base_out
             deferred_cal_note = f"Scheduled calibration test ({t_type}) deferred due to readiness/phase safety gate."
 
     # Hard gates per candidate
@@ -813,11 +739,11 @@ def select_optimal_workout(
             for wt in HARD_OR_LONG_TYPES:
                 blocked.setdefault(wt, "48h spacing after yesterday's hard/long run")
 
-        # 1-day lookahead pin protection: if tomorrow is pinned to Long Run or Speedwork,
-        # block hard/long sessions today so 48h spacing won't break tomorrow's pinned workout
+        # 1-day lookahead pin protection: standalone single-day selector pre-blocks today when
+        # tomorrow is pinned; the beam-search MPC discovers spacing & soft-pin trade-offs jointly.
         tomorrow_cfg = resolve_day_constraint(cfg, target_day + timedelta(days=1))
         tomorrow_role = tomorrow_cfg["role"]
-        if tomorrow_role in ("PIN_LONG_RUN", "PIN_SPEEDWORK"):
+        if (not use_horizon_lookahead) and tomorrow_role in ("PIN_LONG_RUN", "PIN_SPEEDWORK"):
             for wt in HARD_OR_LONG_TYPES:
                 blocked.setdefault(wt, f"1-day lookahead protecting tomorrow's {tomorrow_role}")
 
@@ -844,14 +770,15 @@ def select_optimal_workout(
             for wt in HARD_OR_LONG_TYPES | {"B2B_FATIGUE_RUN"}:
                 blocked.setdefault(wt, "Day pinned to Easy / Recovery")
 
-        # Reserve Long Runs exclusively for PIN_LONG_RUN day(s) whenever at least one day this week is pinned
+        # Reserve Long Runs exclusively for PIN_LONG_RUN day(s) whenever at least one day this week is pinned,
+        # unless the multi-day horizon optimizer explicitly unlocked soft-pin shifting for severe weather/risk.
         wk_mon = target_day - timedelta(days=target_day.weekday())
         has_pinned_long_run = any(
             (dc := resolve_day_constraint(cfg, wk_mon + timedelta(days=d_i))).get("role") == "PIN_LONG_RUN"
             and int(dc.get("max_duration_min", 0) or 0) >= 60
             for d_i in range(7)
         )
-        if has_pinned_long_run and day_role != "PIN_LONG_RUN":
+        if has_pinned_long_run and day_role != "PIN_LONG_RUN" and not allow_lr_week_shift:
             for wt in LONG_TYPES:
                 blocked.setdefault(wt, "Long Run reserved for pinned Long Run day")
 
@@ -882,9 +809,7 @@ def select_optimal_workout(
         elif days_to_next_a <= 14:
             blocked.setdefault("DOWNHILL_CONDITIONING", "Within 14 days of A-race (protect quads from DOMS)")
 
-        # Smart Back-to-Back Fatigue Run gate: eligible for >=55 km road ultras in Build/Peak on Day 2 after Long Run
-        # Allows load-only caution (expected after yesterday's LR) while still blocking if HRV/RHR/sleep/soreness are strained.
-        # Also enforces minimum weekly volume (>=60 km), Build Week 1 deferral after Base, and 48h weekend share cap (<=50% week target).
+        # Smart Back-to-Back Fatigue Run gate
         autonomic_strained = _has_autonomic_or_medical_strain(today_metrics, recent_metrics, cfg)
         b2b_min_wk_km = float(getattr(cfg, "b2b_min_weekly_km", 60.0))
         b2b_max_wknd_share = float(getattr(cfg, "b2b_max_weekend_share", 0.50))
@@ -908,8 +833,6 @@ def select_optimal_workout(
             else 330.0
         )
         yesterday_run_km = max(0.0, float(state_vector.get("yesterday_run_km") or 0.0))
-        b2b_weekend_cap_km: Optional[float] = None
-        b2b_weekend_cap_min: Optional[int] = None
         if eff_week_target_km is not None and eff_week_target_km > 0:
             max_weekend_km = b2b_max_wknd_share * eff_week_target_km
             b2b_weekend_cap_km = round(max(0.0, max_weekend_km - yesterday_run_km), 2)
@@ -962,10 +885,7 @@ def select_optimal_workout(
                     f"Weekly budget cap: {comp_wk_km:.1f} km completed + 70m B2B ({min_b2b_70m_km:.1f} km) exceeds {eff_week_target_km:.1f} km weekly target",
                 )
 
-        # Midweek Medium-Long Run (MLR) eligibility gates:
-        # Steady aerobic Z2 durability (60-80m) for >=21.1 km in Base/Build/Peak on AUTO or PIN_EASY days,
-        # >=60m day cap, 48h clear of LONG_RUN, at most once/week (days_since_mlr >= 6),
-        # and not protecting tomorrow's pinned Long Run or Speedwork.
+        # Midweek Medium-Long Run (MLR) eligibility gates
         d_mlr_rec = int(rec.get("days_since_mlr", 30))
         if dist_km < 21.1:
             blocked.setdefault("MEDIUM_LONG_RUN", f"Requires >= 21.1 km race target (current {dist_km:g} km)")
@@ -979,7 +899,7 @@ def select_optimal_workout(
             blocked.setdefault("MEDIUM_LONG_RUN", "48h spacing after yesterday's Long Run")
         elif d_mlr_rec < 6:
             blocked.setdefault("MEDIUM_LONG_RUN", f"MLR weekly limit ({d_mlr_rec}d since last MLR < 6d)")
-        elif tomorrow_role in ("PIN_LONG_RUN", "PIN_SPEEDWORK"):
+        elif (not use_horizon_lookahead) and tomorrow_role in ("PIN_LONG_RUN", "PIN_SPEEDWORK"):
             blocked.setdefault("MEDIUM_LONG_RUN", f"1-day lookahead protecting tomorrow's {tomorrow_role}")
         else:
             min_mlr_60m_km = (60.0 * 60.0) / max(180.0, z2_sec_km_sel)
@@ -1006,17 +926,21 @@ def select_optimal_workout(
             continue
 
         score = 40.0
+        pin_bonus = 0.0
         reasons: List[str] = []
 
         # 1. Soft user pinning preference
         if day_role == "PIN_LONG_RUN" and wt in LONG_TYPES:
-            score += 42.0
+            pin_bonus = 42.0
+            score += pin_bonus
             reasons.append("+42 Pinned Long Run day")
         elif day_role == "PIN_SPEEDWORK" and wt in SPEEDWORK_TYPES:
-            score += 40.0
+            pin_bonus = 40.0
+            score += pin_bonus
             reasons.append("+40 Pinned Speedwork day")
         elif day_role == "PIN_EASY" and wt in (EASY_TYPES | {"MEDIUM_LONG_RUN"}):
-            score += 22.0
+            pin_bonus = 22.0
+            score += pin_bonus
             reasons.append("+22 Pinned Easy day")
 
         # 2. Stimulus deficit / recency
@@ -1043,14 +967,14 @@ def select_optimal_workout(
                 score += 6.0
                 reasons.append("+6 Quality spacing clear (2d)")
 
-            # Heat-aware AUTO day nudge: if today is HOT/EXTREME and tomorrow is meaningfully cooler,
-            # softly prefer shifting hard speedwork to tomorrow without overriding PIN_SPEEDWORK.
+            # Standalone single-day heat-aware AUTO day nudge (MPC uses continuous WBGT penalties directly)
             if (
-                day_role == "AUTO"
+                not use_horizon_lookahead
+                and day_role == "AUTO"
                 and not indoor_treadmill
                 and isinstance(weather_info, dict)
                 and weather_info.get("cooler_day_ahead")
-                and str(weather_info.get("level") or "").upper() in ("HOT", "EXTREME")
+                and str(weather_info.get("level") or "").upper() in ("HOT", "EXTREME", "RED", "BLACK")
             ):
                 score -= 12.0
                 reasons.append("-12 Hot forecast with cooler day tomorrow")
@@ -1135,7 +1059,6 @@ def select_optimal_workout(
             }.get(wt, 0.0)
         elif phase_bucket == "BUILD":
             if dist_km >= 35.0:
-                # Casado (2022) / Maunder (2021): Pyramidal durability weighting for marathon & ultra
                 phase_adj = {
                     "THRESHOLD": 12.0, "TEMPO_Z3": 10.0, "MEDIUM_LONG_RUN": 10.0,
                     "LONG_RUN": 8.0, "HILL_REPS": 6.0, "RACE_PACE_LONG": 2.0,
@@ -1196,11 +1119,268 @@ def select_optimal_workout(
                 score += 8.0
                 reasons.append("+8 Controlled step-down after recent quality struggle")
 
-        scored.append({"workout_type": wt, "score": round(score, 1), "reasons": reasons})
+        scored.append({
+            "workout_type": wt,
+            "score": round(score, 1),
+            "base_no_pin_score": round(score - pin_bonus, 1),
+            "pin_bonus": round(pin_bonus, 1),
+            "reasons": reasons,
+        })
 
     scored.sort(key=lambda x: (-x["score"], x["workout_type"]))
-    winner = scored[0]
-    runner_up = scored[1] if len(scored) > 1 else None
+    base_out.update({
+        "deferred_cal_note": deferred_cal_note,
+        "blocked": blocked,
+        "pin_override_reason": pin_override_reason,
+        "tid_guard_active": tid_guard_active,
+        "b2b_weekend_cap_km": b2b_weekend_cap_km,
+        "b2b_weekend_cap_min": b2b_weekend_cap_min,
+        "scored": scored,
+    })
+    return base_out
+
+
+def select_optimal_workout(
+    target_day: date,
+    state_vector: dict,
+    today_metrics: dict,
+    recent_metrics: List[dict],
+    zones_info: dict,
+    cfg: EngineConfig,
+    target_race_distance_km: float = 21.1,
+    macrocycle_phase: str = "Build",
+    weather_info: Optional[dict] = None,
+    modality_override: Optional[str] = None,
+    planned_override: Optional[str] = None,
+    week_target_km: Optional[float] = None,
+    races: Optional[list] = None,
+    target_vert_m: Optional[float] = None,
+    target_race_terrain: str = "ROAD",
+    adherence_profile: Optional[dict] = None,
+    course_profile: str = "FLAT",
+    indoor_treadmill: bool = False,
+    heat_acclimation_pct: float = 0.0,
+    quality_tss_scale: float = 1.0,
+    prev_week_phase: Optional[str] = None,
+    forced_workout_type: Optional[str] = None,
+    horizon_meta: Optional[dict] = None,
+    use_horizon_lookahead: bool = False,
+    allow_lr_week_shift: bool = False,
+) -> dict:
+    """
+    v4.0 Constraint-Aware Autonomous Workout Selector.
+    Delegates hard-gate & candidate evaluation to `evaluate_day_candidates()` so standalone
+    calls and the chained 7-day beam-search MPC share identical safety invariants.
+    """
+    rec = state_vector["stimulus_recency"]
+    tid_7d = state_vector["tid_7d"]
+    ev = evaluate_day_candidates(
+        target_day=target_day,
+        state_vector=state_vector,
+        today_metrics=today_metrics,
+        recent_metrics=recent_metrics,
+        zones_info=zones_info,
+        cfg=cfg,
+        target_race_distance_km=target_race_distance_km,
+        macrocycle_phase=macrocycle_phase,
+        weather_info=weather_info,
+        planned_override=planned_override,
+        week_target_km=week_target_km,
+        races=races,
+        target_vert_m=target_vert_m,
+        course_profile=course_profile,
+        indoor_treadmill=indoor_treadmill,
+        prev_week_phase=prev_week_phase,
+        use_horizon_lookahead=use_horizon_lookahead or (forced_workout_type is not None),
+        allow_lr_week_shift=allow_lr_week_shift or bool(horizon_meta and horizon_meta.get("allow_lr_week_shift")),
+    )
+    day_role = ev["day_role"]
+    max_dur_min = ev["max_dur_min"]
+    is_date_override = ev["is_date_override"]
+    phase_bucket = ev["phase_bucket"]
+    is_deload = ev["is_deload"]
+    dist_km = ev["dist_km"]
+    readiness_sev = ev["readiness_sev"]
+    max_run_30d_km_val = ev["max_run_30d_km_val"]
+    max_single_session_km = ev["max_single_session_km"]
+
+    # Locked early returns
+    locked_kind = ev["locked_kind"]
+    if locked_kind == "RACE_EXECUTION":
+        race_today = ev["locked_race"]
+        adaptation = evaluate_daily_adaptation(
+            today_metrics,
+            recent_metrics,
+            "RACE_EXECUTION",
+            zones_info,
+            cfg,
+            target_race_distance_km=float(race_today.distance_km),
+            macrocycle_phase=macrocycle_phase,
+            weather_info=weather_info,
+            modality_override=modality_override,
+            max_duration_cap_min=360,
+            week_target_km=week_target_km,
+            race_name=race_today.name,
+            race_priority=race_today.priority,
+            race_elevation_gain_m=float(getattr(race_today, "elevation_gain_m", 0.0) or 0.0),
+            course_profile=course_profile,
+        )
+        adaptation["tid_7d"] = tid_7d
+        adaptation["week_progress"] = state_vector.get("week_progress")
+        rationale_d = {
+            "selected_type": adaptation["adapted_type"],
+            "day_role": day_role,
+            "max_duration_min": max_dur_min,
+            "pin_honored": True,
+            "pin_override_reason": None,
+            "tid_guard_active": False,
+            "summary": f"Locked {race_today.priority}-Race execution: {race_today.name} ({race_today.distance_km:g} km).",
+            "score_breakdown": [{"workout_type": "RACE_EXECUTION", "score": 100.0, "reasons": [f"Scheduled {race_today.priority}-Race"]}],
+            "top_alternative": None,
+            "tid_7d": tid_7d,
+            "stimulus_recency": rec,
+        }
+        if horizon_meta is not None:
+            rationale_d["horizon_plan"] = horizon_meta
+        adaptation["selection_rationale"] = rationale_d
+        return adaptation
+
+    if locked_kind == "PRE_RACE_SHAKEOUT":
+        days_out = ev["locked_days_out"]
+        next_race = ev["locked_race"]
+        shakeout_type = ev["locked_type"]
+        shakeout_cap = ev["locked_cap_min"]
+        adaptation = evaluate_daily_adaptation(
+            today_metrics,
+            recent_metrics,
+            shakeout_type,
+            zones_info,
+            cfg,
+            target_race_distance_km=float(next_race.distance_km),
+            macrocycle_phase="Taper",
+            weather_info=weather_info,
+            modality_override=modality_override,
+            max_duration_cap_min=shakeout_cap if shakeout_cap > 0 else 30,
+            week_target_km=week_target_km,
+        )
+        adaptation["tid_7d"] = tid_7d
+        adaptation["week_progress"] = state_vector.get("week_progress")
+        rationale_d = {
+            "selected_type": adaptation["adapted_type"],
+            "day_role": day_role,
+            "max_duration_min": max_dur_min,
+            "pin_honored": False if day_role in ("PIN_LONG_RUN", "PIN_SPEEDWORK") else True,
+            "pin_override_reason": f"48h pre-race shakeout ({days_out}d before {next_race.priority}-Race: {next_race.name})",
+            "tid_guard_active": False,
+            "summary": f"48h pre-race shakeout ({days_out}d before {next_race.priority}-Race {next_race.name}): {adaptation['adapted_type']}.",
+            "score_breakdown": [{"workout_type": shakeout_type, "score": 95.0, "reasons": [f"Pre-race shakeout (-{days_out}d)"]}],
+            "top_alternative": None,
+            "tid_7d": tid_7d,
+            "stimulus_recency": rec,
+        }
+        if horizon_meta is not None:
+            rationale_d["horizon_plan"] = horizon_meta
+        adaptation["selection_rationale"] = rationale_d
+        return adaptation
+
+    if locked_kind == "PLANNED_OVERRIDE":
+        chosen = ev["locked_type"]
+        adaptation = evaluate_daily_adaptation(
+            today_metrics,
+            recent_metrics,
+            chosen,
+            zones_info,
+            cfg,
+            target_race_distance_km=dist_km,
+            macrocycle_phase=macrocycle_phase,
+            weather_info=weather_info,
+            modality_override=modality_override,
+            max_duration_cap_min=ev["locked_cap_min"],
+            week_target_km=week_target_km,
+            target_vert_m=target_vert_m,
+            target_race_terrain=target_race_terrain,
+            indoor_treadmill=indoor_treadmill,
+            heat_acclimation_pct=heat_acclimation_pct,
+            quality_tss_scale=quality_tss_scale if chosen in SPEEDWORK_TYPES else 1.0,
+            max_single_session_km=max_single_session_km,
+            max_run_30d_km=max_run_30d_km_val,
+        )
+        adaptation["tid_7d"] = tid_7d
+        adaptation["week_progress"] = state_vector.get("week_progress")
+        rationale_d = {
+            "selected_type": adaptation["adapted_type"],
+            "day_role": day_role,
+            "max_duration_min": max_dur_min,
+            "pin_honored": True,
+            "pin_override_reason": None,
+            "summary": f"Manual override selected ({chosen}); adapted to {adaptation['adapted_type']} based on readiness.",
+            "score_breakdown": [{"workout_type": chosen, "score": 100.0, "reasons": ["Manual override"]}],
+            "top_alternative": None,
+            "tid_7d": tid_7d,
+            "stimulus_recency": rec,
+        }
+        if horizon_meta is not None:
+            rationale_d["horizon_plan"] = horizon_meta
+        adaptation["selection_rationale"] = rationale_d
+        return adaptation
+
+    if locked_kind == "CALIBRATION_TEST":
+        cal_wt = ev["locked_type"]
+        adaptation = evaluate_daily_adaptation(
+            today_metrics,
+            recent_metrics,
+            cal_wt,
+            zones_info,
+            cfg,
+            target_race_distance_km=dist_km,
+            macrocycle_phase=macrocycle_phase,
+            weather_info=weather_info,
+            modality_override=modality_override,
+            max_duration_cap_min=ev["locked_cap_min"],
+            week_target_km=week_target_km,
+            indoor_treadmill=indoor_treadmill,
+            heat_acclimation_pct=heat_acclimation_pct,
+        )
+        adaptation["tid_7d"] = tid_7d
+        adaptation["week_progress"] = state_vector.get("week_progress")
+        rationale_d = {
+            "selected_type": adaptation["adapted_type"],
+            "day_role": day_role,
+            "max_duration_min": max_dur_min,
+            "pin_honored": True,
+            "pin_override_reason": None,
+            "tid_guard_active": False,
+            "summary": f"Scheduled opt-in calibration test ({adaptation['workout']['title']}) — readiness GREEN.",
+            "score_breakdown": [{"workout_type": cal_wt, "score": 98.0, "reasons": ["Scheduled opt-in calibration test"]}],
+            "top_alternative": None,
+            "tid_7d": tid_7d,
+            "stimulus_recency": rec,
+        }
+        if horizon_meta is not None:
+            rationale_d["horizon_plan"] = horizon_meta
+        adaptation["selection_rationale"] = rationale_d
+        return adaptation
+
+    blocked = ev["blocked"]
+    pin_override_reason = ev["pin_override_reason"]
+    deferred_cal_note = ev["deferred_cal_note"]
+    tid_guard_active = ev["tid_guard_active"]
+    b2b_weekend_cap_km = ev["b2b_weekend_cap_km"]
+    b2b_weekend_cap_min = ev["b2b_weekend_cap_min"]
+    scored = list(ev["scored"])
+
+    if forced_workout_type:
+        f_wt = str(forced_workout_type).strip().upper()
+        match_entry = next((s for s in scored if s["workout_type"] == f_wt), None)
+        if match_entry is not None:
+            winner = match_entry
+            runner_up = next((s for s in scored if s["workout_type"] != f_wt), None)
+        else:
+            winner = scored[0]
+            runner_up = scored[1] if len(scored) > 1 else None
+    else:
+        winner = scored[0]
+        runner_up = scored[1] if len(scored) > 1 else None
     chosen_type = winner["workout_type"]
 
     pin_honored = True
@@ -1213,10 +1393,24 @@ def select_optimal_workout(
 
     # Build human-readable 1-line rationale
     top_reasons = ", ".join(winner["reasons"][:3]) if winner["reasons"] else "Optimal fit"
-    if pin_override_reason:
+    if horizon_meta and horizon_meta.get("horizon_shifted") and horizon_meta.get("shift_reason"):
+        summary_line = str(horizon_meta["shift_reason"])
+        if day_role in ("PIN_LONG_RUN", "PIN_SPEEDWORK") and not pin_honored and not pin_override_reason:
+            pin_override_reason = summary_line
+    elif pin_override_reason:
         summary_line = f"{pin_override_reason}. Selected {chosen_type} ({top_reasons})."
     else:
         summary_line = f"Selected {chosen_type} ({day_role} day, cap {max_dur_min}m): {top_reasons}."
+
+    # Keep compatibility-preserving score breakdown (strip internal helper fields)
+    public_scored = [
+        {"workout_type": s["workout_type"], "score": s["score"], "reasons": s["reasons"]}
+        for s in scored[:4]
+    ]
+    public_runner_up = (
+        {"workout_type": runner_up["workout_type"], "score": runner_up["score"], "reasons": runner_up["reasons"]}
+        if runner_up is not None else None
+    )
 
     is_ultra_b2b = (
         chosen_type == "EASY_AEROBIC"
@@ -1290,7 +1484,7 @@ def select_optimal_workout(
             adaptation["triggers"].append(cue)
 
     adaptation["tid_7d"] = tid_7d
-    adaptation["selection_rationale"] = {
+    rationale_out = {
         "selected_type": adaptation["adapted_type"],
         "day_role": day_role,
         "is_date_override": is_date_override,
@@ -1299,12 +1493,15 @@ def select_optimal_workout(
         "pin_override_reason": pin_override_reason,
         "tid_guard_active": tid_guard_active,
         "summary": summary_line,
-        "score_breakdown": scored[:4],
-        "top_alternative": runner_up,
+        "score_breakdown": public_scored,
+        "top_alternative": public_runner_up,
         "blocked_candidates": dict(blocked),
         "tid_7d": tid_7d,
         "stimulus_recency": rec,
     }
+    if horizon_meta is not None:
+        rationale_out["horizon_plan"] = horizon_meta
+    adaptation["selection_rationale"] = rationale_out
     return adaptation
 
 
