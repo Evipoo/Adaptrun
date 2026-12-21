@@ -1,0 +1,119 @@
+{
+  "version": "1.0.0",
+  "fitted_at": "2026-12-21T22:10:33Z",
+  "provenance": {
+    "dataset": "GoldenCheetah OpenData (running subset)",
+    "source_format": "kaggle_csv",
+    "source_path": "data/goldencheetah/activities.csv/activities.csv",
+    "total_rows": 2398134,
+    "run_rows": 238742,
+    "valid_run_rows": 204847,
+    "athletes_with_runs": 2390,
+    "n_qualifying_athletes": 1021,
+    "n_qualifying_runs": 192560,
+    "n_qualifying_hr_runs": 158465,
+    "n_busso_cv_athletes": 240,
+    "cv_folds": 5,
+    "cv_grouping": "athlete_id",
+    "fold_busso_rmse": [
+      0.82656,
+      0.83568,
+      0.81689,
+      0.84028,
+      0.82453
+    ],
+    "fold_busso_r2": [
+      0.05391,
+      0.03949,
+      0.06589,
+      0.04493,
+      0.01625
+    ],
+    "oos_busso_rmse": 0.82879,
+    "oos_busso_r2": 0.04409,
+    "fold_banister_rmse": [
+      0.82594,
+      0.83705,
+      0.81749,
+      0.84052,
+      0.82301
+    ],
+    "fold_banister_r2": [
+      0.05534,
+      0.03634,
+      0.06452,
+      0.04438,
+      0.01989
+    ],
+    "oos_banister_rmse": 0.8288,
+    "oos_banister_r2": 0.04409,
+    "raw_fitted_gains": {
+      "raw_k1": 0.000713,
+      "raw_k2_0": 0.000407,
+      "raw_k3_over_k2_0": 0.003596,
+      "raw_k2_over_k1": 0.5708
+    },
+    "citations": [
+      "Busso, T. (2003). Variable dose-response relationship between exercise training and performance. MSSE, 35(7), 1188-1195.",
+      "Emig, T., & Peltonen, J. (2020). Human running performance from real-world big data. Nature Communications, 11, 4936.",
+      "Liversedge, M. (2020). GoldenCheetah OpenData Project. OSF osf.io/6hfpz."
+    ]
+  },
+  "busso": {
+    "tau_1": 32.0,
+    "tau_2": 7.0,
+    "tau_3": 3.0,
+    "k_1": 1.0,
+    "k_2_0": 0.570841,
+    "k_3": 0.0020527,
+    "k2_ratio_cap": 1.983,
+    "k2_ratio_ref": 1.533,
+    "cohort_median_daily_load": 22.26,
+    "cohort_p95_daily_load": 52.39,
+    "tau_1_bounds": [
+      28.0,
+      60.0
+    ],
+    "tau_2_bounds": [
+      5.0,
+      18.0
+    ],
+    "tau_3_bounds": [
+      1.0,
+      10.0
+    ]
+  },
+  "emig_peltonen": {
+    "n_athletes_fitted": 321,
+    "gamma_l_median": 0.07513,
+    "gamma_l_p25": 0.05623,
+    "gamma_l_p75": 0.10103,
+    "gamma_l_min": 0.04,
+    "gamma_l_max": 0.16,
+    "el_median": 3.7852,
+    "reference_weekly_km": 15.0,
+    "volume_slope_per_10km": -0.0015,
+    "empirical_raw_volume_slope_per_10km": 0.00144,
+    "pahr_penalty_per_pct": 0.0022
+  },
+  "deload": {
+    "min_mult": 0.72,
+    "max_mult": 0.84,
+    "base_mult": 0.79,
+    "k2_sensitivity": 0.14,
+    "risk_tolerance_offsets": {
+      "ultra_conservative": -0.04,
+      "conservative": -0.02,
+      "balanced": 0.0,
+      "assertive": 0.02,
+      "aggressive": 0.035
+    }
+  },
+  "taper": {
+    "fitness_retention_min": 0.95,
+    "tsb_min": 10.0,
+    "tsb_max": 25.0,
+    "mult_min": 0.42,
+    "mult_max": 0.88
+  }
+}
