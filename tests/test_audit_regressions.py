@@ -435,6 +435,27 @@ def test_intervals_rest_delete_zero_zones_csv_zeros_and_strength_keywords(tmp_pa
     assert b"SUPER_SECRET_KEY_XYZ" not in open(bak_p, "rb").read()
 
 
+def test_backup_scrubs_replaced_secrets_left_in_free_space(tmp_path):
+    from backend.database import create_sqlite_backup, get_conn, init_db, load_settings, save_settings
+
+    db_p, bak_p = str(tmp_path / "src.db"), str(tmp_path / "bak.db")
+    init_db(db_p)
+    old_key = "OLD_REPLACED_KEY_" + "x" * 9000     # long enough to leave free pages behind when replaced
+    save_settings({"intervals_api_key": old_key, "auto_sync_hour": 7}, db_path=db_p)
+    save_settings({"intervals_api_key": "NEW_KEY_ABC", "notification_webhook_url": "https://hook.example/SECRET_TOPIC"}, db_path=db_p)
+    conn = get_conn(db_p)
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+    assert b"OLD_REPLACED_KEY_" in open(db_p, "rb").read(), "precondition: the old key is still in the live file"
+
+    create_sqlite_backup(bak_p, db_path=db_p)
+    raw = open(bak_p, "rb").read()
+    for secret in (b"OLD_REPLACED_KEY_", b"NEW_KEY_ABC", b"SECRET_TOPIC"):
+        assert secret not in raw
+    assert load_settings(bak_p)["auto_sync_hour"] == 7
+    assert load_settings(db_p)["intervals_api_key"] == "NEW_KEY_ABC"
+
+
 def test_backtester_walk_forward_never_falls_back_to_insample_full_history():
     from backend.backtester import run_backtest
     from backend.models import BacktestRequest

@@ -946,6 +946,10 @@ def create_sqlite_backup(dest_path: str, db_path: Optional[str] = None, scrub_se
             except sqlite3.OperationalError:
                 pass
         dst.commit()
+        if scrub_secrets:
+            # DELETE can leave the bytes in free space, as can keys replaced earlier in the live DB.
+            # VACUUM rebuilds the copy from live rows only. If it fails, the backup must fail too.
+            dst.execute("VACUUM")
     finally:
         dst.close()
         src.close()
