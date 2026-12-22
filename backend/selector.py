@@ -3,7 +3,7 @@ from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
 from .config import EngineConfig, normalize_day_constraints, resolve_day_constraint
 from .models import SanitizedActivity, VALID_RUN_SPORTS, name_has, EASY_NAME_TOKENS, STRICT_EASY_NAME_TOKENS, strip_phase_tag
-from .injury_risk import evaluate_injury_risk
+from .injury_risk import evaluate_injury_risk, risk_tolerance_volume_params
 from .long_run import WEEK_OVERSHOOT
 from .planner import evaluate_daily_adaptation, normalize_phase
 from .recovery import SUGGESTED_MULT
@@ -269,6 +269,7 @@ def compute_week_progress(
     )
 
     remaining_roles: List[str] = []
+    remaining_slot_caps: List[dict] = []
     for dow_i in range(target_day.weekday(), 7):
         day_d = week_monday + timedelta(days=dow_i)
         dc = resolve_day_constraint(cfg, day_d)
@@ -284,6 +285,15 @@ def compute_week_progress(
                 ):
                     role_tag = "B2B_SLOT"
             remaining_roles.append(role_tag)
+            remaining_slot_caps.append({"role": role_tag, "max_duration_min": int(dc["max_duration_min"])})
+
+    completed_tss_by_day: Dict[date, float] = {}
+    for a in week_runs:
+        completed_tss_by_day[a.activity_date] = completed_tss_by_day.get(a.activity_date, 0.0) + float(a.sanitized_tss or 0.0)
+    completed_tss_days = [
+        round(completed_tss_by_day.get(week_monday + timedelta(days=dow_i), 0.0), 1)
+        for dow_i in range(target_day.weekday())
+    ]
 
     rem_km = max(0.0, tgt - completed_km) if tgt is not None else None
     pct = round(min(200.0, (completed_km / tgt) * 100.0), 1) if (tgt is not None and tgt > 0) else 0.0
@@ -300,25 +310,195 @@ def compute_week_progress(
         "target_loss_m": tgt_l,
         "remaining_run_days": len(remaining_roles),
         "remaining_roles": remaining_roles,
+        "remaining_slot_caps": remaining_slot_caps,
+        "completed_tss_days": completed_tss_days,
         "b2b_week_eligible": bool(b2b_week_eligible),
         "b2b_reserved": bool("B2B_SLOT" in remaining_roles),
         "pct_complete": pct,
     }
 
 
+def effective_single_session_cap_km(max_run_30d_km: float, cfg: EngineConfig) -> float:
+    """Compute Frandsen (2025) 30d single-session cap coupled to active risk_tolerance."""
+    spike_pct = float(getattr(cfg, "single_session_spike_pct", 0.15))
+    spike_min_km = float(getattr(cfg, "single_session_spike_min_km", 10.0))
+    rt_ratio = float(risk_tolerance_volume_params(getattr(cfg, "risk_tolerance", "NORMAL"))["frandsen_max_ratio"])
+    cfg_ratio = 1.0 + spike_pct
+    if rt_ratio < 1.15:
+        eff_ratio = min(cfg_ratio, rt_ratio)
+    elif rt_ratio > 1.15 and abs(spike_pct - 0.15) < 1e-6:
+        eff_ratio = rt_ratio
+    else:
+        eff_ratio = cfg_ratio
+    return round(max(spike_min_km, max(0.0, float(max_run_30d_km)) * eff_ratio), 2)
+
+
+def _slot_archetype_weight_and_share(role_or_type: str) -> Tuple[float, float, str]:
+    rt = str(role_or_type or "AUTO").upper()
+    if rt in LONG_TYPES or rt == "PIN_LONG_RUN":
+        return 0.32, 0.38, "LONG"
+    if rt in ("B2B_FATIGUE_RUN", "B2B_SLOT"):
+        return 0.24, 0.28, "B2B"
+    if rt == "MEDIUM_LONG_RUN":
+        return 0.22, 0.28, "MLR"
+    if rt in SPEEDWORK_TYPES or rt == "PIN_SPEEDWORK":
+        return 0.20, 0.26, "SPEED"
+    if rt == "AUTO":
+        return 0.16, 0.26, "EASY"
+    return 0.14, 0.26, "EASY"
+
+
+def _projected_monotony_7d(tss_days: List[float]) -> float:
+    padded = (list(tss_days) + [0.0] * 7)[:7]
+    if sum(1 for x in padded if x > 0.0) < 3:
+        return 0.0
+    sd = statistics.stdev(padded)
+    return min(10.0, statistics.mean(padded) / max(sd, 1.0))
+
+
+def allocate_week_volume_plan(
+    week_target_km: float,
+    remaining_slots: List[dict],
+    *,
+    completed_km: float = 0.0,
+    completed_tss_days: Tuple[float, ...] = (),
+    max_run_30d_km: Optional[float] = None,
+    cfg: Optional[EngineConfig] = None,
+    z2_pace_sec_km: float = 330.0,
+    today_type: Optional[str] = None,
+) -> dict:
+    """Distribute remaining weekly km within time/Frandsen caps and Foster Monotony <= 1.48."""
+    eff_cfg = cfg if cfg is not None else EngineConfig()
+    tgt = max(0.0, float(week_target_km))
+    rem_km = max(0.0, tgt - max(0.0, float(completed_km)))
+    pace_sec = max(180.0, float(z2_pace_sec_km or 330.0))
+
+    if not remaining_slots or rem_km <= 0.0:
+        return {
+            "day_km_list": [0.0 for _ in (remaining_slots or [])],
+            "projected_monotony_7d": round(_projected_monotony_7d(list(completed_tss_days)), 2),
+            "frandsen_cap_km": None,
+            "redistributed_km": 0.0,
+            "monotony_adjusted": False,
+        }
+
+    frandsen_cap_km: Optional[float] = None
+    has_prior_max = max_run_30d_km is not None and float(max_run_30d_km) > 0.0
+    if has_prior_max:
+        frandsen_cap_km = effective_single_session_cap_km(float(max_run_30d_km), eff_cfg)
+
+    weights: List[float] = []
+    caps: List[float] = []
+    kinds: List[str] = []
+    for i, slot in enumerate(remaining_slots):
+        label = today_type if (i == 0 and today_type) else slot.get("role", "AUTO")
+        w, max_share, kind = _slot_archetype_weight_and_share(label)
+        dur_min = max(0.0, float(slot.get("max_duration_min", 60.0)))
+        max_dur_km = (dur_min * 60.0) / pace_sec
+        cap = min(tgt * max_share, max_dur_km)
+        if frandsen_cap_km is not None:
+            if kind in ("LONG", "B2B"):
+                cap = min(cap, frandsen_cap_km)
+            elif float(max_run_30d_km) >= 10.0:
+                sub_cap = max(min(max_dur_km, 6.0), 0.95 * float(max_run_30d_km))
+                cap = min(cap, sub_cap)
+        weights.append(w)
+        caps.append(max(0.0, cap))
+        kinds.append(kind)
+
+    total_w = sum(weights)
+    if total_w <= 0.0:
+        return {
+            "day_km_list": [0.0 for _ in remaining_slots],
+            "projected_monotony_7d": round(_projected_monotony_7d(list(completed_tss_days)), 2),
+            "frandsen_cap_km": frandsen_cap_km,
+            "redistributed_km": 0.0,
+            "monotony_adjusted": False,
+        }
+
+    allocs = [min(caps[i], rem_km * (weights[i] / total_w)) for i in range(len(remaining_slots))]
+
+    # Overflow redistribution: push Long Run / capped excess onto non-long slots with headroom first
+    shortfall = rem_km - sum(allocs)
+    redistributed_km = 0.0
+    if shortfall > 0.05:
+        for group_filter in (lambda k: k not in ("LONG", "B2B"), lambda k: True):
+            for _ in range(4):
+                shortfall = rem_km - sum(allocs)
+                if shortfall <= 0.05:
+                    break
+                eligible = [i for i in range(len(allocs)) if group_filter(kinds[i]) and (caps[i] - allocs[i]) > 0.05]
+                if not eligible:
+                    break
+                total_headroom = sum(caps[i] - allocs[i] for i in eligible)
+                add_pool = min(shortfall, total_headroom)
+                for i in eligible:
+                    share = (caps[i] - allocs[i]) / max(total_headroom, 1e-9)
+                    delta = min(caps[i] - allocs[i], add_pool * share)
+                    allocs[i] += delta
+                    redistributed_km += delta
+
+    # Foster Monotony <= 1.48 undulation shaping (maximize variance safely within caps)
+    def _est_tss_vec(vals: List[float]) -> List[float]:
+        pace_min = pace_sec / 60.0
+        planned = [
+            vals[i] * pace_min * (1.15 if kinds[i] == "SPEED" else 0.85)
+            for i in range(len(vals))
+        ]
+        return list(completed_tss_days) + planned
+
+    mon = _projected_monotony_7d(_est_tss_vec(allocs))
+    monotony_adjusted = False
+    if mon > 1.48 and len(allocs) >= 2:
+        for _ in range(16):
+            if mon <= 1.48:
+                break
+            donors = [
+                i for i in range(len(allocs))
+                if kinds[i] not in ("LONG", "B2B") and allocs[i] > 4.0
+            ]
+            if not donors:
+                break
+            donors.sort(key=lambda i: (allocs[i], i))
+            d_idx = donors[0]
+            receivers = [
+                i for i in range(len(allocs))
+                if i != d_idx and (caps[i] - allocs[i]) > 0.25
+            ]
+            if not receivers:
+                break
+            receivers.sort(key=lambda i: (-allocs[i], 0 if kinds[i] in ("LONG", "MLR") else 1, i))
+            r_idx = receivers[0]
+            shift = min(1.5, allocs[d_idx] - 3.5, caps[r_idx] - allocs[r_idx])
+            if shift <= 0.1:
+                break
+            allocs[d_idx] -= shift
+            allocs[r_idx] += shift
+            monotony_adjusted = True
+            mon = _projected_monotony_7d(_est_tss_vec(allocs))
+
+    return {
+        "day_km_list": [round(x, 1) for x in allocs],
+        "projected_monotony_7d": round(mon, 2),
+        "frandsen_cap_km": frandsen_cap_km,
+        "redistributed_km": round(redistributed_km, 1),
+        "monotony_adjusted": monotony_adjusted,
+    }
+
+
 def allocate_day_target_km(
     chosen_type: str,
     week_progress: Optional[dict],
+    *,
+    max_run_30d_km: Optional[float] = None,
+    cfg: Optional[EngineConfig] = None,
+    z2_pace_sec_km: float = 330.0,
 ) -> Optional[float]:
     """
     Allocates today's target running distance (km) from the remaining Monday-Sunday weekly budget.
-    Uses archetype weights (Long Run 0.32, B2B Fatigue 0.24, Quality 0.20, Easy 0.14) normalized
-    across remaining runnable days, clamped safely (<= 38% week target for Long Run, <= 28% for
-    B2B Fatigue, <= 22% for non-long runs) so missed mid-week runs never cram into an unsafe spike
-    and unplanned runs trim remaining days.
-
-    Where the plan sets the week's long run (ADR-0009), that distance is used as is and reserved before
-    the other days share what is left.
+    Preserves ADR-0009 planned `long_run_km` verbatim when set; delegates to the monotony-aware,
+    Frandsen-efficient 7-day allocator (`allocate_week_volume_plan`) when `remaining_slot_caps`
+    is present on `week_progress`.
     """
     wt = (chosen_type or "REST").upper()
     if wt in ("REST", "RACE_EXECUTION") or not week_progress or not week_progress.get("target_km"):
@@ -329,12 +509,19 @@ def allocate_day_target_km(
     planned_long_km = float(week_progress.get("long_run_km") or 0.0)
     if wt in LONG_TYPES and planned_long_km > 0.0:
         return round(planned_long_km, 1)
+
     future_roles = rem_roles[1:]
+    slot_caps = list(week_progress.get("remaining_slot_caps") or [])
     if week_progress.get("long_run_pending"):
         rem_km = max(0.0, rem_km - planned_long_km)
         reserved = next((r for r in ("PIN_LONG_RUN", "AUTO") if r in future_roles), None)
         if reserved:
             future_roles.remove(reserved)
+            if slot_caps:
+                for idx_c in range(1, len(slot_caps)):
+                    if slot_caps[idx_c].get("role") == reserved:
+                        slot_caps.pop(idx_c)
+                        break
 
     if wt in LONG_TYPES:
         my_w = 0.32
@@ -352,6 +539,28 @@ def allocate_day_target_km(
         my_w = 0.14
         max_share = 0.22
 
+    max_safe_km = week_tgt * max_share
+    min_floor_km = 6.0 if (wt in LONG_TYPES or wt in ("B2B_FATIGUE_RUN", "MEDIUM_LONG_RUN")) else 3.5
+    if rem_km <= min_floor_km:
+        return round(max(3.0, rem_km) if rem_km > 0 else 3.0, 1)
+
+    if slot_caps:
+        eff_completed_km = max(0.0, week_tgt - rem_km)
+        plan = allocate_week_volume_plan(
+            week_target_km=week_tgt,
+            remaining_slots=slot_caps,
+            completed_km=eff_completed_km,
+            completed_tss_days=tuple(week_progress.get("completed_tss_days") or ()),
+            max_run_30d_km=max_run_30d_km,
+            cfg=cfg,
+            z2_pace_sec_km=z2_pace_sec_km,
+            today_type=wt,
+        )
+        if plan["day_km_list"]:
+            raw_alloc = float(plan["day_km_list"][0])
+            eff_max_safe = week_tgt * (0.26 if wt not in LONG_TYPES and wt != "B2B_FATIGUE_RUN" else max_share)
+            return round(max(min_floor_km, min(eff_max_safe, raw_alloc)), 1)
+
     role_weight_map = {
         "PIN_LONG_RUN": 0.32,
         "B2B_SLOT": 0.24,
@@ -359,19 +568,13 @@ def allocate_day_target_km(
         "AUTO": 0.16,
         "PIN_EASY": 0.14,
     }
-    # Today uses chosen workout's weight; remaining days after today use their role weights
     future_weights = [role_weight_map.get(r, 0.15) for r in future_roles]
     total_w = my_w + sum(future_weights)
     if total_w <= 0:
         return None
 
     raw_km = rem_km * (my_w / total_w)
-    max_safe_km = week_tgt * max_share
-    min_floor_km = 6.0 if (wt in LONG_TYPES or wt in ("B2B_FATIGUE_RUN", "MEDIUM_LONG_RUN")) else 3.5
-    if rem_km <= min_floor_km:
-        alloc = max(3.0, rem_km) if rem_km > 0 else 3.0
-    else:
-        alloc = max(min_floor_km, min(max_safe_km, raw_km))
+    alloc = max(min_floor_km, min(max_safe_km, raw_km))
     return round(alloc, 1)
 
 
@@ -640,7 +843,7 @@ def evaluate_day_candidates(
         raw_max_30d = today_metrics.get("prior_30d_max_run_km")
     if raw_max_30d is not None:
         max_run_30d_km_val: Optional[float] = round(max(0.0, float(raw_max_30d)), 2)
-        max_single_session_km: Optional[float] = round(max(spike_min_km, max_run_30d_km_val * (1.0 + spike_pct)), 2)
+        max_single_session_km: Optional[float] = effective_single_session_cap_km(max_run_30d_km_val, cfg)
     else:
         max_run_30d_km_val = None
         max_single_session_km = None
@@ -980,8 +1183,8 @@ def evaluate_day_candidates(
     elif day_role == "PIN_SPEEDWORK" and all(wt in blocked for wt in SPEEDWORK_TYPES):
         pin_override_reason = f"Speedwork pin overridden: {blocked.get('THRESHOLD', 'safety gate')}"
 
-    # Score all eligible candidates transparently
-    tid_high_cap = 22.0 if (phase_bucket == "PEAK" and dist_km >= 35.0) else 20.0
+    # Score all eligible candidates transparently (aligned with high_intensity_share_7d.center = 0.18)
+    tid_high_cap = 20.0 if (phase_bucket == "PEAK" and dist_km >= 35.0) else 18.0
     tid_guard_active = (tid_7d["total_run_min"] >= 60.0 and tid_7d["high_pct"] >= tid_high_cap)
 
     scored: List[dict] = []
@@ -1535,8 +1738,24 @@ def select_optimal_workout(
             "remaining_km": round(max(0.0, tgt_f - comp_f), 1),
             "pct_complete": round(min(200.0, (comp_f / tgt_f) * 100.0), 1) if tgt_f > 0 else 0.0,
         }
+    z_map_alloc = {z["zone"]: z for z in (zones_info or {}).get("zones", [])}
+    z2_pace_alloc = (
+        (float(z_map_alloc["Z2"]["pace_fast_sec"]) + float(z_map_alloc["Z2"]["pace_slow_sec"])) / 2.0
+        if "Z2" in z_map_alloc
+        else 330.0
+    )
     post_race_active = bool(today_metrics.get("post_race_recovery_active", False))
-    day_target_km = allocate_day_target_km(chosen_type, week_prog) if (not is_ultra_b2b and not post_race_active) else None
+    day_target_km = (
+        allocate_day_target_km(
+            chosen_type,
+            week_prog,
+            max_run_30d_km=max_run_30d_km_val,
+            cfg=cfg,
+            z2_pace_sec_km=z2_pace_alloc,
+        )
+        if (not is_ultra_b2b and not post_race_active)
+        else None
+    )
     if not post_race_active:
         day_target_km = cap_recovery_long_run_km(chosen_type, day_target_km, ev["recovery_long_run_cap_km"])
     eff_max_dur_cap = max_dur_min if max_dur_min > 0 else (210 if dist_km >= 50.0 else 180)
