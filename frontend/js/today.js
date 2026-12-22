@@ -458,12 +458,31 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
         </div>`;
       }).join("")}</div>`
     : `<div class="kpi-sub" style="margin-top:4px;">No elevated load or biometric drivers active today.</div>`;
+  const hpEarly = ad.selection_rationale && ad.selection_rationale.horizon_plan;
+  const lb = ir.load_budget || (hpEarly && hpEarly.risk_budget) || null;
+  const remLogit = lb && lb.remaining_load_logit_budget != null ? Number(lb.remaining_load_logit_budget) : null;
+  const opCeil = lb && lb.operating_ceiling_pct != null ? Number(lb.operating_ceiling_pct) : null;
+  const postRunPct = hpEarly && hpEarly.day0_post_risk_pct != null ? Number(hpEarly.day0_post_risk_pct) : null;
+  const hasBudgetRow = remLogit != null;
+  const hasEffRow = hpEarly && hpEarly.projected_7d_km != null;
+  const riskBudgetStripHtml = (hasBudgetRow || hasEffRow) ? `
+    <div class="risk-budget-strip">
+      ${hasBudgetRow ? `<div class="risk-budget-row">
+        <span><strong>Risk Headroom</strong>${infoTip("risk_budget")}: <strong class="mono">${remLogit >= 0 ? "+" : ""}${remLogit.toFixed(2)} logit</strong>${remLogit <= 0.15 ? ' <span class="badge amber">Budget Tight</span>' : ""}</span>
+        ${postRunPct != null ? `<span class="kpi-sub mono">Post-Run: ${postRunPct.toFixed(1)}%${opCeil != null ? ` (&le;${opCeil.toFixed(0)}% op)` : ""}</span>` : ""}
+      </div>` : ""}
+      ${hasEffRow ? `<div class="risk-budget-row">
+        <span><strong>7d Efficiency</strong>${infoTip("volume_efficiency")}: <strong class="mono">${Number(hpEarly.projected_7d_km).toFixed(1)} km</strong> &bull; Monotony <span class="mono">${Number(hpEarly.projected_7d_monotony || 0).toFixed(2)}</span> &bull; <span class="mono">${hpEarly.volume_per_risk_ratio != null ? Number(hpEarly.volume_per_risk_ratio).toFixed(1) : "—"} km/risk</span></span>
+      </div>` : ""}
+    </div>
+  ` : "";
   const riskBreakdownHtml = !isDoneToday ? `
     <div class="risk-breakdown-box">
       <div class="risk-breakdown-head">
         <span><strong>Injury Risk:</strong> ${riskPct.toFixed(1)}% (${escHtml(bandRaw)}) ${infoTip("injury_risk")}</span>
         <span class="kpi-sub mono">Budget: &le;${Math.round(cautionPct)}% Caution / &le;${Math.round(restPct)}% Rest (${escHtml(tolLabel)})</span>
       </div>
+      ${riskBudgetStripHtml}
       ${ir.hard_override_reason ? `<div style="margin-top:6px;"><span class="badge red">Hard Safety Override</span> <span class="kpi-sub">${escHtml(ir.hard_override_reason)}</span></div>` : ""}
       ${ir.limited_biometrics ? `<div class="kpi-sub" style="margin-top:4px;">Limited biometrics &mdash; using load &amp; cohort priors.</div>` : ""}
       <div class="kpi-label" style="margin:8px 0 4px;">Top Risk Drivers</div>

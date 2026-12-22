@@ -3354,3 +3354,24 @@ a.btn:active {
 .busso-proj-item {
   font-size: 0.82rem;
 }
+
+/* Phase 5 Risk Budget & Volume Efficiency Strip (inside collapsed drawers) */
+.risk-budget-strip {
+  margin-top: 6px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--card-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.78rem;
+  color: var(--text-soft);
+}
+.risk-budget-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}

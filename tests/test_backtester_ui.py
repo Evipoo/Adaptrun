@@ -520,3 +520,34 @@ def test_v564_completed_today_ui_wiring():
     assert "View Morning Prescription" in js
     assert 'd.workout_type === "COMPLETED_RUN"' in js
     assert "adaptrun-v5." in sw
+
+
+def test_phase5_backtester_volume_per_risk_metrics_and_ui_columns():
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+        db_path = tf.name
+    try:
+        cfg = EngineConfig()
+        seed_realistic_dataset(db_path=db_path, days=240)
+        metrics = compute_daily_metrics(
+            load_wellness(db_path),
+            [sanitize_activity(a, cfg) for a in load_activities(db_path)],
+            cfg,
+        )
+        bt = run_backtest(metrics, BacktestRequest(run_grid_search=True, walk_forward=False))
+        sweep = bt["tolerance_sweep"]
+        assert len(sweep) == 5
+        for row in sweep:
+            assert 0.0 <= row["unblocked_volume_pct"] <= 100.0
+            assert 0.0 <= row["mean_risk_pct"] <= 100.0
+            assert row["km_per_risk_unit"] >= 0.0
+        unblocked = [row["unblocked_volume_pct"] for row in sweep]
+        assert unblocked == sorted(unblocked)
+    finally:
+        if os.path.exists(db_path):
+            os.remove(db_path)
+
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(base_dir, "frontend", "js", "lab.js"), "r", encoding="utf-8") as f:
+        lab_js = f.read()
+    assert "Allow Vol" in lab_js and "km / Risk" in lab_js
+    assert "unblocked_volume_pct" in lab_js and "km_per_risk_unit" in lab_js

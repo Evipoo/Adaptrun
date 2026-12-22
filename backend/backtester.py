@@ -79,6 +79,8 @@ def _evaluate_with_cfg(
     lead_w = max(1, int(lead_window_days))
 
     tp = fp = tn = fn = 0
+    total_run_km = 0.0
+    allowed_run_km = 0.0
     probs: List[float] = []
     labels: List[int] = []
     flagged_events: List[dict] = []
@@ -92,6 +94,10 @@ def _evaluate_with_cfg(
         risk_eval = evaluate_injury_risk(m, recent_slice, cand_cfg)
         severity = int(risk_eval["severity"])
         flagged = severity >= 1
+        day_km = max(0.0, float(m.get("run_km") or 0.0))
+        total_run_km += day_km
+        if not flagged:
+            allowed_run_km += day_km
 
         window_end = min(e_idx, i + lead_w + 1)
         outcome_occurred = any(
@@ -134,6 +140,10 @@ def _evaluate_with_cfg(
     stats = _score_counts(tp, fp, tn, fn)
     roc_auc = _compute_roc_auc(probs, labels)
     brier = _compute_brier_score(probs, labels)
+    sum_prob_7d = sum(probs)
+    unblocked_volume_pct = round((allowed_run_km / total_run_km) * 100.0, 1) if total_run_km > 0.0 else 100.0
+    mean_risk_pct = round((sum_prob_7d / len(probs)) * 100.0, 1) if probs else 0.0
+    km_per_risk_unit = round(allowed_run_km / max(1.0, sum_prob_7d), 1) if total_run_km > 0.0 else 0.0
 
     res = {
         "risk_tolerance": tol_key,
@@ -142,6 +152,9 @@ def _evaluate_with_cfg(
         "rest_threshold_pct": float(preset["rest_pct"]),
         "roc_auc": roc_auc,
         "brier_score": brier,
+        "unblocked_volume_pct": unblocked_volume_pct,
+        "mean_risk_pct": mean_risk_pct,
+        "km_per_risk_unit": km_per_risk_unit,
         **stats,
         "sample_flagged_days": flagged_events,
     }

@@ -114,19 +114,28 @@ export function inspectWeek(idx) {
   const modeLabel = (w.plan_mode === "recovery" || w.plan_mode === "taper")
     ? `<span class="badge amber">${w.plan_mode === "recovery" ? "Recovery" : "Adaptive Taper"}${w.volume_multiplier != null ? ` ${Math.round(Number(w.volume_multiplier) * 100)}%` : ""}</span>${infoTip(w.plan_mode === "recovery" ? "recovery_debt" : "adaptive_taper")}`
     : (w.plan_mode ? `<span class="badge blue">${escHtml(w.plan_mode.replace("_", "-"))}</span>` : "");
+  const projRiskHtml = (w.projected_risk_pct !== undefined && w.projected_risk_pct !== null)
+    ? `<span><strong>Proj Risk</strong>: <span class="mono">${Number(w.projected_risk_pct).toFixed(1)}%</span></span>`
+    : "";
   const bussoBox = hasBusso ? `
     <div class="busso-meta-box">
       <div class="busso-meta-row">
         <span><strong>Busso k₂ ratio</strong>${infoTip("busso_model")}: <span class="mono">${Number(w.busso_k2_ratio).toFixed(2)}×</span></span>
         <span><strong>Perf Index p<sub>t</sub></strong>: <span class="mono">${perfTxt}</span></span>
+        ${projRiskHtml}
         ${modeLabel}
       </div>
       ${w.plan_rationale ? `<div class="kpi-sub" style="margin-top:4px;">${escHtml(w.plan_rationale)}</div>` : ""}
     </div>
   ` : "";
+  const maxRunPart = (w.long_run_km !== undefined && w.long_run_km !== null)
+    ? ` | Long Run <strong>${w.long_run_km} km</strong>`
+    : ((w.planned_max_run_km !== undefined && w.planned_max_run_km !== null)
+      ? ` | Longest Run &le; <strong>${w.planned_max_run_km} km</strong>`
+      : "");
   document.getElementById("weekDetail").innerHTML = `
     <strong>Week ${w.week_num} (${w.start_date}) — ${escHtml(w.phase)}</strong><br/>
-    <span class="kpi-sub">Target: <strong>${w.target_km} km</strong>${w.target_vert_m ? ` &bull; <strong>+${w.target_vert_m}m vert</strong>` : ""} | ~${w.target_tss} rTSS${infoTip("rtss")} | Focus: ${escHtml(w.focus)}</span><br/>
+    <span class="kpi-sub">Target: <strong>${w.target_km} km</strong>${w.target_vert_m ? ` &bull; <strong>+${w.target_vert_m}m vert</strong>` : ""} | ~${w.target_tss} rTSS${infoTip("rtss")}${maxRunPart} | Focus: ${escHtml(w.focus)}</span><br/>
     <span style="font-size:0.82rem;color:var(--text-soft);">Key Sessions: ${escHtml(w.key_sessions)}</span>
     ${bussoBox}
     ${w.races.length ? `<div style="margin-top:6px;">${w.races.map(r => `<span class="badge purple">${escHtml(r.priority)}-Race: ${escHtml(r.name)} (${r.distance_km}km)</span>`).join(" ")}</div>` : ""}

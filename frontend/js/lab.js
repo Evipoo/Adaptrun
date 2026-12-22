@@ -380,8 +380,8 @@ export function initLabListeners() {
         const sweepRows = sweep.length ? `
           <div class="table-wrap" style="margin-top:12px;">
             <table>
-              <tr><th>Risk Tolerance</th><th>Caution / Rest</th><th>ROC-AUC</th><th>Brier</th><th>F1</th><th>Precision / Recall</th><th>FPR</th></tr>
-              ${sweep.map(s => `<tr><td><strong>${escHtml(s.risk_tolerance_label || s.risk_tolerance)}</strong>${s.risk_tolerance === r.risk_tolerance ? ' <span class="badge green">Rec</span>' : ""}</td><td class="mono">${Math.round(s.caution_threshold_pct)}% / ${Math.round(s.rest_threshold_pct)}%</td><td class="mono">${aucStr(s.roc_auc)}</td><td class="mono">${brierStr(s.brier_score)}</td><td class="mono"><strong>${s.f1_score}</strong></td><td class="mono">${s.precision} / ${s.recall}</td><td class="mono">${(s.false_positive_rate * 100).toFixed(1)}%</td></tr>`).join("")}
+              <tr><th>Risk Tolerance</th><th>Caution / Rest</th><th>ROC-AUC</th><th>Brier</th><th>F1</th><th>Precision / Recall</th><th>FPR</th><th>Allow Vol</th><th>km / Risk ${infoTip("volume_efficiency")}</th></tr>
+              ${sweep.map(s => `<tr><td><strong>${escHtml(s.risk_tolerance_label || s.risk_tolerance)}</strong>${s.risk_tolerance === r.risk_tolerance ? ' <span class="badge green">Rec</span>' : ""}</td><td class="mono">${Math.round(s.caution_threshold_pct)}% / ${Math.round(s.rest_threshold_pct)}%</td><td class="mono">${aucStr(s.roc_auc)}</td><td class="mono">${brierStr(s.brier_score)}</td><td class="mono"><strong>${s.f1_score}</strong></td><td class="mono">${s.precision} / ${s.recall}</td><td class="mono">${(s.false_positive_rate * 100).toFixed(1)}%</td><td class="mono">${s.unblocked_volume_pct != null ? Number(s.unblocked_volume_pct).toFixed(1) + "%" : "—"}</td><td class="mono">${s.km_per_risk_unit != null && Number(s.km_per_risk_unit) > 0 ? Number(s.km_per_risk_unit).toFixed(1) : "—"}</td></tr>`).join("")}
             </table>
           </div>` : "";
         const foldRows = (wf && wf.folds && wf.folds.length) ? `

@@ -31,6 +31,8 @@ EXPECTED_GLOSSARY_KEYS = {
     "lt2",
     "wbgt",
     "monotony",
+    "risk_budget",
+    "volume_efficiency",
 }
 
 EXPECTED_COLLAPSED_DRAWER_IDS = [
@@ -131,6 +133,16 @@ def test_chart_resize_hook_race_badge_and_sw_precache():
 
     sw_js = _read_fe("sw.js")
     assert '"/static/js/glossary.js"' in sw_js
+
+
+def test_phase5_risk_budget_strip_confined_to_collapsed_drawer():
+    today_js = _read_fe("js", "today.js")
+    assert "risk-budget-strip" in today_js
+    rb_idx = today_js.index("const riskBreakdownHtml")
+    assert today_js.index("${riskBudgetStripHtml}") > rb_idx
+    assert "whyGatesDrawerHtml" in today_js and "${riskBreakdownHtml}" in today_js
+    plan_js = _read_fe("js", "plan.js")
+    assert "planned_max_run_km" in plan_js and "projected_risk_pct" in plan_js and "recovery_debt" in plan_js
 
 
 # --- Optional Playwright Browser Tests (run when pytest + playwright are available) ---

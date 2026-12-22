@@ -157,6 +157,16 @@ export const GLOSSARY = {
     body: "Coordinate-search optimizer sets progressive 2w/3w tapers targeting ≥95% intensity-preserved fitness retention (Mujika & Padilla 2003).",
     cue: "Taper weeks keep their own volume; recovery periods never start inside them",
   },
+  risk_budget: {
+    title: "Risk Budget & Headroom",
+    body: "Inverts your selected risk tolerance into a controllable load log-odds budget after subtracting today's HRV, RHR, sleep, soreness, and neuromuscular stress.",
+    cue: "Positive logit headroom allows safe volume progression; ≤0.15 logit signals a tight budget—keep easy runs controlled",
+  },
+  volume_efficiency: {
+    title: "Volume per Unit Risk (km / Risk)",
+    body: "Measures how much safe running volume you accumulate per unit of 7-day injury probability. Maximized by flat Z1–Z2/MLR volume, varied daily load (monotony ≤1.50), ≤18% high-intensity share, and single-session distances inside the Frandsen cap.",
+    cue: "Higher km / Risk means more aerobic base built for the same injury budget",
+  },
 };
 
 export function infoTip(termKey, ariaLabel = "") {
