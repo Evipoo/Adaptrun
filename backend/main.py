@@ -52,8 +52,9 @@ from .planner import build_prescription_record
 from .mobility import build_daily_mobility_plan, compute_mobility_streak, build_strength_prehab_plan, get_mobility_library
 from .gpx_pacing import parse_gpx_course, build_race_split_band
 from .selector import compute_athlete_state_vector, select_optimal_workout
+from .long_run import long_run_settings
 from .periodization import (
-    assemble_adaptation_bundle, build_periodization_plan, recovery_inputs, build_14day_schedule, build_training_calendar,
+    assemble_adaptation_bundle, build_periodization_plan, recovery_inputs, apply_long_run_today, build_14day_schedule, build_training_calendar,
     summarize_plan, build_race_pacing_plan, build_race_week_countdown, project_race_day_fitness_and_times, compute_weekly_time_budget_km,
     get_primary_upcoming_race, get_target_race_distance_km, get_prev_week_phase_for_date, predict_race_times, compute_durability_profile
 )
@@ -438,6 +439,7 @@ def _build_plan(cfg_snap: EngineConfig, races, metrics, zones, adherence, horizo
         starting_weekly_km_override=cfg_snap.starting_weekly_km_override,
         max_weekly_run_hours=cfg_snap.max_weekly_run_hours,
         risk_tolerance=getattr(cfg_snap, "risk_tolerance", "balanced"),
+        long_run_limits=long_run_settings(cfg_snap, zones),
         **recovery_inputs(metrics, cfg_snap),
     )
 
@@ -1454,6 +1456,7 @@ def simulate_today(req: SimulationRequest):
         macrocycle_phase=phase,
         prev_week_phase=sim_prev_phase,
     )
+    apply_long_run_today(state_vec, today, periodization, metrics)
     from backend.horizon_optimizer import solve_14day_horizon
     from backend.periodization import _weather_for_horizon_day
 

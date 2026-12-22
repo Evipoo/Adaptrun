@@ -4,6 +4,7 @@ from typing import Dict, List, Optional, Tuple
 from .config import EngineConfig, normalize_day_constraints, resolve_day_constraint
 from .models import SanitizedActivity, VALID_RUN_SPORTS, name_has, EASY_NAME_TOKENS, STRICT_EASY_NAME_TOKENS, strip_phase_tag
 from .injury_risk import evaluate_injury_risk
+from .long_run import WEEK_OVERSHOOT
 from .planner import evaluate_daily_adaptation, normalize_phase
 from .recovery import SUGGESTED_MULT
 
@@ -46,6 +47,9 @@ QUALITY_NAME_TOKENS = (
 SPEEDWORK_TYPES = {"THRESHOLD", "VO2MAX", "HILL_REPS", "TEMPO_Z3", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING"}
 LONG_TYPES = {"LONG_RUN", "RACE_PACE_LONG"}
 MIN_LONG_RUN_MIN = 45  # shortest Long Run the planner writes when a day target is set
+# Shortest useful sessions, used to check that a week still has room for its Long Run (planning heuristics).
+MIN_EASY_KM = 3.5
+MIN_QUALITY_KM = 6.0
 HARD_OR_LONG_TYPES = SPEEDWORK_TYPES | LONG_TYPES
 HIGH_INTENSITY_TYPES = {"THRESHOLD", "VO2MAX", "HILL_REPS", "SUSTAINED_CLIMB"}
 EASY_TYPES = {"EASY_AEROBIC", "EASY_STRIDES"}
@@ -312,6 +316,9 @@ def allocate_day_target_km(
     across remaining runnable days, clamped safely (<= 38% week target for Long Run, <= 28% for
     B2B Fatigue, <= 22% for non-long runs) so missed mid-week runs never cram into an unsafe spike
     and unplanned runs trim remaining days.
+
+    Where the plan sets the week's long run (ADR-0009), that distance is used as is and reserved before
+    the other days share what is left.
     """
     wt = (chosen_type or "REST").upper()
     if wt in ("REST", "RACE_EXECUTION") or not week_progress or not week_progress.get("target_km"):
@@ -319,6 +326,15 @@ def allocate_day_target_km(
     week_tgt = float(week_progress["target_km"])
     rem_km = max(0.0, float(week_progress.get("remaining_km") or 0.0))
     rem_roles = list(week_progress.get("remaining_roles") or [])
+    planned_long_km = float(week_progress.get("long_run_km") or 0.0)
+    if wt in LONG_TYPES and planned_long_km > 0.0:
+        return round(planned_long_km, 1)
+    future_roles = rem_roles[1:]
+    if week_progress.get("long_run_pending"):
+        rem_km = max(0.0, rem_km - planned_long_km)
+        reserved = next((r for r in ("PIN_LONG_RUN", "AUTO") if r in future_roles), None)
+        if reserved:
+            future_roles.remove(reserved)
 
     if wt in LONG_TYPES:
         my_w = 0.32
@@ -344,7 +360,7 @@ def allocate_day_target_km(
         "PIN_EASY": 0.14,
     }
     # Today uses chosen workout's weight; remaining days after today use their role weights
-    future_weights = [role_weight_map.get(r, 0.15) for r in rem_roles[1:]]
+    future_weights = [role_weight_map.get(r, 0.15) for r in future_roles]
     total_w = my_w + sum(future_weights)
     if total_w <= 0:
         return None
@@ -357,6 +373,18 @@ def allocate_day_target_km(
     else:
         alloc = max(min_floor_km, min(max_safe_km, raw_km))
     return round(alloc, 1)
+
+
+def crowds_out_long_run(extra_km: float, week_progress: dict) -> bool:
+    """True when adding `extra_km` today, on top of the reserved long run and the shortest version of the
+    remaining sessions, would take the week past 105% of its target (ADR-0009 section 3)."""
+    target = week_progress.get("target_km")
+    if not target or not week_progress.get("long_run_pending"):
+        return False
+    future = [r for r in (week_progress.get("remaining_roles") or [])[1:] if r not in ("UNAVAILABLE", "PIN_LONG_RUN")]
+    shortest = sum(MIN_QUALITY_KM if r == "PIN_SPEEDWORK" else MIN_EASY_KM for r in future)
+    total = float(week_progress.get("completed_km") or 0.0) + extra_km + float(week_progress["long_run_km"]) + shortest
+    return total > WEEK_OVERSHOOT * float(target)
 
 
 def cap_recovery_long_run_km(
@@ -932,6 +960,16 @@ def evaluate_day_candidates(
                     "MEDIUM_LONG_RUN",
                     f"Weekly budget cap: {comp_wk_km:.1f} km completed + 60m MLR ({min_mlr_60m_km:.1f} km) exceeds {eff_week_target_km:.1f} km weekly target",
                 )
+            elif crowds_out_long_run(min_mlr_60m_km, wp_raw):
+                blocked.setdefault("MEDIUM_LONG_RUN", "Leaves too little of the week for the planned Long Run")
+
+        # Long-run-first weeks (ADR-0009): the second quality session is the next to give way.
+        if int(rec["days_since_high_intensity"]) <= target_day.weekday() and crowds_out_long_run(MIN_QUALITY_KM, wp_raw):
+            for wt in SPEEDWORK_TYPES:
+                blocked.setdefault(wt, "Second quality session gives way to the planned Long Run")
+        if wp_raw.get("long_run_km") == 0.0:
+            for wt in LONG_TYPES:
+                blocked.setdefault(wt, "No Long Run planned this week")
 
     # Check if user's soft pin was overridden by a hard gate
     if day_role == "PIN_LONG_RUN" and all(wt in blocked for wt in LONG_TYPES):

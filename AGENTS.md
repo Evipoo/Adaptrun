@@ -20,6 +20,7 @@ FastAPI + SQLite + vanilla ES-module running coach (`Evipoo/Adaptrun`) synced wi
   - `database.py` (~1.2k lines): SQLite schema, migrations, activity/stream/wellness persistence
   - `selector.py` (~1.1k lines): candidate workout selection & readiness gating
   - `recovery.py` (~240 lines): recovery debt state machine; decides when volume is cut (ADR-0008)
+  - `long_run.py` (~380 lines): weekly long-run distances for races of 42 km or more (ADR-0009)
   - `mobility.py` (~825 lines), `scheduler.py` (~760 lines), `weather.py` (~670 lines), `config.py` (~600 lines)
   - `gpx_pacing.py` (~440 lines), `backtester.py` (~280 lines), `sanitizer.py` (~270 lines), `models.py` (~140 lines)
 - `frontend/` — Vanilla ES modules:
@@ -37,6 +38,7 @@ FastAPI + SQLite + vanilla ES-module running coach (`Evipoo/Adaptrun`) synced wi
 | HR zones, LT1/LT2, Pa:Hr decoupling (`hr_zones.py`, `frontend/js/hr_zones.js`) | `docs/lthr-hr-zones-design.md` |
 | Physiology metrics, CS, load caps (`physiology.py`, `periodization.py`, `sanitizer.py`) | `docs/audit/physiology-evidence.md` |
 | When and how volume is cut for recovery (`recovery.py`, `periodization.py`) | `docs/adr/0008-need-triggered-recovery-replaces-3-1-cycle.md` |
+| Long-run distance and week allocation (`long_run.py`, `selector.py`) | `docs/adr/0009-long-run-first-progression.md` |
 | Rep-split debrief, quality-load (TSS) modifier | `docs/adr/0002-rep-split-debrief-opt-in-tss-modifier.md` |
 | Stretches / mobility (`mobility.py`, `frontend/js/mobility.js`, `stretch_*.js`) | `docs/stretches-rework-design.md` |
 | Drawers, info tooltips, glossary UI (`frontend/js/glossary.js`, `app.js`, `styles.css`) | `docs/ui-progressive-disclosure-spec.md` |

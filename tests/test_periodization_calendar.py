@@ -690,7 +690,8 @@ def test_v560_qualifier_b_race_orchestration_marathon_and_ultra():
         distance_km=89.0, priority="A", elevation_gain_m=1800.0, elevation_loss_m=1150.0, terrain="ROAD"
     )
 
-    # Case 1: 42.2 km marathon qualifier B-race at week 9 -> 1-wk Qualifier Mini-Taper (72%) -> 1-wk Post-B-Race Recovery (55%) -> >=90% resume
+    # Case 1: 42.2 km marathon qualifier B-race at week 9 -> 1-wk Qualifier Mini-Taper (72%) -> 1-wk Post-B-Race Recovery (55%)
+    # -> stepped return over three weeks (ADR-0009 section 4) -> >=90% resume
     mar_qual = RaceGoal(
         race_id="mar_q_b", name="Seeding Marathon", race_date=today + timedelta(weeks=9),
         distance_km=42.2, priority="B", is_qualifier=True
@@ -704,9 +705,11 @@ def test_v560_qualifier_b_race_orchestration_marathon_and_ultra():
     assert wks_m[q_idx + 1]["phase"] == "Post-B-Race Recovery" and wks_m[q_idx + 1]["is_deload"] is True
     assert abs(wks_m[q_idx + 1]["target_km"] - round(pre_q_km * 0.55, 1)) <= 1.0
     assert wks_m[q_idx + 2]["phase"] != "Post-B-Race Recovery"
-    assert wks_m[q_idx + 2]["target_km"] >= round(pre_q_km * 0.90, 1)
+    back_m = [w["target_km"] for w in wks_m[q_idx + 1:q_idx + 6]]
+    assert back_m == sorted(back_m) and abs(back_m[1] - pre_q_km * 0.68) <= 1.0
+    assert back_m[4] >= round(pre_q_km * 0.90, 1)
 
-    # Case 2: 56 km Two Oceans stepping-stone B-race at week 9 -> 1-wk Qualifier Mini-Taper -> 2-wk Post-B-Race Recovery (45% -> 68%) -> >=90% resume
+    # Case 2: 56 km Two Oceans stepping-stone B-race at week 9 -> 1-wk Qualifier Mini-Taper -> 2-wk Post-B-Race Recovery (45% -> 68%) -> 80% -> 92% -> resume
     to_qual = RaceGoal(
         race_id="to_q_b", name="Two Oceans 56K", race_date=today + timedelta(weeks=9),
         distance_km=56.0, priority="B", is_qualifier=True
@@ -719,7 +722,8 @@ def test_v560_qualifier_b_race_orchestration_marathon_and_ultra():
     assert abs(wks_u[qu_idx + 1]["target_km"] - round(pre_qu_km * 0.45, 1)) <= 1.0
     assert abs(wks_u[qu_idx + 2]["target_km"] - round(pre_qu_km * 0.68, 1)) <= 1.0
     assert wks_u[qu_idx + 3]["phase"] != "Post-B-Race Recovery"
-    assert wks_u[qu_idx + 3]["target_km"] >= round(pre_qu_km * 0.90, 1)
+    assert abs(wks_u[qu_idx + 3]["target_km"] - round(pre_qu_km * 0.80, 1)) <= 1.0
+    assert wks_u[qu_idx + 5]["target_km"] >= round(pre_qu_km * 0.90, 1)
 
 
 def test_v561_zero_decay_deload_recency_anchor_manual_override_and_feasibility():

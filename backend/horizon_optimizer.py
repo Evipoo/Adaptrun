@@ -20,6 +20,7 @@ from .config import EngineConfig, RISK_TOLERANCE_PRESETS, normalize_risk_toleran
 from .injury_risk import evaluate_injury_risk
 from .models import RaceGoal, SanitizedActivity
 from .physiology import SIM_RUN_KM_HISTORY_DAYS, last_break_disruption, sim_vol_ramp_2w_ratio
+from .long_run import apply_long_run, long_run_context, reference_from_history
 from .selector import (
     EASY_TYPES,
     HARD_OR_LONG_TYPES,
@@ -496,6 +497,7 @@ def _build_day_metrics_and_state(
     day0_metrics_override: Optional[dict] = None,
     day0_state_override: Optional[dict] = None,
     last_disruption: Optional[date] = None,
+    long_run: Optional[dict] = None,
 ) -> Tuple[dict, dict, dict]:
     """Constructs (sim_state, sim_today_m, day_wp) for a beam node."""
     eff_chronic_sys = max(state.ctl, cfg.metabolic_chronic_floor)
@@ -566,6 +568,8 @@ def _build_day_metrics_and_state(
             "adaptive_deload_recommended": False,
         },
     }
+    if long_run is not None:
+        apply_long_run(sim_state, d, long_run, reference_from_history(state.max_run_hist, d, long_run["race_dates"]))
     sim_today_m = {
         "date": d.isoformat(),
         "state_tag": "NORMAL",
@@ -719,6 +723,7 @@ def solve_horizon_window(
                 day0_metrics_override=day0_metrics_override,
                 day0_state_override=day0_state_override,
                 last_disruption=last_disruption,
+                long_run=d_ctx.get("long_run"),
             )
 
             # Locked Day 0 COMPLETED_TODAY fast path
@@ -1303,7 +1308,8 @@ def solve_14day_horizon(
     for d in days_14:
         ph, wk_km, wk_vert = get_week_context_for_date(d, periodization, fallback_phase=macrocycle_phase, fallback_km=None)
         prev_ph = get_prev_week_phase_for_date(d, periodization)
-        ctx_14.append({"phase": ph, "week_km": wk_km, "week_vert": wk_vert, "prev_phase": prev_ph})
+        ctx_14.append({"phase": ph, "week_km": wk_km, "week_vert": wk_vert, "prev_phase": prev_ph,
+                       "long_run": long_run_context(d, periodization)})
 
     weather_by_day: Dict[date, Optional[dict]] = {}
     if not indoor_treadmill and isinstance(weather_info, dict):
