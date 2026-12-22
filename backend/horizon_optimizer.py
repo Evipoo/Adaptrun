@@ -30,6 +30,7 @@ from .selector import (
     SPEEDWORK_TYPES,
     allocate_day_target_km,
     cap_recovery_long_run_km,
+    crowds_out_long_run,
     estimate_workout_load_and_tid,
     evaluate_day_candidates,
 )
@@ -114,6 +115,7 @@ class HorizonStepAction:
     hard_blocked_pin: bool = False
     post_risk_pct: float = 0.0
     delta_risk_pct: float = 0.0
+    volume_tier: str = "NORMAL"
 
 
 @dataclass(slots=True)
@@ -921,7 +923,7 @@ def solve_horizon_window(
 
             max_30d_prev = max(st.max_run_hist[-30:], default=0.0)
             vol_branch_used = False
-            expanded_actions: List[Tuple[dict, float, float, float, float, Tuple[float, float, float], float]] = []
+            expanded_actions: List[Tuple[dict, float, float, float, float, Tuple[float, float, float], float, str]] = []
             for cand in candidates:
                 wt = cand["workout_type"]
                 est_dur, est_km, est_tss, est_mech, est_tid, est_vert = _estimate_fast_day_load(
@@ -930,7 +932,7 @@ def solve_horizon_window(
                     recovery_long_run_cap_km=ev["recovery_long_run_cap_km"],
                     max_run_30d_km=ev["max_run_30d_km_val"], cfg=cfg,
                 )
-                expanded_actions.append((cand, est_dur, est_km, est_tss, est_mech, est_tid, est_vert))
+                expanded_actions.append((cand, est_dur, est_km, est_tss, est_mech, est_tid, est_vert, "NORMAL"))
                 # Respect ADR-0009 exact planned long_run_km when set
                 flex_types = ("EASY_AEROBIC", "MEDIUM_LONG_RUN") if has_adr0009_lr else ("EASY_AEROBIC", "MEDIUM_LONG_RUN", "LONG_RUN")
                 if (
@@ -948,19 +950,28 @@ def solve_horizon_window(
                         if zero_cost_cap is not None and zero_cost_cap > 0.0 and ext_km > zero_cost_cap:
                             ext_km = round(float(zero_cost_cap), 1)
                             ext_dur = float(int((ext_km * eff_p) / 60.0 // 5) * 5)
-                        if ext_dur >= est_dur + 5.0 and (wk_comp + ext_km) <= (wk_tgt_val * 1.05):
+                        if (
+                            ext_dur >= est_dur + 5.0
+                            and (wk_comp + ext_km) <= (wk_tgt_val * 1.05)
+                            and not crowds_out_long_run(ext_km, day_wp)
+                        ):
                             ext_tss, ext_mech, ext_tid = estimate_workout_load_and_tid(wt, ext_dur)
-                            expanded_actions.append((cand, ext_dur, ext_km, ext_tss, ext_mech, ext_tid, est_vert))
+                            expanded_actions.append((cand, ext_dur, ext_km, ext_tss, ext_mech, ext_tid, est_vert, "EXTENDED"))
                             vol_branch_used = True
                     elif node_risk_pct >= op_ceiling_pct * 0.85 and est_dur >= 35.0:
                         trim_dur = max(20.0, float(round((est_dur * 0.75) / 5.0) * 5))
                         if trim_dur <= est_dur - 5.0:
                             trim_km = round((trim_dur * 60.0) / eff_p, 1)
                             trim_tss, trim_mech, trim_tid = estimate_workout_load_and_tid(wt, trim_dur)
-                            expanded_actions.append((cand, trim_dur, trim_km, trim_tss, trim_mech, trim_tid, est_vert * 0.75))
+                            expanded_actions.append((cand, trim_dur, trim_km, trim_tss, trim_mech, trim_tid, est_vert * 0.75, "TRIMMED"))
                             vol_branch_used = True
 
-            for cand, est_dur, est_km, est_tss, est_mech, est_tid, est_vert in expanded_actions:
+            step_recent_disruption = (
+                st.rtr_active
+                or gate_active(st.long_race, d)
+                or (last_disruption is not None and (d - last_disruption).days <= 27)
+            )
+            for cand, est_dur, est_km, est_tss, est_mech, est_tid, est_vert, vol_tier in expanded_actions:
                 wt = cand["workout_type"]
                 # Transition state BEFORE scoring so injury risk reflects this candidate's actual load
                 if is_d0 and day0_latest_m_includes_today:
@@ -1005,6 +1016,7 @@ def solve_horizon_window(
                         sim_day_run_km,
                         st.prev_spike_ratio,
                         spike_min_km=spike_min_km,
+                        recent_disruption=step_recent_disruption,
                     )
                     post_sys_acwr = round(n_atl / max(n_ctl, cfg.metabolic_chronic_floor), 2)
                     p_mech_ac7 = sum(n_mech[-7:]) / 7.0
@@ -1120,6 +1132,7 @@ def solve_horizon_window(
                     hard_blocked_pin=hard_blocked_pin,
                     post_risk_pct=round(post_risk_pct, 1),
                     delta_risk_pct=round(delta_risk_pct, 2),
+                    volume_tier=vol_tier,
                 )
                 next_beam.append(HorizonState(
                     ctl=n_ctl,
@@ -1336,6 +1349,9 @@ def _annotate_horizon_shifts(actions: Tuple[HorizonStepAction, ...], indoor_trea
             "risk_pct": act.risk_pct,
             "post_risk_pct": act.post_risk_pct,
             "delta_risk_pct": act.delta_risk_pct,
+            "est_km": round(float(act.est_km), 1),
+            "est_dur_min": round(float(act.est_dur_min), 1),
+            "volume_tier": act.volume_tier,
             "horizon_shifted": shifted_flags[i],
             "shift_reason": shift_reasons[i],
             "shifted_from": shift_from[i],
@@ -1349,6 +1365,9 @@ def _annotate_horizon_shifts(actions: Tuple[HorizonStepAction, ...], indoor_trea
                 "risk_penalty": act.risk_penalty,
                 "post_risk_pct": act.post_risk_pct,
                 "delta_risk_pct": act.delta_risk_pct,
+                "volume_tier": act.volume_tier,
+                "mpc_target_km": round(float(act.est_km), 1) if act.volume_tier != "NORMAL" else None,
+                "mpc_target_dur_min": round(float(act.est_dur_min), 1) if act.volume_tier != "NORMAL" else None,
             },
         })
     return per_day, summary_7d

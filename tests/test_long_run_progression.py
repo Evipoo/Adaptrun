@@ -235,3 +235,21 @@ def test_weeks_without_a_long_run_block_it_and_safety_gates_still_win():
     out = select_optimal_workout(SATURDAY, state, today, [today], ZONES, EngineConfig(),
                                  target_race_distance_km=56.0, macrocycle_phase="Build", week_target_km=44.0)
     assert out["adapted_type"] == "REST"
+
+
+def test_very_low_risk_tolerance_couples_long_run_step_to_frandsen_cap():
+    """Item 2: VERY_LOW (1.08x) caps ADR-0009 long-run planning, context, and apply_long_run consistently."""
+    metrics = _metrics(long_km=15.0)
+    p_vlow = _plan(metrics=metrics, risk_tolerance="VERY_LOW")
+    p_norm = _plan(metrics=metrics, risk_tolerance="NORMAL")
+
+    assert p_vlow["long_run_outlook"]["step_mult"] == pytest.approx(1.08)
+    assert p_norm["long_run_outlook"]["step_mult"] == pytest.approx(1.10)
+    assert p_vlow["weeks"][0]["long_run_km"] == pytest.approx(16.2, abs=0.05)  # floor1(1.08 * 15.0)
+    assert p_norm["weeks"][0]["long_run_km"] == pytest.approx(16.5, abs=0.05)  # floor1(1.10 * 15.0)
+
+    ctx_vlow = long_run_context(TODAY, p_vlow)
+    assert ctx_vlow["step_mult"] == pytest.approx(1.08)
+    state, _ = _inputs(longest=15.0)
+    apply_long_run(state, SATURDAY, ctx_vlow, 15.0)
+    assert state["week_progress"]["long_run_km"] == pytest.approx(16.2, abs=0.05)

@@ -446,6 +446,7 @@ def assemble_adaptation_bundle(
             use_horizon_lookahead=bool(day0_h and is_auto_mode),
             allow_lr_week_shift=bool(day0_h and day0_h.get("allow_lr_week_shift")),
             assessment_candidate=day0_h["workout_type"] if (day0_h and is_auto_mode and day0_h["workout_type"] in ASSESSMENT_TYPES) else None,
+            forced_day_target_km=day0_h.get("est_km") if (day0_h and is_auto_mode and day0_h.get("volume_tier") in ("EXTENDED", "TRIMMED")) else None,
         )
     return {
         "req_mod": req_mod,
@@ -2020,8 +2021,22 @@ def build_periodization_plan(
         else estimate_tss_per_km(daily_metrics, fallback_ratio=6.8)
     )
     historical_peak_km = estimate_historical_peak_weekly_km(daily_metrics)
+    _rt_alias = {
+        "ULTRA_CONSERVATIVE": "VERY_LOW",
+        "CONSERVATIVE": "LOW",
+        "BALANCED": "NORMAL",
+        "ASSERTIVE": "HIGH",
+        "AGGRESSIVE": "VERY_HIGH",
+    }
+    _raw_rt = str(risk_tolerance or "NORMAL").strip().upper().replace("-", "_").replace(" ", "_")
+    eff_risk_tolerance = normalize_risk_tolerance(_rt_alias.get(_raw_rt, _raw_rt))
+    rt_vol = risk_tolerance_volume_params(eff_risk_tolerance)
+    _frandsen_ladder_ratio = float(rt_vol["frandsen_max_ratio"])
+    rt_max_ramp = float(rt_vol["max_weekly_ramp_pct"])
     ctl_ramp_scale = max(0.65, min(1.45, float(max_ctl_ramp_per_week or 6.0) / 6.0))
     base_ramp = max(0.03, min(0.25, float(max_volume_ramp_pct)))
+    if rt_max_ramp < 0.08:
+        base_ramp = min(base_ramp, rt_max_ramp)
     ramp_cap = round(max(0.03, min(0.25, base_ramp * ctl_ramp_scale)), 4)
     abs_step_cap = round(max(2.2, min(6.5, 3.8 * ctl_ramp_scale)), 2)
 
@@ -2040,22 +2055,12 @@ def build_periodization_plan(
         running_base_km = time_ceiling_km
         peak_reached_km = time_ceiling_km
         time_ceiling_capped = True
-    _rt_alias = {
-        "ULTRA_CONSERVATIVE": "VERY_LOW",
-        "CONSERVATIVE": "LOW",
-        "BALANCED": "NORMAL",
-        "ASSERTIVE": "HIGH",
-        "AGGRESSIVE": "VERY_HIGH",
-    }
-    _raw_rt = str(risk_tolerance or "NORMAL").strip().upper().replace("-", "_").replace(" ", "_")
-    eff_risk_tolerance = normalize_risk_tolerance(_rt_alias.get(_raw_rt, _raw_rt))
     busso_state = (
         seed_busso_state_from_metrics(daily_metrics, fallback_daily_tss=(initial_km * personal_tss_ratio) / 7.0)
         if daily_metrics
         else steady_state_busso_state((initial_km * personal_tss_ratio) / 7.0)
     )
     _macro_cfg = EngineConfig(risk_tolerance=eff_risk_tolerance)
-    _frandsen_ladder_ratio = float(risk_tolerance_volume_params(eff_risk_tolerance)["frandsen_max_ratio"])
     planned_wk_km_hist: List[float] = [float(initial_km)] * 4
     seed_max_run_km = round(max(10.0, min(0.32 * float(initial_km), 18.0)), 1)
     if daily_metrics:
@@ -2169,25 +2174,6 @@ def build_periodization_plan(
         recovery_dates: List[date] = []
         recovery_trigger: Optional[str] = None
         reset_cycle_busso = False
-        proj_2w_ratio = (running_base_km + planned_wk_km_hist[-1]) / max(
-            1.0, planned_wk_km_hist[-2] + planned_wk_km_hist[-3]
-        )
-        proj_cap_ratio = (
-            (sum(planned_wk_km_hist[-3:]) + running_base_km) / 4.0
-        ) / max(25.0, float(historical_peak_km or running_base_km))
-        proj_week_risk_pct = float(
-            evaluate_injury_risk(
-                {
-                    "state_tag": "NORMAL",
-                    "vol_ramp_2w_ratio": proj_2w_ratio,
-                    "chronic_capacity_ratio": proj_cap_ratio,
-                    "high_intensity_share_7d": 0.16,
-                    "foster_monotony_7d": 1.35,
-                },
-                None,
-                _macro_cfg,
-            )["risk_pct"]
-        )
 
         is_deload = False
         if any(r.priority == "A" for r in w_races):
@@ -2464,6 +2450,36 @@ def build_periodization_plan(
             target_vert_m = 0
             target_loss_m = 0
 
+        proj_2w_ratio = (float(target_km) + planned_wk_km_hist[-1]) / max(
+            1.0, planned_wk_km_hist[-2] + planned_wk_km_hist[-3]
+        )
+        proj_cap_ratio = (
+            (sum(planned_wk_km_hist[-3:]) + float(target_km)) / 4.0
+        ) / max(25.0, float(historical_peak_km or running_base_km))
+        proj_hi_share = (
+            0.0
+            if (is_deload or plan_mode in ("post_race", "recovery"))
+            else (0.10 if plan_mode in ("taper", "race") else 0.16)
+        )
+        proj_monotony = (
+            1.15
+            if (is_deload or plan_mode in ("post_race", "recovery", "taper", "race"))
+            else 1.35
+        )
+        proj_week_risk_pct = float(
+            evaluate_injury_risk(
+                {
+                    "state_tag": "NORMAL",
+                    "vol_ramp_2w_ratio": proj_2w_ratio,
+                    "chronic_capacity_ratio": proj_cap_ratio,
+                    "high_intensity_share_7d": proj_hi_share,
+                    "foster_monotony_7d": proj_monotony,
+                },
+                None,
+                _macro_cfg,
+            )["risk_pct"]
+        )
+
         if reset_cycle_busso:
             planned_wk_km_hist = [float(running_base_km)] * 4
         else:
@@ -2515,6 +2531,7 @@ def build_periodization_plan(
     long_run_outlook = add_long_runs(
         weeks, races, daily_metrics, today, primary_dist, long_run_limits,
         first_week_back=single_week_rebound_target_km is not None,
+        step_mult=_frandsen_ladder_ratio,
     )
     # Attach planned_max_run_km per week (honors ADR-0009 long_run_km when set, else Frandsen ladder)
     ladder_hist: List[float] = [seed_max_run_km] * 4
@@ -3180,6 +3197,7 @@ def build_14day_schedule(
                 use_horizon_lookahead=(h_day is not None),
                 allow_lr_week_shift=bool(h_day and h_day.get("allow_lr_week_shift")),
                 assessment_candidate=h_day["workout_type"] if (h_day and h_day["workout_type"] in ("ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS")) else None,
+                forced_day_target_km=h_day.get("est_km") if (h_day and h_day.get("volume_tier") in ("EXTENDED", "TRIMMED")) else None,
             )
             wtype = ad["adapted_type"]
             wo = ad["workout"]
@@ -3615,6 +3633,7 @@ def build_training_calendar(
                 use_horizon_lookahead=(h_day_cal is not None),
                 allow_lr_week_shift=bool(h_day_cal and h_day_cal.get("allow_lr_week_shift")),
                 assessment_candidate=h_day_cal["workout_type"] if (h_day_cal and h_day_cal["workout_type"] in ("ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS")) else None,
+                forced_day_target_km=h_day_cal.get("est_km") if (h_day_cal and h_day_cal.get("volume_tier") in ("EXTENDED", "TRIMMED")) else None,
             )
             wtype = ad["adapted_type"]
             wo = ad["workout"]

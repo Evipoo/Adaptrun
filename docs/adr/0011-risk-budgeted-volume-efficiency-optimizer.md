@@ -35,4 +35,10 @@ Layer Phase 5 cleanly on top of ADR-0008, ADR-0009, and ADR-0010 so `risk_tolera
 
 - **Zero new runtime dependencies:** `requirements.txt` remains unchanged.
 - **Full compatibility with PRs #23–#26:** ADR-0008 need-triggered recovery debt, ADR-0009 long-run-first progression, and ADR-0010 post-race recovery hold all remain active and verified.
+- **Alignment patch (2026-12-22):**
+  1. Forwarded `recent_disruption` into post-action MPC `_fast_sim_risk_features()` so post-break / RTR / post-race days do not trigger phantom 2-week ramp penalties.
+  2. Coupled ADR-0009 `add_long_runs()` / `long_run_context()` / `apply_long_run()` to `min(STEP_MULT, frandsen_max_ratio)` so `VERY_LOW` (`1.08×`) stays consistent across Plan, reservation, and `planner.py`.
+  3. Recomputed `projected_risk_pct` after finalized `target_km`, `is_deload`, and `plan_mode` cuts so Taper, Post-Race Recovery, and Deload weeks reflect reduced load.
+  4. Propagated MPC `EXTENDED` / `TRIMMED` `volume_tier` and `est_km` into `select_optimal_workout(..., forced_day_target_km=...)` (gated by `post_race_active`, `rtr_active`, ADR-0009 long-run reservation, and `crowds_out_long_run()`).
+  5. Replaced dormant pre-ADR-0008 `k2_deload_trigger` / `max_build_streak` keys in `RISK_TOLERANCE_VOLUME_PARAMS` with `recovery_debt_limit` (single-sourced from `RECOVERY_DEBT_LIMITS`) and tightened `base_ramp` when `max_weekly_ramp_pct < 0.08` (`VERY_LOW`: `6.0%`, `LOW`: `7.0%`).
 - **Deferred work:** Online **N=1 Bayesian intercept/weight shrinkage** from athlete-specific Intervals.icu soreness/niggle outcomes remains intentionally deferred.

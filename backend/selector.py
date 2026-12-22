@@ -1469,6 +1469,7 @@ def select_optimal_workout(
     use_horizon_lookahead: bool = False,
     allow_lr_week_shift: bool = False,
     assessment_candidate: Optional[str] = None,
+    forced_day_target_km: Optional[float] = None,
 ) -> dict:
     """
     v4.0 Constraint-Aware Autonomous Workout Selector.
@@ -1745,17 +1746,39 @@ def select_optimal_workout(
         else 330.0
     )
     post_race_active = bool(today_metrics.get("post_race_recovery_active", False))
-    day_target_km = (
-        allocate_day_target_km(
-            chosen_type,
-            week_prog,
-            max_run_30d_km=max_run_30d_km_val,
-            cfg=cfg,
-            z2_pace_sec_km=z2_pace_alloc,
+    rtr_active_now = bool(today_metrics.get("rtr_gate_active", False))
+    mpc_tier = str((horizon_meta or {}).get("volume_tier") or "NORMAL").upper()
+    mpc_tier_applied: Optional[str] = None
+    can_use_mpc_km = (
+        forced_day_target_km is not None
+        and float(forced_day_target_km) > 0.0
+        and mpc_tier in ("EXTENDED", "TRIMMED")
+        and chosen_type in ("EASY_AEROBIC", "MEDIUM_LONG_RUN", "LONG_RUN")
+        and not is_ultra_b2b
+        and not post_race_active
+        and not rtr_active_now
+        and not (chosen_type in LONG_TYPES and float((week_prog or {}).get("long_run_km") or 0.0) > 0.0)
+        and not (
+            mpc_tier == "EXTENDED"
+            and isinstance(week_prog, dict)
+            and crowds_out_long_run(float(forced_day_target_km), week_prog)
         )
-        if (not is_ultra_b2b and not post_race_active)
-        else None
     )
+    if can_use_mpc_km:
+        day_target_km = round(float(forced_day_target_km), 1)
+        mpc_tier_applied = mpc_tier
+    else:
+        day_target_km = (
+            allocate_day_target_km(
+                chosen_type,
+                week_prog,
+                max_run_30d_km=max_run_30d_km_val,
+                cfg=cfg,
+                z2_pace_sec_km=z2_pace_alloc,
+            )
+            if (not is_ultra_b2b and not post_race_active)
+            else None
+        )
     if not post_race_active:
         day_target_km = cap_recovery_long_run_km(chosen_type, day_target_km, ev["recovery_long_run_cap_km"])
     eff_max_dur_cap = max_dur_min if max_dur_min > 0 else (210 if dist_km >= 50.0 else 180)
@@ -1806,6 +1829,11 @@ def select_optimal_workout(
         cue = adherence_profile["coaching_cue"]
         if cue not in adaptation["triggers"]:
             adaptation["triggers"].append(cue)
+    if mpc_tier_applied is not None:
+        verb = "extended" if mpc_tier_applied == "EXTENDED" else "trimmed"
+        mpc_note = f"Risk-budget MPC {verb} target to {day_target_km:.1f} km ({mpc_tier_applied.lower()} tier)."
+        if mpc_note not in adaptation["triggers"]:
+            adaptation["triggers"].append(mpc_note)
 
     adaptation["tid_7d"] = tid_7d
     rationale_out = {
@@ -1823,6 +1851,8 @@ def select_optimal_workout(
         "tid_7d": tid_7d,
         "stimulus_recency": rec,
     }
+    if mpc_tier_applied is not None:
+        rationale_out["mpc_volume_tier"] = mpc_tier_applied
     if horizon_meta is not None:
         rationale_out["horizon_plan"] = horizon_meta
     if isinstance(state_vector.get("bottleneck_profile"), dict):

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 from .config import EngineConfig, RISK_TOLERANCE_PRESETS, normalize_risk_tolerance
+from .recovery import RECOVERY_DEBT_LIMITS
 
 PRIORS_PATH = Path(__file__).resolve().parent / "priors" / "injury_risk_priors.json"
 
@@ -33,41 +34,36 @@ RISK_TOLERANCE_VOLUME_PARAMS: Dict[str, dict] = {
         "operating_ceiling_ratio": 0.88,
         "frandsen_max_ratio": 1.08,
         "lambda_risk": 2.60,
-        "max_weekly_ramp_pct": 0.05,
-        "k2_deload_trigger": 1.72,
-        "max_build_streak": 3,
+        "max_weekly_ramp_pct": 0.06,
+        "recovery_debt_limit": RECOVERY_DEBT_LIMITS["VERY_LOW"],
     },
     "LOW": {
         "operating_ceiling_ratio": 0.88,
         "frandsen_max_ratio": 1.10,
         "lambda_risk": 2.00,
-        "max_weekly_ramp_pct": 0.065,
-        "k2_deload_trigger": 1.80,
-        "max_build_streak": 4,
+        "max_weekly_ramp_pct": 0.07,
+        "recovery_debt_limit": RECOVERY_DEBT_LIMITS["LOW"],
     },
     "NORMAL": {
         "operating_ceiling_ratio": 0.88,
         "frandsen_max_ratio": 1.15,
         "lambda_risk": 1.45,
         "max_weekly_ramp_pct": 0.08,
-        "k2_deload_trigger": 1.88,
-        "max_build_streak": 4,
+        "recovery_debt_limit": RECOVERY_DEBT_LIMITS["NORMAL"],
     },
     "HIGH": {
         "operating_ceiling_ratio": 0.88,
         "frandsen_max_ratio": 1.18,
         "lambda_risk": 1.05,
         "max_weekly_ramp_pct": 0.10,
-        "k2_deload_trigger": 1.94,
-        "max_build_streak": 5,
+        "recovery_debt_limit": RECOVERY_DEBT_LIMITS["HIGH"],
     },
     "VERY_HIGH": {
         "operating_ceiling_ratio": 0.88,
         "frandsen_max_ratio": 1.22,
         "lambda_risk": 0.75,
         "max_weekly_ramp_pct": 0.12,
-        "k2_deload_trigger": 1.97,
-        "max_build_streak": 6,
+        "recovery_debt_limit": RECOVERY_DEBT_LIMITS["VERY_HIGH"],
     },
 }
 

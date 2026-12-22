@@ -11,6 +11,7 @@ from backend.injury_risk import (
     evaluate_post_action_injury_risk,
     risk_tolerance_volume_params,
 )
+from backend.recovery import RECOVERY_DEBT_LIMITS
 from backend.models import ActivityIn, WellnessDay
 from backend.physiology import compute_daily_metrics
 from backend.sanitizer import sanitize_activity
@@ -48,14 +49,15 @@ def test_risk_tolerance_volume_params_monotonic_and_aliases():
     frandsen = [risk_tolerance_volume_params(k)["frandsen_max_ratio"] for k in VALID_RISK_TOLERANCES]
     lambdas = [risk_tolerance_volume_params(k)["lambda_risk"] for k in VALID_RISK_TOLERANCES]
     ramps = [risk_tolerance_volume_params(k)["max_weekly_ramp_pct"] for k in VALID_RISK_TOLERANCES]
-    k2s = [risk_tolerance_volume_params(k)["k2_deload_trigger"] for k in VALID_RISK_TOLERANCES]
-    streaks = [risk_tolerance_volume_params(k)["max_build_streak"] for k in VALID_RISK_TOLERANCES]
+    debts = [risk_tolerance_volume_params(k)["recovery_debt_limit"] for k in VALID_RISK_TOLERANCES]
 
     assert frandsen == sorted(frandsen) and len(set(frandsen)) == 5
     assert lambdas == sorted(lambdas, reverse=True) and len(set(lambdas)) == 5
     assert ramps == sorted(ramps) and len(set(ramps)) == 5
-    assert k2s == sorted(k2s) and len(set(k2s)) == 5
-    assert streaks == sorted(streaks)
+    assert debts == [RECOVERY_DEBT_LIMITS[k] for k in VALID_RISK_TOLERANCES]
+    assert debts == sorted(debts) and len(set(debts)) == 5
+    assert "k2_deload_trigger" not in risk_tolerance_volume_params("NORMAL")
+    assert "max_build_streak" not in risk_tolerance_volume_params("NORMAL")
 
     assert risk_tolerance_volume_params("ultra_conservative") == risk_tolerance_volume_params("VERY_LOW")
     assert risk_tolerance_volume_params("balanced") == risk_tolerance_volume_params("NORMAL")

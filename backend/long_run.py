@@ -153,12 +153,14 @@ def add_long_runs(
     target_race_km: float,
     settings: Optional[LongRunSettings] = None,
     first_week_back: bool = False,
+    step_mult: Optional[float] = None,
 ) -> dict:
     """Adds `long_run_km` and its companions to every week in place, and returns the plan's long-run outlook.
 
     `long_run_km` is None where this progression does not apply and 0.0 where no long run is planned.
     """
     settings = settings or LongRunSettings()
+    eff_step = STEP_MULT if step_mult is None else min(STEP_MULT, max(1.01, float(step_mult)))
     race_dates = {r.race_date for r in races}
     runs = training_runs(daily_metrics, race_dates)
     long_races = sorted((r for r in races if is_long_race(r)), key=lambda r: r.race_date)
@@ -178,13 +180,13 @@ def add_long_runs(
         )
         if not governed:
             km = _FALLBACK_SHARE * target
-            planned = min(km, STEP_MULT * reference) if reference else min(km, _FALLBACK_KM)
+            planned = min(km, eff_step * reference) if reference else min(km, _FALLBACK_KM)
         elif day is None:
             wk["long_run_km"] = planned = 0.0
         else:
             planned, floor_km, limit = _week_long_run(
                 wk, idx, monday, day, day_min, reference, runs, long_races, recovering_races,
-                race_cap_min, settings.z2_sec_km, first_week_back,
+                race_cap_min, settings.z2_sec_km, first_week_back, step_mult=eff_step,
             )
             wk.update(long_run_km=planned, long_run_floor_km=floor_km, long_run_limit=limit)
             if limit == "day_limit":
@@ -196,13 +198,14 @@ def add_long_runs(
         if day is not None and day >= today and not already_ran and day not in race_dates and planned > 0.0:
             runs[day] = max(runs.get(day, 0.0), planned)
 
-    return _outlook(weeks, long_races, race_dates, runs, today, day_limited)
+    return _outlook(weeks, long_races, race_dates, runs, today, day_limited, step_mult=eff_step)
 
 
 def _week_long_run(
     wk: dict, idx: int, monday: date, day: date, day_min: Optional[int], reference: float,
     runs: Dict[date, float], long_races: List[RaceGoal], recovering_races: List[RaceGoal],
     race_cap_min: int, z2_sec_km: float, first_week_back: bool,
+    step_mult: float = STEP_MULT,
 ) -> tuple:
     """Returns `(km, floor_km, limit)` for one week where the progression applies."""
     phase = str(wk.get("base_phase") or wk["phase"])
@@ -238,7 +241,7 @@ def _week_long_run(
     elif idx == 0 and first_week_back:
         limits["return"] = reference
     else:
-        limits["step"] = STEP_MULT * reference
+        limits["step"] = step_mult * reference
         limits["peak"] = max(PEAK_KM, min(reference, MAX_KM))
 
     if reference > 0.0:
@@ -260,6 +263,7 @@ def _week_long_run(
 def _outlook(
     weeks: List[dict], long_races: List[RaceGoal], race_dates: set, runs: Dict[date, float],
     today: date, day_limited: List[tuple],
+    step_mult: float = STEP_MULT,
 ) -> dict:
     """Longest long run the plan reaches before each race, and what the athlete should know about it."""
     end = date.fromisoformat(weeks[-1]["start_date"]) + timedelta(days=7) if weeks else today
@@ -290,6 +294,7 @@ def _outlook(
         "races": out,
         "warnings": warnings,
         "race_dates": sorted(d.isoformat() for d in race_dates),
+        "step_mult": round(step_mult, 3),
     }
 
 
@@ -299,11 +304,13 @@ def long_run_context(day: date, periodization: Optional[dict]) -> Optional[dict]
     wk = next((w for w in (periodization or {}).get("weeks", []) if w.get("start_date") == monday), None)
     if wk is None or wk.get("long_run_km") is None:
         return None
+    outlook = (periodization or {}).get("long_run_outlook") or {}
     return {
         "km": float(wk["long_run_km"]),
         "date": date.fromisoformat(wk["long_run_date"]) if wk.get("long_run_date") else None,
         "floor_km": float(wk.get("long_run_floor_km") or 0.0),
-        "race_dates": [date.fromisoformat(d) for d in periodization["long_run_outlook"]["race_dates"]],
+        "race_dates": [date.fromisoformat(d) for d in outlook["race_dates"]],
+        "step_mult": float(outlook.get("step_mult") or STEP_MULT),
     }
 
 
@@ -317,9 +324,10 @@ def apply_long_run(state_vector: dict, day: date, context: Optional[dict], train
     progress = state_vector.get("week_progress")
     if progress is None:
         return
+    eff_step = min(STEP_MULT, max(1.01, float(context.get("step_mult") or STEP_MULT)))
     km = context["km"]
     if reference > 0.0:
-        km = min(km, _floor1(STEP_MULT * reference))
+        km = min(km, _floor1(eff_step * reference))
     days_since = int((state_vector.get("stimulus_recency") or {}).get("days_since_long_run", 30))
     progress["long_run_km"] = km
     progress["long_run_pending"] = bool(
