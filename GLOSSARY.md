@@ -104,3 +104,19 @@ _Avoid_: Fixed taper table
 **Emig–Peltonen (2020) Endurance Factor ($E_l$)**:
 Dimensionless aerobic durability metric `E_l = exp(0.1 / gamma_l)` derived from volume, 90-day `Pa:Hr` drift, CTL, and taper freshness; surfaced on Plan & Races race-day projections alongside strictly anchored Critical Speed (`cs_gain_pct == 0.0`).
 _Avoid_: Speculative CTL-to-CS boost
+
+**Risk Budget**:
+Controllable load log-odds headroom derived by inverting the active `risk_tolerance` operating ceiling (`0.88 × caution_pct`) after subtracting today's exogenous biometric, subjective, and neuromuscular risk contributions (`backend/injury_risk.py`).
+_Avoid_: Static risk cap
+
+**Chronic Capacity Ratio**:
+28-day average weekly running volume divided by the athlete's uncoupled 365-day peak weekly volume strictly prior to the current 28-day block (`[idx-393 .. idx-28]`); penalizes volume above `1.12×` to prevent Goodhart's Law compounding against ratio-only risk models.
+_Avoid_: Total mileage cap
+
+**Foster Monotony Projection**:
+Forward 7-day ratio `mean(TSS_7d) / stdev(TSS_7d)` kept `≤ 1.48` by convex variance-widening inside `allocate_week_volume_plan()` so easy/MLR/long days stay polarized without burning monotony log-odds.
+_Avoid_: Flat daily mileage
+
+**Volume per Unit Risk (`km / Risk`)**:
+Efficiency metric measuring unblocked/projected running distance accumulated per unit of 7-day injury probability across the rolling horizon optimizer and Lab 5-tier backtester sweep.
+_Avoid_: Raw mileage score
