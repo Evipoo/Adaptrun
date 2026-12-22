@@ -61,7 +61,7 @@ def test_genuine_volume_spike_is_still_flagged():
     assert any(r["vol_ramp_exceeded"] for r in rows[4 * 7:])
 
 
-# 2. Periodization deload cycle is anchored to history ----------------------------------------
+# 2. Build steps are anchored to history ----------------------------------------
 class _FakeDate(_dt.date):
     _today = date(2026, 3, 2)
 
@@ -78,31 +78,15 @@ def _history(weekly_km, start):
     return out
 
 
-def test_deload_lands_in_active_week_and_cycle_repeats(monkeypatch):
-    monkeypatch.setattr(P, "date", _FakeDate)
-    race = RaceGoal(race_id="a", name="Marathon", race_date=date(2026, 12, 20), distance_km=42.2, priority="A")
-    history = _history([50] * 6, date(2026, 1, 19))
-    phases = []
-    for step in range(5):
-        _FakeDate._today = date(2026, 3, 2) + timedelta(weeks=step)
-        plan = P.build_periodization_plan([race], horizon_weeks=12, daily_metrics=history)
-        wk = plan["weeks"][0]
-        phases.append((wk["is_deload"], wk["target_km"]))
-        for d in range(7):
-            history.append({"date": (_FakeDate._today + timedelta(days=d)).isoformat(), "run_km": wk["target_km"] / 7, "run_tss": wk["target_km"], "state_tag": "NORMAL"})
-    assert [p[0] for p in phases] == [True, False, False, False, True]
-    deload_km, rebound_km = phases[0][1], phases[1][1]
-    assert deload_km < 0.85 * 50
-    assert rebound_km >= 48.0               # rebounds to pre-deload volume, no slow sag
+def test_build_step_needs_three_logged_weeks():
+    assert P.last_week_supports_build_step(_history([50, 50], date(2026, 2, 16)), date(2026, 3, 2)) is False
 
 
-def test_cycle_position_unknown_with_short_history():
-    assert P.estimate_cycle_position(_history([50, 50], date(2026, 2, 16)), date(2026, 3, 2)) == 0
-
-
-def test_cycle_position_resets_after_deload_week():
+def test_build_step_waits_a_week_after_a_cutback():
+    hist = _history([50, 50, 50, 50, 38], date(2026, 1, 26))
+    assert P.last_week_supports_build_step(hist, date(2026, 3, 2)) is False
     hist = _history([50, 50, 50, 38, 50], date(2026, 1, 26))
-    assert P.estimate_cycle_position(hist, date(2026, 3, 2)) == 1
+    assert P.last_week_supports_build_step(hist, date(2026, 3, 2)) is True
 
 
 # 3. Name-based intensity classification --------------------------------------------------------

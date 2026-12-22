@@ -85,9 +85,21 @@ _Avoid_: Surprise time trial
 Nonlinear variable dose-response ratio `k_{2,t} / k_{2,0}` calibrated offline on 1,021 GoldenCheetah OpenData runners (192,560 runs) tracking how strongly additional training load increases fatigue under sustained accumulation (`backend/macrocycle_optimizer.py`).
 _Avoid_: Fixed fatigue multiplier
 
-**Adaptive Taper & Deload**:
-Risk-bounded recovery-week multiplier (`0.72–0.84×`) and coordinate-search 2w/3w taper optimizer replacing rigid 3:1 `0.78×` deloads and static taper tables while preserving `>= 95%` intensity-adjusted fitness retention (Mujika & Padilla 2003).
-_Avoid_: Fixed 3:1 table
+**Recovery Debt**:
+Planning heuristic for load above what the athlete is used to: the excess of 7-day mean running load over chronic load, fading over about 14 days (`backend/recovery.py`, ADR-0008). Reaching the limit for the athlete's `risk_tolerance` starts a Recovery Period. Not a validated physiological quantity.
+_Avoid_: Fatigue score, build-week count
+
+**Recovery Period**:
+At least 4 days at `0.72–0.84×` normal volume, started by Recovery Debt, observed strain, or the athlete accepting a Plateau Notice. It can start or end on any day, and never starts in taper, race or post-race weeks.
+_Avoid_: Deload every 4th week
+
+**Plateau Notice**:
+Suggestion shown after 6 weeks without a low-load period. It changes nothing unless the athlete chooses "Rebuild to suggested load", which can be undone.
+_Avoid_: Automatic deload
+
+**Adaptive Taper**:
+Coordinate-search 2w/3w taper optimizer replacing static taper tables while preserving `>= 95%` intensity-adjusted fitness retention (Mujika & Padilla 2003).
+_Avoid_: Fixed taper table
 
 **Emig–Peltonen (2020) Endurance Factor ($E_l$)**:
 Dimensionless aerobic durability metric `E_l = exp(0.1 / gamma_l)` derived from volume, 90-day `Pa:Hr` drift, CTL, and taper freshness; surfaced on Plan & Races race-day projections alongside strictly anchored Critical Speed (`cs_gain_pct == 0.0`).

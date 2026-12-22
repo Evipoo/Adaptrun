@@ -1,8 +1,8 @@
 # ADR-0008: Need-Triggered Recovery Replaces the 3:1 Cycle
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-22
-- **On acceptance, supersedes:** the deload and build-modulation decisions in ADR-0007, and the "Keep" ruling on the 3:1 cycle in `docs/audit/physiology-evidence.md` (Model 3)
+- **Supersedes:** the deload and build-modulation decisions in ADR-0007, and the "Keep" ruling on the 3:1 cycle in `docs/audit/physiology-evidence.md` (Model 3)
 - **Related:** ADR-0004 (Injury Risk), ADR-0005 (Rolling Horizon)
 
 ## Context
@@ -30,10 +30,13 @@ The athlete can also start one from the plateau notice (section 6). Race-driven 
 ### 2. Recovery debt measures load above what the athlete has absorbed
 
 ```
-debt_t    = max(0, debt_(t-1) · exp(-1/τ_debt) + load_t / chronic_(t-1) - 1)
-chronic_t = chronic_(t-1) + (1 - exp(-1/τ_chronic)) · (load_t - chronic_(t-1))
+debt_t    = max(0, debt_(t-1) · exp(-1/τ_debt) + acute_t / chronic_(t-1) - 1)
+chronic_t = chronic_(t-1) + (1 - exp(-1/τ_chronic)) · (acute_t - chronic_(t-1))
+acute_t   = mean daily running load over the last 7 days
 ```
 
+- `acute` is a 7-day mean because raw daily load made an ordinary hard/easy week look like overload.
+- Only running load counts, because planned weeks contain only running.
 - Completed days use logged load, and future days use planned load. `chronic` has a floor so that low-volume athletes do not accrue debt from tiny absolute changes.
 - Steady load accrues no lasting debt. Faster ramps accrue it sooner. A missed or easy week pays it down.
 - Higher `risk_tolerance` means a higher debt limit.
@@ -42,7 +45,9 @@ Debt is a planning heuristic, not a validated physiological quantity. Code, UI a
 
 ### 3. Observed strain changes the plan, not just today
 
-When the detector recommends a deload, the recovery period starts that day, even mid-week. It lowers the remaining volume of the current week and rebuilds the following weeks. The 14-day horizon carries the recovery state forward instead of resetting it.
+When the detector recommends a deload, the recovery period starts that day, even mid-week. It lowers the remaining volume of the current week and rebuilds the following weeks. Strain cannot be forecast, so the plan assumes it lasts 7 days in total, or 2 more days if it has already lasted longer. The 14-day horizon carries the recovery state forward instead of resetting it.
+
+**The detector no longer counts intensity share.** Replaying the owner's history, it recommended a deload on 557 of 1,056 days (53%). The top driver was `high_intensity_share_7d`, which alone exceeds the 30% caution level in an ordinary week with quality sessions. Leaving it out of this signal gives 69 days (6.5%). It still counts in daily readiness and injury risk.
 
 ### 4. Recovery ends when debt is repaid
 
@@ -50,7 +55,7 @@ Recovery lasts until debt falls below a release level and the detector is clear,
 
 ### 5. Busso leaves build and deload decisions
 
-Remove `compute_busso_build_modulation()` and the k₂ input to deload depth. Build steps keep their existing `ramp_cap`, and debt decides when to stop building. The Busso taper search and race-day display are unchanged here. Reconsider Busso only if it beats Banister out of sample by a margin agreed beforehand.
+Remove `compute_busso_build_modulation()` and the k₂ input to deload depth. Build steps keep their existing `ramp_cap`, and debt decides when to stop building. Volume holds for the first full week after a recovery week before it steps up again. The Busso taper search and race-day display are unchanged here. Reconsider Busso only if it beats Banister out of sample by a margin agreed beforehand.
 
 ### 6. Long plateaus prompt the athlete, who decides
 
@@ -70,23 +75,26 @@ Rules:
 
 The 6 weeks, 85% and 2 weeks are planning heuristics. The 6-week check may only show the notice. It never changes the plan by itself, so it is not a return of the week counter.
 
-## Prototype evidence
+## Calibration
 
-A throwaway simulation tested whether this simply recreates 3:1. It started at 45 km/week with a 70 km cap, uniform daily load, `τ_chronic = 28`, `τ_debt = 21`, a `0.77×` recovery week, and 26 weeks. The table shows recovery weeks by debt limit:
+Chosen values: `τ_debt = 14` days, release at 70% of the limit, and these limits:
 
-| Weekly ramp | Limit 1.0 | Limit 2.0 | Limit 3.0 |
+| Risk tolerance | VERY_LOW | LOW | NORMAL | HIGH | VERY_HIGH |
+|---|---|---|---|---|---|
+| Debt limit | 1.75 | 2.25 | 2.75 | 3.25 | 3.75 |
+
+**How they were chosen.** The first values (`τ_debt = 21`, `NORMAL = 2.5`) recovered *more* than 3:1 did: a 30 km/week runner building for 89 km spent 30% of days recovering and peaked at 59 km/week instead of 92. The chosen values had to keep `NORMAL` below the old 25% of days, in roughly week-long blocks, and still let a faster ramp reach a higher peak.
+
+| Plan (`NORMAL`) | Recovery days before taper | Recovery starts in week | Peak km/week (3:1 plan) |
 |---|---|---|---|
-| 0% | none | none | none |
-| 3% | 7, 10, 13, 16, 19, 22, 25 | 12, 17 | none |
-| 5% | 5, 8, 11, 13, 16, 18, 21, 23, 26 | 7, 11, 14, 17 | 10 |
-| 8% | 4, 7, 9, 11, 14, 16, 18, 21, 23, 25 | 6, 8, 11, 14, 17 | 7, 10 |
+| 30 km/week → 89 km, 26 weeks | 21% | 8, 13, 17, 21 | 78 (92) |
+| 25 km/week → 21.1 km, 16 weeks | 16% | 8, 13 | 45 (49) |
+| 45 km/week → 42.2 km, 20 weeks | 0% | none | 70 (70) |
+| 60 km/week → 56 km, 24 weeks | 0% | none | 93 (93) |
 
-- Timing responds to ramp rate and risk setting, and steady running triggers nothing.
-- **A constant ramp still produces fairly regular recovery.** That is expected. The test is whether spacing moves when inputs change, not whether it looks irregular.
-- **Low limits combined with fast ramps recover too often**, about every 2–3 weeks. Limits need calibration, and a low `risk_tolerance` should probably also slow the ramp.
-- **Plateaus trigger nothing.** Once volume holds at the cap, debt fades, so only observed strain can start a recovery automatically. Section 6 covers this gap.
+The last two plans hit their volume cap early and then hold, so debt never reaches the `NORMAL` limit. Only strain or the plateau notice brings recovery there.
 
-These values show behaviour. They are not proposed defaults.
+**Plausibility check.** `research/replay_recovery_debt.py` replays logged history. On the owner's 2.9 years, `NORMAL` gives 15 recovery periods (5.2 a year), covering 15% of days. Injury outcomes were not examined. This is one athlete whose training did not follow the plan, so it shows the output is plausible, not that it prevents injury.
 
 ## Acceptance criteria
 
@@ -107,10 +115,10 @@ Tests that assert week 4 is a deload are replaced by these, not loosened. The fi
 
 - Recovery weeks can move as training is logged. The UI must show why recovery was scheduled or moved, and mark future recovery as a forecast.
 - Future weeks have no HRV, sleep or soreness data, so forecast recovery depends on planned load alone.
-- The heuristics that infer past deloads (`_is_deload_week()`, `pre_deload_baseline_km()`, `robust_build_anchor_km()`) still anchor volume. They need review, because recovery will no longer line up with Monday–Sunday weeks.
-- The plateau notice needs an endpoint and stored state for accept, dismiss and undo.
-- `optimizer_mode`, `busso_multiplier` and `busso_rationale` need replacements in the API and Plan UI.
-- Update `GLOSSARY.md` (add **Recovery Debt**, revise **Adaptive Taper & Deload**), `FEATURES.md`, the evidence audit, and ADR-0007's status.
+- The heuristics that infer past deloads (`_is_deload_week()`, `pre_deload_baseline_km()`, `robust_build_anchor_km()`) still anchor volume by Monday–Sunday week. They have not been reworked for recovery periods that span two weeks.
+- `POST /api/recovery/plateau` takes `accept`, `dismiss` or `undo`. The choice is stored in settings.
+- In the API, `optimizer_mode`, `busso_multiplier` and `busso_rationale` became `plan_mode`, `volume_multiplier` and `plan_rationale`. `optimizer_model` became `recovery_model` and `taper_model`.
+- Runners who build from low volume to a long ultra peak lower than under 3:1 (see Calibration). A higher `risk_tolerance` raises that peak.
 
 ## Alternatives considered
 
@@ -118,10 +126,6 @@ Tests that assert week 4 is a deload are replaced by these, not loosened. The fi
 - **Vary the cadence by risk (2:1, 3:1, 4:1).** Rejected: it is still a calendar and still ignores the athlete's response.
 - **Trigger on injury risk alone.** Rejected: future weeks lack biometric inputs, so long-range plans would rarely include recovery.
 - **Keep a maximum number of weeks between recoveries.** Rejected as a trigger because it brings the counter back. The plateau notice in section 6 covers the same risk with the athlete's consent.
-
-## Open question for the owner
-
-**How are debt limits calibrated?** Proposed: replay the owner's own history and choose limits before looking at injury outcomes. One athlete's data can check plausibility, not prove injury benefit.
 
 ## Out of scope
 

@@ -1,4 +1,5 @@
 // AdaptRun Engine v5.12.0 — ES Module Entrypoint & Coordinator
+import { renderRecoveryBanner, renderPlateauNotice, respondToPlateau } from "./js/recovery.js";
 import {
   state, FOCUS_SYNC_COOLDOWN_MS, localIsoDate, escHtml, showToast,
   updateActivePreset, updateOverridePill, suggestExpectedRpe,
@@ -187,14 +188,8 @@ async function refreshDashboard() {
   const sc = data.scheduler;
   document.getElementById("schedBadge").innerText = sc.running ? `Sync ${String(sc.auto_sync_hour).padStart(2, "0")}:00` : "Sync Off";
 
-  const deloadEl = document.getElementById("deloadBanner");
-  if (data.adaptive_deload && data.adaptive_deload.recommended) {
-    deloadEl.style.display = "block";
-    const r7 = data.adaptive_deload.rolling_7d_risk_pct != null ? ` • 7d Avg Risk ${data.adaptive_deload.rolling_7d_risk_pct}% vs ${Math.round(data.adaptive_deload.caution_threshold_pct ?? 30)}%` : "";
-    deloadEl.innerHTML = `<strong>⚠ Adaptive Deload Recommended (${data.adaptive_deload.consecutive_strain_days} consecutive elevated days${r7}):</strong> ${escHtml(data.adaptive_deload.reasons.join(" • "))}. Consider cutting volume 25–35% this week.`;
-  } else {
-    deloadEl.style.display = "none";
-  }
+  renderRecoveryBanner(data);
+  renderPlateauNotice(data.plateau_notice);
 
   if (data.thresholds) {
     const btTolEl = document.getElementById("btRiskTolerance");
@@ -557,6 +552,7 @@ Object.assign(window, {
   saveStateTag,
   clearRtrGateEarly,
   restoreRtrGate,
+  respondToPlateau,
   onDowRoleChange,
   onDowMaxChange,
   saveWeeklySchedule,

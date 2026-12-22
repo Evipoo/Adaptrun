@@ -135,17 +135,22 @@ export const GLOSSARY = {
   busso_model: {
     title: "Busso (2003) Fatigue-Gain Model",
     body: "Nonlinear variable dose-response model calibrated on 1,021 GoldenCheetah OpenData runners (192,560 runs). Unlike flat-multiplier Banister models, fatigue gain (k₂) rises under sustained heavy training and relaxes during recovery weeks.",
-    cue: "Higher k₂ ratio signals accumulating fatigue sensitivity — AdaptRun moderates build steps and deepens deloads",
+    cue: "Used for taper depth and race-day projections. It does not set build steps or recovery weeks",
   },
   emig_endurance: {
     title: "Emig–Peltonen (2020) Endurance Factor (E_l)",
     body: "Quantifies aerobic durability (E_l = exp(0.1 / γ_l)) from sustained running volume, cardiac drift (Pa:Hr), aerobic base (CTL), and taper freshness. Higher E_l reflects flatter speed decay at longer race durations.",
     cue: "Critical Speed remains strictly anchored (0% speculative CTL→CS gain); E_l captures endurance readiness",
   },
+  recovery_debt: {
+    title: "Recovery Debt",
+    body: "Rises when your last 7 days of running load exceed the load you are used to, and fades over about two weeks. When it passes your limit, or strain persists, volume drops to 72–84% until the debt is repaid. There is no fixed number of build weeks.",
+    cue: "A planning heuristic, not a measured quantity. A lower risk tolerance sets a lower limit, so recovery comes sooner",
+  },
   adaptive_taper: {
-    title: "Adaptive Busso Taper & Deload",
-    body: "Coordinate-search optimizer replaces rigid 3:1 (0.78×) deloads and fixed taper tables with risk-bounded recovery steps (0.72–0.84×) and progressive 2w/3w tapers targeting ≥95% intensity-preserved fitness retention (Mujika & Padilla 2003).",
-    cue: "More conservative risk tolerance or elevated Busso k₂ produces deeper deloads and fresher race-day form",
+    title: "Adaptive Taper",
+    body: "Coordinate-search optimizer sets progressive 2w/3w tapers targeting ≥95% intensity-preserved fitness retention (Mujika & Padilla 2003).",
+    cue: "Taper weeks keep their own volume; recovery periods never start inside them",
   },
 };
 

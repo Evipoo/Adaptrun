@@ -1506,10 +1506,54 @@ def estimate_lthr_and_zones(
         "cs_points_used": cs_fit["cs_points_used"],
     }
 
+# Intensity share describes the training mix, not a strain response, and cutting volume does not lower
+# it. Alone it can exceed the NORMAL caution budget, so it gates daily quality but not deloads.
+_DELOAD_EXCLUDED_DRIVERS = {"high_intensity_share_7d"}
+
+
+def _evaluate_deload_days(rows: List[dict], cfg: EngineConfig, caution_pct: float) -> List[tuple]:
+    """Per-day `(risk_pct, elevated, risk_eval)` used by the adaptive deload detector."""
+    evals: List[tuple] = []
+    for idx, m in enumerate(rows):
+        risk_eval = evaluate_injury_risk(m, rows[max(0, idx - 2): idx + 1], cfg)
+        # Re-evaluate against active cfg when risk_tolerance may differ from computation time;
+        # fall back to cached injury_risk_pct only when caller provides precomputed values without raw fields.
+        pct = float(risk_eval["risk_pct"])
+        for d in risk_eval["drivers"]:
+            if d["key"] in _DELOAD_EXCLUDED_DRIVERS:
+                odds = float(risk_eval["prob_7d"]) / max(1e-6, 1.0 - float(risk_eval["prob_7d"]))
+                odds *= math.exp(-float(d["delta_logit"]))
+                pct = round(100.0 * odds / (1.0 + odds), 1)
+        if m.get("injury_risk_pct") is not None and float(risk_eval["risk_pct"]) <= 10.1 and float(m["injury_risk_pct"]) > 10.1:
+            pct = float(m["injury_risk_pct"])
+        evals.append((pct, bool(risk_eval["hard_override"]) or pct >= caution_pct, risk_eval))
+    return evals
+
+
+def _deload_signal(evals: List[tuple], min_streak: int, caution_pct: float) -> dict:
+    """Applies the streak / rolling-mean deload rule to the days up to and including the last one."""
+    window = evals[-14:]
+    streak = 0
+    for _, elevated, _ in reversed(window):
+        if not elevated:
+            break
+        streak += 1
+    last_7 = window[-7:]
+    mean_7d = round(sum(x[0] for x in last_7) / len(last_7), 1) if last_7 else 0.0
+    sustained = sum(1 for x in last_7 if x[1]) >= 3 and mean_7d >= 0.90 * caution_pct
+    return {
+        "streak": streak,
+        "rolling_7d": mean_7d,
+        "sustained": sustained,
+        "recommended": streak >= min_streak or sustained,
+    }
+
+
 def compute_adaptive_deload_status(daily_metrics: List[dict], cfg: EngineConfig) -> dict:
     """
-    Detects sustained elevated probabilistic injury risk (scaled by 5-level `risk_tolerance`)
-    and recommends an Adaptive Deload Week overriding the fixed 3:1 build/deload cycle.
+    Detects sustained elevated probabilistic injury risk (scaled by 5-level `risk_tolerance`).
+    A recommendation starts a recovery period in the macrocycle plan (ADR-0008). High-intensity share is
+    excluded here; it still counts toward daily readiness.
     Triggers when EITHER:
     - Trailing consecutive days with `injury_risk_pct >= caution_threshold_pct` (or hard override)
       reaches `adaptive_deload_streak_days` (default 4), OR
@@ -1517,67 +1561,51 @@ def compute_adaptive_deload_status(daily_metrics: List[dict], cfg: EngineConfig)
     """
     tol_key = normalize_risk_tolerance(getattr(cfg, "risk_tolerance", "NORMAL"))
     caution_pct = float(RISK_TOLERANCE_PRESETS[tol_key]["caution_pct"])
-    if not daily_metrics:
-        return {
-            "recommended": False,
-            "consecutive_strain_days": 0,
-            "rolling_7d_risk_pct": 0.0,
-            "caution_threshold_pct": caution_pct,
-            "risk_tolerance": tol_key,
-            "reasons": [],
-        }
-
     min_streak = max(2, int(getattr(cfg, "adaptive_deload_streak_days", 4)))
-    window = daily_metrics[-14:]
-    window_evals: List[tuple] = []
-    for idx, m in enumerate(window):
-        recent_slice = window[max(0, idx - 2): idx + 1]
-        risk_eval = evaluate_injury_risk(m, recent_slice, cfg)
-        # Re-evaluate against active cfg when risk_tolerance may differ from computation time;
-        # fall back to cached injury_risk_pct only when caller provides precomputed values without raw fields.
-        pct = float(risk_eval["risk_pct"])
-        if m.get("injury_risk_pct") is not None and risk_eval["risk_pct"] <= 10.1 and float(m["injury_risk_pct"]) > 10.1:
-            pct = float(m["injury_risk_pct"])
-        elevated = bool(risk_eval["hard_override"]) or (pct >= caution_pct)
-        window_evals.append((pct, elevated, risk_eval))
+    evals = _evaluate_deload_days(list(daily_metrics or [])[-14:], cfg, caution_pct)
+    sig = _deload_signal(evals, min_streak, caution_pct)
 
-    streak = 0
     reasons_set = set()
-    for pct, elevated, risk_eval in reversed(window_evals):
-        if elevated:
-            streak += 1
-            for d in risk_eval.get("drivers", [])[:2]:
+    if sig["recommended"]:
+        n = len(evals)
+        for idx, (_, elevated, risk_eval) in enumerate(evals):
+            in_streak = idx >= n - sig["streak"]
+            if not (in_streak or (sig["sustained"] and idx >= n - 7 and elevated)):
+                continue
+            relevant = [d for d in risk_eval.get("drivers", []) if d["key"] not in _DELOAD_EXCLUDED_DRIVERS]
+            for d in relevant[:2]:
                 if float(d.get("delta_pct", 0.0)) > 0:
                     reasons_set.add(d["label"])
-            if risk_eval.get("hard_override_reason"):
+            if in_streak and risk_eval.get("hard_override_reason"):
                 reasons_set.add("Hard safety/medical override")
-        else:
-            break
-
-    last_7 = window_evals[-7:]
-    rolling_7d_risk_pct = round(sum(x[0] for x in last_7) / len(last_7), 1) if last_7 else 0.0
-    elevated_7d_days = sum(1 for x in last_7 if x[1])
-    if elevated_7d_days >= 3 and rolling_7d_risk_pct >= 0.90 * caution_pct:
-        for _, elevated, risk_eval in last_7:
-            if elevated:
-                for d in risk_eval.get("drivers", [])[:2]:
-                    if float(d.get("delta_pct", 0.0)) > 0:
-                        reasons_set.add(d["label"])
-
-    recommended = (streak >= min_streak) or (
-        rolling_7d_risk_pct >= 0.90 * caution_pct and elevated_7d_days >= 3
-    )
-    if recommended and not reasons_set:
-        reasons_set.add(f"Sustained risk >= {caution_pct:.0f}% ({RISK_TOLERANCE_PRESETS[tol_key]['label']} budget)")
+        if not reasons_set:
+            reasons_set.add(f"Sustained risk >= {caution_pct:.0f}% ({RISK_TOLERANCE_PRESETS[tol_key]['label']} budget)")
 
     return {
-        "recommended": recommended,
-        "consecutive_strain_days": streak,
-        "rolling_7d_risk_pct": rolling_7d_risk_pct,
+        "recommended": sig["recommended"],
+        "consecutive_strain_days": sig["streak"],
+        "rolling_7d_risk_pct": sig["rolling_7d"],
         "caution_threshold_pct": caution_pct,
         "risk_tolerance": tol_key,
-        "reasons": sorted(reasons_set) if recommended else [],
+        "reasons": sorted(reasons_set),
     }
+
+
+def compute_strain_days(daily_metrics: List[dict], cfg: EngineConfig, lookback_days: int = 120) -> List[date]:
+    """Logged days on which the adaptive deload detector recommended a deload, judged causally."""
+    tol_key = normalize_risk_tolerance(getattr(cfg, "risk_tolerance", "NORMAL"))
+    caution_pct = float(RISK_TOLERANCE_PRESETS[tol_key]["caution_pct"])
+    min_streak = max(2, int(getattr(cfg, "adaptive_deload_streak_days", 4)))
+    rows = list(daily_metrics or [])[-(lookback_days + 14):]
+    evals = _evaluate_deload_days(rows, cfg, caution_pct)
+    out: List[date] = []
+    for i, m in enumerate(rows):
+        if _deload_signal(evals[max(0, i - 13): i + 1], min_streak, caution_pct)["recommended"]:
+            try:
+                out.append(date.fromisoformat(str(m["date"])[:10]))
+            except (KeyError, ValueError, TypeError):
+                continue
+    return out
 
 
 def compute_adherence_profile(

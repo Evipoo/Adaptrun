@@ -111,9 +111,9 @@ export function inspectWeek(idx) {
   const hasBusso = w.busso_k2_ratio !== undefined && w.busso_k2_ratio !== null;
   const perfNum = Number(w.busso_performance_index || 0);
   const perfTxt = `${perfNum >= 0 ? "+" : ""}${perfNum.toFixed(1)}`;
-  const modeLabel = (w.optimizer_mode === "deload" || w.optimizer_mode === "taper")
-    ? `<span class="badge amber">${w.optimizer_mode === "deload" ? "Adaptive Deload" : "Adaptive Taper"}${w.busso_multiplier != null ? ` ${Math.round(Number(w.busso_multiplier) * 100)}%` : ""}</span>${infoTip("adaptive_taper")}`
-    : (w.optimizer_mode ? `<span class="badge blue">${escHtml(w.optimizer_mode)}</span>` : "");
+  const modeLabel = (w.plan_mode === "recovery" || w.plan_mode === "taper")
+    ? `<span class="badge amber">${w.plan_mode === "recovery" ? "Recovery" : "Adaptive Taper"}${w.volume_multiplier != null ? ` ${Math.round(Number(w.volume_multiplier) * 100)}%` : ""}</span>${infoTip(w.plan_mode === "recovery" ? "recovery_debt" : "adaptive_taper")}`
+    : (w.plan_mode ? `<span class="badge blue">${escHtml(w.plan_mode.replace("_", "-"))}</span>` : "");
   const bussoBox = hasBusso ? `
     <div class="busso-meta-box">
       <div class="busso-meta-row">
@@ -121,7 +121,7 @@ export function inspectWeek(idx) {
         <span><strong>Perf Index p<sub>t</sub></strong>: <span class="mono">${perfTxt}</span></span>
         ${modeLabel}
       </div>
-      ${w.busso_rationale ? `<div class="kpi-sub" style="margin-top:4px;">${escHtml(w.busso_rationale)}</div>` : ""}
+      ${w.plan_rationale ? `<div class="kpi-sub" style="margin-top:4px;">${escHtml(w.plan_rationale)}</div>` : ""}
     </div>
   ` : "";
   document.getElementById("weekDetail").innerHTML = `

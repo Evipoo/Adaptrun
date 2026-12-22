@@ -77,10 +77,13 @@ def test_v401_progressive_macrocycle_mileage_wave_loading():
     assert plan["starting_weekly_km"] == 40.0
     assert plan["peak_projected_km"] > 55.0
 
-    # Week-over-week progressive build inside first 3-week mesocycle (W1 < W2 < W3) followed by W4 deload dip
-    assert wks[0]["target_km"] < wks[1]["target_km"] < wks[2]["target_km"]
-    assert wks[3]["is_deload"] is True
-    assert wks[3]["target_km"] < wks[2]["target_km"]
+    # Volume builds until recovery debt calls for a cutback; the timing comes from load, not a week count
+    first_rec = next(i for i, w in enumerate(wks) if w["recovery_days"])
+    build = [w["target_km"] for w in wks[:first_rec]]
+    assert len(build) >= 3 and build == sorted(set(build))
+    assert wks[first_rec]["recovery_trigger"] == "LOAD_DEBT"
+    first_deload = next(w for w in wks if w["is_deload"])
+    assert first_deload["target_km"] < build[-1]
 
     # Peak phase reaches higher mileage than W1, and Taper + Post-Race Recovery drop sharply
     taper_wks = [w for w in wks if w["phase"] == "Taper"]
@@ -123,7 +126,8 @@ def test_v42_macrocycle_builds_from_actual_mileage():
     )
     assert plan_10k["starting_weekly_km"] == 30.0
     assert plan_mar["tss_per_km"] == 8.5
-    assert plan_10k["peak_projected_km"] < plan_mar["peak_projected_km"] < plan_ult["peak_projected_km"]
+    # Marathon and 50K are both ramp-limited here, so recovery timing decides which peaks ~1 km higher
+    assert plan_10k["peak_projected_km"] < min(plan_mar["peak_projected_km"], plan_ult["peak_projected_km"])
     # Verify personal tss_per_km drives target_tss (30 km * 8.5 = 255 rTSS, not hardcoded 6.8 * 30 = 204)
     assert abs(plan_mar["weeks"][0]["target_tss"] - round(30.0 * 8.5)) <= 2
 
@@ -600,7 +604,7 @@ def test_v550_compliance_throttle_no_downward_ratchet_and_comrades_peak_weeks():
     today = date.today()
     a_mar = RaceGoal(race_id="th_mar", name="Marathon", race_date=today + timedelta(weeks=18), distance_km=42.2, priority="A")
     plan_th = build_periodization_plan([a_mar], horizon_weeks=16, current_weekly_km=50.0, compliance_throttle=True)
-    # Across 3:1 deload cycles (W1..W3 = 50, W4 deload, W5..W7 must bounce right back to 50.0 without 0.94 decay)
+    # Volume held flat accrues no recovery debt, so no cutback and no downward ratchet
     non_deload_early = [w["target_km"] for w in plan_th["weeks"][:10] if not w["is_deload"] and w["phase"] not in ("Taper", "Race Week (A)")]
     assert len(non_deload_early) >= 6
     assert all(km == 50.0 for km in non_deload_early), f"Downward ratchet detected under throttle: {non_deload_early}"
@@ -694,7 +698,8 @@ def test_v560_qualifier_b_race_orchestration_marathon_and_ultra():
     plan_m = build_periodization_plan([mar_qual, comrades_a], horizon_weeks=24, current_weekly_km=60.0)
     wks_m = plan_m["weeks"]
     q_idx = next(i for i, w in enumerate(wks_m) if w["phase"] == "Qualifier Mini-Taper")
-    pre_q_km = wks_m[q_idx - 1]["target_km"]
+    # The mini-taper scales normal volume, so undo any recovery reduction in the week before
+    pre_q_km = wks_m[q_idx - 1]["target_km"] / (wks_m[q_idx - 1]["volume_multiplier"] or 1.0)
     assert abs(wks_m[q_idx]["target_km"] - round(pre_q_km * 0.72, 1)) <= 1.0
     assert wks_m[q_idx + 1]["phase"] == "Post-B-Race Recovery" and wks_m[q_idx + 1]["is_deload"] is True
     assert abs(wks_m[q_idx + 1]["target_km"] - round(pre_q_km * 0.55, 1)) <= 1.0
@@ -709,7 +714,7 @@ def test_v560_qualifier_b_race_orchestration_marathon_and_ultra():
     plan_u = build_periodization_plan([to_qual, comrades_a], horizon_weeks=24, current_weekly_km=60.0)
     wks_u = plan_u["weeks"]
     qu_idx = next(i for i, w in enumerate(wks_u) if w["phase"] == "Qualifier Mini-Taper")
-    pre_qu_km = wks_u[qu_idx - 1]["target_km"]
+    pre_qu_km = wks_u[qu_idx - 1]["target_km"] / (wks_u[qu_idx - 1]["volume_multiplier"] or 1.0)
     assert wks_u[qu_idx + 1]["phase"] == "Post-B-Race Recovery" and wks_u[qu_idx + 2]["phase"] == "Post-B-Race Recovery"
     assert abs(wks_u[qu_idx + 1]["target_km"] - round(pre_qu_km * 0.45, 1)) <= 1.0
     assert abs(wks_u[qu_idx + 2]["target_km"] - round(pre_qu_km * 0.68, 1)) <= 1.0
@@ -722,13 +727,13 @@ def test_v561_zero_decay_deload_recency_anchor_manual_override_and_feasibility()
 
     today = date.today()
 
-    # 1. Zero 0.94 deload decay: W5 resumes above W3 pre-deload base instead of losing 6%
+    # 1. Building resumes at or above pre-recovery volume instead of decaying
     mar = RaceGoal(race_id="nd_mar", name="City Marathon", race_date=today + timedelta(weeks=18), distance_km=42.2, priority="A")
     plan = build_periodization_plan([mar], horizon_weeks=18, current_weekly_km=40.0, max_ctl_ramp_per_week=6.0)
     wks = plan["weeks"]
-    assert wks[3]["is_deload"] is True
-    # W3 is pre-deload peak of block 1; W5 (index 4) builds directly from 100% of W3 (not 0.94 * W3)
-    assert wks[4]["target_km"] > wks[2]["target_km"]
+    first_rec = next(i for i, w in enumerate(wks) if w["recovery_days"])
+    after = next(w for w in wks[first_rec:] if not w["recovery_days"])
+    assert after["target_km"] >= wks[first_rec - 1]["target_km"]
 
     # 2. Recency-weighted anchor: ramping up (20, 20, 45, 50 km -> 28d avg 33.75, 14d avg 47.5) lifts anchor above 28d mean
     ramp_metrics = (
@@ -919,7 +924,8 @@ def test_v564_completed_today_state_and_actual_run_forward_simulation():
     )
     assert sched[0]["workout_type"] == "COMPLETED_RUN"
     assert sched[0]["week_completed_km"] == 19.5
-    assert sched[1]["workout_type"] in ("EASY_AEROBIC", "EASY_STRIDES", "REST"), f"48h spacing broken after today's logged Threshold: {sched[1]['workout_type']}"
+    # (a Medium-Long Run is allowed the day after quality; only hard and long sessions need 48h)
+    assert sched[1]["workout_type"] in ("EASY_AEROBIC", "EASY_STRIDES", "MEDIUM_LONG_RUN", "REST"), f"48h spacing broken after today's logged Threshold: {sched[1]['workout_type']}"
 
     cal = build_training_calendar(
         today_adaptation=ad, zones_info=zones, modality="HYBRID", current_ctl=float(metrics[-1]["ctl"]),
@@ -931,7 +937,7 @@ def test_v564_completed_today_state_and_actual_run_forward_simulation():
     wed_card = cal["weeks"][0]["days"][2]
     assert tue_card["is_today"] is True and tue_card["is_completed"] is True and tue_card["workout_type"] == "COMPLETED_RUN"
     assert tue_card["estimated_km"] == 11.5 and tue_card["duration_min"] == 55
-    assert wed_card["workout_type"] in ("EASY_AEROBIC", "EASY_STRIDES", "REST")
+    assert wed_card["workout_type"] in ("EASY_AEROBIC", "EASY_STRIDES", "MEDIUM_LONG_RUN", "REST")
 
 
 def test_race_day_projection_forwards_gpx_course_and_never_slower_than_current():

@@ -42,7 +42,7 @@ from backend.periodization import (
     build_periodization_plan,
     build_race_pacing_plan,
     build_training_calendar,
-    estimate_cycle_position,
+    last_week_supports_build_step,
     robust_build_anchor_km,
 )
 from backend.physiology import (
@@ -185,7 +185,7 @@ def test_v581_layoff_zero_km_week_not_deload_and_same_week_post_race():
         w_start = mon - timedelta(weeks=4 - w_idx)
         for d_off in range(7):
             dm_layoff.append({"date": (w_start + timedelta(days=d_off)).isoformat(), "run_km": km / 7.0})
-    assert estimate_cycle_position(dm_layoff, mon) == 0
+    assert last_week_supports_build_step(dm_layoff, mon) is False
     assert robust_build_anchor_km(dm_layoff, mon) is None
 
     # Same-week past A-race (Mon-Sun) must transition Week 0 to Post-Race Recovery
