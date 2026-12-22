@@ -286,6 +286,13 @@ def evaluate_daily_adaptation(
     elif severity == 1 and planned_type in downgradable_types:
         adapted_type = "EASY_AEROBIC"
         status = "DOWNGRADED"
+    elif today_metrics.get("post_race_hard_hold") and planned_type in quality_types:
+        adapted_type = "EASY_AEROBIC"
+        status = "DOWNGRADED"
+        severity = max(severity, 1)
+        triggers.append(
+            f"Recent long race: no hard sessions until after {today_metrics.get('post_race_hard_hold_until')}."
+        )
     else:
         adapted_type = planned_type
         status = "AS_PLANNED"

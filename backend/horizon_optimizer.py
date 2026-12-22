@@ -20,6 +20,7 @@ from .config import EngineConfig, RISK_TOLERANCE_PRESETS, normalize_risk_toleran
 from .injury_risk import evaluate_injury_risk
 from .models import RaceGoal, SanitizedActivity
 from .physiology import SIM_RUN_KM_HISTORY_DAYS, last_break_disruption, sim_vol_ramp_2w_ratio
+from .post_race import LONG_RACE_KM, LongRace, gate_active, gate_days, metric_fields
 from .long_run import apply_long_run, long_run_context, reference_from_history
 from .selector import (
     EASY_TYPES,
@@ -132,9 +133,7 @@ class HorizonState:
     rtr_day: int
     rtr_total: int
     rtr_break_type: Optional[str]
-    pr_active: bool
-    pr_day: int
-    pr_total: int
+    long_race: Optional[LongRace]
     week_monday: date
     week_completed_km: float
     week_long_run_done: bool
@@ -379,14 +378,6 @@ def _sim_rtr_cap(day_n: int, tot_n: int) -> float:
     return 0.50 if day_n <= max(1, tot_n // 2) else 0.75
 
 
-def _sim_pr_cap(day_n: int, tot_n: int) -> float:
-    rest_d = 3 if tot_n >= 14 else (2 if tot_n >= 10 else 1)
-    if day_n <= rest_d:
-        return 0.0
-    half_pt = rest_d + max(1, (tot_n - rest_d) // 2)
-    return 0.45 if day_n <= half_pt else 0.70
-
-
 def _detect_lr_shift_weeks(
     window_days: List[date],
     weather_by_day: Dict[date, Optional[dict]],
@@ -537,7 +528,7 @@ def _build_day_metrics_and_state(
         float(getattr(cfg, "single_session_spike_min_km", 10.0)),
         recent_disruption=(
             state.rtr_active
-            or state.pr_active
+            or gate_active(state.long_race, d)
             or (last_disruption is not None and (d - last_disruption).days <= 27)
         ),
     )
@@ -563,7 +554,7 @@ def _build_day_metrics_and_state(
             "heavy_strength_yesterday": heavy_str_yest,
             "pa_hr_valid_pct": None,
             "rtr_gate_active": state.rtr_active,
-            "post_race_recovery_active": state.pr_active,
+            "post_race_recovery_active": gate_active(state.long_race, d),
             "state_tag": "NORMAL",
             "adaptive_deload_recommended": False,
         },
@@ -594,10 +585,7 @@ def _build_day_metrics_and_state(
         "rtr_total_days": state.rtr_total if state.rtr_active else 0,
         "rtr_volume_cap_pct": _sim_rtr_cap(state.rtr_day, state.rtr_total) if state.rtr_active else 1.0,
         "rtr_break_type": state.rtr_break_type if state.rtr_active else None,
-        "post_race_recovery_active": state.pr_active,
-        "post_race_day": state.pr_day if state.pr_active else 0,
-        "post_race_total_days": state.pr_total if state.pr_active else 0,
-        "post_race_volume_cap_pct": _sim_pr_cap(state.pr_day, state.pr_total) if state.pr_active else 1.0,
+        **metric_fields(state.long_race, d),
     }
     return sim_state, sim_today_m, day_wp
 
@@ -749,12 +737,6 @@ def solve_horizon_window(
                         n_rtr_d += 1
                     else:
                         n_rtr_a = False
-                n_pr_a, n_pr_d = st.pr_active, st.pr_day
-                if n_pr_a:
-                    if n_pr_d < st.pr_total:
-                        n_pr_d += 1
-                    else:
-                        n_pr_a = False
                 dc0 = resolve_day_constraint(cfg, d)
                 act = HorizonStepAction(
                     day=d,
@@ -797,9 +779,7 @@ def solve_horizon_window(
                     rtr_day=n_rtr_d,
                     rtr_total=st.rtr_total,
                     rtr_break_type=st.rtr_break_type,
-                    pr_active=n_pr_a,
-                    pr_day=n_pr_d,
-                    pr_total=st.pr_total,
+                    long_race=st.long_race,
                     week_monday=d_mon,
                     week_completed_km=wk_comp + logged_km,
                     week_long_run_done=n_lr_done,
@@ -941,16 +921,9 @@ def solve_horizon_window(
                         n_rtr_d += 1
                     else:
                         n_rtr_a = False
-                n_pr_a, n_pr_d, n_pr_t = st.pr_active, st.pr_day, st.pr_total
-                if n_pr_a:
-                    if n_pr_d < n_pr_t:
-                        n_pr_d += 1
-                    else:
-                        n_pr_a = False
-                if wt == "RACE_EXECUTION" and race_dist and race_dist >= 40.0:
-                    n_pr_t = 14 if race_dist >= 66.0 else (10 if race_dist >= 50.0 else 7)
-                    n_pr_d = 1
-                    n_pr_a = True
+                n_long_race = st.long_race
+                if wt == "RACE_EXECUTION" and race_dist and race_dist >= LONG_RACE_KM:
+                    n_long_race = LongRace(d, gate_days(race_dist))
 
                 n_rec = _advance_rec_tuple(st.rec, wt)
                 pin_hon = True
@@ -1009,9 +982,7 @@ def solve_horizon_window(
                     rtr_day=n_rtr_d,
                     rtr_total=n_rtr_t,
                     rtr_break_type=st.rtr_break_type,
-                    pr_active=n_pr_a,
-                    pr_day=n_pr_d,
-                    pr_total=n_pr_t,
+                    long_race=n_long_race,
                     week_monday=d_mon,
                     week_completed_km=wk_comp + sim_day_run_km,
                     week_long_run_done=(wk_lr_done or (wt in LONG_TYPES)),
@@ -1033,7 +1004,7 @@ def solve_horizon_window(
                 s.week_long_run_done,
                 min(2, s.week_speedwork_count),
                 min(2, s.consec_hard),
-                s.rtr_active or s.pr_active,
+                s.rtr_active or gate_active(s.long_race, d + timedelta(days=1)),
                 s.horizon_assessment_done,
             )
             cnt = buckets.get(key, 0)
@@ -1056,7 +1027,7 @@ def solve_horizon_window(
                     tss_hist=s.tss_hist, hi_km_hist=s.hi_km_hist, run_km_hist=s.run_km_hist, max_run_hist=s.max_run_hist,
                     tid_hist=s.tid_hist, rec=s.rec, consec_hard=s.consec_hard, prev_spike_ratio=s.prev_spike_ratio,
                     yesterday_run_km=s.yesterday_run_km, rtr_active=s.rtr_active, rtr_day=s.rtr_day, rtr_total=s.rtr_total,
-                    rtr_break_type=s.rtr_break_type, pr_active=s.pr_active, pr_day=s.pr_day, pr_total=s.pr_total,
+                    rtr_break_type=s.rtr_break_type, long_race=s.long_race,
                     week_monday=s.week_monday, week_completed_km=s.week_completed_km, week_long_run_done=s.week_long_run_done,
                     week_speedwork_count=s.week_speedwork_count, week_mlr_done=s.week_mlr_done,
                     cum_score=round(s.cum_score + adj, 3), actions=s.actions,
@@ -1291,9 +1262,7 @@ def solve_14day_horizon(
         rtr_day=int(latest_m.get("rtr_day", 0) or 0),
         rtr_total=int(latest_m.get("rtr_total_days", 0) or 0),
         rtr_break_type=latest_m.get("rtr_break_type"),
-        pr_active=bool(latest_m.get("post_race_recovery_active", False)),
-        pr_day=int(latest_m.get("post_race_day", 0) or 0),
-        pr_total=int(latest_m.get("post_race_total_days", 0) or 0),
+        long_race=LongRace.from_metrics(latest_m, today),
         week_monday=today - timedelta(days=today.weekday()),
         week_completed_km=wk_comp_init,
         week_long_run_done=(int((state_vector.get("stimulus_recency") or {}).get("days_since_long_run", 7)) < (today.weekday() + 1)),

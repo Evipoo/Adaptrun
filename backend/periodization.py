@@ -18,6 +18,7 @@ from .long_run import (
     return_volume_mult,
     training_runs,
 )
+from .post_race import HARD_SESSION_HOLD_DAYS, LONG_RACE_KM, LongRace, gate_active, gate_days, metric_fields
 from .planner import normalize_phase
 from .selector import (
     compute_athlete_state_vector,
@@ -373,7 +374,7 @@ def assemble_adaptation_bundle(
         macrocycle_phase=active_phase,
         readiness_sev=int(d0_ir_b.get("severity", 0)),
         rtr_active=bool(today_m_row.get("rtr_gate_active", False)),
-        post_race_active=bool(today_m_row.get("post_race_recovery_active", False)),
+        post_race_active=bool(today_m_row.get("post_race_recovery_active") or today_m_row.get("post_race_hard_hold")),
         current_ctl=float(today_m_row.get("ctl", 50.0) or 50.0),
     )
     state_vec["progression_memory"] = progression_memory
@@ -2335,6 +2336,15 @@ def build_periodization_plan(
                     running_base_km = time_ceiling_km
                     time_ceiling_capped = True
 
+        if is_build_week:
+            held_until = max(
+                (r.race_date + timedelta(days=HARD_SESSION_HOLD_DAYS) for r in (races or [])
+                 if float(r.distance_km or 0.0) >= LONG_RACE_KM and r.race_date < w_start),
+                default=None,
+            )
+            if held_until is not None and held_until >= w_start:
+                key_sessions += f" (no hard sessions until after {held_until.isoformat()})"
+
         # Step recovery state through the week. Race-managed weeks keep their own volume.
         build_km = return_cap_km if (is_build_week and returning) else running_base_km
         normal_km = build_km if is_build_week else target_km
@@ -2909,19 +2919,10 @@ def build_14day_schedule(
     sim_rtr_day = int(latest_m.get("rtr_day", 0) or 0)
     sim_rtr_total = int(latest_m.get("rtr_total_days", 0) or 0)
     sim_rtr_break_type = latest_m.get("rtr_break_type")
-    sim_pr_active = bool(latest_m.get("post_race_recovery_active", False))
-    sim_pr_day = int(latest_m.get("post_race_day", 0) or 0)
-    sim_pr_total = int(latest_m.get("post_race_total_days", 0) or 0)
+    sim_long_race = LongRace.from_metrics(latest_m, today)
 
     def _sim_rtr_cap(day_n: int, tot_n: int) -> float:
         return 0.50 if day_n <= max(1, tot_n // 2) else 0.75
-
-    def _sim_pr_cap(day_n: int, tot_n: int) -> float:
-        rest_d = 3 if tot_n >= 14 else (2 if tot_n >= 10 else 1)
-        if day_n <= rest_d:
-            return 0.0
-        half_pt = rest_d + max(1, (tot_n - rest_d) // 2)
-        return 0.45 if day_n <= half_pt else 0.70
 
     daily_tid_hist: List[tuple] = []
     acts_by_day: Dict[date, List[SanitizedActivity]] = {}
@@ -3049,7 +3050,7 @@ def build_14day_schedule(
                     "heavy_strength_yesterday": bool(i == 1 and today.isoformat() in set(getattr(sim_cfg, "strength_completed_dates", None) or [])),
                     "pa_hr_valid_pct": None,
                     "rtr_gate_active": sim_rtr_active,
-                    "post_race_recovery_active": sim_pr_active,
+                    "post_race_recovery_active": gate_active(sim_long_race, d),
                     "state_tag": "NORMAL",
                     "adaptive_deload_recommended": False,
                 },
@@ -3093,10 +3094,7 @@ def build_14day_schedule(
                 "rtr_total_days": sim_rtr_total if sim_rtr_active else 0,
                 "rtr_volume_cap_pct": _sim_rtr_cap(sim_rtr_day, sim_rtr_total) if sim_rtr_active else 1.0,
                 "rtr_break_type": sim_rtr_break_type if sim_rtr_active else None,
-                "post_race_recovery_active": sim_pr_active,
-                "post_race_day": sim_pr_day if sim_pr_active else 0,
-                "post_race_total_days": sim_pr_total if sim_pr_active else 0,
-                "post_race_volume_cap_pct": _sim_pr_cap(sim_pr_day, sim_pr_total) if sim_pr_active else 1.0,
+                **metric_fields(sim_long_race, d),
             }
             sim_day_weather = None if indoor_treadmill else _weather_for_sim_day(weather_info, d)
             h_day = h_days_14[i] if i < len(h_days_14) else None
@@ -3205,25 +3203,18 @@ def build_14day_schedule(
             )
 
         # Advance RTR & Post-Race Recovery gates for next simulated day (i + 1)
-        if sim_rtr_active or sim_pr_active:
+        if sim_rtr_active or gate_active(sim_long_race, d):
             sim_last_disruption = d
         if sim_rtr_active:
             if sim_rtr_day < sim_rtr_total:
                 sim_rtr_day += 1
             else:
                 sim_rtr_active = False
-        if sim_pr_active:
-            if sim_pr_day < sim_pr_total:
-                sim_pr_day += 1
-            else:
-                sim_pr_active = False
         if wtype == "RACE_EXECUTION":
             sim_day_races = [r for r in (races or []) if r.race_date == d]
             max_sim_r_km = max((float(r.distance_km or 0.0) for r in sim_day_races), default=0.0)
-            if max_sim_r_km >= 40.0:
-                sim_pr_total = 14 if max_sim_r_km >= 66.0 else (10 if max_sim_r_km >= 50.0 else 7)
-                sim_pr_day = 1
-                sim_pr_active = True
+            if max_sim_r_km >= LONG_RACE_KM:
+                sim_long_race = LongRace(d, gate_days(max_sim_r_km))
 
         h_item = h_days_14[i] if i < len(h_days_14) else None
         h_shifted = bool(h_item and h_item.get("horizon_shifted")) if i > 0 else bool(h_item and h_item.get("shifted_from") or (h_item and h_item.get("shifted_to")))
@@ -3371,19 +3362,10 @@ def build_training_calendar(
     sim_rtr_day = int(latest_m.get("rtr_day", 0) or 0)
     sim_rtr_total = int(latest_m.get("rtr_total_days", 0) or 0)
     sim_rtr_break_type = latest_m.get("rtr_break_type")
-    sim_pr_active = bool(latest_m.get("post_race_recovery_active", False))
-    sim_pr_day = int(latest_m.get("post_race_day", 0) or 0)
-    sim_pr_total = int(latest_m.get("post_race_total_days", 0) or 0)
+    sim_long_race = LongRace.from_metrics(latest_m, today)
 
     def _sim_rtr_cap(day_n: int, tot_n: int) -> float:
         return 0.50 if day_n <= max(1, tot_n // 2) else 0.75
-
-    def _sim_pr_cap(day_n: int, tot_n: int) -> float:
-        rest_d = 3 if tot_n >= 14 else (2 if tot_n >= 10 else 1)
-        if day_n <= rest_d:
-            return 0.0
-        half_pt = rest_d + max(1, (tot_n - rest_d) // 2)
-        return 0.45 if day_n <= half_pt else 0.70
 
     daily_tid_hist: List[tuple] = []
     daily_max_run_hist = _init_rolling_max_run_hist(today, acts_by_day, state_vector)
@@ -3503,7 +3485,7 @@ def build_training_calendar(
                     "heavy_strength_yesterday": bool(i == 1 and today.isoformat() in set(getattr(sim_cfg, "strength_completed_dates", None) or [])),
                     "pa_hr_valid_pct": None,
                     "rtr_gate_active": sim_rtr_active,
-                    "post_race_recovery_active": sim_pr_active,
+                    "post_race_recovery_active": gate_active(sim_long_race, d),
                     "state_tag": "NORMAL",
                     "adaptive_deload_recommended": False,
                 },
@@ -3547,10 +3529,7 @@ def build_training_calendar(
                 "rtr_total_days": sim_rtr_total if sim_rtr_active else 0,
                 "rtr_volume_cap_pct": _sim_rtr_cap(sim_rtr_day, sim_rtr_total) if sim_rtr_active else 1.0,
                 "rtr_break_type": sim_rtr_break_type if sim_rtr_active else None,
-                "post_race_recovery_active": sim_pr_active,
-                "post_race_day": sim_pr_day if sim_pr_active else 0,
-                "post_race_total_days": sim_pr_total if sim_pr_active else 0,
-                "post_race_volume_cap_pct": _sim_pr_cap(sim_pr_day, sim_pr_total) if sim_pr_active else 1.0,
+                **metric_fields(sim_long_race, d),
             }
             cal_day_weather = None if indoor_treadmill else _weather_for_sim_day(weather_info, d)
             h_day_cal = h_days_cal[i] if i < len(h_days_cal) else None
@@ -3655,24 +3634,17 @@ def build_training_calendar(
                 else 0.0
             )
 
-        if sim_rtr_active or sim_pr_active:
+        if sim_rtr_active or gate_active(sim_long_race, d):
             sim_last_disruption = d
         if sim_rtr_active:
             if sim_rtr_day < sim_rtr_total:
                 sim_rtr_day += 1
             else:
                 sim_rtr_active = False
-        if sim_pr_active:
-            if sim_pr_day < sim_pr_total:
-                sim_pr_day += 1
-            else:
-                sim_pr_active = False
         if wtype == "RACE_EXECUTION":
             max_sim_r_km = max((float(r.distance_km or 0.0) for r in day_races), default=0.0)
-            if max_sim_r_km >= 40.0:
-                sim_pr_total = 14 if max_sim_r_km >= 66.0 else (10 if max_sim_r_km >= 50.0 else 7)
-                sim_pr_day = 1
-                sim_pr_active = True
+            if max_sim_r_km >= LONG_RACE_KM:
+                sim_long_race = LongRace(d, gate_days(max_sim_r_km))
 
         h_cal_item = h_days_cal[i] if i < len(h_days_cal) else None
         h_cal_shifted = bool(h_cal_item and h_cal_item.get("horizon_shifted")) if i > 0 else bool(h_cal_item and (h_cal_item.get("shifted_from") or h_cal_item.get("shifted_to")))
