@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
 from .config import EngineConfig, RISK_TOLERANCE_PRESETS, normalize_day_constraints, normalize_risk_tolerance, resolve_day_constraint
+from .injury_risk import evaluate_injury_risk, risk_tolerance_volume_params
 from .models import RaceGoal, SanitizedActivity, VALID_RUN_SPORTS, name_has, STRICT_EASY_NAME_TOKENS, strip_phase_tag
 from .long_run import (
     LongRunSettings,
@@ -2053,6 +2054,19 @@ def build_periodization_plan(
         if daily_metrics
         else steady_state_busso_state((initial_km * personal_tss_ratio) / 7.0)
     )
+    _macro_cfg = EngineConfig(risk_tolerance=eff_risk_tolerance)
+    _frandsen_ladder_ratio = float(risk_tolerance_volume_params(eff_risk_tolerance)["frandsen_max_ratio"])
+    planned_wk_km_hist: List[float] = [float(initial_km)] * 4
+    seed_max_run_km = round(max(10.0, min(0.32 * float(initial_km), 18.0)), 1)
+    if daily_metrics:
+        recent_mr = [
+            float(m.get("today_max_run_km") or m.get("prior_30d_max_run_km") or 0.0)
+            for m in daily_metrics[-30:]
+            if isinstance(m, dict)
+        ]
+        if recent_mr and max(recent_mr) > 0.0:
+            seed_max_run_km = round(max(10.0, max(recent_mr)), 1)
+    max_run_ladder: List[float] = [seed_max_run_km] * 4
     # Recovery state (ADR-0008): replay logged days, then keep stepping the same machine through planned days.
     rec_limit = debt_limit(eff_risk_tolerance)
     weights = day_load_weights or UNIFORM_WEEK
@@ -2155,6 +2169,25 @@ def build_periodization_plan(
         recovery_dates: List[date] = []
         recovery_trigger: Optional[str] = None
         reset_cycle_busso = False
+        proj_2w_ratio = (running_base_km + planned_wk_km_hist[-1]) / max(
+            1.0, planned_wk_km_hist[-2] + planned_wk_km_hist[-3]
+        )
+        proj_cap_ratio = (
+            (sum(planned_wk_km_hist[-3:]) + running_base_km) / 4.0
+        ) / max(25.0, float(historical_peak_km or running_base_km))
+        proj_week_risk_pct = float(
+            evaluate_injury_risk(
+                {
+                    "state_tag": "NORMAL",
+                    "vol_ramp_2w_ratio": proj_2w_ratio,
+                    "chronic_capacity_ratio": proj_cap_ratio,
+                    "high_intensity_share_7d": 0.16,
+                    "foster_monotony_7d": 1.35,
+                },
+                None,
+                _macro_cfg,
+            )["risk_pct"]
+        )
 
         is_deload = False
         if any(r.priority == "A" for r in w_races):
@@ -2431,6 +2464,10 @@ def build_periodization_plan(
             target_vert_m = 0
             target_loss_m = 0
 
+        if reset_cycle_busso:
+            planned_wk_km_hist = [float(running_base_km)] * 4
+        else:
+            planned_wk_km_hist.append(float(target_km))
         prev_phase = (
             weeks[-1]["phase"]
             if weeks
@@ -2458,6 +2495,7 @@ def build_periodization_plan(
             "recovery_days": [d.isoformat() for d in recovery_dates],
             "recovery_trigger": recovery_trigger,
             "recovery_debt": round(rec_state.debt, 2),
+            "projected_risk_pct": round(proj_week_risk_pct, 1),
             "races": [{
                 "race_id": r.race_id, "name": r.name, "priority": r.priority,
                 "distance_km": r.distance_km, "elevation_gain_m": r.elevation_gain_m,
@@ -2478,6 +2516,25 @@ def build_periodization_plan(
         weeks, races, daily_metrics, today, primary_dist, long_run_limits,
         first_week_back=single_week_rebound_target_km is not None,
     )
+    # Attach planned_max_run_km per week (honors ADR-0009 long_run_km when set, else Frandsen ladder)
+    ladder_hist: List[float] = [seed_max_run_km] * 4
+    for wk in weeks:
+        adr9_lr = wk.get("long_run_km")
+        if adr9_lr is not None and float(adr9_lr) > 0.0:
+            wk_max = round(float(adr9_lr), 1)
+        elif wk.get("phase") == "Race Week (A)":
+            wk_races = wk.get("races") or []
+            a_dist = next((float(r["distance_km"]) for r in wk_races if r.get("priority") == "A"), None)
+            wk_max = round(a_dist if a_dist else float(wk["target_km"]) * 0.35, 1)
+        else:
+            ladder_cap = round(max(10.0, max(ladder_hist[-4:]) * _frandsen_ladder_ratio), 1)
+            share = 0.30 if (wk.get("is_deload") or wk.get("phase") in ("Taper", "Post-Race Recovery")) else 0.32
+            wk_max = round(min(ladder_cap, max(10.0, float(wk["target_km"]) * share)), 1)
+        wk["planned_max_run_km"] = wk_max
+        if wk.get("plan_mode") == "post_race":
+            ladder_hist = [round(max(10.0, min(0.32 * float(wk["target_km"]), 20.0)), 1)] * 4
+        else:
+            ladder_hist.append(wk_max)
 
     # Peak feasibility check against next upcoming A-race target peak
     upcoming_a_weeks = [aw for aw in a_race_weeks if aw >= 0]

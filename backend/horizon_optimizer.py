@@ -17,8 +17,9 @@ import statistics
 from typing import Dict, List, Optional, Set, Tuple
 
 from .config import EngineConfig, RISK_TOLERANCE_PRESETS, normalize_risk_tolerance, resolve_day_constraint
-from .injury_risk import evaluate_injury_risk
+from .injury_risk import evaluate_injury_risk, risk_tolerance_volume_params
 from .models import RaceGoal, SanitizedActivity
+from .planner import normalize_phase
 from .physiology import SIM_RUN_KM_HISTORY_DAYS, last_break_disruption, sim_vol_ramp_2w_ratio
 from .post_race import LONG_RACE_KM, LongRace, gate_active, gate_days, metric_fields
 from .long_run import apply_long_run, long_run_context, reference_from_history
@@ -111,6 +112,8 @@ class HorizonStepAction:
     day_week_vert: float
     prev_week_phase: Optional[str]
     hard_blocked_pin: bool = False
+    post_risk_pct: float = 0.0
+    delta_risk_pct: float = 0.0
 
 
 @dataclass(slots=True)
@@ -320,17 +323,27 @@ def _estimate_fast_day_load(
     race_dist_km: Optional[float] = None,
     day_week_vert: float = 0.0,
     recovery_long_run_cap_km: Optional[float] = None,
+    max_run_30d_km: Optional[float] = None,
+    cfg: Optional[EngineConfig] = None,
 ) -> Tuple[float, float, float, float, Tuple[float, float, float], float]:
     """Returns (est_dur_min, est_km, est_tss, est_mech, est_tid, est_vert)."""
     wt = str(wtype or "REST").upper()
     if wt in ("REST", "COMPLETED_RUN") or max_dur_min <= 0:
         return 0.0, 0.0, 0.0, 0.0, (0.0, 0.0, 0.0), 0.0
     eff_pace = _pace_for_type(wt, z_map)
+    z2_pace = (float(z_map["Z2"]["pace_fast_sec"]) + float(z_map["Z2"]["pace_slow_sec"])) / 2.0 if "Z2" in z_map else 330.0
     if wt == "RACE_EXECUTION" and race_dist_km and race_dist_km > 0:
         est_km = float(race_dist_km)
         est_dur = round((est_km * eff_pace) / 60.0, 0)
     else:
-        alloc_km = cap_recovery_long_run_km(wt, allocate_day_target_km(wt, week_progress), recovery_long_run_cap_km)
+        alloc_raw = allocate_day_target_km(
+            wt,
+            week_progress,
+            max_run_30d_km=max_run_30d_km,
+            cfg=cfg,
+            z2_pace_sec_km=z2_pace,
+        )
+        alloc_km = cap_recovery_long_run_km(wt, alloc_raw, recovery_long_run_cap_km)
         if alloc_km is not None and alloc_km > 0:
             est_km = float(alloc_km)
             if max_single_session_km is not None and max_single_session_km > 0:
@@ -429,25 +442,61 @@ def _detect_lr_shift_weeks(
     return shift_weeks
 
 
-def _risk_penalty(risk_pct: float, caution_pct: float, rest_pct: float, workout_type: str) -> float:
+def _phase_specificity_alpha(day_phase: str) -> float:
+    """Phase-aware specificity vs. volume-efficiency weight (higher = prioritize specificity over raw km)."""
+    bucket, is_deload = normalize_phase(day_phase)
+    if is_deload or bucket in ("TAPER", "RECOVERY"):
+        return 0.85
+    if bucket == "PEAK":
+        return 0.70
+    if bucket == "BUILD":
+        return 0.50
+    return 0.25
+
+
+def _lagrangian_risk_cost(
+    post_risk_pct: float,
+    delta_risk_pct: float,
+    op_ceiling_pct: float,
+    caution_pct: float,
+    rest_pct: float,
+    lambda_risk: float,
+    workout_type: str,
+    node_risk_pct: float = 0.0,
+) -> float:
+    """Post-action Lagrangian marginal-risk penalty + chance-constraint barrier."""
     wt = str(workout_type or "REST").upper()
     if wt == "REST":
         return 0.0
-    if risk_pct >= rest_pct:
-        return 80.0 + (risk_pct - rest_pct) * 2.0
-    if risk_pct >= caution_pct:
+    if post_risk_pct >= rest_pct:
+        return round(80.0 + (post_risk_pct - rest_pct) * 2.2, 2)
+    if post_risk_pct >= caution_pct:
         if wt == "B2B_FATIGUE_RUN":
-            # Day-2 B2B is explicitly permitted under load-only caution when autonomic biometrics are green
-            return 4.0 + 0.5 * (risk_pct - caution_pct)
-        if wt in HARD_OR_LONG_TYPES or wt == "MEDIUM_LONG_RUN":
-            return 38.0 + 2.0 * (risk_pct - caution_pct)
-        return 4.0 + 0.5 * (risk_pct - caution_pct)
-    ratio = max(0.0, risk_pct / max(caution_pct, 1.0))
-    if wt in HARD_OR_LONG_TYPES:
-        return round(3.5 * (ratio ** 2), 2)
-    if wt == "MEDIUM_LONG_RUN":
-        return round(2.0 * (ratio ** 2), 2)
-    return 0.0
+            return round(4.0 + 0.5 * (post_risk_pct - caution_pct), 2)
+        if node_risk_pct >= caution_pct or post_risk_pct >= caution_pct + 8.0:
+            if wt in HARD_OR_LONG_TYPES or wt == "MEDIUM_LONG_RUN":
+                return round(38.0 + 2.0 * (post_risk_pct - caution_pct), 2)
+            return round(4.0 + 0.6 * (post_risk_pct - caution_pct), 2)
+    op_excess = max(0.0, post_risk_pct - op_ceiling_pct)
+    if op_excess <= 0.0:
+        return round(0.55 * lambda_risk * max(0.0, delta_risk_pct), 2)
+    marginal_cost = lambda_risk * max(0.0, delta_risk_pct)
+    barrier_w = 0.45 if (wt in HARD_OR_LONG_TYPES or wt == "MEDIUM_LONG_RUN") else 0.15
+    return round(marginal_cost + barrier_w * (op_excess ** 2), 2)
+
+
+def _risk_penalty(risk_pct: float, caution_pct: float, rest_pct: float, workout_type: str) -> float:
+    """Backward-compatible wrapper around `_lagrangian_risk_cost`."""
+    return _lagrangian_risk_cost(
+        post_risk_pct=risk_pct,
+        delta_risk_pct=0.0,
+        op_ceiling_pct=caution_pct * 0.88,
+        caution_pct=caution_pct,
+        rest_pct=rest_pct,
+        lambda_risk=1.45,
+        workout_type=workout_type,
+        node_risk_pct=risk_pct,
+    )
 
 
 def _pick_top_k_diverse(scored: List[dict], max_branch: int = 4) -> List[dict]:
@@ -728,8 +777,15 @@ def solve_horizon_window(
                 n_mech = st.mech_hist if day0_latest_m_includes_today else (st.mech_hist + (act_mech,))[-28:]
                 n_vert = st.vert_hist if day0_latest_m_includes_today else (st.vert_hist + (act_vert,))[-28:]
                 n_loss = st.loss_hist if day0_latest_m_includes_today else (st.loss_hist + (act_loss,))[-28:]
-                # Infer executed type bucket for weekly flags
+                # Infer executed type bucket for weekly flags & 48h spacing
+                if logged_max_km >= 18.0:
+                    logged_wt = "LONG_RUN"
+                elif any(a.is_interval_or_race or float(a.sanitized_tss or 0.0) >= 65.0 for a in locked_day0_runs):
+                    logged_wt = "THRESHOLD"
+                else:
+                    logged_wt = "EASY_AEROBIC"
                 n_lr_done = wk_lr_done or (logged_max_km >= 18.0)
+                n_rec_done = _advance_rec_tuple(st.rec, logged_wt)
                 n_sw_cnt = wk_sw_cnt
                 n_rtr_a, n_rtr_d = st.rtr_active, st.rtr_day
                 if n_rtr_a:
@@ -771,7 +827,7 @@ def solve_horizon_window(
                     run_km_hist=(st.run_km_hist + (logged_km,))[-SIM_RUN_KM_HISTORY_DAYS:],
                     max_run_hist=(st.max_run_hist + (logged_max_km,))[-30:],
                     tid_hist=st.tid_hist[-7:],
-                    rec=st.rec,
+                    rec=n_rec_done,
                     consec_hard=st.consec_hard,
                     prev_spike_ratio=st.prev_spike_ratio,
                     yesterday_run_km=logged_km,
@@ -846,51 +902,67 @@ def solve_horizon_window(
                     avail = [{"workout_type": "REST", "base_no_pin_score": 20.0, "pin_bonus": 0.0, "score": 20.0, "reasons": ["Fallback rest"]}]
                 candidates = _pick_top_k_diverse(avail, max_branch=max_branch)
 
-            # Evaluate base risk once for the node (today's risk before taking action)
+            # Evaluate base risk & inverse-logit budget once for the node (pre-action)
             node_ir = evaluate_injury_risk(sim_today_m, [sim_today_m], cfg)
             node_risk_pct = float(node_ir["risk_pct"])
+            node_budget = node_ir.get("load_budget") or {}
+            op_ceiling_pct = float(node_budget.get("operating_ceiling_pct", caution_pct * 0.88))
+            rem_logit = float(node_budget.get("remaining_load_logit_budget", 0.0))
+            vol_params = risk_tolerance_volume_params(cfg.risk_tolerance)
+            lambda_risk = float(vol_params["lambda_risk"])
+            alpha_p = _phase_specificity_alpha(d_ctx["phase"])
+            _, is_deload_day = normalize_phase(d_ctx["phase"])
+            wk_tgt_val = float(d_ctx["week_km"] or 0.0)
+            has_adr0009_lr = bool(isinstance(d_ctx.get("long_run"), dict) and d_ctx["long_run"].get("long_run_km"))
             hard_blocked_pin = bool(
                 (day_role == "PIN_LONG_RUN" and all(wt in ev["blocked"] for wt in LONG_TYPES))
                 or (day_role == "PIN_SPEEDWORK" and all(wt in ev["blocked"] for wt in SPEEDWORK_TYPES))
             )
 
             max_30d_prev = max(st.max_run_hist[-30:], default=0.0)
+            vol_branch_used = False
+            expanded_actions: List[Tuple[dict, float, float, float, float, Tuple[float, float, float], float]] = []
             for cand in candidates:
                 wt = cand["workout_type"]
                 est_dur, est_km, est_tss, est_mech, est_tid, est_vert = _estimate_fast_day_load(
                     wt, max_dur_min, day_wp, z_map, ev["max_single_session_km"],
                     race_dist_km=race_dist, day_week_vert=d_ctx["week_vert"],
                     recovery_long_run_cap_km=ev["recovery_long_run_cap_km"],
+                    max_run_30d_km=ev["max_run_30d_km_val"], cfg=cfg,
                 )
-                w_pen = compute_weather_penalty(day_weather, wt, indoor_treadmill=indoor_treadmill)
-                r_pen = _risk_penalty(node_risk_pct, caution_pct, rest_pct, wt)
+                expanded_actions.append((cand, est_dur, est_km, est_tss, est_mech, est_tid, est_vert))
+                # Respect ADR-0009 exact planned long_run_km when set
+                flex_types = ("EASY_AEROBIC", "MEDIUM_LONG_RUN") if has_adr0009_lr else ("EASY_AEROBIC", "MEDIUM_LONG_RUN", "LONG_RUN")
+                if (
+                    not vol_branch_used
+                    and locked_kind is None
+                    and not is_deload_day
+                    and wk_tgt_val > 0.0
+                    and wt in flex_types
+                ):
+                    eff_p = _pace_for_type(wt, z_map)
+                    if rem_logit > 0.25 and (wk_comp + est_km) < wk_tgt_val:
+                        zero_cost_cap = (1.10 * max_30d_prev) if max_30d_prev > 0.0 else ev["max_single_session_km"]
+                        ext_dur = min(float(max_dur_min), est_dur + 15.0)
+                        ext_km = round((ext_dur * 60.0) / eff_p, 1)
+                        if zero_cost_cap is not None and zero_cost_cap > 0.0 and ext_km > zero_cost_cap:
+                            ext_km = round(float(zero_cost_cap), 1)
+                            ext_dur = float(int((ext_km * eff_p) / 60.0 // 5) * 5)
+                        if ext_dur >= est_dur + 5.0 and (wk_comp + ext_km) <= (wk_tgt_val * 1.05):
+                            ext_tss, ext_mech, ext_tid = estimate_workout_load_and_tid(wt, ext_dur)
+                            expanded_actions.append((cand, ext_dur, ext_km, ext_tss, ext_mech, ext_tid, est_vert))
+                            vol_branch_used = True
+                    elif node_risk_pct >= op_ceiling_pct * 0.85 and est_dur >= 35.0:
+                        trim_dur = max(20.0, float(round((est_dur * 0.75) / 5.0) * 5))
+                        if trim_dur <= est_dur - 5.0:
+                            trim_km = round((trim_dur * 60.0) / eff_p, 1)
+                            trim_tss, trim_mech, trim_tid = estimate_workout_load_and_tid(wt, trim_dur)
+                            expanded_actions.append((cand, trim_dur, trim_km, trim_tss, trim_mech, trim_tid, est_vert * 0.75))
+                            vol_branch_used = True
 
-                # Regime-aware soft-flexible MPC pin adherence bonus:
-                # strictly anchored under normal weather/risk (parity with selector.py),
-                # softly relaxed when weather- or risk-stressed so pins yield to cooler/safer days.
-                day_wx_stressed = _is_weather_stressed(day_weather, indoor_treadmill=indoor_treadmill)
-                day_risk_stressed = node_risk_pct >= caution_pct
-                mpc_pin_bonus = 0.0
-                is_assess = wt in ("ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS")
-                if day_role == "PIN_LONG_RUN" and wt in LONG_TYPES:
-                    mpc_pin_bonus = 18.0 if allow_lr_shift else 42.0
-                elif day_role == "PIN_SPEEDWORK" and (wt in SPEEDWORK_TYPES or is_assess):
-                    mpc_pin_bonus = 18.0 if (day_wx_stressed or day_risk_stressed) else 36.0
-                elif day_role == "PIN_EASY" and wt in (EASY_TYPES | {"MEDIUM_LONG_RUN"}):
-                    mpc_pin_bonus = 22.0
-
-                wk_sw_pen = 18.0 if ((wt in SPEEDWORK_TYPES or is_assess) and wk_sw_cnt >= 2) else 0.0
-                # Mild penalty for putting a non-pinned LONG_RUN on an AUTO day unless it beats the pinned day
-                step_score = round(
-                    float(cand.get("base_no_pin_score", cand["score"]))
-                    + mpc_pin_bonus
-                    - w_pen
-                    - r_pen
-                    - wk_sw_pen,
-                    2,
-                )
-
-                # Transition state
+            for cand, est_dur, est_km, est_tss, est_mech, est_tid, est_vert in expanded_actions:
+                wt = cand["workout_type"]
+                # Transition state BEFORE scoring so injury risk reflects this candidate's actual load
                 if is_d0 and day0_latest_m_includes_today:
                     n_ctl = st.ctl + alpha_ctl * est_tss
                     n_atl = st.atl + alpha_atl * est_tss
@@ -913,6 +985,90 @@ def solve_horizon_window(
                     round(sim_day_run_km / max_30d_prev, 3)
                     if (max_30d_prev > 0.0 and sim_day_run_km > spike_min_km)
                     else 0.0
+                )
+                n_tss_hist = (st.tss_hist + (est_tss,))[-14:]
+                n_hi_km_hist = (st.hi_km_hist + (est_hi_km,))[-7:]
+                n_run_km_hist = (st.run_km_hist + (sim_day_run_km,))[-SIM_RUN_KM_HISTORY_DAYS:]
+                n_max_run_hist = (st.max_run_hist + (sim_day_run_km,))[-30:]
+
+                # Post-action marginal risk evaluation (preserves prior_active_days >= 6 guard)
+                if wt == "REST":
+                    post_risk_pct = node_risk_pct
+                    delta_risk_pct = 0.0
+                else:
+                    post_rf = _fast_sim_risk_features(
+                        n_tss_hist,
+                        n_hi_km_hist,
+                        n_run_km_hist,
+                        n_consec_hard,
+                        max_30d_prev,
+                        sim_day_run_km,
+                        st.prev_spike_ratio,
+                        spike_min_km=spike_min_km,
+                    )
+                    post_sys_acwr = round(n_atl / max(n_ctl, cfg.metabolic_chronic_floor), 2)
+                    p_mech_ac7 = sum(n_mech[-7:]) / 7.0
+                    p_mech_ch21 = sum(n_mech[-28:-7]) / 21.0
+                    post_mech_acwr = round(p_mech_ac7 / max(p_mech_ch21, cfg.mechanical_chronic_floor), 2)
+                    post_today_m = {
+                        **sim_today_m,
+                        **post_rf,
+                        "sys_acwr": post_sys_acwr,
+                        "mech_acwr": post_mech_acwr,
+                    }
+                    pk_wk = float(sim_today_m.get("prior_365d_peak_wk_km") or 0.0)
+                    if pk_wk > 0.0:
+                        post_today_m["chronic_capacity_ratio"] = round((sum(n_run_km_hist[-28:]) / 4.0) / max(25.0, pk_wk), 3)
+                    post_ir = evaluate_injury_risk(post_today_m, [post_today_m], cfg, planned_type=wt)
+                    post_risk_pct = float(post_ir["risk_pct"])
+                    delta_risk_pct = round(max(0.0, post_risk_pct - node_risk_pct), 2)
+
+                w_pen = compute_weather_penalty(day_weather, wt, indoor_treadmill=indoor_treadmill)
+                r_pen = _lagrangian_risk_cost(
+                    post_risk_pct=post_risk_pct,
+                    delta_risk_pct=delta_risk_pct,
+                    op_ceiling_pct=op_ceiling_pct,
+                    caution_pct=caution_pct,
+                    rest_pct=rest_pct,
+                    lambda_risk=lambda_risk,
+                    workout_type=wt,
+                    node_risk_pct=node_risk_pct,
+                )
+
+                # Regime-aware soft-flexible MPC pin adherence bonus
+                day_wx_stressed = _is_weather_stressed(day_weather, indoor_treadmill=indoor_treadmill)
+                day_risk_stressed = post_risk_pct >= caution_pct or node_risk_pct >= caution_pct
+                mpc_pin_bonus = 0.0
+                is_assess = wt in ("ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS")
+                if day_role == "PIN_LONG_RUN" and wt in LONG_TYPES:
+                    mpc_pin_bonus = 18.0 if allow_lr_shift else 42.0
+                elif day_role == "PIN_SPEEDWORK" and (wt in SPEEDWORK_TYPES or is_assess):
+                    mpc_pin_bonus = 18.0 if (day_wx_stressed or day_risk_stressed) else 36.0
+                elif day_role == "PIN_EASY" and wt in (EASY_TYPES | {"MEDIUM_LONG_RUN"}):
+                    mpc_pin_bonus = 22.0
+
+                wk_sw_pen = 18.0 if ((wt in SPEEDWORK_TYPES or is_assess) and wk_sw_cnt >= 2) else 0.0
+                d_since_hard = int((sim_state.get("stimulus_recency") or {}).get("days_since_hard_or_long", 5))
+                mlr_spacing_pen = 24.0 if (wt == "MEDIUM_LONG_RUN" and d_since_hard < 2) else 0.0
+                useful_km = (
+                    max(0.0, min(sim_day_run_km, max(0.0, wk_tgt_val * 1.05 - wk_comp)))
+                    if wk_tgt_val > 0.0
+                    else sim_day_run_km
+                )
+                vol_bonus = (
+                    round(min(5.0, (1.0 - alpha_p) * 0.40 * useful_km), 2)
+                    if (wk_tgt_val > 0.0 and d_since_hard >= 2)
+                    else 0.0
+                )
+                step_score = round(
+                    float(cand.get("base_no_pin_score", cand["score"]))
+                    + mpc_pin_bonus
+                    + vol_bonus
+                    - w_pen
+                    - r_pen
+                    - wk_sw_pen
+                    - mlr_spacing_pen,
+                    2,
                 )
 
                 n_rtr_a, n_rtr_d, n_rtr_t = st.rtr_active, st.rtr_day, st.rtr_total
@@ -962,6 +1118,8 @@ def solve_horizon_window(
                     day_week_vert=d_ctx["week_vert"],
                     prev_week_phase=d_ctx["prev_phase"],
                     hard_blocked_pin=hard_blocked_pin,
+                    post_risk_pct=round(post_risk_pct, 1),
+                    delta_risk_pct=round(delta_risk_pct, 2),
                 )
                 next_beam.append(HorizonState(
                     ctl=n_ctl,
@@ -969,10 +1127,10 @@ def solve_horizon_window(
                     mech_hist=n_mech,
                     vert_hist=n_vert,
                     loss_hist=n_loss,
-                    tss_hist=(st.tss_hist + (est_tss,))[-14:],
-                    hi_km_hist=(st.hi_km_hist + (est_hi_km,))[-7:],
-                    run_km_hist=(st.run_km_hist + (sim_day_run_km,))[-SIM_RUN_KM_HISTORY_DAYS:],
-                    max_run_hist=(st.max_run_hist + (sim_day_run_km,))[-30:],
+                    tss_hist=n_tss_hist,
+                    hi_km_hist=n_hi_km_hist,
+                    run_km_hist=n_run_km_hist,
+                    max_run_hist=n_max_run_hist,
                     tid_hist=(st.tid_hist + (est_tid,))[-7:],
                     rec=n_rec,
                     consec_hard=n_consec_hard,
@@ -1139,11 +1297,29 @@ def _annotate_horizon_shifts(actions: Tuple[HorizonStepAction, ...], indoor_trea
     ]
     any_shift_7d = any(shifted_flags[:7])
     first_shift_reason = next((shift_reasons[i] for i in range(min(7, n)) if shift_reasons[i]), None)
+    first_7 = list(actions[:7])
+    proj_7d_km = round(sum(float(a.est_km) for a in first_7), 1)
+    proj_7d_peak_risk = round(max((float(a.post_risk_pct) for a in first_7), default=0.0), 1)
+    tss_7 = [float(a.est_tss) for a in first_7]
+    if sum(1 for x in tss_7 if x > 0.0) >= 3:
+        proj_7d_monotony = round(min(10.0, statistics.mean(tss_7) / max(statistics.stdev(tss_7), 1.0)), 2)
+    else:
+        proj_7d_monotony = 0.0
+    sum_risk_prob = sum(max(0.0, float(a.post_risk_pct)) / 100.0 for a in first_7)
+    vol_per_risk = round(proj_7d_km / max(0.5, sum_risk_prob), 1)
+    day0_post_risk = round(float(first_7[0].post_risk_pct), 1) if first_7 else 0.0
+    day0_delta_risk = round(float(first_7[0].delta_risk_pct), 2) if first_7 else 0.0
     summary_7d = {
         "optimizer": "beam_search_mpc_7d_chained",
         "horizon_shifted": any_shift_7d,
         "shift_reason": first_shift_reason,
         "sequence_7d": seq_7d,
+        "day0_post_risk_pct": day0_post_risk,
+        "day0_delta_risk_pct": day0_delta_risk,
+        "projected_7d_km": proj_7d_km,
+        "projected_7d_peak_risk_pct": proj_7d_peak_risk,
+        "projected_7d_monotony": proj_7d_monotony,
+        "volume_per_risk_ratio": vol_per_risk,
     }
 
     per_day: List[dict] = []
@@ -1158,6 +1334,8 @@ def _annotate_horizon_shifts(actions: Tuple[HorizonStepAction, ...], indoor_trea
             "weather_penalty": act.weather_penalty,
             "risk_penalty": act.risk_penalty,
             "risk_pct": act.risk_pct,
+            "post_risk_pct": act.post_risk_pct,
+            "delta_risk_pct": act.delta_risk_pct,
             "horizon_shifted": shifted_flags[i],
             "shift_reason": shift_reasons[i],
             "shifted_from": shift_from[i],
@@ -1169,6 +1347,8 @@ def _annotate_horizon_shifts(actions: Tuple[HorizonStepAction, ...], indoor_trea
                 "allow_lr_week_shift": act.allow_lr_week_shift,
                 "weather_penalty": act.weather_penalty,
                 "risk_penalty": act.risk_penalty,
+                "post_risk_pct": act.post_risk_pct,
+                "delta_risk_pct": act.delta_risk_pct,
             },
         })
     return per_day, summary_7d
@@ -1214,8 +1394,13 @@ def solve_14day_horizon(
     cur_atl = float(latest_m.get("atl", cur_ctl))
 
     mech_hist = [float(m.get("mechanical_load", 0.0)) for m in eff_dm[-28:]]
+    mech_pad = (
+        round(max(float(cfg.mechanical_chronic_floor), cur_ctl * 0.65), 1)
+        if (len(eff_dm) < 14 and cur_ctl >= 25.0)
+        else 0.0
+    )
     while len(mech_hist) < 28:
-        mech_hist.insert(0, 0.0)
+        mech_hist.insert(0, mech_pad)
     vert_hist = [float(m.get("elevation_gain_m", 0.0)) for m in eff_dm[-28:]]
     while len(vert_hist) < 28:
         vert_hist.insert(0, 0.0)
@@ -1335,6 +1520,13 @@ def solve_14day_horizon(
     )
 
     per_day, summary_7d = _annotate_horizon_shifts(win2_state.actions, indoor_treadmill=indoor_treadmill)
+    if latest_m:
+        day0_ir = evaluate_injury_risk(latest_m, [latest_m], cfg)
+        summary_7d["risk_budget"] = dict(day0_ir.get("load_budget") or {})
+        if per_day and isinstance(per_day[0].get("horizon_meta"), dict):
+            per_day[0]["horizon_meta"]["risk_budget"] = summary_7d["risk_budget"]
+    else:
+        summary_7d["risk_budget"] = {}
     return {
         "days": per_day,
         "summary_7d": summary_7d,
