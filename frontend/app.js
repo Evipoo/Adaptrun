@@ -370,6 +370,7 @@ async function refreshDashboard() {
     const pf = data.periodization.peak_feasibility;
     const msgs = [];
     if (!pf.feasible && pf.warning) msgs.push(`<strong>⚠ Goal Peak Feasibility:</strong> ${escHtml(pf.warning)}`);
+    for (const w of data.periodization.long_run_outlook?.warnings || []) msgs.push(`<strong>Long run:</strong> ${escHtml(w)}`);
     if (pf.override_guardrail_note) msgs.push(`<strong>Note:</strong> ${escHtml(pf.override_guardrail_note)}`);
     if (msgs.length) {
       feasEl.style.display = "block";

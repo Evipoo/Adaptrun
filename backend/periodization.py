@@ -5,6 +5,19 @@ from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
 from .config import EngineConfig, RISK_TOLERANCE_PRESETS, normalize_day_constraints, normalize_risk_tolerance, resolve_day_constraint
 from .models import RaceGoal, SanitizedActivity, VALID_RUN_SPORTS, name_has, STRICT_EASY_NAME_TOKENS, strip_phase_tag
+from .long_run import (
+    LongRunSettings,
+    add_long_runs,
+    apply_long_run,
+    is_long_race,
+    long_run_context,
+    long_run_settings,
+    post_race_recovery_weeks,
+    reference_from_history,
+    reference_km,
+    return_volume_mult,
+    training_runs,
+)
 from .planner import normalize_phase
 from .selector import (
     compute_athlete_state_vector,
@@ -20,10 +33,13 @@ from .selector import (
     HIGH_INTENSITY_TYPES,
 )
 from .physiology import (
+    SIM_RUN_KM_HISTORY_DAYS,
     compute_heat_acclimation,
     get_active_quality_tss_modifier,
     compute_rep_split_debrief,
     compute_strain_days,
+    last_break_disruption,
+    sim_vol_ramp_2w_ratio,
 )
 from .macrocycle_optimizer import (
     compute_emig_endurance_factor,
@@ -285,6 +301,7 @@ def assemble_adaptation_bundle(
         "today": today,
         "max_weekly_run_hours": cfg_snap.max_weekly_run_hours,
         "risk_tolerance": getattr(cfg_snap, "risk_tolerance", "balanced"),
+        "long_run_limits": long_run_settings(cfg_snap, zones),
         **recovery_inputs(metrics, cfg_snap),
     }
     periodization = build_periodization_plan(**plan_args)
@@ -310,6 +327,7 @@ def assemble_adaptation_bundle(
         macrocycle_phase=active_phase,
         prev_week_phase=active_prev_phase,
     )
+    apply_long_run_today(state_vec, today, periodization, metrics)
     is_auto_mode = (not planned_type) or (str(planned_type).strip().upper() in ("", "AUTO"))
     today_runs = [
         a for a in sanitized
@@ -1775,9 +1793,25 @@ def _race_managed_days(races: List[RaceGoal]) -> set:
         race_monday = r.race_date - timedelta(days=r.race_date.weekday())
         ultra = dist > 65.0
         before = (3 if ultra else 2) if prio == "A" else 0
-        after = (3 if ultra else 2) if prio == "A" else (2 if dist >= 50.0 else (1 if dist >= 40.0 else 0))
+        after = post_race_recovery_weeks(r)
         out.update(race_monday + timedelta(days=i) for i in range(-7 * before, 7 * (after + 1)))
     return out
+
+
+def apply_long_run_today(state_vector: dict, today: date, periodization: dict, daily_metrics: List[dict]) -> None:
+    """Applies this week's planned long run to today's state vector."""
+    context = long_run_context(today, periodization)
+    if context is not None:
+        apply_long_run(
+            state_vector, today, context, reference_km(training_runs(daily_metrics, context["race_dates"]), today)
+        )
+
+
+def _pre_race_weekly_km(daily_metrics: Optional[List[dict]], race: RaceGoal) -> float:
+    """Usual weekly volume before a race that has already been run (the best three of the last four full weeks)."""
+    race_monday = race.race_date - timedelta(days=race.race_date.weekday())
+    weeks_km = sorted(_completed_weeks(daily_metrics, race_monday, lookback_weeks=4)[0])[1:]
+    return sum(weeks_km) / 3.0 if weeks_km and weeks_km[0] > 0.0 else 0.0
 
 
 def recovery_inputs(daily_metrics: List[dict], cfg_snap: EngineConfig) -> dict:
@@ -1877,6 +1911,7 @@ def build_periodization_plan(
     strain_days: Optional[List[date]] = None,
     athlete_recovery: Optional[dict] = None,
     day_load_weights: Optional[Tuple[float, ...]] = None,
+    long_run_limits: Optional[LongRunSettings] = None,
 ) -> dict:
     """
     Individualized Progressive 104-week Multi-Goal Periodization Engine.
@@ -1885,6 +1920,7 @@ def build_periodization_plan(
     - Uses personal 60-day median `run_tss / run_km` (fallback 6.8) for weekly `target_tss`.
     - Starts recovery periods from recovery debt, observed strain (`strain_days`) or an athlete-accepted
       plateau recovery, never from a count of weeks (ADR-0008).
+    - Sets a long-run distance for each week before A/B races of 42 km or more (ADR-0009).
     - Uses the Busso (2003) coordinate search for taper multipliers only (ADR-0007).
     """
     today = today or date.today()
@@ -2051,6 +2087,11 @@ def build_periodization_plan(
         forecast_strain_until = today + timedelta(days=max(2, STRAIN_FORECAST_DAYS - ran))
     taper_plan_by_a_race: Dict[int, dict] = {}
     pre_qual_base_by_week: Dict[int, float] = {}
+    # Weekly volume climbs back in steps after a B-race of 42 km or more (ADR-0009 section 4).
+    long_b_races = [r for r in relevant_races if r.priority.upper() == "B" and is_long_race(r)]
+    pre_race_km: Dict[str, float] = {
+        r.race_id: _pre_race_weekly_km(daily_metrics, r) for r in long_b_races if r.race_date < today
+    }
     weeks = []
 
     for w in range(horizon_weeks):
@@ -2109,6 +2150,7 @@ def build_periodization_plan(
         volume_multiplier: Optional[float] = None
         plan_rationale = ""
         is_build_week = False
+        returning = False
         recovery_dates: List[date] = []
         recovery_trigger: Optional[str] = None
         reset_cycle_busso = False
@@ -2203,6 +2245,17 @@ def build_periodization_plan(
                 focus = "Build aerobic durability, with recovery when accumulated load calls for it."
                 key_sessions = "Easy + Strides | Tempo Z3 | Long Run"
 
+            for r in long_b_races:
+                if r in w_races:
+                    pre_race_km.setdefault(r.race_id, running_base_km)
+            return_cap_km: Optional[float] = None
+            for r in long_b_races:
+                mult = return_volume_mult(r, w_start)
+                if mult is not None and pre_race_km.get(r.race_id, 0.0) > 0.0:
+                    return_cap_km = max(20.0, mult * pre_race_km[r.race_id])
+
+            returning = return_cap_km is not None and return_cap_km < running_base_km
+
             has_b_race = any(r.priority == "B" for r in w_races)
             post_qual_match = None
             for qw, q_race in qualifier_b_map.items():
@@ -2262,7 +2315,7 @@ def build_periodization_plan(
                         rec_state, w_start, rec_limit, strained_today and w_start < forecast_strain_until, athlete_recovery
                     ).active
                 # Hold volume while recovering and for the first week back, so load does not outrun adaptation again.
-                if not compliance_throttle and not monday_recovering:
+                if not compliance_throttle and not monday_recovering and not returning:
                     if w == 1 and single_week_rebound_target_km is not None:
                         if (
                             time_ceiling_active
@@ -2283,7 +2336,8 @@ def build_periodization_plan(
                     time_ceiling_capped = True
 
         # Step recovery state through the week. Race-managed weeks keep their own volume.
-        normal_km = running_base_km if is_build_week else target_km
+        build_km = return_cap_km if (is_build_week and returning) else running_base_km
+        normal_km = build_km if is_build_week else target_km
         week_share = 0.0
         for i in range(7):
             d = w_start + timedelta(days=i)
@@ -2318,10 +2372,12 @@ def build_periodization_plan(
 
         base_phase = phase
         if is_build_week:
-            target_km = round(running_base_km * week_share, 1)
+            target_km = round(build_km * week_share, 1)
             if not recovery_dates:
                 peak_reached_km = max(peak_reached_km, target_km)
-                plan_rationale = f"Build week. Recovery debt {rec_state.debt:.1f} of {rec_limit:.1f} by Sunday."
+                plan_rationale = (
+                    "Returning to full volume in steps after the race. " if returning else "Build week. "
+                ) + f"Recovery debt {rec_state.debt:.1f} of {rec_limit:.1f} by Sunday."
             else:
                 volume_multiplier = round(week_share, 3)
                 is_deload = len(recovery_dates) >= 4
@@ -2408,6 +2464,10 @@ def build_periodization_plan(
     primary_dist = float(primary_race.distance_km) if primary_race else 21.1
     primary_profile = classify_course_profile(primary_dist, primary_elev, primary_loss, primary_terrain)
     peak_proj_km = round(max((wk["target_km"] for wk in weeks), default=initial_km), 1)
+    long_run_outlook = add_long_runs(
+        weeks, races, daily_metrics, today, primary_dist, long_run_limits,
+        first_week_back=single_week_rebound_target_km is not None,
+    )
 
     # Peak feasibility check against next upcoming A-race target peak
     upcoming_a_weeks = [aw for aw in a_race_weeks if aw >= 0]
@@ -2477,6 +2537,7 @@ def build_periodization_plan(
             "warning": feasibility_warning,
             "override_guardrail_note": override_guardrail_note,
         },
+        "long_run_outlook": long_run_outlook,
         "peak_projected_vert_m": max((wk.get("target_vert_m", 0) for wk in weeks), default=0),
         "peak_projected_loss_m": max((wk.get("target_loss_m", 0) for wk in weeks), default=0),
         "active_phase": day_phase_label(weeks[0], today) if weeks else "General Base",
@@ -2722,11 +2783,11 @@ def _init_sim_load_histories(
     acts_by_day: Dict[date, List[SanitizedActivity]],
     zones_info: Optional[dict],
 ) -> tuple:
-    """Seeds 7d TSS, 7d HI km, and 28d run km rolling lists prior to `today`."""
+    """Seeds 7d TSS, 7d HI km, and 35d run km rolling lists prior to `today`."""
     tss_hist: List[float] = []
     hi_km_hist: List[float] = []
     run_km_hist: List[float] = []
-    for back in range(28, 0, -1):
+    for back in range(SIM_RUN_KM_HISTORY_DAYS, 0, -1):
         d_prev = today - timedelta(days=back)
         d_acts = acts_by_day.get(d_prev, [])
         d_tss = sum(float(a.sanitized_tss or 0.0) for a in d_acts)
@@ -2757,6 +2818,7 @@ def _compute_sim_risk_features(
     prev_day_km: float,
     prev_spike_ratio: float,
     spike_min_km: float = 10.0,
+    recent_disruption: bool = False,
 ) -> dict:
     """Computes continuous Phase 1 load/spike/monotony features for simulated future days."""
     loads_7d = tss_hist[-7:]
@@ -2767,15 +2829,6 @@ def _compute_sim_risk_features(
     vol_7d = sum(run_km_hist[-7:])
     hi_7d = sum(hi_km_hist[-7:])
     hi_share = round(max(0.0, min(1.0, hi_7d / max(vol_7d, 1.0))), 3) if vol_7d >= 5.0 else 0.0
-    vol_14d = sum(run_km_hist[-14:])
-    prior_slice = run_km_hist[-28:-14] if len(run_km_hist) >= 28 else []
-    prior_14d = sum(prior_slice)
-    prior_active_days = sum(1 for x in prior_slice if x > 0.0)
-    vol_ramp_2w = (
-        round(vol_14d / max(prior_14d, 1.0), 3)
-        if (vol_7d > 20.0 and prior_14d >= 20.0 and prior_active_days >= 6)
-        else 1.0
-    )
     cur_spike = (
         round(prev_day_km / max_run_30d_km, 3)
         if (max_run_30d_km > 0.0 and prev_day_km > spike_min_km)
@@ -2787,7 +2840,7 @@ def _compute_sim_risk_features(
         "foster_monotony_7d": monotony,
         "high_intensity_share_7d": hi_share,
         "consecutive_hard_days": consec_hard,
-        "vol_ramp_2w_ratio": vol_ramp_2w,
+        "vol_ramp_2w_ratio": sim_vol_ramp_2w_ratio(run_km_hist, recent_disruption),
     }
 
 
@@ -2878,6 +2931,7 @@ def build_14day_schedule(
     sim_tss_hist, sim_hi_km_hist, sim_run_km_hist = _init_sim_load_histories(today, acts_by_day, zones_info)
     sim_consec_hard = 0
     sim_prev_spike_ratio = 0.0
+    sim_last_disruption = last_break_disruption(eff_dm)
     races_by_date_14d: Dict[date, List[RaceGoal]] = {}
     for r in (races or []):
         races_by_date_14d.setdefault(r.race_date, []).append(r)
@@ -3000,6 +3054,11 @@ def build_14day_schedule(
                     "adaptive_deload_recommended": False,
                 },
             }
+            lr_context = long_run_context(d, periodization)
+            if lr_context is not None:
+                apply_long_run(
+                    sim_state, d, lr_context, reference_from_history(daily_max_run_hist, d, lr_context["race_dates"])
+                )
             sim_today_m = {
                 "date": d.isoformat(),
                 "state_tag": "NORMAL",
@@ -3025,6 +3084,7 @@ def build_14day_schedule(
                     sim_yesterday_run_km,
                     sim_prev_spike_ratio,
                     float(getattr(sim_cfg, "single_session_spike_min_km", 10.0)),
+                    recent_disruption=sim_last_disruption is not None and (d - sim_last_disruption).days <= 27,
                 ),
                 "heavy_strength_yesterday": bool(i == 1 and today.isoformat() in set(getattr(sim_cfg, "strength_completed_dates", None) or [])),
                 "pa_hr_valid_pct": None,
@@ -3145,6 +3205,8 @@ def build_14day_schedule(
             )
 
         # Advance RTR & Post-Race Recovery gates for next simulated day (i + 1)
+        if sim_rtr_active or sim_pr_active:
+            sim_last_disruption = d
         if sim_rtr_active:
             if sim_rtr_day < sim_rtr_total:
                 sim_rtr_day += 1
@@ -3328,6 +3390,7 @@ def build_training_calendar(
     sim_tss_hist, sim_hi_km_hist, sim_run_km_hist = _init_sim_load_histories(today, acts_by_day, zones_info)
     sim_consec_hard = 0
     sim_prev_spike_ratio = 0.0
+    sim_last_disruption = last_break_disruption(eff_dm)
     for back in range(7, 0, -1):
         d_prev = today - timedelta(days=back)
         l_m = m_m = h_m = 0.0
@@ -3445,6 +3508,11 @@ def build_training_calendar(
                     "adaptive_deload_recommended": False,
                 },
             }
+            lr_context = long_run_context(d, periodization)
+            if lr_context is not None:
+                apply_long_run(
+                    sim_state, d, lr_context, reference_from_history(daily_max_run_hist, d, lr_context["race_dates"])
+                )
             sim_today_m = {
                 "date": d.isoformat(),
                 "state_tag": "NORMAL",
@@ -3470,6 +3538,7 @@ def build_training_calendar(
                     sim_yesterday_run_km,
                     sim_prev_spike_ratio,
                     float(getattr(sim_cfg, "single_session_spike_min_km", 10.0)),
+                    recent_disruption=sim_last_disruption is not None and (d - sim_last_disruption).days <= 27,
                 ),
                 "heavy_strength_yesterday": bool(i == 1 and today.isoformat() in set(getattr(sim_cfg, "strength_completed_dates", None) or [])),
                 "pa_hr_valid_pct": None,
@@ -3586,6 +3655,8 @@ def build_training_calendar(
                 else 0.0
             )
 
+        if sim_rtr_active or sim_pr_active:
+            sim_last_disruption = d
         if sim_rtr_active:
             if sim_rtr_day < sim_rtr_total:
                 sim_rtr_day += 1
