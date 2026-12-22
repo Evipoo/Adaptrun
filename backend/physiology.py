@@ -473,6 +473,8 @@ def compute_daily_metrics(
     vert_history: List[float] = []
     loss_history: List[float] = []
     run_km_history: List[float] = []
+    vol_7d_history: List[float] = []
+    active_run_days_prior = 0
     max_run_km_history: List[float] = []
     systemic_tss_history: List[float] = []
     hi_km_history: List[float] = []
@@ -698,6 +700,17 @@ def compute_daily_metrics(
         ctl_ramp_exceeded = ctl_ramp_7d > cfg.max_ctl_ramp_per_week
 
         vol_this_7d = sum(run_km_history[max(0, idx - 6): idx + 1])
+        vol_this_28d = sum(run_km_history[max(0, idx - 27): idx + 1])
+        raw_prior_365d_peak = max(vol_7d_history[max(0, idx - 393): max(0, idx - 28)], default=0.0)
+        if idx >= 35 and active_run_days_prior >= 28 and raw_prior_365d_peak > 0.0:
+            prior_365d_peak_wk_km = round(max(25.0, float(raw_prior_365d_peak)), 1)
+            chronic_capacity_ratio = round((vol_this_28d / 4.0) / prior_365d_peak_wk_km, 3)
+        else:
+            prior_365d_peak_wk_km = round(max(25.0, vol_this_28d / 4.0), 1)
+            chronic_capacity_ratio = 1.0
+        vol_7d_history.append(vol_this_7d)
+        if run_km > 0.0:
+            active_run_days_prior += 1
         vol_prev_7d = sum(run_km_history[max(0, idx - 13): max(0, idx - 6)]) if idx >= 7 else vol_this_7d
         vol_this_14d = sum(run_km_history[max(0, idx - 13): idx + 1])
         if idx >= 27:
@@ -969,6 +982,9 @@ def compute_daily_metrics(
             "last_long_race_gate_days": last_long_race.total_days if last_long_race else 0,
             "vol_7d_km": round(vol_this_7d, 1),
             "vol_14d_km": round(vol_this_14d, 1),
+            "vol_28d_km": round(vol_this_28d, 2),
+            "prior_365d_peak_wk_km": prior_365d_peak_wk_km,
+            "chronic_capacity_ratio": chronic_capacity_ratio,
             "prior_30d_max_run_km": round(prior_30d_max_run_km, 2),
             "today_max_run_km": round(today_max_run_km, 2),
             "long_run_spike_exceeded": long_run_spike_exceeded,

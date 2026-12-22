@@ -12,12 +12,71 @@ from __future__ import annotations
 
 import json
 import math
+import statistics
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 from .config import EngineConfig, RISK_TOLERANCE_PRESETS, normalize_risk_tolerance
 
 PRIORS_PATH = Path(__file__).resolve().parent / "priors" / "injury_risk_priors.json"
+
+_RISK_TOLERANCE_ALIASES = {
+    "ULTRA_CONSERVATIVE": "VERY_LOW",
+    "CONSERVATIVE": "LOW",
+    "BALANCED": "NORMAL",
+    "ASSERTIVE": "HIGH",
+    "AGGRESSIVE": "VERY_HIGH",
+}
+
+RISK_TOLERANCE_VOLUME_PARAMS: Dict[str, dict] = {
+    "VERY_LOW": {
+        "operating_ceiling_ratio": 0.88,
+        "frandsen_max_ratio": 1.08,
+        "lambda_risk": 2.60,
+        "max_weekly_ramp_pct": 0.05,
+        "k2_deload_trigger": 1.72,
+        "max_build_streak": 3,
+    },
+    "LOW": {
+        "operating_ceiling_ratio": 0.88,
+        "frandsen_max_ratio": 1.10,
+        "lambda_risk": 2.00,
+        "max_weekly_ramp_pct": 0.065,
+        "k2_deload_trigger": 1.80,
+        "max_build_streak": 4,
+    },
+    "NORMAL": {
+        "operating_ceiling_ratio": 0.88,
+        "frandsen_max_ratio": 1.15,
+        "lambda_risk": 1.45,
+        "max_weekly_ramp_pct": 0.08,
+        "k2_deload_trigger": 1.88,
+        "max_build_streak": 4,
+    },
+    "HIGH": {
+        "operating_ceiling_ratio": 0.88,
+        "frandsen_max_ratio": 1.18,
+        "lambda_risk": 1.05,
+        "max_weekly_ramp_pct": 0.10,
+        "k2_deload_trigger": 1.94,
+        "max_build_streak": 5,
+    },
+    "VERY_HIGH": {
+        "operating_ceiling_ratio": 0.88,
+        "frandsen_max_ratio": 1.22,
+        "lambda_risk": 0.75,
+        "max_weekly_ramp_pct": 0.12,
+        "k2_deload_trigger": 1.97,
+        "max_build_streak": 6,
+    },
+}
+
+
+def risk_tolerance_volume_params(risk_tolerance: Optional[str]) -> dict:
+    """Return Phase 5 volume-efficiency parameters for a risk_tolerance preset or alias."""
+    raw = str(risk_tolerance or "NORMAL").strip().upper().replace("-", "_").replace(" ", "_")
+    key = normalize_risk_tolerance(_RISK_TOLERANCE_ALIASES.get(raw, raw))
+    return dict(RISK_TOLERANCE_VOLUME_PARAMS[key])
 
 QUALITY_TYPES = frozenset({
     "THRESHOLD",
@@ -51,6 +110,11 @@ def _sigmoid(x: float) -> float:
     if x <= -35.0:
         return 1e-15
     return 1.0 / (1.0 + math.exp(-x))
+
+
+def _logit(p: float) -> float:
+    pc = _clamp(float(p), 1e-6, 1.0 - 1e-6)
+    return math.log(pc / (1.0 - pc))
 
 
 def _interp_frandsen_log_odds(spike_ratio: float, knots: list) -> float:
@@ -265,6 +329,19 @@ def evaluate_injury_risk(
             f"{(vol_ramp_f - 1.0) * 100.0:+.0f}% vs prior 14d",
         )
 
+    # 2b-ii. Chronic tissue-capacity guardrail (prevents ratio-only Goodhart compounding)
+    chronic_cap_raw = today_metrics.get("chronic_capacity_ratio")
+    if chronic_cap_raw is not None and "chronic_capacity_ratio" in feats:
+        chronic_cap_f = max(0.0, float(chronic_cap_raw))
+        spec = feats["chronic_capacity_ratio"]
+        _add(
+            "chronic_capacity_ratio",
+            spec["label"],
+            spec["domain"],
+            _feature_delta(spec, chronic_cap_f),
+            f"{chronic_cap_f:.2f}x 365d weekly peak",
+        )
+
     # 2c. Subjective wellness distress
     subj_score = _subjective_score_from_metrics(today_metrics, cfg)
     if subj_score > 0.0:
@@ -384,10 +461,34 @@ def evaluate_injury_risk(
             f"NM load {prev_nm:.1f} in last 24h",
         )
 
-    # 3. Combine into calibrated probability & marginal driver % impacts
+    # 3. Combine into calibrated probability, inverse-logit load budget & marginal driver % impacts
     logit = base_log_odds + sum(c["delta_logit"] for c in contributions)
     prob_7d = _sigmoid(logit)
     risk_pct = round(prob_7d * 100.0, 1)
+
+    vol_params = RISK_TOLERANCE_VOLUME_PARAMS[tol_key]
+    p_op = _clamp((caution_pct * float(vol_params["operating_ceiling_ratio"])) / 100.0, 0.11, 0.90)
+    total_logit_budget = round(max(0.0, _logit(p_op) - base_log_odds), 3)
+    exogenous_logit_spent = round(
+        sum(c["delta_logit"] for c in contributions if c["domain"] != "load"),
+        3,
+    )
+    current_load_logit_spent = round(
+        sum(c["delta_logit"] for c in contributions if c["domain"] == "load"),
+        3,
+    )
+    remaining_load_logit_budget = (
+        0.0
+        if hard_override
+        else round(max(0.0, total_logit_budget - exogenous_logit_spent - current_load_logit_spent), 3)
+    )
+    load_budget = {
+        "operating_ceiling_pct": round(p_op * 100.0, 1),
+        "total_logit_budget": total_logit_budget,
+        "exogenous_logit_spent": exogenous_logit_spent,
+        "current_load_logit_spent": current_load_logit_spent,
+        "remaining_load_logit_budget": remaining_load_logit_budget,
+    }
 
     drivers: List[dict] = []
     for c in contributions:
@@ -448,7 +549,136 @@ def evaluate_injury_risk(
         "caution_threshold_pct": caution_pct,
         "rest_threshold_pct": rest_pct,
         "limited_biometrics": limited_biometrics,
+        "load_budget": load_budget,
         "drivers": drivers[:6],
         "triggers": triggers,
         "notes": notes[:5],
+    }
+
+
+def compute_load_risk_budget(
+    today_metrics: dict,
+    recent_metrics: Optional[List[dict]],
+    cfg: EngineConfig,
+    *,
+    planned_type: Optional[str] = None,
+) -> dict:
+    """Invert active risk_tolerance operating ceiling into controllable load log-odds budget."""
+    ir = evaluate_injury_risk(today_metrics, recent_metrics, cfg, planned_type=planned_type)
+    return {
+        **ir["load_budget"],
+        "risk_tolerance": ir["risk_tolerance"],
+        "risk_pct": ir["risk_pct"],
+        "caution_threshold_pct": ir["caution_threshold_pct"],
+        "hard_override": ir["hard_override"],
+    }
+
+
+def evaluate_post_action_injury_risk(
+    base_metrics: dict,
+    recent_metrics: Optional[List[dict]],
+    cfg: EngineConfig,
+    *,
+    action_km: float,
+    action_tss: float,
+    action_hi_km: float = 0.0,
+    action_mech: Optional[float] = None,
+    prior_30d_max_km: float = 0.0,
+    tss_hist_7d: Sequence[float] = (),
+    hi_km_hist_7d: Sequence[float] = (),
+    run_km_hist_28d: Sequence[float] = (),
+    mech_hist_21d: Sequence[float] = (),
+    consec_hard_prev: int = 0,
+    planned_type: Optional[str] = None,
+) -> dict:
+    """Evaluate pre- vs. post-action 7-day injury risk and volume efficiency (km / +1% risk)."""
+    km = max(0.0, float(action_km))
+    tss = max(0.0, float(action_tss))
+    hi_km = max(0.0, float(action_hi_km))
+    pre_ir = evaluate_injury_risk(base_metrics, recent_metrics, cfg, planned_type=planned_type)
+
+    post_m = dict(base_metrics)
+    spike_min_km = float(getattr(cfg, "single_session_spike_min_km", 10.0))
+    prior_max = max(0.0, float(prior_30d_max_km or base_metrics.get("prior_30d_max_run_km") or 0.0))
+    if prior_max > 0.0 and km > spike_min_km:
+        cur_spike = round(km / prior_max, 3)
+    elif km > 0.0:
+        cur_spike = 1.0
+    else:
+        cur_spike = 0.0
+    prev_spike = float(base_metrics.get("single_session_spike_ratio") or 0.0)
+    post_m["single_session_spike_ratio"] = cur_spike
+    post_m["recent_spike_ratio"] = round(max(cur_spike, prev_spike), 3)
+
+    if tss_hist_7d:
+        loads_7d = tuple(float(x) for x in tss_hist_7d)[-6:] + (tss,)
+        if sum(1 for x in loads_7d if x > 0.0) >= 3:
+            post_m["foster_monotony_7d"] = round(
+                min(10.0, statistics.mean(loads_7d) / max(statistics.stdev(loads_7d), 1.0)),
+                2,
+            )
+        else:
+            post_m["foster_monotony_7d"] = 0.0
+
+    if run_km_hist_28d:
+        run_28 = tuple(float(x) for x in run_km_hist_28d)[-27:] + (km,)
+        vol_7d = sum(run_28[-7:])
+        if hi_km_hist_7d:
+            hi_7 = tuple(float(x) for x in hi_km_hist_7d)[-6:] + (hi_km,)
+            post_m["high_intensity_share_7d"] = (
+                round(max(0.0, min(1.0, sum(hi_7) / max(vol_7d, 1.0))), 3)
+                if vol_7d >= 5.0
+                else 0.0
+            )
+        low_vol_floor = float(getattr(cfg, "vol_ramp_low_vol_floor_km", 20.0))
+        if len(run_28) >= 28:
+            vol_14d = sum(run_28[-14:])
+            prior_slice = run_28[-28:-14]
+            prior_14d = sum(prior_slice)
+            prior_active_days = sum(1 for x in prior_slice if x > 0.0)
+            if vol_7d > low_vol_floor and prior_14d >= low_vol_floor and prior_active_days >= 6:
+                post_m["vol_ramp_2w_ratio"] = round(vol_14d / max(prior_14d, 1.0), 3)
+            else:
+                post_m["vol_ramp_2w_ratio"] = 1.0
+        peak_wk = float(base_metrics.get("prior_365d_peak_wk_km") or 0.0)
+        if peak_wk > 0.0:
+            post_m["chronic_capacity_ratio"] = round((sum(run_28) / 4.0) / max(25.0, peak_wk), 3)
+    elif hi_km_hist_7d:
+        base_v7 = float(base_metrics.get("vol_7d_km") or 0.0) + km
+        hi_7 = tuple(float(x) for x in hi_km_hist_7d)[-6:] + (hi_km,)
+        if base_v7 >= 5.0:
+            post_m["high_intensity_share_7d"] = round(max(0.0, min(1.0, sum(hi_7) / max(base_v7, 1.0))), 3)
+
+    if mech_hist_21d:
+        eff_mech = float(action_mech) if action_mech is not None else (km * 4.5)
+        mech_seq = tuple(float(x) for x in mech_hist_21d)[-27:] + (eff_mech,)
+        mech_acute = sum(mech_seq[-7:]) / max(1, min(7, len(mech_seq)))
+        prior_m = mech_seq[-28:-7] if len(mech_seq) > 7 else mech_seq
+        mech_floor = float(getattr(cfg, "mechanical_chronic_floor", 18.0))
+        mech_chronic = max(mech_floor, sum(prior_m) / max(1, len(prior_m)))
+        post_m["mech_acwr"] = round(mech_acute / max(mech_chronic, 1.0), 2)
+
+    is_hard = (
+        hi_km >= 2.0
+        or tss >= 75.0
+        or (planned_type is not None and str(planned_type).upper() in QUALITY_TYPES)
+    )
+    post_m["consecutive_hard_days"] = (int(consec_hard_prev) + 1) if is_hard else 0
+
+    post_ir = evaluate_injury_risk(post_m, recent_metrics, cfg, planned_type=planned_type)
+    pre_pct = float(pre_ir["risk_pct"])
+    post_pct = float(post_ir["risk_pct"])
+    delta_pct = round(post_pct - pre_pct, 2)
+    op_pct = float(post_ir["load_budget"]["operating_ceiling_pct"])
+    km_per_risk = round(km / max(0.25, max(0.0, delta_pct)), 2) if km > 0.0 else 0.0
+    within_budget = (post_pct <= op_pct) and (not bool(post_ir["hard_override"]))
+
+    return {
+        "pre_risk_pct": pre_pct,
+        "post_risk_pct": post_pct,
+        "delta_risk_pct": delta_pct,
+        "km_per_risk_pct": km_per_risk,
+        "operating_ceiling_pct": op_pct,
+        "within_budget": within_budget,
+        "post_eval": post_ir,
     }

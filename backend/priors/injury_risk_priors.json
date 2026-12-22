@@ -248,6 +248,17 @@
       "domain": "load",
       "label": "Systemic Load Ratio (ACWR)",
       "source": "lolli_2019+impellizzeri_2020_caution_only"
+    },
+    "chronic_capacity_ratio": {
+      "weight": 0.45,
+      "center": 1.12,
+      "scale": 0.15,
+      "excess_only": true,
+      "clip_min": 0.0,
+      "clip_max": 1.3,
+      "domain": "load",
+      "label": "Chronic Volume vs 365d Peak",
+      "source": "adaptrun_goodhart_guardrail"
     }
   }
 }
