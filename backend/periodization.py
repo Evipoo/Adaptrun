@@ -1,5 +1,6 @@
 import math
 import statistics
+from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
 from .config import EngineConfig, RISK_TOLERANCE_PRESETS, normalize_day_constraints, normalize_risk_tolerance, resolve_day_constraint
@@ -1508,52 +1509,96 @@ def pre_deload_baseline_km(daily_metrics: Optional[List[dict]], current_monday: 
     return None
 
 
-def single_missed_week_baseline_km(daily_metrics: Optional[List[dict]], current_monday: date) -> Optional[float]:
-    """When ONLY the latest completed Mon-Sun week was a non-injury/non-illness missed or very low week
-    (< 15.0 km or < 45% of prior 2-week mean) following two consistent, non-disrupted weeks (>= 15.0 km
-    each, neither < 45% of the other), returns the prior 2-week mean; otherwise None."""
-    weeks_km, disrupted = _completed_weeks(daily_metrics, current_monday, lookback_weeks=6)
-    latest_i = len(weeks_km) - 1
-    if latest_i < 2 or weeks_km[latest_i] < 0:
-        return None
-    w1 = weeks_km[latest_i - 1]
-    w2 = weeks_km[latest_i - 2]
-    if w1 < 15.0 or w2 < 15.0 or disrupted[latest_i - 1] or disrupted[latest_i - 2]:
-        return None
-    if min(w1, w2) < 0.45 * max(w1, w2):
-        return None
-    w1_deload = _is_deload_week(weeks_km, latest_i - 1)
-    w2_deload = _is_deload_week(weeks_km, latest_i - 2)
-    if w1_deload and not w2_deload:
-        ref_prior = w2
-    elif w2_deload and not w1_deload:
-        ref_prior = w1
-    else:
-        ref_prior = (w1 + w2) / 2.0
-    if not (weeks_km[latest_i] < 15.0 or weeks_km[latest_i] < 0.45 * ref_prior):
-        return None
+@dataclass(frozen=True)
+class ShortBreak:
+    """One week off running (7 days, or up to about 10 with adjacent rest), not caused by injury, illness or a race."""
+    start: date
+    end: date                # inclusive
+    pre_break_km: float      # weekly volume the planner was anchored to when the break began
 
-    # Require zero INJURY/ILLNESS/RTR/post-race days across the latest completed week
-    # (which also includes current_monday - 1 day).
-    by_date = {}
-    for m in (daily_metrics or []):
+
+def find_short_break(
+    daily_metrics: Optional[List[dict]],
+    today: date,
+    race_managed_days: Optional[set] = None,
+    lookback_days: int = 42,
+) -> Optional[ShortBreak]:
+    """Finds a recent 7-day window, on any weekday, at < 45% of the volume of the two consistent weeks before it.
+
+    Returns None for longer layoffs and when the window or the return contains injury, illness,
+    return-to-run or race days: those must re-anchor on reduced volume. Thresholds are planning heuristics.
+    """
+    by_date: Dict[date, dict] = {}
+    for m in daily_metrics or []:
         try:
-            by_date[date.fromisoformat(str(m["date"])[:10])] = m
+            d = date.fromisoformat(str(m["date"])[:10])
         except (KeyError, ValueError, TypeError):
             continue
-    latest_start = current_monday - timedelta(weeks=1)
-    for d_off in range(7):
-        row = by_date.get(latest_start + timedelta(days=d_off))
-        if row is None:
-            return None
-        if (
+        if d < today:
+            by_date[d] = m
+
+    def _km(start: date, n: int) -> Optional[float]:
+        rows = [by_date.get(start + timedelta(days=i)) for i in range(n)]
+        return None if None in rows else sum(float(r.get("run_km") or 0.0) for r in rows)
+
+    def _disrupted(d: date) -> bool:
+        row = by_date.get(d, {})
+        return (
             str(row.get("state_tag") or "").upper() in ("INJURY", "ILLNESS")
             or bool(row.get("rtr_gate_active"))
             or bool(row.get("post_race_recovery_active"))
-        ):
-            return None
+        )
 
-    return round(ref_prior, 1)
+    managed = race_managed_days or set()
+    found = []
+    for back in range(7, lookback_days + 1):
+        start = today - timedelta(days=back)
+        off_km, w1, w2 = _km(start, 7), _km(start - timedelta(days=7), 7), _km(start - timedelta(days=14), 7)
+        if off_km is None or w1 is None or w2 is None or min(w1, w2) < 15.0 or min(w1, w2) < 0.45 * max(w1, w2):
+            continue
+        ref = (w1 + w2) / 2.0
+        if off_km >= 0.45 * ref:
+            continue
+        if any(d in managed for d in (start + timedelta(days=i) for i in range(7))):
+            continue
+        if any(_disrupted(start + timedelta(days=i)) for i in range(back)):
+            continue
+        if any(sum(_disrupted(start - timedelta(days=k + i)) for i in range(1, 8)) >= 3 for k in (0, 7)):
+            continue
+        # A longer layoff leaves some 14-day window around the break nearly empty.
+        around = [_km(start - timedelta(days=k), 14) for k in range(8)]
+        if any(v is not None and v < 0.25 * 2.0 * ref for v in around):
+            continue
+        # Prefer a calendar week so the result does not shift from day to day, then the emptiest window.
+        found.append((start.weekday() != 0, round(off_km, 2), back, start))
+    if not found:
+        return None
+    start = min(found)[3]
+    before = [by_date[d] for d in sorted(by_date) if d < start]
+    return ShortBreak(start=start, end=start + timedelta(days=6), pre_break_km=_auto_anchor_km(before, start))
+
+
+def bridge_short_break(daily_metrics: List[dict], brk: ShortBreak) -> List[dict]:
+    """History with the break cut out and earlier days moved up a week, so it does not dilute volume averages."""
+    out = []
+    for m in daily_metrics:
+        d = date.fromisoformat(str(m["date"])[:10])
+        if d < brk.start:
+            out.append({**m, "date": (d + timedelta(days=7)).isoformat()})
+        elif d > brk.end:
+            out.append(m)
+    return out
+
+
+def _auto_anchor_km(daily_metrics: Optional[List[dict]], week_start: date, fallback_km: float = 25.0) -> float:
+    """Weekly volume to plan from at `week_start`: recent average, corrected for planned deloads and one-off dips."""
+    km = estimate_current_weekly_km(daily_metrics, fallback_km=fallback_km)
+    rebound_km = pre_deload_baseline_km(daily_metrics, week_start)
+    if rebound_km is None or rebound_km <= km:
+        rebound_km = robust_build_anchor_km(daily_metrics, week_start) if km >= 20.0 else None
+    if rebound_km is not None and rebound_km > km:
+        km = min(rebound_km, round(km * 1.25, 1))
+    return km
 
 
 def robust_build_anchor_km(daily_metrics: Optional[List[dict]], current_monday: date) -> Optional[float]:
@@ -1862,32 +1907,35 @@ def build_periodization_plan(
     )
     starting_anchor_source = "AUTO_28D"
     single_week_rebound_target_km: Optional[float] = None
+    hold_first_week = False
+    race_managed_days = _race_managed_days(relevant_races)
+    short_break = find_short_break(daily_metrics, today, race_managed_days)
     if current_weekly_km is not None:
         initial_km = max(15.0, float(current_weekly_km))
     elif starting_weekly_km_override is not None and float(starting_weekly_km_override) > 0:
         initial_km = round(max(15.0, min(150.0, float(starting_weekly_km_override))), 1)
         starting_anchor_source = "MANUAL_OVERRIDE"
     else:
-        initial_km = auto_detected_km
-        rebound_km = pre_deload_baseline_km(daily_metrics, monday)
-        if rebound_km is not None and rebound_km > initial_km:
-            # Last week was a planned deload: rebound to the pre-deload volume instead of anchoring
-            # on a 28-day average that the deload itself dragged down.
-            initial_km = min(rebound_km, round(initial_km * 1.25, 1))
-        else:
-            pre_break_km = single_missed_week_baseline_km(daily_metrics, monday)
-            if pre_break_km is not None:
-                step_in_km = round(max(20.0, pre_break_km * 0.85), 1)
-                if pre_break_km > initial_km:
-                    initial_km = max(initial_km, step_in_km)
+        initial_km = _auto_anchor_km(daily_metrics, monday, base_weekly_km or 25.0) if daily_metrics else auto_detected_km
+        if short_break is not None:
+            pre_break_km = short_break.pre_break_km
+            days_back = (monday - short_break.end).days - 1  # days between the break and this week
+            last_week_km = _completed_weeks(daily_metrics, monday, lookback_weeks=1)[0][0]
+            if days_back >= 11:
+                # Return finished: plan from history without the break, so it stops diluting the averages.
+                initial_km = max(
+                    initial_km,
+                    _auto_anchor_km(bridge_short_break(daily_metrics, short_break), monday, base_weekly_km or 25.0),
+                )
+            elif initial_km < pre_break_km:
+                starting_anchor_source = "SINGLE_WEEK_RETURN"
+                if days_back >= 4 and last_week_km >= 0.70 * pre_break_km:
+                    initial_km = pre_break_km  # second week back, after a completed step-in week
+                    hold_first_week = True
+                else:
+                    initial_km = max(initial_km, round(max(20.0, pre_break_km * 0.85), 1))
                     single_week_rebound_target_km = pre_break_km
-                    starting_anchor_source = "SINGLE_WEEK_RETURN"
-            elif initial_km >= 20.0:
-                # Prevent a planned deload still inside the 28-day window (Build W2/W3) or a sporadic
-                # missed-run week from dragging down the active build baseline.
-                robust_km = robust_build_anchor_km(daily_metrics, monday)
-                if robust_km is not None and robust_km > initial_km:
-                    initial_km = min(robust_km, round(initial_km * 1.25, 1))
+                    hold_first_week = True
 
     personal_tss_ratio = (
         round(max(4.5, min(11.0, float(tss_per_km))), 2)
@@ -1936,6 +1984,11 @@ def build_periodization_plan(
     strain_set = set(strain_days or [])
     history_strain = {d for d in strain_set if d < today}
     strained_today = today in strain_set
+    # Chronic load is held through a short break, and until it leaves the 7-day mean. Otherwise returning to
+    # the volume already absorbed before the break would register as overload.
+    hold_chronic = (
+        {short_break.start + timedelta(days=i) for i in range(13)} if short_break is not None else set()
+    )
     rec_state, rec_log = replay_history(
         logged_loads,
         until=today,
@@ -1944,10 +1997,11 @@ def build_periodization_plan(
         fallback_daily_load=(initial_km * personal_tss_ratio) / 7.0,
         strain_days=history_strain,
         athlete_recovery=athlete_recovery,
-        race_managed_days=_race_managed_days(relevant_races),
+        race_managed_days=race_managed_days,
+        hold_chronic_days=hold_chronic,
     )
     last_week = {monday - timedelta(days=i) for i in range(1, 8)}
-    step_up_first_week = last_week_supports_build_step(daily_metrics, monday) and not any(
+    step_up_first_week = not hold_first_week and last_week_supports_build_step(daily_metrics, monday) and not any(
         r["recovery"] for r in rec_log if r["date"] in last_week
     )
     logged_recovery = {r["date"]: r for r in rec_log if r["date"] >= monday and r["recovery"]}
@@ -2216,7 +2270,11 @@ def build_periodization_plan(
                 if d == today:
                     state_today = rec_state
                 done_today = logged_loads.get(d, 0.0) if d == today else 0.0
-                rec_state = absorb_load(rec_state, done_today or normal_km * weights[i] * mult * personal_tss_ratio)
+                rec_state = absorb_load(
+                    rec_state,
+                    done_today or normal_km * weights[i] * mult * personal_tss_ratio,
+                    hold_chronic=d in hold_chronic,
+                )
             week_share += weights[i] * mult
 
         base_phase = phase

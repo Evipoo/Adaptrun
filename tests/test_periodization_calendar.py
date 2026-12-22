@@ -1080,7 +1080,11 @@ def test_dashboard_race_day_projection_not_slower_with_gpx_and_zero_28d_volume(t
 
 
 def test_single_week_break_volume_recovery_and_guards():
-    from backend.periodization import single_missed_week_baseline_km
+    from backend.periodization import find_short_break
+
+    def _pre_break_km(rows):
+        brk = find_short_break(rows, mon)
+        return brk.pre_break_km if brk else None
 
     mon = date(2026, 6, 1)  # Monday
     race = RaceGoal(
@@ -1111,7 +1115,7 @@ def test_single_week_break_volume_recovery_and_guards():
 
     # 1. Single 0 km missed week after [60, 60, 60] -> Week 0 == 51.0, Week 1 == 60.0, Week 2 > 60.0, peak preserved
     dm_single = _make_weeks([60.0, 60.0, 60.0, 0.0])
-    assert single_missed_week_baseline_km(dm_single, mon) == 60.0
+    assert _pre_break_km(dm_single) == 60.0
     plan_single = build_periodization_plan([race], horizon_weeks=20, daily_metrics=dm_single, today=mon)
     assert plan_single["starting_anchor_source"] == "SINGLE_WEEK_RETURN"
     assert plan_single["starting_weekly_km"] == 51.0
@@ -1126,7 +1130,7 @@ def test_single_week_break_volume_recovery_and_guards():
 
     # 2. Two consecutive 0 km weeks -> multi-week layoff, no rebound
     dm_multi = _make_weeks([60.0, 60.0, 0.0, 0.0])
-    assert single_missed_week_baseline_km(dm_multi, mon) is None
+    assert _pre_break_km(dm_multi) is None
     plan_multi = build_periodization_plan([race], horizon_weeks=20, daily_metrics=dm_multi, today=mon)
     assert plan_multi["starting_anchor_source"] == "AUTO_28D"
     assert plan_multi["weeks"][0]["target_km"] == 30.0
@@ -1140,7 +1144,7 @@ def test_single_week_break_volume_recovery_and_guards():
         {6: {"post_race_recovery_active": True}},
     ):
         dm_blocked = _make_weeks([60.0, 60.0, 60.0, 0.0], last_week_overrides=override)
-        assert single_missed_week_baseline_km(dm_blocked, mon) is None
+        assert _pre_break_km(dm_blocked) is None
         plan_blocked = build_periodization_plan([race], horizon_weeks=20, daily_metrics=dm_blocked, today=mon)
         assert plan_blocked["starting_anchor_source"] == "AUTO_28D"
 
@@ -1192,17 +1196,18 @@ def test_single_week_break_volume_recovery_and_guards():
     # 7. Planned deload in W-3 does not dilute pre_break_km baseline
     # W-5=40, W-4=42, W-3=30 (73% deload), W-2=40, W-1=6 (missed week)
     dm_deload_then_break = _make_weeks([40.0, 42.0, 30.0, 40.0, 6.0])
-    assert single_missed_week_baseline_km(dm_deload_then_break, mon) == 40.0
+    # The baseline is what the planner used before the break: the best recent non-deload week.
+    assert _pre_break_km(dm_deload_then_break) == 42.0
     plan_deload_break = build_periodization_plan([race], horizon_weeks=20, daily_metrics=dm_deload_then_break, today=mon)
     assert plan_deload_break["starting_anchor_source"] == "SINGLE_WEEK_RETURN"
-    assert plan_deload_break["weeks"][0]["target_km"] == 34.0
-    assert plan_deload_break["weeks"][1]["target_km"] == 40.0
+    assert plan_deload_break["weeks"][0]["target_km"] == 35.7
+    assert plan_deload_break["weeks"][1]["target_km"] == 42.0
 
-    # 8. Partial missed week where step_in_km <= auto_detected_km < pre_break_km still rebounds Week 1
-    # W-4=50, W-3=34, W-2=36, W-1=6 -> avg_28d=31.5, pre_break=35.0, step_in=29.8 <= 31.5
+    # 8. Uneven weeks before the break: baseline is the pre-break average (40.0), not the last two weeks
+    # W-4=50, W-3=34, W-2=36, W-1=6
     dm_partial_break = _make_weeks([50.0, 34.0, 36.0, 6.0])
-    assert single_missed_week_baseline_km(dm_partial_break, mon) == 35.0
+    assert _pre_break_km(dm_partial_break) == 40.0
     plan_partial = build_periodization_plan([race], horizon_weeks=20, daily_metrics=dm_partial_break, today=mon)
     assert plan_partial["starting_anchor_source"] == "SINGLE_WEEK_RETURN"
-    assert plan_partial["weeks"][0]["target_km"] == 31.5  # never drops below auto_detected_km
-    assert plan_partial["weeks"][1]["target_km"] == 35.0  # rebounds to 100% pre_break_km
+    assert plan_partial["weeks"][0]["target_km"] == 34.0
+    assert plan_partial["weeks"][1]["target_km"] == 40.0
