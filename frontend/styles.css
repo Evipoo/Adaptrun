@@ -386,6 +386,7 @@ main {
   margin-bottom: 18px;
   font-size: 0.9rem;
 }
+.banner-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 
 .hero-card {
   background: linear-gradient(145deg, #3f4c2b 0%, #2b351e 55%, #252e1a 100%);

@@ -329,47 +329,6 @@ def step_busso_week(state: dict, weekly_tss: float, priors: Optional[dict] = Non
     return cur
 
 
-def compute_adaptive_deload_multiplier(
-    busso_k2_ratio: float,
-    risk_tolerance: str = "balanced",
-    priors: Optional[dict] = None,
-) -> float:
-    """Compute risk-bounded adaptive deload multiplier in [0.72, 0.84].
-
-    Higher accumulated fatigue-gain (`busso_k2_ratio`) or more conservative
-    `risk_tolerance` yields a deeper deload (lower multiplier).
-    """
-    pr = priors if priors is not None else load_busso_emig_priors()
-    d = pr["deload"]
-    b = pr["busso"]
-    rt = _normalize_risk_tolerance(risk_tolerance)
-    rt_offset = float(d["risk_tolerance_offsets"].get(rt, 0.0))
-    ratio_excess = float(busso_k2_ratio) - float(b["k2_ratio_ref"])
-    raw = float(d["base_mult"]) + rt_offset - float(d["k2_sensitivity"]) * ratio_excess
-    return round(_clamp(raw, float(d["min_mult"]), float(d["max_mult"])), 3)
-
-
-def compute_busso_build_modulation(
-    busso_k2_ratio: float,
-    risk_tolerance: str = "balanced",
-    priors: Optional[dict] = None,
-) -> float:
-    """Modulate weekly build step in [0.65, 1.05] from Busso fatigue-gain ratio."""
-    pr = priors if priors is not None else load_busso_emig_priors()
-    rt = _normalize_risk_tolerance(risk_tolerance)
-    rt_adj = {
-        "ultra_conservative": -0.14,
-        "conservative": -0.07,
-        "balanced": 0.0,
-        "assertive": 0.04,
-        "aggressive": 0.07,
-    }.get(rt, 0.0)
-    ref = float(pr["busso"]["k2_ratio_ref"])
-    excess = max(-0.15, float(busso_k2_ratio) - ref)
-    mod = 1.0 + rt_adj - 0.55 * excess
-    return round(_clamp(mod, 0.65, 1.05), 3)
-
-
 def _eval_taper_candidate(
     multipliers: Sequence[float],
     peak_weekly_tss: float,

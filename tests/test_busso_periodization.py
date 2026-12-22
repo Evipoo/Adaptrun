@@ -8,7 +8,7 @@ from backend.models import RaceGoal
 from backend.periodization import build_periodization_plan
 
 
-def test_busso_metadata_and_optimizer_model_present():
+def test_busso_metadata_and_plan_model_present():
     today = date(2026, 3, 2)
     race = RaceGoal(
         race_id="b_mar",
@@ -18,35 +18,13 @@ def test_busso_metadata_and_optimizer_model_present():
         priority="A",
     )
     plan = build_periodization_plan([race], horizon_weeks=24, current_weekly_km=45.0, today=today)
-    assert plan["optimizer_model"] == "busso_2003"
+    assert plan["taper_model"] == "busso_2003"
     assert plan["risk_tolerance"] == "NORMAL"
     for wk in plan["weeks"]:
         assert "busso_k2_ratio" in wk and wk["busso_k2_ratio"] >= 1.0
         assert "busso_performance_index" in wk
-        assert "busso_rationale" in wk and len(wk["busso_rationale"]) > 5
-        assert wk["optimizer_mode"] in ("build", "deload", "taper", "race", "recovery")
-
-
-def test_adaptive_deload_responds_to_risk_tolerance():
-    today = date(2026, 3, 2)
-    race = RaceGoal(
-        race_id="rt_mar",
-        name="RT Marathon",
-        race_date=today + timedelta(weeks=18),
-        distance_km=42.2,
-        priority="A",
-    )
-    p_cons = build_periodization_plan(
-        [race], horizon_weeks=20, current_weekly_km=55.0, today=today, risk_tolerance="ultra_conservative"
-    )
-    p_agg = build_periodization_plan(
-        [race], horizon_weeks=20, current_weekly_km=55.0, today=today, risk_tolerance="aggressive"
-    )
-    d_cons = next(w for w in p_cons["weeks"] if w["optimizer_mode"] == "deload")
-    d_agg = next(w for w in p_agg["weeks"] if w["optimizer_mode"] == "deload")
-    assert 0.72 <= d_cons["busso_multiplier"] <= 0.84
-    assert 0.72 <= d_agg["busso_multiplier"] <= 0.84
-    assert d_cons["busso_multiplier"] < d_agg["busso_multiplier"]
+        assert "plan_rationale" in wk and len(wk["plan_rationale"]) > 5
+        assert wk["plan_mode"] in ("build", "recovery", "taper", "race", "post_race")
 
 
 def test_busso_horizon_invariance_including_busso_fields():
@@ -78,7 +56,7 @@ def test_optimized_taper_uses_busso_multipliers():
         elevation_gain_m=2200.0,
     )
     plan = build_periodization_plan([race], horizon_weeks=22, current_weekly_km=60.0, today=today)
-    taper_wks = [w for w in plan["weeks"] if w["optimizer_mode"] == "taper"]
+    taper_wks = [w for w in plan["weeks"] if w["plan_mode"] == "taper"]
     assert len(taper_wks) == 3
     assert taper_wks[0]["target_km"] > taper_wks[1]["target_km"] > taper_wks[2]["target_km"]
-    assert all("Busso 3w taper" in w["busso_rationale"] for w in taper_wks)
+    assert all("Busso 3w taper" in w["plan_rationale"] for w in taper_wks)

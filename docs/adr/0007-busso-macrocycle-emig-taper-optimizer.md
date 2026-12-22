@@ -1,6 +1,6 @@
 # ADR-0007: Busso (2003) Macrocycle Optimizer & Emig–Peltonen (2020) Endurance Projection
 
-- **Status:** Accepted
+- **Status:** Accepted; its deload and build-modulation decisions are superseded by ADR-0008. The taper search and race-day projection still apply.
 - **Date:** 2026-12-22
 - **Related:** ADR-0004 (Probabilistic Injury-Risk Model), ADR-0005 (Chained 7-Day Beam-Search MPC), ADR-0006 (Progression Memory, $D'$ Sizing & Assessments)
 

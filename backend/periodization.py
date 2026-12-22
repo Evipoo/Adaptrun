@@ -22,16 +22,30 @@ from .physiology import (
     compute_heat_acclimation,
     get_active_quality_tss_modifier,
     compute_rep_split_debrief,
+    compute_strain_days,
 )
 from .macrocycle_optimizer import (
-    compute_adaptive_deload_multiplier,
-    compute_busso_build_modulation,
     compute_emig_endurance_factor,
     optimize_taper_multipliers,
     seed_busso_state_from_metrics,
     steady_state_busso_state,
     step_busso_day_state,
     step_busso_week,
+)
+from .recovery import (
+    MANUAL_RECOVERY_DAYS,
+    PLATEAU_NOTICE_DAYS,
+    PROLONGED_RECOVERY_DAYS,
+    STRAIN_FORECAST_DAYS,
+    SUGGESTED_MULT,
+    UNIFORM_WEEK,
+    absorb_load,
+    daily_run_loads,
+    days_since_low_load,
+    debt_limit,
+    decide_day,
+    replay_history,
+    week_load_weights,
 )
 
 DEFAULT_WEEKLY_SCHEDULE = {
@@ -258,19 +272,21 @@ def assemble_adaptation_bundle(
 ) -> dict:
     """Single-source periodization + state-vector + daily adaptation assembly shared by API & scheduler."""
     req_mod = (modality or cfg_snap.training_modality or "HYBRID").upper()
-    periodization = build_periodization_plan(
-        races,
-        horizon_weeks=horizon_weeks,
-        daily_metrics=metrics,
-        max_volume_ramp_pct=float(getattr(cfg_snap, "macrocycle_ramp_pct", 0.08)),
-        compliance_throttle=adherence["compliance_throttle"],
-        max_ctl_ramp_per_week=cfg_snap.max_ctl_ramp_per_week,
-        weekly_time_budget_km=compute_weekly_time_budget_km(cfg_snap, zones),
-        starting_weekly_km_override=cfg_snap.starting_weekly_km_override,
-        today=today,
-        max_weekly_run_hours=cfg_snap.max_weekly_run_hours,
-        risk_tolerance=getattr(cfg_snap, "risk_tolerance", "balanced"),
-    )
+    plan_args = {
+        "races": races,
+        "horizon_weeks": horizon_weeks,
+        "daily_metrics": metrics,
+        "max_volume_ramp_pct": float(getattr(cfg_snap, "macrocycle_ramp_pct", 0.08)),
+        "compliance_throttle": adherence["compliance_throttle"],
+        "max_ctl_ramp_per_week": cfg_snap.max_ctl_ramp_per_week,
+        "weekly_time_budget_km": compute_weekly_time_budget_km(cfg_snap, zones),
+        "starting_weekly_km_override": cfg_snap.starting_weekly_km_override,
+        "today": today,
+        "max_weekly_run_hours": cfg_snap.max_weekly_run_hours,
+        "risk_tolerance": getattr(cfg_snap, "risk_tolerance", "balanced"),
+        **recovery_inputs(metrics, cfg_snap),
+    }
+    periodization = build_periodization_plan(**plan_args)
     primary_race = get_primary_upcoming_race(races, today=today)
     target_dist = float(primary_race.distance_km) if primary_race is not None else 21.1
     active_phase = periodization["active_phase"]
@@ -301,6 +317,13 @@ def assemble_adaptation_bundle(
         and float(a.duration_min or 0.0) > 0
         and not str(a.activity_id or "").startswith("rpe_")
     ]
+    plateau_notice = build_plateau_notice(
+        periodization,
+        rebuild=lambda offer: build_periodization_plan(**{**plan_args, "athlete_recovery": offer}),
+        today=today,
+        dismissed_until=cfg_snap.plateau_notice_dismissed_until,
+        ran_today=bool(today_runs),
+    )
     metrics_upto = [m for m in (metrics or []) if str(m.get("date") or "")[:10] <= today.isoformat()]
     eff_metrics = metrics_upto if metrics_upto else (metrics or [])
     today_m_row = eff_metrics[-1] if eff_metrics else {}
@@ -409,6 +432,7 @@ def assemble_adaptation_bundle(
         "primary_race": primary_race,
         "target_dist": target_dist,
         "active_phase": active_phase,
+        "plateau_notice": plateau_notice,
         "active_week_km": active_week_km,
         "active_week_vert": active_week_vert,
         "active_week_loss": active_week_loss,
@@ -1459,25 +1483,19 @@ def _is_deload_week(weeks_km: List[float], i: int) -> bool:
     return ref >= 15.0 and (0.45 * ref) <= weeks_km[i] <= (0.85 * ref)
 
 
-def estimate_cycle_position(daily_metrics: Optional[List[dict]], current_monday: date, lookback_weeks: int = 6) -> int:
-    """
-    Returns how many consecutive completed build weeks (0..3) precede `current_monday` since the
-    athlete's last deload / disruption week, so the 3:1 cycle is anchored to logged history instead
-    of restarting at "build week 1" every time the plan is rebuilt.
-    Weeks containing >= 3 INJURY/ILLNESS/return-to-run/post-race days or a layoff (<45% prior volume) also reset the cycle.
-    Returns 0 when fewer than 3 completed weeks of history are available.
-    """
-    weeks_km, disrupted = _completed_weeks(daily_metrics, current_monday, lookback_weeks)
+def last_week_supports_build_step(daily_metrics: Optional[List[dict]], current_monday: date) -> bool:
+    """True when this week may step up from last week's volume: at least 3 completed weeks are logged and
+    the latest was not a cutback, layoff, injury/illness, return-to-run or post-race week."""
+    weeks_km, disrupted = _completed_weeks(daily_metrics, current_monday, lookback_weeks=6)
     if sum(1 for v in weeks_km if v >= 0) < 3:
-        return 0
-    count = 0
-    for i in range(len(weeks_km) - 1, -1, -1):
-        ref_i = ((weeks_km[i - 1] + weeks_km[i - 2]) / 2.0) if (i >= 2 and weeks_km[i - 1] >= 0 and weeks_km[i - 2] >= 0) else 0.0
-        is_layoff_wk = (ref_i >= 15.0 and weeks_km[i] < 0.45 * ref_i)
-        if weeks_km[i] < 0 or disrupted[i] or _is_deload_week(weeks_km, i) or is_layoff_wk:
-            break
-        count += 1
-    return min(3, count)
+        return False
+    i = len(weeks_km) - 1
+    if weeks_km[i] < 0 or disrupted[i] or _is_deload_week(weeks_km, i):
+        return False
+    if i >= 2 and weeks_km[i - 1] >= 0 and weeks_km[i - 2] >= 0:
+        ref = (weeks_km[i - 1] + weeks_km[i - 2]) / 2.0
+        return not (ref >= 15.0 and weeks_km[i] < 0.45 * ref)
+    return True
 
 
 def pre_deload_baseline_km(daily_metrics: Optional[List[dict]], current_monday: date) -> Optional[float]:
@@ -1641,6 +1659,14 @@ def _peak_km_target_for_race(
     return round(max(s, peak), 1)
 
 
+def day_phase_label(week: dict, day: date) -> str:
+    """Phase for one day. Recovery can start or end mid-week, so `(Deload)` applies per day, not per week."""
+    if "recovery_days" not in week:
+        return str(week.get("phase") or "")
+    base = str(week.get("base_phase") or week.get("phase") or "")
+    return f"{base} (Deload)" if day.isoformat() in week["recovery_days"] else base
+
+
 def get_week_context_for_date(
     target_day: date,
     periodization: Optional[dict],
@@ -1656,7 +1682,7 @@ def get_week_context_for_date(
         except (KeyError, ValueError, TypeError):
             continue
         if w_start <= target_day < (w_start + timedelta(days=7)):
-            return str(wk.get("phase") or fallback_phase), float(wk["target_km"]), float(wk.get("target_vert_m", 0.0))
+            return day_phase_label(wk, target_day) or fallback_phase, float(wk["target_km"]), float(wk.get("target_vert_m", 0.0))
     last_wk = periodization["weeks"][-1]
     return (
         str(last_wk.get("phase") or fallback_phase),
@@ -1687,6 +1713,68 @@ def get_prev_week_phase_for_date(
     return None
 
 
+_RECOVERY_REASONS = {
+    "LOAD_DEBT": "recent training has outpaced the load you are used to",
+    "STRAIN": "sustained strain detected",
+    "ATHLETE": "you accepted the suggested recovery",
+}
+
+
+def _race_managed_days(races: List[RaceGoal]) -> set:
+    """Days whose volume is set by race rules (taper, race week, post-race), so recovery cannot start there."""
+    out = set()
+    for r in races:
+        prio, dist = r.priority.upper(), float(r.distance_km)
+        if prio not in ("A", "B"):
+            continue
+        race_monday = r.race_date - timedelta(days=r.race_date.weekday())
+        ultra = dist > 65.0
+        before = (3 if ultra else 2) if prio == "A" else 0
+        after = (3 if ultra else 2) if prio == "A" else (2 if dist >= 50.0 else (1 if dist >= 40.0 else 0))
+        out.update(race_monday + timedelta(days=i) for i in range(-7 * before, 7 * (after + 1)))
+    return out
+
+
+def recovery_inputs(daily_metrics: List[dict], cfg_snap: EngineConfig) -> dict:
+    """Recovery arguments for `build_periodization_plan()`, shared by every caller so plans agree."""
+    return {
+        "strain_days": compute_strain_days(daily_metrics, cfg_snap),
+        "athlete_recovery": cfg_snap.athlete_recovery,
+        "day_load_weights": week_load_weights(cfg_snap),
+    }
+
+
+def build_plateau_notice(periodization: dict, rebuild, today: date, dismissed_until: str = "", ran_today: bool = False) -> Optional[dict]:
+    """Suggests a recovery week after a long steady stretch. Never changes the plan by itself.
+
+    `rebuild(athlete_recovery)` returns the plan that accepting the notice would produce.
+    """
+    status = periodization["recovery_status"]
+    since = status["days_since_low_load"]
+    week = periodization["weeks"][0]
+    if since is None or since < PLATEAU_NOTICE_DAYS or status["active"] or week["plan_mode"] != "build":
+        return None
+    if dismissed_until and today.isoformat() < dismissed_until:
+        return None
+    start = today + timedelta(days=1) if ran_today else today
+    offer = {"start": start.isoformat(), "end": (start + timedelta(days=MANUAL_RECOVERY_DAYS)).isoformat()}
+    preview = rebuild(offer)
+    pairs = [
+        {"start_date": a["start_date"], "current_km": a["target_km"], "suggested_km": b["target_km"]}
+        for a, b in zip(periodization["weeks"][:2], preview["weeks"][:2])
+        if b["target_km"] < a["target_km"]
+    ]
+    if not pairs:
+        return None
+    return {
+        "days_since_low_load": since,
+        "recovery": offer,
+        "days": MANUAL_RECOVERY_DAYS,
+        "multiplier": SUGGESTED_MULT,
+        "weeks": pairs,
+    }
+
+
 def build_periodization_plan(
     races: List[RaceGoal],
     horizon_weeks: int = 52,
@@ -1702,14 +1790,18 @@ def build_periodization_plan(
     today: Optional[date] = None,
     max_weekly_run_hours: Optional[float] = None,
     risk_tolerance: str = "NORMAL",
+    strain_days: Optional[List[date]] = None,
+    athlete_recovery: Optional[dict] = None,
+    day_load_weights: Optional[Tuple[float, ...]] = None,
 ) -> dict:
     """
-    Individualized Progressive 104-week Multi-Goal Periodization Engine (Phase 4 Busso Cutover).
+    Individualized Progressive 104-week Multi-Goal Periodization Engine.
     - Anchors Week 1 to actual 28-day rolling running volume (floored at 20.0 km),
       protected against deload-window drag and single-week dips.
     - Uses personal 60-day median `run_tss / run_km` (fallback 6.8) for weekly `target_tss`.
-    - Modulates build step size, adaptive deload depth (0.72-0.84x), and coordinate-search
-      taper multipliers via the pure-Python Busso (2003) variable dose-response optimizer.
+    - Starts recovery periods from recovery debt, observed strain (`strain_days`) or an athlete-accepted
+      plateau recovery, never from a count of weeks (ADR-0008).
+    - Uses the Busso (2003) coordinate search for taper multipliers only (ADR-0007).
     """
     today = today or date.today()
     monday = today - timedelta(days=today.weekday())
@@ -1823,7 +1915,6 @@ def build_periodization_plan(
         running_base_km = time_ceiling_km
         peak_reached_km = time_ceiling_km
         time_ceiling_capped = True
-    build_weeks_in_cycle = estimate_cycle_position(daily_metrics, monday)
     _rt_alias = {
         "ULTRA_CONSERVATIVE": "VERY_LOW",
         "CONSERVATIVE": "LOW",
@@ -1838,6 +1929,33 @@ def build_periodization_plan(
         if daily_metrics
         else steady_state_busso_state((initial_km * personal_tss_ratio) / 7.0)
     )
+    # Recovery state (ADR-0008): replay logged days, then keep stepping the same machine through planned days.
+    rec_limit = debt_limit(eff_risk_tolerance)
+    weights = day_load_weights or UNIFORM_WEEK
+    logged_loads = daily_run_loads(daily_metrics, personal_tss_ratio)
+    strain_set = set(strain_days or [])
+    history_strain = {d for d in strain_set if d < today}
+    strained_today = today in strain_set
+    rec_state, rec_log = replay_history(
+        logged_loads,
+        until=today,
+        limit=rec_limit,
+        floor=20.0 * personal_tss_ratio / 7.0,
+        fallback_daily_load=(initial_km * personal_tss_ratio) / 7.0,
+        strain_days=history_strain,
+        athlete_recovery=athlete_recovery,
+        race_managed_days=_race_managed_days(relevant_races),
+    )
+    last_week = {monday - timedelta(days=i) for i in range(1, 8)}
+    step_up_first_week = last_week_supports_build_step(daily_metrics, monday) and not any(
+        r["recovery"] for r in rec_log if r["date"] in last_week
+    )
+    logged_recovery = {r["date"]: r for r in rec_log if r["date"] >= monday and r["recovery"]}
+    forecast_strain_until = today
+    if strained_today:
+        # The detector cannot be forecast. Assume strain lasts a week in total, or 2 more days if longer already.
+        ran = rec_state.days_active(today - timedelta(days=1)) if rec_state.trigger == "STRAIN" else 0
+        forecast_strain_until = today + timedelta(days=max(2, STRAIN_FORECAST_DAYS - ran))
     taper_plan_by_a_race: Dict[int, dict] = {}
     pre_qual_base_by_week: Dict[int, float] = {}
     weeks = []
@@ -1894,24 +2012,26 @@ def build_periodization_plan(
         same_week_past_q = (w == 0 and 0 in qualifier_b_map and qualifier_b_map[0].race_date < today)
         next_a_idx = next_a_list[0] if next_a_list else None
         busso_k2_pre = float(busso_state.get("busso_k2_ratio", 1.0))
-        optimizer_mode = "build"
-        busso_multiplier: Optional[float] = None
-        busso_rationale = ""
+        plan_mode = "build"
+        volume_multiplier: Optional[float] = None
+        plan_rationale = ""
+        is_build_week = False
+        recovery_dates: List[date] = []
+        recovery_trigger: Optional[str] = None
         reset_cycle_busso = False
 
         is_deload = False
         if any(r.priority == "A" for r in w_races):
             phase = "Race Week (A)"
-            optimizer_mode = "race"
-            busso_multiplier = 0.50
+            plan_mode = "race"
+            volume_multiplier = 0.50
             target_km = round(peak_reached_km * 0.50, 1)
             focus = "Race execution, neuromuscular sharpness, full glycogen loading."
             key_sessions = "2x 20m easy + strides | A-Race Execution"
-            busso_rationale = f"Race week shakeout (k₂ {busso_k2_pre:.2f}×): sharpen freshness for execution."
-            build_weeks_in_cycle = 0
+            plan_rationale = f"Race week shakeout (k₂ {busso_k2_pre:.2f}×): sharpen freshness for execution."
         elif post_a or same_week_past_a:
             phase = "Post-Race Recovery"
-            optimizer_mode = "recovery"
+            plan_mode = "post_race"
             if same_week_past_a:
                 rec_len = 3 if float(a_race_week_map[0].distance_km) > 65.0 else 2
                 off = 1
@@ -1921,20 +2041,19 @@ def build_periodization_plan(
                 rec_mult = 0.35 if off == 1 else (0.55 if off == 2 else 0.72)
             else:
                 rec_mult = 0.42 if off == 1 else 0.62
-            busso_multiplier = rec_mult
+            volume_multiplier = rec_mult
             target_km = round(peak_reached_km * rec_mult, 1)
             focus = "Tissue repair, autonomic rebound, zero structured intensity."
             key_sessions = "Easy Z1-Z2 jogging / cross-training only"
-            busso_rationale = f"Post-race recovery step ({int(round(rec_mult * 100))}%, k₂ {busso_k2_pre:.2f}×)."
+            plan_rationale = f"Post-race recovery step ({int(round(rec_mult * 100))}%, k₂ {busso_k2_pre:.2f}×)."
             if not same_week_past_a and off == rec_len:
                 running_base_km = max(20.0, round(peak_reached_km * 0.72, 1))
                 peak_reached_km = running_base_km
                 start_km = running_base_km
                 reset_cycle_busso = True
-            build_weeks_in_cycle = 0
         elif weeks_to_a is not None and weeks_to_a <= taper_len:
             phase = "Taper"
-            optimizer_mode = "taper"
+            plan_mode = "taper"
             tp_key = next_a_idx if next_a_idx is not None else -1
             if tp_key not in taper_plan_by_a_race:
                 taper_plan_by_a_race[tp_key] = optimize_taper_multipliers(
@@ -1947,12 +2066,11 @@ def build_periodization_plan(
             tp = taper_plan_by_a_race[tp_key]
             taper_idx = max(0, min(len(tp["multipliers"]) - 1, taper_len - weeks_to_a))
             taper_mult = float(tp["multipliers"][taper_idx])
-            busso_multiplier = taper_mult
+            volume_multiplier = taper_mult
             target_km = round(peak_reached_km * taper_mult, 1)
             focus = "Reduce volume with intensity touchpoints to shed fatigue while retaining >=95% fitness."
             key_sessions = "Short Threshold touchpoint | Easy Z2 + Strides"
-            busso_rationale = str(tp["rationale"])
-            build_weeks_in_cycle = 0
+            plan_rationale = str(tp["rationale"])
         else:
             if weeks_to_a is not None:
                 # Distance-aware build urgency (still strictly bounded by CTL-coupled ramp_cap)
@@ -1989,7 +2107,7 @@ def build_periodization_plan(
                 phase = "General Base"
                 phase_step = ramp_cap * 0.75
                 phase_cap = cycle_peak_km
-                focus = "Build aerobic durability with 3:1 progressive wave loading."
+                focus = "Build aerobic durability, with recovery when accumulated load calls for it."
                 key_sessions = "Easy + Strides | Tempo Z3 | Long Run"
 
             has_b_race = any(r.priority == "B" for r in w_races)
@@ -2011,14 +2129,12 @@ def build_periodization_plan(
                 target_km = round(running_base_km * rec_mult, 1)
                 focus = f"Post-qualifier tissue repair ({q_race.name}, {q_race.distance_km:g} km); easy aerobic only before ultra peak."
                 key_sessions = "Easy Z1-Z2 recovery runs only"
-                build_weeks_in_cycle = 0
             elif w in qualifier_b_map:
                 pre_qual_base_by_week[w] = running_base_km
                 phase = "Qualifier Mini-Taper"
                 target_km = round(running_base_km * 0.72, 1)
                 focus = "Fresh legs for seeding qualifier / stepping-stone B-race without losing ultra aerobic base."
                 key_sessions = "2x Easy Z2 + Strides | Qualifier B-Race Execution"
-                build_weeks_in_cycle = 0
             elif post_qual_match is not None:
                 qw, q_off, q_rec_len, q_race = post_qual_match
                 pre_q_km = pre_qual_base_by_week.get(qw, running_base_km)
@@ -2034,36 +2150,26 @@ def build_periodization_plan(
                 if q_off == q_rec_len:
                     # Preserve >= 90% of pre-qualifier base for smooth handoff into ultra Peak / Specific
                     running_base_km = max(20.0, round(pre_q_km * 0.92, 1))
-                build_weeks_in_cycle = 0
             elif has_b_race:
                 phase = "B-Race Mini-Taper"
                 target_km = round(running_base_km * 0.78, 1)
                 key_sessions = "Easy Z2 + Strides | B-Race Effort"
-                build_weeks_in_cycle = 0
             elif (w - 1) in long_b_race_weeks:
                 is_deload = True
                 phase = "Post-B-Race Recovery"
                 target_km = round(running_base_km * 0.62, 1)
                 focus = "Post-stepping-stone race tissue repair (marathon/ultra B-race); easy aerobic only."
                 key_sessions = "Easy Z1-Z2 recovery runs only"
-                build_weeks_in_cycle = 0
-            elif build_weeks_in_cycle >= 3:
-                is_deload = True
-                optimizer_mode = "deload"
-                deload_mult = compute_adaptive_deload_multiplier(busso_k2_pre, eff_risk_tolerance)
-                busso_multiplier = deload_mult
-                phase = f"{phase} (Deload)"
-                target_km = round(running_base_km * deload_mult, 1)
-                busso_rationale = (
-                    f"Adaptive deload ({deload_mult:.2f}×): Busso fatigue-gain k₂ {busso_k2_pre:.2f}× "
-                    f"at {eff_risk_tolerance.replace('_', ' ')} risk setting."
-                )
-                # Resume next block at 100% of pre-deload running_base_km (no artificial 6% detraining decay)
-                build_weeks_in_cycle = 0
             else:
-                optimizer_mode = "build"
-                busso_mod = compute_busso_build_modulation(busso_k2_pre, eff_risk_tolerance)
-                if not compliance_throttle:
+                is_build_week = True
+                if w_start < today:
+                    monday_recovering = w_start in logged_recovery
+                else:
+                    monday_recovering = decide_day(
+                        rec_state, w_start, rec_limit, strained_today and w_start < forecast_strain_until, athlete_recovery
+                    ).active
+                # Hold volume while recovering and for the first week back, so load does not outrun adaptation again.
+                if not compliance_throttle and not monday_recovering:
                     if w == 1 and single_week_rebound_target_km is not None:
                         if (
                             time_ceiling_active
@@ -2072,9 +2178,8 @@ def build_periodization_plan(
                         ):
                             time_ceiling_capped = True
                         running_base_km = round(max(running_base_km, min(phase_cap, single_week_rebound_target_km)), 1)
-                    elif w > 0 or build_weeks_in_cycle > 0:
-                        eff_phase_step = phase_step * busso_mod
-                        step_km = max(running_base_km * eff_phase_step, 1.5 * ctl_ramp_scale * min(1.0, busso_mod))
+                    elif (w > 0 and not weeks[-1]["recovery_days"]) or (w == 0 and step_up_first_week):
+                        step_km = max(running_base_km * phase_step, 1.5 * ctl_ramp_scale)
                         max_allowed_step = max(running_base_km * ramp_cap, abs_step_cap)
                         next_km = running_base_km + min(step_km, max_allowed_step)
                         if time_ceiling_active and cycle_peak_km < uncapped_cycle_peak_km - 0.05 and next_km > phase_cap + 0.05:
@@ -2083,21 +2188,63 @@ def build_periodization_plan(
                 if time_ceiling_active and running_base_km > time_ceiling_km + 0.05:
                     running_base_km = time_ceiling_km
                     time_ceiling_capped = True
-                target_km = round(running_base_km, 1)
-                peak_reached_km = max(peak_reached_km, target_km)
-                busso_rationale = (
-                    f"Busso build step ({busso_mod:.2f}× mod, k₂ {busso_k2_pre:.2f}×) "
-                    f"bounded by CTL/risk cap."
+
+        # Step recovery state through the week. Race-managed weeks keep their own volume.
+        normal_km = running_base_km if is_build_week else target_km
+        week_share = 0.0
+        for i in range(7):
+            d = w_start + timedelta(days=i)
+            if d < today:
+                past = logged_recovery.get(d)
+                mult = past["multiplier"] if (past and is_build_week) else 1.0
+                if mult < 1.0:
+                    recovery_dates.append(d)
+                    recovery_trigger = past["trigger"]
+            else:
+                rec_state = decide_day(
+                    rec_state,
+                    d,
+                    rec_limit,
+                    strained=strained_today and d < forecast_strain_until,
+                    athlete_recovery=athlete_recovery,
+                    race_managed=not is_build_week,
                 )
-                build_weeks_in_cycle += 1
+                mult = rec_state.multiplier if rec_state.active else 1.0
+                if rec_state.active:
+                    recovery_dates.append(d)
+                    recovery_trigger = rec_state.trigger
+                if d == today:
+                    state_today = rec_state
+                done_today = logged_loads.get(d, 0.0) if d == today else 0.0
+                rec_state = absorb_load(rec_state, done_today or normal_km * weights[i] * mult * personal_tss_ratio)
+            week_share += weights[i] * mult
+
+        base_phase = phase
+        if is_build_week:
+            target_km = round(running_base_km * week_share, 1)
+            if not recovery_dates:
+                peak_reached_km = max(peak_reached_km, target_km)
+                plan_rationale = f"Build week. Recovery debt {rec_state.debt:.1f} of {rec_limit:.1f} by Sunday."
+            else:
+                volume_multiplier = round(week_share, 3)
+                is_deload = len(recovery_dates) >= 4
+                if is_deload:
+                    plan_mode = "recovery"
+                    phase = f"{phase} (Deload)"
+                n_rec = len(recovery_dates)
+                plan_rationale = (
+                    f"{n_rec} recovery day{'' if n_rec == 1 else 's'} from {recovery_dates[0].strftime('%a %d %b')}: "
+                    f"{_RECOVERY_REASONS[recovery_trigger]}."
+                    + (" Forecast; moves as you log training." if recovery_dates[0] > today else "")
+                )
 
         target_tss = int(round(target_km * personal_tss_ratio))
         if reset_cycle_busso:
             busso_state = steady_state_busso_state((running_base_km * personal_tss_ratio) / 7.0)
         else:
             busso_state = step_busso_week(busso_state, target_tss)
-        if not busso_rationale:
-            busso_rationale = f"Race-adjusted transition (k₂ {busso_state['busso_k2_ratio']:.2f}×)."
+        if not plan_rationale:
+            plan_rationale = "Race-adjusted transition."
 
         # Weekly vertical gain target (m) for Trail/hilly A-races, tapering cleanly before race week
         if is_trail_or_hilly and eff_vert_ratio > 0:
@@ -2130,6 +2277,7 @@ def build_periodization_plan(
             "week_num": w + 1,
             "start_date": w_start.isoformat(),
             "phase": phase,
+            "base_phase": base_phase,
             "prev_phase": prev_phase,
             "is_deload": is_deload,
             "target_km": target_km,
@@ -2139,11 +2287,14 @@ def build_periodization_plan(
             "course_profile": course_profile,
             "focus": focus,
             "key_sessions": key_sessions,
-            "optimizer_mode": optimizer_mode,
-            "busso_multiplier": round(busso_multiplier, 3) if busso_multiplier is not None else None,
+            "plan_mode": plan_mode,
+            "volume_multiplier": round(volume_multiplier, 3) if volume_multiplier is not None else None,
             "busso_k2_ratio": round(float(busso_state.get("busso_k2_ratio", 1.0)), 3),
             "busso_performance_index": round(float(busso_state.get("p", 0.0)), 2),
-            "busso_rationale": busso_rationale,
+            "plan_rationale": plan_rationale,
+            "recovery_days": [d.isoformat() for d in recovery_dates],
+            "recovery_trigger": recovery_trigger,
+            "recovery_debt": round(rec_state.debt, 2),
             "races": [{
                 "race_id": r.race_id, "name": r.name, "priority": r.priority,
                 "distance_km": r.distance_km, "elevation_gain_m": r.elevation_gain_m,
@@ -2201,7 +2352,8 @@ def build_periodization_plan(
 
     return {
         "horizon_weeks": horizon_weeks,
-        "optimizer_model": "busso_2003",
+        "recovery_model": "recovery_debt_v1",
+        "taper_model": "busso_2003",
         "risk_tolerance": eff_risk_tolerance,
         "starting_weekly_km": round(initial_km, 1),
         "auto_detected_weekly_km": round(auto_detected_km, 1),
@@ -2230,7 +2382,19 @@ def build_periodization_plan(
         },
         "peak_projected_vert_m": max((wk.get("target_vert_m", 0) for wk in weeks), default=0),
         "peak_projected_loss_m": max((wk.get("target_loss_m", 0) for wk in weeks), default=0),
-        "active_phase": weeks[0]["phase"] if weeks else "General Base",
+        "active_phase": day_phase_label(weeks[0], today) if weeks else "General Base",
+        "recovery_status": {
+            "active": state_today.active,
+            "trigger": state_today.trigger,
+            "multiplier": state_today.multiplier,
+            "start": state_today.start.isoformat() if state_today.active else None,
+            "day": state_today.days_active(today),
+            "prolonged": state_today.trigger == "STRAIN" and state_today.days_active(today) > PROLONGED_RECOVERY_DAYS,
+            "debt": round(state_today.debt, 2),
+            "debt_limit": rec_limit,
+            "reason": _RECOVERY_REASONS.get(state_today.trigger or ""),
+            "days_since_low_load": days_since_low_load(rec_log),
+        },
         "active_week_target_km": weeks[0]["target_km"] if weeks else round(initial_km, 1),
         "active_week_target_vert_m": weeks[0].get("target_vert_m", 0) if weeks else 0,
         "active_week_target_loss_m": weeks[0].get("target_loss_m", 0) if weeks else 0,
@@ -3383,6 +3547,9 @@ def build_training_calendar(
         w_phase, w_target_km, w_target_vert = get_week_context_for_date(
             max(w_mon, today), periodization, fallback_phase=macrocycle_phase, fallback_km=None
         )
+        plan_week = next((w for w in (periodization or {}).get("weeks", []) if w.get("start_date") == w_mon.isoformat()), None)
+        if plan_week is not None:
+            w_phase = str(plan_week.get("phase") or w_phase)
         if is_past_week:
             w_phase = "Completed"
 

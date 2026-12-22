@@ -8,8 +8,6 @@ import time
 import pytest
 
 from backend.macrocycle_optimizer import (
-    compute_adaptive_deload_multiplier,
-    compute_busso_build_modulation,
     compute_emig_endurance_factor,
     load_busso_emig_priors,
     optimize_taper_multipliers,
@@ -39,27 +37,6 @@ def test_fatigue_gain_rises_under_load_and_relaxes_on_deload():
     assert traj[27]["k2_t"] > traj[0]["k2_t"]
     # And relaxes during deload week
     assert traj[34]["busso_k2_ratio"] < traj[27]["busso_k2_ratio"]
-
-
-def test_adaptive_deload_multiplier_bounds_and_monotonicity():
-    low_k2 = compute_adaptive_deload_multiplier(1.02, risk_tolerance="balanced")
-    mid_k2 = compute_adaptive_deload_multiplier(1.18, risk_tolerance="balanced")
-    high_k2 = compute_adaptive_deload_multiplier(1.50, risk_tolerance="balanced")
-    assert 0.72 <= high_k2 <= mid_k2 <= low_k2 <= 0.84
-    assert high_k2 < low_k2
-
-    levels = ["ultra_conservative", "conservative", "balanced", "assertive", "aggressive"]
-    mults = [compute_adaptive_deload_multiplier(1.20, risk_tolerance=lv) for lv in levels]
-    assert all(0.72 <= m <= 0.84 for m in mults)
-    assert mults == sorted(mults)
-    assert mults[0] < mults[-1]
-
-
-def test_build_modulation_stays_bounded():
-    m_low = compute_busso_build_modulation(1.02, risk_tolerance="balanced")
-    m_high = compute_busso_build_modulation(1.55, risk_tolerance="balanced")
-    assert 0.65 <= m_high <= m_low <= 1.05
-    assert m_high < m_low
 
 
 def test_taper_optimizer_l2_and_l3_constraints():

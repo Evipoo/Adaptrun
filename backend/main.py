@@ -8,7 +8,7 @@ import threading
 import uuid
 from urllib.parse import unquote
 from datetime import date, timedelta
-from typing import Any, Dict, Optional
+from typing import Literal, Any, Dict, Optional
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, PlainTextResponse, JSONResponse
@@ -53,10 +53,11 @@ from .mobility import build_daily_mobility_plan, compute_mobility_streak, build_
 from .gpx_pacing import parse_gpx_course, build_race_split_band
 from .selector import compute_athlete_state_vector, select_optimal_workout
 from .periodization import (
-    assemble_adaptation_bundle, build_periodization_plan, build_14day_schedule, build_training_calendar,
+    assemble_adaptation_bundle, build_periodization_plan, recovery_inputs, build_14day_schedule, build_training_calendar,
     build_race_pacing_plan, build_race_week_countdown, project_race_day_fitness_and_times, compute_weekly_time_budget_km,
     get_primary_upcoming_race, get_target_race_distance_km, get_prev_week_phase_for_date, predict_race_times, compute_durability_profile
 )
+from .recovery import PLATEAU_SNOOZE_DAYS, normalize_athlete_recovery
 from .backtester import run_backtest
 from .intervals_client import (
     IntervalsClient, IntervalsAPIError, parse_gap_patch_csv, parse_activities_csv,
@@ -120,6 +121,9 @@ async def api_token_guard(request, call_next):
         if not hmac.compare_digest(supplied.encode(), expected.encode()):
             return JSONResponse({"detail": "Unauthorized: missing or invalid AdaptRun access token."}, status_code=401)
     return await call_next(request)
+
+class PlateauResponseRequest(BaseModel):
+    action: Literal["accept", "dismiss", "undo"]
 
 class SimulationRequest(BaseModel):
     hrv_z: float
@@ -580,6 +584,7 @@ def get_dashboard(
                 starting_weekly_km_override=cfg_snap.starting_weekly_km_override,
                 max_weekly_run_hours=cfg_snap.max_weekly_run_hours,
                 risk_tolerance=getattr(cfg_snap, "risk_tolerance", "balanced"),
+                **recovery_inputs(metrics, cfg_snap),
             )
     race_day_projection = project_race_day_fitness_and_times(
         upcoming_a_race=upcoming_a,
@@ -669,6 +674,8 @@ def get_dashboard(
         "heat_acclimation": heat_acc,
         "active_quality_tss_modifier": active_q_mod,
         "adaptive_deload": deload,
+        "plateau_notice": b.get("plateau_notice"),
+        "athlete_recovery": cfg_snap.athlete_recovery,
         "adherence": adherence,
         "calibration_suggestions": cal_suggestions,
         "ef_trend": ef_trend,
@@ -988,6 +995,42 @@ def clear_schedule_date_overrides(day: Optional[date] = None):
         out_ov = dict(cfg.date_overrides)
     add_system_log("INFO", "schedule", f"Cleared ad-hoc schedule swap override(s){f' for {day.isoformat()}' if day else ''}.")
     return {"status": "CLEARED", "date_overrides": out_ov}
+
+@app.post("/api/recovery/plateau")
+def respond_to_plateau_notice(req: PlateauResponseRequest):
+    """Accepts, dismisses or undoes the plateau recovery suggestion (ADR-0008)."""
+    today = date.today()
+    snoozed = (today + timedelta(days=PLATEAU_SNOOZE_DAYS)).isoformat()
+    if req.action == "accept":
+        notice = _build_today_adaptation_bundle().get("plateau_notice")
+        if notice is None:
+            raise HTTPException(status_code=409, detail="There is no recovery suggestion to accept right now.")
+        with CFG_LOCK:
+            cfg.athlete_recovery = dict(notice["recovery"])
+            save_settings(cfg.export_persisted())
+        log = f"Accepted suggested recovery from {notice['recovery']['start']}."
+    elif req.action == "dismiss":
+        with CFG_LOCK:
+            cfg.plateau_notice_dismissed_until = snoozed
+            save_settings(cfg.export_persisted())
+        log = f"Kept current plan; plateau notice hidden until {snoozed}."
+    else:
+        with CFG_LOCK:
+            current = normalize_athlete_recovery(cfg.athlete_recovery)
+            if current is None or today.isoformat() >= current["end"]:
+                raise HTTPException(status_code=409, detail="There is no accepted recovery to undo.")
+            # Days already spent recovering stay in history; only the rest is restored.
+            started = current["start"] <= today.isoformat()
+            cfg.athlete_recovery = {"start": current["start"], "end": today.isoformat()} if started else None
+            cfg.plateau_notice_dismissed_until = snoozed
+            save_settings(cfg.export_persisted())
+        log = "Undid accepted recovery; normal plan restored for the remaining days."
+    add_system_log("INFO", "recovery", log)
+    return {
+        "status": req.action.upper(),
+        "athlete_recovery": cfg.athlete_recovery,
+        "plateau_notice_dismissed_until": cfg.plateau_notice_dismissed_until,
+    }
 
 @app.post("/api/shoes/role")
 def set_shoe_role(req: ShoeRoleRequest):
@@ -1340,6 +1383,7 @@ def simulate_today(req: SimulationRequest):
         starting_weekly_km_override=cfg_snap.starting_weekly_km_override,
         max_weekly_run_hours=cfg_snap.max_weekly_run_hours,
         risk_tolerance=getattr(cfg_snap, "risk_tolerance", "balanced"),
+        **recovery_inputs(metrics, cfg_snap),
     )
     target_dist = req.target_race_distance_km if req.target_race_distance_km is not None else get_target_race_distance_km(races)
     phase = req.macrocycle_phase if req.macrocycle_phase is not None else periodization["active_phase"]
