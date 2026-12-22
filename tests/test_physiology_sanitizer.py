@@ -542,6 +542,10 @@ def test_v50_empirical_calibration_suggestions():
     assert abs(sug["suggested_metabolic_chronic_floor"] - 32.4) < 0.2
     assert abs(sug["suggested_mechanical_chronic_floor"] - 30.6) < 0.2
     assert sug["sys_floor_deviates"] is True and sug["mech_floor_deviates"] is True
+    # Build rate is never suggested, and past CTL rises alone do not offer an Apply button
+    assert not any("ramp" in key for key in sug)
+    matched = EngineConfig(metabolic_chronic_floor=32.4, mechanical_chronic_floor=30.6, max_ctl_ramp_per_week=8.5)
+    assert compute_calibration_suggestions(high_m, matched)["has_suggestions"] is False
 
 
 def test_v511_gap_dismissal_no_data_and_updater_chmod():

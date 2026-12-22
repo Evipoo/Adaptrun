@@ -249,14 +249,14 @@ def test_v543_calibration_ctl_ramp_persistence_and_panel_ux():
     cfg2.apply_persisted(dumped)
     assert cfg2.max_ctl_ramp_per_week == 3.5
 
-    # 2. Redesigned Calibration panel exposes calCtlRamp, progressive-disclosure Advanced block, and N=1 ramp apply
+    # 2. Redesigned Calibration panel exposes calCtlRamp, progressive-disclosure Advanced block; N=1 apply leaves build rate alone
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     with open(os.path.join(base_dir, "frontend", "index.html"), "r", encoding="utf-8") as f:
         html = f.read()
     js = _read_frontend_js(base_dir)
     assert 'id="calCtlRamp"' in html and 'class="cal-advanced"' in html
-    assert "Heart Rate &amp; Zones" in html and "Recovery &amp; Ramp Guardrails" in html
-    assert "max_ctl_ramp_per_week" in js and "cs.ctl_ramp_deviates" in js
+    assert "Heart Rate &amp; Zones" in html and "Build &amp; Recovery" in html
+    assert "max_ctl_ramp_per_week" in js and "ctl_ramp_deviates" not in js
 
 
 def test_v545_backtester_causality_onset_and_unbiased_fold_selection():

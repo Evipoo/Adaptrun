@@ -276,8 +276,34 @@ if pytest is not None:
             page.locator('.tab-btn[data-tab="lab"]').click()
             page.wait_for_selector("#phase3DiagnosticsContent .p3-diag-grid")
             assert page.locator("#calAutoAssessments").is_visible()
-            opts = page.locator("#calRiskTolerance option").all_text_contents()
-            assert len(opts) == 5
+            tolerance = page.locator("#calRiskTolerance input")
+            assert tolerance.count() == 5
+            page.wait_for_selector("#planPreview .bp-stats")
+            assert page.locator("#buildUndoBtn").is_disabled()
+            with page.expect_response("**/api/plan-preview") as resp:
+                tolerance.nth(4).check()
+            assert resp.value.request.post_data_json["risk_tolerance"] == "VERY_HIGH"
+            assert page.locator("#calSaveState").inner_text() == "Unsaved changes"
+            assert "40%" in page.locator("#calRiskToleranceHint").inner_text()
+            page.locator("#calCtlRamp").fill("8")
+            assert page.locator("#calCtlRampVal").inner_text() == "up to 10.7% a week"
+            # Applying the N=1 floors must not save build settings that are only being previewed
+            with page.expect_request("**/api/calibration") as applied:
+                page.evaluate("""async () => {
+                    const { state } = await import('/static/js/state.js');
+                    const { applySuggestedFloors } = await import('/static/js/lab.js');
+                    state.lastCalibrationSuggestions = { available: true, sys_floor_deviates: true, suggested_metabolic_chronic_floor: 12 };
+                    const refresh = state.onRefreshDashboard;
+                    state.onRefreshDashboard = () => {};
+                    await applySuggestedFloors();
+                    state.onRefreshDashboard = refresh;
+                }""")
+            sent = applied.value.post_data_json
+            assert sent["metabolic_chronic_floor"] == 12
+            assert (sent["max_ctl_ramp_per_week"], sent["risk_tolerance"]) == (6, "NORMAL")
+            page.locator("#buildUndoBtn").click()
+            assert tolerance.nth(2).is_checked()
+            assert page.locator("#calSaveState").inner_text() == "Saved"
             page.locator('.info-tip-btn[data-term="risk_tolerance"]').first.click()
             assert pop.is_visible()
             page.keyboard.press("Escape")

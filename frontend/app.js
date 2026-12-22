@@ -35,8 +35,9 @@ import {
 } from "./js/mobility.js";
 import {
   renderSandboxAdaptation, renderDurabilityLog, renderNigglePatterns, renderPhase3Diagnostics, syncSliders, runSimulation, applyPreset,
-  saveCalibration, applySuggestedFloors, applyRecommendedThresholds, initLabListeners, updateRiskToleranceHint,
+  saveCalibration, applySuggestedFloors, applyRecommendedThresholds, initLabListeners,
 } from "./js/lab.js";
+import { refreshPlanPreview, renderBuildSettings } from "./js/build_recovery.js";
 import {
   renderLabHrZonesSection, renderCalibrationPromptBanner,
   applyZoneProposal, dismissZoneProposal, syncZonesToIntervals,
@@ -78,6 +79,7 @@ function switchTab(tabId) {
   if (btn) btn.classList.add("active");
   const panel = document.getElementById(tabId);
   if (panel) panel.classList.add("active");
+  if (tabId === "lab") refreshPlanPreview();
   if (tabId === "calendar" && !state.lastCalendarData) refreshCalendar();
   if (tabId === "mobility" && !state.lastMobilityData) refreshMobility();
   if (tabId === "system" && !state.lastSystemLogsLoaded) refreshSystemLogs();
@@ -361,7 +363,7 @@ async function refreshDashboard() {
     const timeCapTag = data.periodization.time_ceiling_capped && data.periodization.max_weekly_run_hours
       ? ` &bull; <span class="badge blue" title="${escHtml(data.periodization.time_ceiling_note || "")}">Time Cap: ${data.periodization.max_weekly_run_hours}h/wk (${data.periodization.weekly_time_budget_km ?? "-"} km)</span>`
       : "";
-    mmEl.innerHTML = `Anchored to <strong>${data.periodization.starting_weekly_km ?? "-"} km/wk</strong>${anchorTag}${data.periodization.historical_peak_km ? ` (365d Best: ${data.periodization.historical_peak_km} km/wk)` : ""} &bull; Peak Projected: <strong>${data.periodization.peak_projected_km ?? "-"} km/wk</strong>${data.periodization.peak_projected_vert_m ? ` &bull; Peak Vert: <strong>+${data.periodization.peak_projected_vert_m}m/wk</strong>` : ""} &bull; Ramp Cap: <strong>+${data.periodization.effective_ramp_cap_pct ?? 8}%/wk</strong> (CTL${infoTip("ctl")} +${data.periodization.max_ctl_ramp_per_week ?? 6}/wk) &bull; Load Cost: <strong>${data.periodization.tss_per_km ?? 6.8} rTSS/km</strong>${infoTip("rtss")}${timeCapTag}${data.periodization.compliance_throttle ? ' &bull; <span class="badge amber">Ramp Held (Throttle)</span>' : ""}`;
+    mmEl.innerHTML = `Anchored to <strong>${data.periodization.starting_weekly_km ?? "-"} km/wk</strong>${anchorTag}${data.periodization.historical_peak_km ? ` (365d Best: ${data.periodization.historical_peak_km} km/wk)` : ""} &bull; Peak Projected: <strong>${data.periodization.peak_projected_km ?? "-"} km/wk</strong>${data.periodization.peak_projected_vert_m ? ` &bull; Peak Vert: <strong>+${data.periodization.peak_projected_vert_m}m/wk</strong>` : ""} &bull; Build Rate: <strong>up to ${data.periodization.effective_ramp_cap_pct ?? 8}%/wk</strong> &bull; Load Cost: <strong>${data.periodization.tss_per_km ?? 6.8} rTSS/km</strong>${infoTip("rtss")}${timeCapTag}${data.periodization.compliance_throttle ? ' &bull; <span class="badge amber">Ramp Held (Throttle)</span>' : ""}`;
   }
   const feasEl = document.getElementById("macroFeasibilityBanner");
   if (feasEl && data.periodization && data.periodization.peak_feasibility) {
@@ -409,17 +411,8 @@ async function refreshDashboard() {
   document.getElementById("calHrZoneModel").value = c.hr_zone_model || "EMPIRICAL_LT1_LT2";
   document.getElementById("calSysFloor").value = c.metabolic_chronic_floor; document.getElementById("calSysFloorVal").innerText = c.metabolic_chronic_floor;
   document.getElementById("calMechFloor").value = c.mechanical_chronic_floor ?? 18; document.getElementById("calMechFloorVal").innerText = c.mechanical_chronic_floor ?? 18;
-  const ctlRampVal = c.max_ctl_ramp_per_week ?? 6.0;
-  const ctlRampEl = document.getElementById("calCtlRamp");
-  if (ctlRampEl) { ctlRampEl.value = ctlRampVal; document.getElementById("calCtlRampVal").innerText = `+${Number(ctlRampVal).toFixed(1)}/wk`; }
-  const startOvEl = document.getElementById("calStartKmOverride");
-  if (startOvEl) startOvEl.value = c.starting_weekly_km_override ?? 0;
   document.getElementById("calSleepMin").value = c.sleep_downgrade_hours; document.getElementById("calSleepMinVal").innerText = `${c.sleep_downgrade_hours}h`;
-  const calTolEl = document.getElementById("calRiskTolerance");
-  if (calTolEl) {
-    calTolEl.value = c.risk_tolerance || "NORMAL";
-    updateRiskToleranceHint();
-  }
+  renderBuildSettings(c);
   const calAutoAssEl = document.getElementById("calAutoAssessments");
   if (calAutoAssEl) calAutoAssEl.checked = c.auto_schedule_assessments !== false;
   state.lastCalibrationSuggestions = data.calibration_suggestions || null;
@@ -431,9 +424,6 @@ async function refreshDashboard() {
       const parts = [];
       if (cs.sys_floor_deviates || cs.mech_floor_deviates) {
         parts.push(`Floors ${cs.suggested_metabolic_chronic_floor}/${cs.suggested_mechanical_chronic_floor}`);
-      }
-      if (cs.ctl_ramp_deviates) {
-        parts.push(`Ramp +${Number(cs.suggested_max_ctl_ramp_per_week).toFixed(1)}/wk`);
       }
       const applyBtnHtml = cs.has_suggestions
         ? `<button type="button" class="secondary sm" onclick="applySuggestedFloors()">Apply N=1 Suggestions (${parts.join(" &bull; ")})</button>`

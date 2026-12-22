@@ -472,7 +472,7 @@
 
       <div class="grid-2">
         <div class="card">
-          <h3>Physiology &amp; Load Calibration <span class="badge green">Saved</span></h3>
+          <h3>Physiology &amp; Load Calibration</h3>
 
           <div class="cal-group">
             <div class="cal-group-title">Heart Rate &amp; Zones</div>
@@ -492,28 +492,36 @@
           </div>
 
           <div class="cal-group">
-            <div class="cal-group-title">Recovery &amp; Ramp Guardrails</div>
-            <div class="form-row" style="margin-bottom:6px;">
-              <div class="form-group" style="flex:1;">
-                <label>Risk Tolerance <button type="button" class="info-tip-btn" data-term="risk_tolerance" aria-label="Explain Risk Tolerance" aria-expanded="false">i</button></label>
-                <select id="calRiskTolerance">
-                  <option value="VERY_LOW">Very Low (0.75&times; &bull; 22% / 42%)</option>
-                  <option value="LOW">Low (0.88&times; &bull; 26% / 48%)</option>
-                  <option value="NORMAL" selected>Normal (1.00&times; &bull; 30% / 55%)</option>
-                  <option value="HIGH">High (1.12&times; &bull; 35% / 62%)</option>
-                  <option value="VERY_HIGH">Very High (1.25&times; &bull; 40% / 70%)</option>
-                </select>
-              </div>
+            <div class="cal-group-title bp-title">Build &amp; Recovery <span id="calSaveState" class="badge green">Saved</span></div>
+            <div class="bp-field">
+              <div class="bp-head"><span><label for="calCtlRamp">Build rate</label> <button type="button" class="info-tip-btn" data-term="build_rate" aria-label="Explain Build Rate" aria-expanded="false">i</button></span><strong id="calCtlRampVal">up to 8% a week</strong></div>
+              <input id="calCtlRamp" type="range" min="4" max="8.5" step="0.5" value="6" aria-describedby="calCtlRampHint">
+              <div class="bp-axis"><span>Slower</span><span>Faster</span></div>
+              <div id="calCtlRampHint" class="cal-field-hint">The most weekly volume can grow in a build week. Early phases grow more slowly, and low volumes can step up slightly more.</div>
             </div>
-            <div id="calRiskToleranceHint" class="cal-field-hint">Normal (1.00&times;): Caution at 30% risk, Rest at 55% risk.</div>
+            <div class="bp-field" role="radiogroup" aria-labelledby="calRiskToleranceLabel">
+              <div class="bp-head"><span><span id="calRiskToleranceLabel">Risk tolerance</span> <button type="button" class="info-tip-btn" data-term="risk_tolerance" aria-label="Explain Risk Tolerance" aria-expanded="false">i</button></span></div>
+              <div id="calRiskTolerance" class="bp-segments">
+                <label><input type="radio" name="calRiskTolerance" value="VERY_LOW"><span>Very low</span></label>
+                <label><input type="radio" name="calRiskTolerance" value="LOW"><span>Low</span></label>
+                <label><input type="radio" name="calRiskTolerance" value="NORMAL" checked><span>Normal</span></label>
+                <label><input type="radio" name="calRiskTolerance" value="HIGH"><span>High</span></label>
+                <label><input type="radio" name="calRiskTolerance" value="VERY_HIGH"><span>Very high</span></label>
+              </div>
+              <div id="calRiskToleranceHint" class="cal-field-hint"></div>
+            </div>
+            <div class="bp-field bp-start">
+              <label for="calStartKmOverride">Starting weekly volume (km, 0 = auto)</label>
+              <input id="calStartKmOverride" type="number" min="0" max="150" step="5" value="0" aria-describedby="calStartHint"/>
+            </div>
+            <div id="calStartHint" class="cal-field-hint">Set this only if recent down weeks start your plan too low.</div>
+            <div id="planPreview" class="bp-preview" aria-live="polite"><div class="cal-field-hint">Loading plan preview...</div></div>
+          </div>
+
+          <div class="cal-group">
+            <div class="cal-group-title">Daily Readiness</div>
             <div class="slider-row"><span>Min Sleep (h)</span><input id="calSleepMin" type="range" min="4.5" max="7.5" step="0.5" value="5.5"><strong id="calSleepMinVal">5.5h</strong></div>
             <div class="cal-field-hint">Sleeping below this raises injury risk and downgrades hard or long sessions to easy.</div>
-            <div class="slider-row"><span>Max Weekly CTL <button type="button" class="info-tip-btn" data-term="ctl" aria-label="Explain Fitness (CTL)" aria-expanded="false">i</button> Ramp</span><input id="calCtlRamp" type="range" min="2.5" max="10.0" step="0.5" value="6.0"><strong id="calCtlRampVal">+6.0/wk</strong></div>
-            <div class="cal-field-hint">Max safe 7-day fitness (CTL) increase before load-ramp caution triggers.</div>
-            <div class="form-row" style="margin-bottom:4px;">
-              <div class="form-group"><label>Starting Weekly Volume Override (km/wk, 0 = Auto)</label><input id="calStartKmOverride" type="number" min="0" max="150" step="5" value="0" style="width:140px"/></div>
-            </div>
-            <div class="cal-field-hint">Leave at 0 for automatic recency-weighted Week 1 volume; set manually if recent down weeks anchor your macrocycle too low.</div>
             <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:0.84rem;cursor:pointer;">
               <input id="calAutoAssessments" type="checkbox" checked />
               <span>Auto-schedule stale 6m MAS &amp; 3.2k CS assessments (&gt;45d, GREEN only) <button type="button" class="info-tip-btn" data-term="assessment_freshness" aria-label="Explain Assessment Freshness" aria-expanded="false">i</button></span>
@@ -534,7 +542,7 @@
             </div>
           </details>
 
-          <button type="button" onclick="saveCalibration()">Save &amp; Recalculate</button>
+          <div class="bp-actions"><button type="button" onclick="saveCalibration()">Save &amp; Recalculate</button><button type="button" id="buildUndoBtn" class="secondary" disabled>Undo Build &amp; Recovery</button></div>
           <div id="calStatus" class="kpi-sub" style="margin-top:8px;">Changes immediately recalculate CTL, ATL, ACWR, and training zones.</div>
           <div id="calSuggestionsBox" class="cal-suggestions-box"></div>
         </div>
