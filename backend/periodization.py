@@ -20,10 +20,13 @@ from .selector import (
     HIGH_INTENSITY_TYPES,
 )
 from .physiology import (
+    SIM_RUN_KM_HISTORY_DAYS,
     compute_heat_acclimation,
     get_active_quality_tss_modifier,
     compute_rep_split_debrief,
     compute_strain_days,
+    last_break_disruption,
+    sim_vol_ramp_2w_ratio,
 )
 from .macrocycle_optimizer import (
     compute_emig_endurance_factor,
@@ -2722,11 +2725,11 @@ def _init_sim_load_histories(
     acts_by_day: Dict[date, List[SanitizedActivity]],
     zones_info: Optional[dict],
 ) -> tuple:
-    """Seeds 7d TSS, 7d HI km, and 28d run km rolling lists prior to `today`."""
+    """Seeds 7d TSS, 7d HI km, and 35d run km rolling lists prior to `today`."""
     tss_hist: List[float] = []
     hi_km_hist: List[float] = []
     run_km_hist: List[float] = []
-    for back in range(28, 0, -1):
+    for back in range(SIM_RUN_KM_HISTORY_DAYS, 0, -1):
         d_prev = today - timedelta(days=back)
         d_acts = acts_by_day.get(d_prev, [])
         d_tss = sum(float(a.sanitized_tss or 0.0) for a in d_acts)
@@ -2757,6 +2760,7 @@ def _compute_sim_risk_features(
     prev_day_km: float,
     prev_spike_ratio: float,
     spike_min_km: float = 10.0,
+    recent_disruption: bool = False,
 ) -> dict:
     """Computes continuous Phase 1 load/spike/monotony features for simulated future days."""
     loads_7d = tss_hist[-7:]
@@ -2767,15 +2771,6 @@ def _compute_sim_risk_features(
     vol_7d = sum(run_km_hist[-7:])
     hi_7d = sum(hi_km_hist[-7:])
     hi_share = round(max(0.0, min(1.0, hi_7d / max(vol_7d, 1.0))), 3) if vol_7d >= 5.0 else 0.0
-    vol_14d = sum(run_km_hist[-14:])
-    prior_slice = run_km_hist[-28:-14] if len(run_km_hist) >= 28 else []
-    prior_14d = sum(prior_slice)
-    prior_active_days = sum(1 for x in prior_slice if x > 0.0)
-    vol_ramp_2w = (
-        round(vol_14d / max(prior_14d, 1.0), 3)
-        if (vol_7d > 20.0 and prior_14d >= 20.0 and prior_active_days >= 6)
-        else 1.0
-    )
     cur_spike = (
         round(prev_day_km / max_run_30d_km, 3)
         if (max_run_30d_km > 0.0 and prev_day_km > spike_min_km)
@@ -2787,7 +2782,7 @@ def _compute_sim_risk_features(
         "foster_monotony_7d": monotony,
         "high_intensity_share_7d": hi_share,
         "consecutive_hard_days": consec_hard,
-        "vol_ramp_2w_ratio": vol_ramp_2w,
+        "vol_ramp_2w_ratio": sim_vol_ramp_2w_ratio(run_km_hist, recent_disruption),
     }
 
 
@@ -2878,6 +2873,7 @@ def build_14day_schedule(
     sim_tss_hist, sim_hi_km_hist, sim_run_km_hist = _init_sim_load_histories(today, acts_by_day, zones_info)
     sim_consec_hard = 0
     sim_prev_spike_ratio = 0.0
+    sim_last_disruption = last_break_disruption(eff_dm)
     races_by_date_14d: Dict[date, List[RaceGoal]] = {}
     for r in (races or []):
         races_by_date_14d.setdefault(r.race_date, []).append(r)
@@ -3025,6 +3021,7 @@ def build_14day_schedule(
                     sim_yesterday_run_km,
                     sim_prev_spike_ratio,
                     float(getattr(sim_cfg, "single_session_spike_min_km", 10.0)),
+                    recent_disruption=sim_last_disruption is not None and (d - sim_last_disruption).days <= 27,
                 ),
                 "heavy_strength_yesterday": bool(i == 1 and today.isoformat() in set(getattr(sim_cfg, "strength_completed_dates", None) or [])),
                 "pa_hr_valid_pct": None,
@@ -3145,6 +3142,8 @@ def build_14day_schedule(
             )
 
         # Advance RTR & Post-Race Recovery gates for next simulated day (i + 1)
+        if sim_rtr_active or sim_pr_active:
+            sim_last_disruption = d
         if sim_rtr_active:
             if sim_rtr_day < sim_rtr_total:
                 sim_rtr_day += 1
@@ -3328,6 +3327,7 @@ def build_training_calendar(
     sim_tss_hist, sim_hi_km_hist, sim_run_km_hist = _init_sim_load_histories(today, acts_by_day, zones_info)
     sim_consec_hard = 0
     sim_prev_spike_ratio = 0.0
+    sim_last_disruption = last_break_disruption(eff_dm)
     for back in range(7, 0, -1):
         d_prev = today - timedelta(days=back)
         l_m = m_m = h_m = 0.0
@@ -3470,6 +3470,7 @@ def build_training_calendar(
                     sim_yesterday_run_km,
                     sim_prev_spike_ratio,
                     float(getattr(sim_cfg, "single_session_spike_min_km", 10.0)),
+                    recent_disruption=sim_last_disruption is not None and (d - sim_last_disruption).days <= 27,
                 ),
                 "heavy_strength_yesterday": bool(i == 1 and today.isoformat() in set(getattr(sim_cfg, "strength_completed_dates", None) or [])),
                 "pa_hr_valid_pct": None,
@@ -3586,6 +3587,8 @@ def build_training_calendar(
                 else 0.0
             )
 
+        if sim_rtr_active or sim_pr_active:
+            sim_last_disruption = d
         if sim_rtr_active:
             if sim_rtr_day < sim_rtr_total:
                 sim_rtr_day += 1

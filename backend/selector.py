@@ -5,6 +5,7 @@ from .config import EngineConfig, normalize_day_constraints, resolve_day_constra
 from .models import SanitizedActivity, VALID_RUN_SPORTS, name_has, EASY_NAME_TOKENS, STRICT_EASY_NAME_TOKENS, strip_phase_tag
 from .injury_risk import evaluate_injury_risk
 from .planner import evaluate_daily_adaptation, normalize_phase
+from .recovery import SUGGESTED_MULT
 
 ALL_CANDIDATES = (
     "REST",
@@ -44,6 +45,7 @@ QUALITY_NAME_TOKENS = (
 
 SPEEDWORK_TYPES = {"THRESHOLD", "VO2MAX", "HILL_REPS", "TEMPO_Z3", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING"}
 LONG_TYPES = {"LONG_RUN", "RACE_PACE_LONG"}
+MIN_LONG_RUN_MIN = 45  # shortest Long Run the planner writes when a day target is set
 HARD_OR_LONG_TYPES = SPEEDWORK_TYPES | LONG_TYPES
 HIGH_INTENSITY_TYPES = {"THRESHOLD", "VO2MAX", "HILL_REPS", "SUSTAINED_CLIMB"}
 EASY_TYPES = {"EASY_AEROBIC", "EASY_STRIDES"}
@@ -357,6 +359,15 @@ def allocate_day_target_km(
     return round(alloc, 1)
 
 
+def cap_recovery_long_run_km(
+    wtype: str, day_target_km: Optional[float], recovery_cap_km: Optional[float]
+) -> Optional[float]:
+    """Shortens a Long Run scheduled inside a planned recovery period."""
+    if wtype != "LONG_RUN" or recovery_cap_km is None:
+        return day_target_km
+    return recovery_cap_km if day_target_km is None else min(day_target_km, recovery_cap_km)
+
+
 def compute_athlete_state_vector(
     target_day: date,
     daily_metrics: List[dict],
@@ -619,6 +630,7 @@ def evaluate_day_candidates(
         "deload_rec": deload_rec,
         "max_run_30d_km_val": max_run_30d_km_val,
         "max_single_session_km": max_single_session_km,
+        "recovery_long_run_cap_km": None,
         "locked_kind": None,
         "locked_type": None,
         "locked_cap_min": None,
@@ -734,6 +746,16 @@ def evaluate_day_candidates(
         elif deload_rec:
             for wt in HARD_OR_LONG_TYPES | {"MEDIUM_LONG_RUN"}:
                 blocked[wt] = "Adaptive deload / recovery phase"
+            # Planned recovery shortens the Long Run instead of removing it (ADR-0008 section 8).
+            # Observed strain and post-race recovery still remove it.
+            strained = bool(fat.get("adaptive_deload_recommended", False))
+            if is_deload and phase_bucket in ("BASE", "BUILD", "PEAK") and not strained and max_run_30d_km_val:
+                cap_km = round(SUGGESTED_MULT * max_run_30d_km_val, 1)
+                z2 = next((z for z in zones_info["zones"] if z["zone"] == "Z2"), None)
+                z2_sec = (float(z2["pace_fast_sec"]) + float(z2["pace_slow_sec"])) / 2.0 if z2 else 330.0
+                if cap_km * z2_sec >= MIN_LONG_RUN_MIN * 60.0:
+                    del blocked["LONG_RUN"]
+                    base_out["recovery_long_run_cap_km"] = cap_km
 
         # 48-hour spacing gate between hard or long sessions
         if rec["days_since_hard_or_long"] < 2:
@@ -946,6 +968,8 @@ def evaluate_day_candidates(
 
         # 2. Stimulus deficit / recency
         if wt in LONG_TYPES:
+            if base_out["recovery_long_run_cap_km"] is not None:
+                reasons.append(f"Recovery period: Long Run shortened to {base_out['recovery_long_run_cap_km']:g} km or less")
             if rec["days_since_long_run"] >= 7:
                 score += 34.0
                 reasons.append(f"+34 Long Run overdue ({rec['days_since_long_run']}d)")
@@ -1472,6 +1496,8 @@ def select_optimal_workout(
         }
     post_race_active = bool(today_metrics.get("post_race_recovery_active", False))
     day_target_km = allocate_day_target_km(chosen_type, week_prog) if (not is_ultra_b2b and not post_race_active) else None
+    if not post_race_active:
+        day_target_km = cap_recovery_long_run_km(chosen_type, day_target_km, ev["recovery_long_run_cap_km"])
     eff_max_dur_cap = max_dur_min if max_dur_min > 0 else (210 if dist_km >= 50.0 else 180)
     if chosen_type == "B2B_FATIGUE_RUN":
         if b2b_weekend_cap_km is not None:

@@ -19,12 +19,14 @@ from typing import Dict, List, Optional, Set, Tuple
 from .config import EngineConfig, RISK_TOLERANCE_PRESETS, normalize_risk_tolerance, resolve_day_constraint
 from .injury_risk import evaluate_injury_risk
 from .models import RaceGoal, SanitizedActivity
+from .physiology import SIM_RUN_KM_HISTORY_DAYS, last_break_disruption, sim_vol_ramp_2w_ratio
 from .selector import (
     EASY_TYPES,
     HARD_OR_LONG_TYPES,
     LONG_TYPES,
     SPEEDWORK_TYPES,
     allocate_day_target_km,
+    cap_recovery_long_run_km,
     estimate_workout_load_and_tid,
     evaluate_day_candidates,
 )
@@ -272,6 +274,7 @@ def _fast_sim_risk_features(
     prev_day_km: float,
     prev_spike_ratio: float,
     spike_min_km: float = 10.0,
+    recent_disruption: bool = False,
 ) -> dict:
     """Fast pure-Python Phase 1 feature computation preserving the cold-start `prior_active_days >= 6` guard."""
     loads_7d = tss_hist[-7:]
@@ -282,15 +285,6 @@ def _fast_sim_risk_features(
     vol_7d = sum(run_km_hist[-7:])
     hi_7d = sum(hi_km_hist[-7:])
     hi_share = round(max(0.0, min(1.0, hi_7d / max(vol_7d, 1.0))), 3) if vol_7d >= 5.0 else 0.0
-    vol_14d = sum(run_km_hist[-14:])
-    prior_slice = run_km_hist[-28:-14] if len(run_km_hist) >= 28 else ()
-    prior_14d = sum(prior_slice)
-    prior_active_days = sum(1 for x in prior_slice if x > 0.0)
-    vol_ramp_2w = (
-        round(vol_14d / max(prior_14d, 1.0), 3)
-        if (vol_7d > 20.0 and prior_14d >= 20.0 and prior_active_days >= 6)
-        else 1.0
-    )
     cur_spike = (
         round(prev_day_km / max_run_30d_km, 3)
         if (max_run_30d_km > 0.0 and prev_day_km > spike_min_km)
@@ -302,7 +296,7 @@ def _fast_sim_risk_features(
         "foster_monotony_7d": monotony,
         "high_intensity_share_7d": hi_share,
         "consecutive_hard_days": consec_hard,
-        "vol_ramp_2w_ratio": vol_ramp_2w,
+        "vol_ramp_2w_ratio": sim_vol_ramp_2w_ratio(run_km_hist, recent_disruption),
     }
 
 
@@ -325,6 +319,7 @@ def _estimate_fast_day_load(
     max_single_session_km: Optional[float],
     race_dist_km: Optional[float] = None,
     day_week_vert: float = 0.0,
+    recovery_long_run_cap_km: Optional[float] = None,
 ) -> Tuple[float, float, float, float, Tuple[float, float, float], float]:
     """Returns (est_dur_min, est_km, est_tss, est_mech, est_tid, est_vert)."""
     wt = str(wtype or "REST").upper()
@@ -335,7 +330,7 @@ def _estimate_fast_day_load(
         est_km = float(race_dist_km)
         est_dur = round((est_km * eff_pace) / 60.0, 0)
     else:
-        alloc_km = allocate_day_target_km(wt, week_progress)
+        alloc_km = cap_recovery_long_run_km(wt, allocate_day_target_km(wt, week_progress), recovery_long_run_cap_km)
         if alloc_km is not None and alloc_km > 0:
             est_km = float(alloc_km)
             if max_single_session_km is not None and max_single_session_km > 0:
@@ -500,6 +495,7 @@ def _build_day_metrics_and_state(
     is_day0: bool = False,
     day0_metrics_override: Optional[dict] = None,
     day0_state_override: Optional[dict] = None,
+    last_disruption: Optional[date] = None,
 ) -> Tuple[dict, dict, dict]:
     """Constructs (sim_state, sim_today_m, day_wp) for a beam node."""
     eff_chronic_sys = max(state.ctl, cfg.metabolic_chronic_floor)
@@ -537,6 +533,11 @@ def _build_day_metrics_and_state(
         state.yesterday_run_km,
         state.prev_spike_ratio,
         float(getattr(cfg, "single_session_spike_min_km", 10.0)),
+        recent_disruption=(
+            state.rtr_active
+            or state.pr_active
+            or (last_disruption is not None and (d - last_disruption).days <= 27)
+        ),
     )
     sim_state = {
         "target_day": d.isoformat(),
@@ -621,6 +622,7 @@ def solve_horizon_window(
     max_branch: int = 4,
     is_first_window: bool = True,
     assessment_due_type: Optional[str] = None,
+    last_disruption: Optional[date] = None,
 ) -> HorizonState:
     """Solves a 7-day window via beam search MPC with dominance deduplication."""
     alpha_ctl = 1.0 - math.exp(-1.0 / cfg.tau1_fitness)
@@ -716,6 +718,7 @@ def solve_horizon_window(
                 is_day0=is_d0,
                 day0_metrics_override=day0_metrics_override,
                 day0_state_override=day0_state_override,
+                last_disruption=last_disruption,
             )
 
             # Locked Day 0 COMPLETED_TODAY fast path
@@ -778,7 +781,7 @@ def solve_horizon_window(
                     loss_hist=n_loss,
                     tss_hist=(st.tss_hist + (act_tss,))[-14:],
                     hi_km_hist=(st.hi_km_hist + (0.0,))[-7:],
-                    run_km_hist=(st.run_km_hist + (logged_km,))[-28:],
+                    run_km_hist=(st.run_km_hist + (logged_km,))[-SIM_RUN_KM_HISTORY_DAYS:],
                     max_run_hist=(st.max_run_hist + (logged_max_km,))[-30:],
                     tid_hist=st.tid_hist[-7:],
                     rec=st.rec,
@@ -872,6 +875,7 @@ def solve_horizon_window(
                 est_dur, est_km, est_tss, est_mech, est_tid, est_vert = _estimate_fast_day_load(
                     wt, max_dur_min, day_wp, z_map, ev["max_single_session_km"],
                     race_dist_km=race_dist, day_week_vert=d_ctx["week_vert"],
+                    recovery_long_run_cap_km=ev["recovery_long_run_cap_km"],
                 )
                 w_pen = compute_weather_penalty(day_weather, wt, indoor_treadmill=indoor_treadmill)
                 r_pen = _risk_penalty(node_risk_pct, caution_pct, rest_pct, wt)
@@ -989,7 +993,7 @@ def solve_horizon_window(
                     loss_hist=n_loss,
                     tss_hist=(st.tss_hist + (est_tss,))[-14:],
                     hi_km_hist=(st.hi_km_hist + (est_hi_km,))[-7:],
-                    run_km_hist=(st.run_km_hist + (sim_day_run_km,))[-28:],
+                    run_km_hist=(st.run_km_hist + (sim_day_run_km,))[-SIM_RUN_KM_HISTORY_DAYS:],
                     max_run_hist=(st.max_run_hist + (sim_day_run_km,))[-30:],
                     tid_hist=(st.tid_hist + (est_tid,))[-7:],
                     rec=n_rec,
@@ -1260,6 +1264,7 @@ def solve_14day_horizon(
             h_m += ah
         tid_list.append((l_m, m_m, h_m))
 
+    last_disruption = last_break_disruption(eff_dm)
     init_wp = state_vector.get("week_progress") or {}
     wk_comp_init = float(init_wp.get("completed_km", 0.0))
     init_state = HorizonState(
@@ -1270,7 +1275,7 @@ def solve_14day_horizon(
         loss_hist=tuple(loss_hist[-28:]),
         tss_hist=tuple(tss_hist[-14:]),
         hi_km_hist=tuple(hi_km_hist[-7:]),
-        run_km_hist=tuple(run_km_hist[-28:]),
+        run_km_hist=tuple(run_km_hist),
         max_run_hist=tuple(max_run_hist[-30:]),
         tid_hist=tuple(tid_list[-7:]),
         rec=_rec_dict_to_tuple(state_vector.get("stimulus_recency") or {}),
@@ -1333,6 +1338,7 @@ def solve_14day_horizon(
         max_branch=max_branch,
         is_first_window=True,
         assessment_due_type=assess_due,
+        last_disruption=last_disruption,
     )
 
     win2_state = solve_horizon_window(
@@ -1350,6 +1356,7 @@ def solve_14day_horizon(
         beam_width=beam_width,
         max_branch=max_branch,
         is_first_window=False,
+        last_disruption=last_disruption,
     )
 
     per_day, summary_7d = _annotate_horizon_shifts(win2_state.actions, indoor_treadmill=indoor_treadmill)

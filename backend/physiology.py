@@ -3,7 +3,7 @@ import math
 import re
 import statistics
 from datetime import date, timedelta
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 from .models import (
     SanitizedActivity,
     WellnessDay,
@@ -25,6 +25,63 @@ from .weather import compute_heat_adjustment, compute_wbgt_shade_c
 
 MEDICAL_BREAK_TAGS = {"INJURY", "ILLNESS"}
 HEAVY_STRENGTH_NM_THRESHOLD = 30.0  # Lower-body strength NM load threshold (~35m moderate or 25m hard)
+SIM_RUN_KM_HISTORY_DAYS = 35  # current week + the 4 prior weeks read by rebound_volume_ref_14d()
+
+
+def is_break_disruption(row: dict) -> bool:
+    """True when a metrics row belongs to an injury, illness, return-to-run or post-race period."""
+    return (
+        str(row.get("state_tag") or "").upper() in MEDICAL_BREAK_TAGS
+        or bool(row.get("rtr_gate_active"))
+        or bool(row.get("post_race_recovery_active"))
+    )
+
+
+def last_break_disruption(daily_metrics: Optional[List[dict]]) -> Optional[date]:
+    """Date of the latest injury, illness, return-to-run or post-race day in the log."""
+    for row in reversed(daily_metrics or []):
+        if is_break_disruption(row):
+            return date.fromisoformat(str(row["date"])[:10])
+    return None
+
+
+def rebound_volume_ref_14d(run_km: Sequence[float], prev_14d_km: float, recent_disruption: bool) -> float:
+    """Reference volume for the 2-week ramp check. `run_km` is daily and ends on the day being checked.
+
+    Grants a rebound exemption after a genuine planned cutback/deload, 2-week qualifier mini-taper +
+    recovery, or a single non-injury/non-illness missed week (never after a >=2-week layoff,
+    medical/post-race recovery break, or a single-week outlier spike). Using the 2nd-highest of the
+    prior 3-4 weeks defeats single-week outlier spikes while surviving those short dips.
+    """
+    n = len(run_km)
+    if n < 29:
+        return prev_14d_km
+    prev_wks: List[float] = []
+    for w_back in range(1, 5):
+        w_end = n - 7 * w_back
+        w_start = max(0, w_end - 7)
+        if w_end - w_start >= 4:
+            prev_wks.append(sum(run_km[w_start:w_end]) * (7.0 / (w_end - w_start)))
+    if len(prev_wks) < 3:
+        return prev_14d_km
+    cand_ref = sorted(prev_wks)[-2]
+    if cand_ref < 15.0 or prev_wks[0] < 0.45 * cand_ref:
+        return prev_14d_km
+    missed_weeks = sum(1 for wk_km in prev_wks if wk_km < 0.35 * cand_ref)
+    if missed_weeks == 0 or (missed_weeks == 1 and len(prev_wks) >= 4 and not recent_disruption):
+        return max(prev_14d_km, 2.0 * cand_ref)
+    return prev_14d_km
+
+
+def sim_vol_ramp_2w_ratio(run_km: Sequence[float], recent_disruption: bool) -> float:
+    """2-week volume ratio for simulated days, with the same rebound exemption as logged days."""
+    prior = run_km[-28:-14] if len(run_km) >= 28 else ()
+    prior_km = sum(prior)
+    # Cold-start guard: too little prior running to compare against.
+    if sum(run_km[-7:]) <= 20.0 or prior_km < 20.0 or sum(1 for x in prior if x > 0.0) < 6:
+        return 1.0
+    ref = rebound_volume_ref_14d(run_km, prior_km, recent_disruption)
+    return round(sum(run_km[-14:]) / max(ref, 1.0), 3)
 
 
 def _heat_adjust_ef(ef_val: float, temp_c: Optional[float] = None, dew_point_c: Optional[float] = None) -> float:
@@ -651,43 +708,12 @@ def compute_daily_metrics(
         else:
             vol_prev_14d = vol_this_14d
 
-        # Grant rebound exemption after a genuine planned cutback/deload, 2-week qualifier
-        # mini-taper + recovery, or a single non-injury/non-illness missed week (never after
-        # a >=2-week layoff, medical/post-race recovery break, or a single-week outlier spike).
-        # Using the 2nd-highest of the prior 3-4 weeks defeats single-week outlier spikes while
-        # surviving 1-week deloads, 2-week qualifier cutbacks, and single-week non-injury breaks.
-        vol_ref_14d = vol_prev_14d
-        if idx >= 28:
-            prev_wks: List[float] = []
-            for w_back in range(1, 5):
-                w_end = idx - 7 * w_back + 1
-                if w_end <= 0:
-                    break
-                w_start = max(0, w_end - 7)
-                span_d = w_end - w_start
-                if span_d >= 4:
-                    prev_wks.append(sum(run_km_history[w_start:w_end]) * (7.0 / span_d))
-            if len(prev_wks) >= 3:
-                cand_ref = sorted(prev_wks)[-2]
-                if cand_ref >= 15.0 and vol_prev_7d >= 0.45 * cand_ref:
-                    if min(prev_wks) >= 0.35 * cand_ref:
-                        vol_ref_14d = max(vol_prev_14d, 2.0 * cand_ref)
-                    elif (
-                        len(prev_wks) >= 4
-                        and sum(1 for wk_km in prev_wks if wk_km < 0.35 * cand_ref) == 1
-                    ):
-                        recent_disruption = (
-                            (w.state_tag or "NORMAL").upper() in MEDICAL_BREAK_TAGS
-                            or post_race_days_remaining > 0
-                            or any(
-                                str(r.get("state_tag") or "").upper() in MEDICAL_BREAK_TAGS
-                                or bool(r.get("rtr_gate_active"))
-                                or bool(r.get("post_race_recovery_active"))
-                                for r in rows[max(0, idx - 27):idx]
-                            )
-                        )
-                        if not recent_disruption:
-                            vol_ref_14d = max(vol_prev_14d, 2.0 * cand_ref)
+        recent_disruption = (
+            (w.state_tag or "NORMAL").upper() in MEDICAL_BREAK_TAGS
+            or post_race_days_remaining > 0
+            or any(is_break_disruption(r) for r in rows[max(0, idx - 27):idx])
+        )
+        vol_ref_14d = rebound_volume_ref_14d(run_km_history[: idx + 1], vol_prev_14d, recent_disruption)
         low_vol_floor = float(getattr(cfg, "vol_ramp_low_vol_floor_km", 20.0))
         ramp_2w_pct = float(getattr(cfg, "vol_ramp_2w_pct", 0.25))
         allowed_14d = max(vol_ref_14d * (1.0 + ramp_2w_pct), vol_ref_14d + 2.0 * cfg.min_volume_ramp_km)

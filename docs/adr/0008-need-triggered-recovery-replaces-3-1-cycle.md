@@ -86,6 +86,16 @@ A short break is 7 consecutive days, on any weekdays, below 45% of the volume of
 
 The cost is the two weeks not spent building, which cannot be recovered under the same ramp cap. The 85%, 45% and hold length are planning heuristics.
 
+### 8. Long runs survive short breaks and planned recovery
+
+*Added 2026-12-22. In a simulated plan for a 43 km race seven weeks away, two of seven Saturday long runs were dropped.*
+
+- **Short breaks:** the simulators' 2-week volume check now uses the same missed-week exemption as the logged metric (`rebound_volume_ref_14d()`). Before, returning to normal volume after a week off was forecast as a spike of up to +96%, which blocked the long run. Layoffs of two weeks or more, and breaks with injury, illness, return-to-run or post-race days, still count in full.
+- **Planned recovery:** the long run is shortened to at most `0.78×` the longest run of the last 30 days, instead of being replaced by an easy run. The weekly target is unchanged, so the distance moves between days.
+- **Still removed:** when strain is observed that day, readiness is amber or red, in post-race recovery, or when the cap is shorter than the 45-minute minimum long run. Quality, race-pace long runs and medium-long runs stay blocked throughout recovery.
+
+The `0.78×` cap reuses the suggested recovery depth and is a planning heuristic. This keeps the long run in the plan each week; it does not make it progress faster.
+
 ## Calibration
 
 Chosen values: `τ_debt = 14` days, release at 70% of the limit, and these limits:
@@ -119,6 +129,7 @@ The last two plans hit their volume cap early and then hold, so debt never reach
 8. Overlapping weeks stay identical for 16-, 26- and 52-week horizons.
 9. Dashboard, Calendar, `/api/simulate` and the Intervals.icu push agree on recovery days.
 10. The plateau notice alone leaves every target unchanged. Accepting it lowers planned load to the previewed amount, survives a daily rebuild, and can be undone.
+11. A planned recovery period keeps a shortened long run, while observed strain removes it.
 
 Tests that assert week 4 is a deload are replaced by these, not loosened. The first is `test_v401_progressive_macrocycle_mileage_wave_loading`.
 
