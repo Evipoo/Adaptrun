@@ -1,0 +1,109 @@
+# ADR-0008: Need-Triggered Recovery Replaces the 3:1 Cycle
+
+- **Status:** Proposed
+- **Date:** 2026-12-22
+- **On acceptance, supersedes:** the deload and build-modulation decisions in ADR-0007, and the "Keep" ruling on the 3:1 cycle in `docs/audit/physiology-evidence.md` (Model 3)
+- **Related:** ADR-0004 (Injury Risk), ADR-0005 (Rolling Horizon)
+
+## Context
+
+The Phase 1–4 rework was meant to move AdaptRun from a 3:1 train/deload calendar towards TrainAsONE-style planning. No document said that the 3:1 cadence had to go. ADR-0007 replaced only the deload *depth* (`0.78×` became `0.72–0.84×`), so the cadence survived:
+
+1. **Fixed trigger.** `build_periodization_plan()` deloads when `build_weeks_in_cycle >= 3`. With no race, that is weeks 4, 8, 12 … 52 at every `risk_tolerance`.
+2. **Observed strain is ignored.** Fresh and badly strained histories with equal mileage give identical weekly targets. `compute_adaptive_deload_status()` reaches only the daily selector, and the simulated days after today reset its flag to `False`.
+3. **Steady running is penalised.** `estimate_cycle_position()` counts any week that was not cut back as a build week. After 4–12 steady 40 km weeks, every plan opens with a 30.9 km deload, and repeats it each Monday until the athlete complies.
+4. **Busso adds no measured value here.** Out-of-sample RMSE is `0.82879`, against `0.82880` for constant-gain Banister. The k₂ ratio mostly reflects the current week's load, and reaches its cap near 80 km/week at the default 6.8 TSS/km.
+
+TrainAsONE's FAQ describes overload followed by a "recovery payback" of much lower volume. Recovery itself therefore stays; only its trigger changes. This rests on search excerpts of [its volume FAQ](https://trainasone.com/faqs/2026/why-is-my-planned-training-volume-unstable). Its algorithm is not public, so "like TrainAsONE" is not an acceptance criterion. The criteria below are.
+
+## Decision
+
+### 1. Recovery is triggered by need, never by a week count
+
+Remove `build_weeks_in_cycle` and `estimate_cycle_position()`. A recovery period starts when either condition holds:
+
+- **Recovery debt** reaches the limit for the athlete's `risk_tolerance`.
+- **Observed strain:** `compute_adaptive_deload_status()` recommends a deload.
+
+Race-driven reductions (taper, race week, post-race, B-race) keep their own rules and reduce debt like any other low-load days.
+
+### 2. Recovery debt measures load above what the athlete has absorbed
+
+```
+debt_t    = max(0, debt_(t-1) · exp(-1/τ_debt) + load_t / chronic_(t-1) - 1)
+chronic_t = chronic_(t-1) + (1 - exp(-1/τ_chronic)) · (load_t - chronic_(t-1))
+```
+
+- Completed days use logged load, and future days use planned load. `chronic` has a floor so that low-volume athletes do not accrue debt from tiny absolute changes.
+- Steady load accrues no lasting debt. Faster ramps accrue it sooner. A missed or easy week pays it down.
+- Higher `risk_tolerance` means a higher debt limit.
+
+Debt is a planning heuristic, not a validated physiological quantity. Code, UI and docs must say so.
+
+### 3. Observed strain changes the plan, not just today
+
+When the detector recommends a deload, the recovery period starts that day, even mid-week. It lowers the remaining volume of the current week and rebuilds the following weeks. The 14-day horizon carries the recovery state forward instead of resetting it.
+
+### 4. Recovery ends when debt is repaid
+
+Recovery lasts until debt falls below a release level and the detector is clear, with a minimum of 4 days. Separate start and release levels stop it switching on and off daily. Depth stays within today's `0.72–0.84×` range and scales with debt instead of k₂. If the detector is still active after 14 days, the plan holds reduced volume and tells the athlete, rather than cutting further.
+
+### 5. Busso leaves build and deload decisions
+
+Remove `compute_busso_build_modulation()` and the k₂ input to deload depth. Build steps keep their existing `ramp_cap`, and debt decides when to stop building. The Busso taper search and race-day display are unchanged here. Reconsider Busso only if it beats Banister out of sample by a margin agreed beforehand.
+
+## Prototype evidence
+
+A throwaway simulation tested whether this simply recreates 3:1. It started at 45 km/week with a 70 km cap, uniform daily load, `τ_chronic = 28`, `τ_debt = 21`, a `0.77×` recovery week, and 26 weeks. The table shows recovery weeks by debt limit:
+
+| Weekly ramp | Limit 1.0 | Limit 2.0 | Limit 3.0 |
+|---|---|---|---|
+| 0% | none | none | none |
+| 3% | 7, 10, 13, 16, 19, 22, 25 | 12, 17 | none |
+| 5% | 5, 8, 11, 13, 16, 18, 21, 23, 26 | 7, 11, 14, 17 | 10 |
+| 8% | 4, 7, 9, 11, 14, 16, 18, 21, 23, 25 | 6, 8, 11, 14, 17 | 7, 10 |
+
+- Timing responds to ramp rate and risk setting, and steady running triggers nothing.
+- **A constant ramp still produces fairly regular recovery.** That is expected. The test is whether spacing moves when inputs change, not whether it looks irregular.
+- **Low limits combined with fast ramps recover too often**, about every 2–3 weeks. Limits need calibration, and a low `risk_tolerance` should probably also slow the ramp.
+- **Plateaus trigger nothing.** Once volume holds at the cap, debt fades, so only observed strain can start a recovery.
+
+These values show behaviour. They are not proposed defaults.
+
+## Acceptance criteria
+
+1. No code path starts recovery from a count of weeks. The `3:1` wording is gone from code, UI and current docs.
+2. Twelve steady weeks with no strain do not produce a recovery period in the current week.
+3. Fresh and strained histories with equal mileage give different targets for the current week and the next.
+4. With all else equal, a faster ramp or lower `risk_tolerance` never delays the first recovery, and changes its timing in at least one reference scenario.
+5. A missed week during a build delays the next recovery, or leaves it unchanged.
+6. A recommended deload lowers planned volume across the following 7 days, not only today.
+7. Rebuilding the plan daily with on-plan training does not flip recovery on and off.
+8. Overlapping weeks stay identical for 16-, 26- and 52-week horizons.
+9. Dashboard, Calendar, `/api/simulate` and the Intervals.icu push agree on recovery days.
+
+Tests that assert week 4 is a deload are replaced by these, not loosened. The first is `test_v401_progressive_macrocycle_mileage_wave_loading`.
+
+## Consequences
+
+- Recovery weeks can move as training is logged. The UI must show why recovery was scheduled or moved, and mark future recovery as a forecast.
+- Future weeks have no HRV, sleep or soreness data, so forecast recovery depends on planned load alone.
+- The heuristics that infer past deloads (`_is_deload_week()`, `pre_deload_baseline_km()`, `robust_build_anchor_km()`) still anchor volume. They need review, because recovery will no longer line up with Monday–Sunday weeks.
+- `optimizer_mode`, `busso_multiplier` and `busso_rationale` need replacements in the API and Plan UI.
+- Update `GLOSSARY.md` (add **Recovery Debt**, revise **Adaptive Taper & Deload**), `FEATURES.md`, the evidence audit, and ADR-0007's status.
+
+## Alternatives considered
+
+- **Delete deloads entirely.** Rejected: it removes recovery from sustained ramps and does not match TrainAsONE's described approach.
+- **Vary the cadence by risk (2:1, 3:1, 4:1).** Rejected: it is still a calendar and still ignores the athlete's response.
+- **Trigger on injury risk alone.** Rejected: future weeks lack biometric inputs, so long-range plans would rarely include recovery.
+- **Keep a maximum number of weeks between recoveries.** Rejected as a trigger because it brings the counter back. See open question 1.
+
+## Open questions for the owner
+
+1. **Should a long plateau ever force recovery?** Proposed: no. After 6 weeks without any low-load period, show a notice but leave the plan unchanged. The risk is that athletes without HRV or sleep data get less protection.
+2. **How are debt limits calibrated?** Proposed: replay the owner's own history and choose limits before looking at injury outcomes. One athlete's data can check plausibility, not prove injury benefit.
+
+## Out of scope
+
+A follow-up ADR should cover planning on rolling 7–28 day load instead of Monday–Sunday quotas, along with the remaining fixed rules: `ramp_cap`, phase boundaries and volume caps, race week at `0.50×`, and session shares of weekly volume. Until then, weekly progression will still feel partly rule-based.
