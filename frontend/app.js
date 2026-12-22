@@ -356,7 +356,7 @@ async function refreshDashboard() {
     const anchorTag = data.periodization.starting_anchor_source === "MANUAL_OVERRIDE"
       ? ' <span class="badge blue">Manual</span>'
       : data.periodization.starting_anchor_source === "SINGLE_WEEK_RETURN"
-        ? ' <span class="badge amber" title="Single missed week detected: Week 1 anchored at 85% of pre-break volume, restoring 100% in Week 2">Return Step-In</span>'
+        ? ' <span class="badge amber" title="Week off detected: first week back is about 85% of pre-break volume, second week back restores 100%, then building resumes">Return Step-In</span>'
         : "";
     const timeCapTag = data.periodization.time_ceiling_capped && data.periodization.max_weekly_run_hours
       ? ` &bull; <span class="badge blue" title="${escHtml(data.periodization.time_ceiling_note || "")}">Time Cap: ${data.periodization.max_weekly_run_hours}h/wk (${data.periodization.weekly_time_budget_km ?? "-"} km)</span>`

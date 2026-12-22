@@ -139,16 +139,18 @@ def decide_day(
     return off
 
 
-def absorb_load(state: RecoveryState, load: float) -> RecoveryState:
+def absorb_load(state: RecoveryState, load: float, hold_chronic: bool = False) -> RecoveryState:
     """Advances debt and chronic load by one completed or planned day.
 
     A 7-day mean is compared with chronic load, so the normal hard/easy pattern inside a steady
-    week does not register as overload.
+    week does not register as overload. `hold_chronic` stops chronic load falling (short breaks only).
     """
     recent = state.recent[1:] + (max(0.0, float(load)),)
     acute = sum(recent) / 7.0
     debt = max(0.0, state.debt * _D_DEBT + acute / max(state.chronic, state.floor) - 1.0)
     chronic = max(state.floor, state.chronic + _K_CHRONIC * (acute - state.chronic))
+    if hold_chronic:
+        chronic = max(chronic, state.chronic)
     return replace(state, recent=recent, debt=debt, chronic=chronic)
 
 
@@ -174,12 +176,13 @@ def replay_history(
     strain_days: Iterable[date] = (),
     athlete_recovery: Optional[dict] = None,
     race_managed_days: Iterable[date] = (),
+    hold_chronic_days: Iterable[date] = (),
 ) -> Tuple[RecoveryState, List[dict]]:
     """Replays logged days strictly before `until`. Returns the state and a per-day log."""
     past = sorted(d for d in loads if d < until)
     if not past:
         return steady_state(fallback_daily_load, floor), []
-    strained, managed = set(strain_days), set(race_managed_days)
+    strained, managed, held = set(strain_days), set(race_managed_days), set(hold_chronic_days)
     head = [loads.get(past[0] + timedelta(days=i), 0.0) for i in range(min(14, (until - past[0]).days))]
     state = steady_state(sum(head) / len(head), floor)
     log: List[dict] = []
@@ -187,7 +190,7 @@ def replay_history(
     while day < until:
         state = decide_day(state, day, limit, day in strained, athlete_recovery, day in managed)
         decided = state
-        state = absorb_load(state, loads.get(day, 0.0))
+        state = absorb_load(state, loads.get(day, 0.0), hold_chronic=day in held)
         log.append({
             "date": day,
             "recovery": decided.active,

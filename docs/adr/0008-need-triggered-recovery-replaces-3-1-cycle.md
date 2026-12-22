@@ -75,6 +75,17 @@ Rules:
 
 The 6 weeks, 85% and 2 weeks are planning heuristics. The 6-week check may only show the notice. It never changes the plan by itself, so it is not a return of the week counter.
 
+### 7. A short break does not count as lost capacity
+
+*Added 2026-12-22, after a real week off cut the owner's projected peak from 58 to 50 km/week.*
+
+A short break is 7 consecutive days, on any weekdays, below 45% of the volume of the two consistent weeks before it. Longer layoffs (about 11 days or more) and breaks with injury, illness, return-to-run or race days do not qualify and still re-anchor on reduced volume.
+
+- **Volume:** the first week back is 85% of the pre-break anchor, the second is 100%, then building resumes. After that, the break is cut out of the history used for the anchor. The pre-break anchor is the one the planner would have used the day the break began.
+- **Debt:** `chronic` does not fall during the break or the 6 days after it, while the break is still in the 7-day mean. Debt still decays. Without this, returning to normal volume registered as overload.
+
+The cost is the two weeks not spent building, which cannot be recovered under the same ramp cap. The 85%, 45% and hold length are planning heuristics.
+
 ## Calibration
 
 Chosen values: `τ_debt = 14` days, release at 70% of the limit, and these limits:
