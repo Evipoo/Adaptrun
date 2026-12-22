@@ -20,12 +20,12 @@ TrainAsONE's FAQ describes overload followed by a "recovery payback" of much low
 
 ### 1. Recovery is triggered by need, never by a week count
 
-Remove `build_weeks_in_cycle` and `estimate_cycle_position()`. A recovery period starts when either condition holds:
+Remove `build_weeks_in_cycle` and `estimate_cycle_position()`. A recovery period starts automatically when either condition holds:
 
 - **Recovery debt** reaches the limit for the athlete's `risk_tolerance`.
 - **Observed strain:** `compute_adaptive_deload_status()` recommends a deload.
 
-Race-driven reductions (taper, race week, post-race, B-race) keep their own rules and reduce debt like any other low-load days.
+The athlete can also start one from the plateau notice (section 6). Race-driven reductions (taper, race week, post-race, B-race) keep their own rules and reduce debt like any other low-load days.
 
 ### 2. Recovery debt measures load above what the athlete has absorbed
 
@@ -52,6 +52,24 @@ Recovery lasts until debt falls below a release level and the detector is clear,
 
 Remove `compute_busso_build_modulation()` and the k₂ input to deload depth. Build steps keep their existing `ramp_cap`, and debt decides when to stop building. The Busso taper search and race-day display are unchanged here. Reconsider Busso only if it beats Banister out of sample by a margin agreed beforehand.
 
+### 6. Long plateaus prompt the athlete, who decides
+
+Debt fades on a plateau, so a long steady stretch would otherwise pass without comment. After 6 weeks with no low-load period, the app shows a notice with a suggested recovery load and two actions:
+
+- **Rebuild to suggested load** starts a recovery period from today, or tomorrow if today's run is logged. It then rebuilds the current and following weeks through the same path as an automatic recovery.
+- **Keep current plan** changes nothing and hides the notice for 2 weeks.
+
+Rules:
+
+- A low-load period is any 7 consecutive days at or below 85% of `chronic`. Taper, race recovery, illness and missed training all count.
+- The suggested load uses the same `0.72–0.84×` range as section 4. The notice shows current and suggested weekly km and the number of days before the athlete commits.
+- Because plateau debt is near zero, an accepted recovery lasts 7 days instead of waiting for debt to fall. It extends only if the detector is active.
+- The choice is stored, so daily rebuilds and syncs keep it. The athlete can undo it, which restores the normal plan for the remaining days.
+- The notice is hidden during recovery, taper, race week and post-race recovery.
+- The wording says this is a precaution based on time at steady load, not a detected problem.
+
+The 6 weeks, 85% and 2 weeks are planning heuristics. The 6-week check may only show the notice. It never changes the plan by itself, so it is not a return of the week counter.
+
 ## Prototype evidence
 
 A throwaway simulation tested whether this simply recreates 3:1. It started at 45 km/week with a 70 km cap, uniform daily load, `τ_chronic = 28`, `τ_debt = 21`, a `0.77×` recovery week, and 26 weeks. The table shows recovery weeks by debt limit:
@@ -66,13 +84,13 @@ A throwaway simulation tested whether this simply recreates 3:1. It started at 4
 - Timing responds to ramp rate and risk setting, and steady running triggers nothing.
 - **A constant ramp still produces fairly regular recovery.** That is expected. The test is whether spacing moves when inputs change, not whether it looks irregular.
 - **Low limits combined with fast ramps recover too often**, about every 2–3 weeks. Limits need calibration, and a low `risk_tolerance` should probably also slow the ramp.
-- **Plateaus trigger nothing.** Once volume holds at the cap, debt fades, so only observed strain can start a recovery.
+- **Plateaus trigger nothing.** Once volume holds at the cap, debt fades, so only observed strain can start a recovery automatically. Section 6 covers this gap.
 
 These values show behaviour. They are not proposed defaults.
 
 ## Acceptance criteria
 
-1. No code path starts recovery from a count of weeks. The `3:1` wording is gone from code, UI and current docs.
+1. No code path starts recovery from a count of weeks without the athlete's confirmation. The `3:1` wording is gone from code, UI and current docs.
 2. Twelve steady weeks with no strain do not produce a recovery period in the current week.
 3. Fresh and strained histories with equal mileage give different targets for the current week and the next.
 4. With all else equal, a faster ramp or lower `risk_tolerance` never delays the first recovery, and changes its timing in at least one reference scenario.
@@ -81,6 +99,7 @@ These values show behaviour. They are not proposed defaults.
 7. Rebuilding the plan daily with on-plan training does not flip recovery on and off.
 8. Overlapping weeks stay identical for 16-, 26- and 52-week horizons.
 9. Dashboard, Calendar, `/api/simulate` and the Intervals.icu push agree on recovery days.
+10. The plateau notice alone leaves every target unchanged. Accepting it lowers planned load to the previewed amount, survives a daily rebuild, and can be undone.
 
 Tests that assert week 4 is a deload are replaced by these, not loosened. The first is `test_v401_progressive_macrocycle_mileage_wave_loading`.
 
@@ -89,6 +108,7 @@ Tests that assert week 4 is a deload are replaced by these, not loosened. The fi
 - Recovery weeks can move as training is logged. The UI must show why recovery was scheduled or moved, and mark future recovery as a forecast.
 - Future weeks have no HRV, sleep or soreness data, so forecast recovery depends on planned load alone.
 - The heuristics that infer past deloads (`_is_deload_week()`, `pre_deload_baseline_km()`, `robust_build_anchor_km()`) still anchor volume. They need review, because recovery will no longer line up with Monday–Sunday weeks.
+- The plateau notice needs an endpoint and stored state for accept, dismiss and undo.
 - `optimizer_mode`, `busso_multiplier` and `busso_rationale` need replacements in the API and Plan UI.
 - Update `GLOSSARY.md` (add **Recovery Debt**, revise **Adaptive Taper & Deload**), `FEATURES.md`, the evidence audit, and ADR-0007's status.
 
@@ -97,12 +117,11 @@ Tests that assert week 4 is a deload are replaced by these, not loosened. The fi
 - **Delete deloads entirely.** Rejected: it removes recovery from sustained ramps and does not match TrainAsONE's described approach.
 - **Vary the cadence by risk (2:1, 3:1, 4:1).** Rejected: it is still a calendar and still ignores the athlete's response.
 - **Trigger on injury risk alone.** Rejected: future weeks lack biometric inputs, so long-range plans would rarely include recovery.
-- **Keep a maximum number of weeks between recoveries.** Rejected as a trigger because it brings the counter back. See open question 1.
+- **Keep a maximum number of weeks between recoveries.** Rejected as a trigger because it brings the counter back. The plateau notice in section 6 covers the same risk with the athlete's consent.
 
-## Open questions for the owner
+## Open question for the owner
 
-1. **Should a long plateau ever force recovery?** Proposed: no. After 6 weeks without any low-load period, show a notice but leave the plan unchanged. The risk is that athletes without HRV or sleep data get less protection.
-2. **How are debt limits calibrated?** Proposed: replay the owner's own history and choose limits before looking at injury outcomes. One athlete's data can check plausibility, not prove injury benefit.
+**How are debt limits calibrated?** Proposed: replay the owner's own history and choose limits before looking at injury outcomes. One athlete's data can check plausibility, not prove injury benefit.
 
 ## Out of scope
 
