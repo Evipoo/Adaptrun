@@ -99,8 +99,13 @@ export const GLOSSARY = {
   },
   risk_tolerance: {
     title: "Risk Tolerance",
-    body: "Sets your personal 5-level injury-risk budget (Very Low 22%/42% through Very High 40%/70% for Caution/Rest). Hard safety stops (injury/illness tags, critical HRV, severe sleep loss) always apply.",
+    body: "Sets how much load can build up before the plan adds recovery, and the daily injury-risk levels for Caution/Rest (Very Low 22%/42% through Very High 40%/70%). Hard safety stops (injury/illness tags, critical HRV, severe sleep loss) always apply.",
     cue: "Lower if injury-prone or returning from break · Normal suits most consistent runners",
+  },
+  build_rate: {
+    title: "Build Rate",
+    body: "The largest step up in weekly volume the plan can take in a build week. It does not limit how fast your Fitness (CTL) score rises. A faster rate builds recovery debt sooner, and Risk Tolerance decides when that debt triggers recovery.",
+    cue: "Raising it at Normal tolerance often adds recovery days rather than a higher peak",
   },
   horizon_optimizer: {
     title: "Rolling Horizon Optimizer",

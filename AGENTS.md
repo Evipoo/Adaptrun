@@ -24,7 +24,7 @@ FastAPI + SQLite + vanilla ES-module running coach (`Evipoo/Adaptrun`) synced wi
   - `gpx_pacing.py` (~440 lines), `backtester.py` (~280 lines), `sanitizer.py` (~270 lines), `models.py` (~140 lines)
 - `frontend/` — Vanilla ES modules:
   - `index.html`, `styles.css` (~2.7k lines), `app.js` (~710 lines): SPA shell & coordinator
-  - `js/`: tab modules (`today.js`, `calendar.js`, `charts.js`, `hr_zones.js`, `plan.js`, `mobility.js`, `system.js`, `lab.js`), `state.js`, `api.js`
+  - `js/`: tab modules (`today.js`, `calendar.js`, `charts.js`, `hr_zones.js`, `plan.js`, `mobility.js`, `system.js`, `lab.js`, `build_recovery.js`), `state.js`, `api.js`
   - `vendor/`: third-party bundles (exclude from searches and reads)
 - `tests/` — pytest modules named by feature/version (e.g., `test_v5120_empirical_hr_zones.py`, `test_periodization_calendar.py`, `test_physiology_sanitizer.py`, `test_planner_selector.py`, `test_sync_database_scheduler.py`, `test_api_integration.py`)
 - `docs/` — design specs (`lthr-hr-zones-design.md`, `audit/physiology-evidence.md`), `adr/`, `agents/`; root `GLOSSARY.md` and `FEATURES.md` (46 KB). `docs/archive/` is finished history — don't read it as current behaviour.

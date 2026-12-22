@@ -2,6 +2,7 @@ import { state, escHtml, showToast, withBusyButton, isTreadmillEnabled } from ".
 import { apiFetch } from "./api.js";
 import { statusMeta, renderWorkoutStepBar } from "./today.js";
 import { infoTip } from "./glossary.js";
+import { getRiskTolerance, initBuildRecoveryListeners, readBuildSettings, setBuildRate } from "./build_recovery.js";
 
 let simDebounceTimer = null;
 
@@ -110,21 +111,6 @@ export function renderNigglePatterns(np) {
   `;
 }
 
-const RISK_TOLERANCE_HINTS = {
-  VERY_LOW: "Very Low (0.75×): Caution at 22% risk, Rest at 42% risk.",
-  LOW: "Low (0.88×): Caution at 26% risk, Rest at 48% risk.",
-  NORMAL: "Normal (1.00×): Caution at 30% risk, Rest at 55% risk.",
-  HIGH: "High (1.12×): Caution at 35% risk, Rest at 62% risk.",
-  VERY_HIGH: "Very High (1.25×): Caution at 40% risk, Rest at 70% risk.",
-};
-
-export function updateRiskToleranceHint() {
-  const sel = document.getElementById("calRiskTolerance");
-  const hint = document.getElementById("calRiskToleranceHint");
-  if (!sel || !hint) return;
-  hint.innerText = RISK_TOLERANCE_HINTS[sel.value] || RISK_TOLERANCE_HINTS.NORMAL;
-}
-
 export function renderSandboxAdaptation(ad) {
   const sm = statusMeta(ad);
   const ir = ad.injury_risk || {};
@@ -176,7 +162,6 @@ export function syncSliders(hz, hcv, rz, slp, sa, ma, pahr, spike = 1.0, mono = 
 export async function runSimulation() {
   const spEl = document.getElementById("simSpikeRatio");
   const moEl = document.getElementById("simMonotony");
-  const tolEl = document.getElementById("calRiskTolerance");
   const payload = {
     hrv_z: parseFloat(document.getElementById("simHrvZ").value),
     hrv_cv: parseFloat(document.getElementById("simHrvCv").value),
@@ -186,7 +171,7 @@ export async function runSimulation() {
     mech_acwr: parseFloat(document.getElementById("simMechAcwr").value),
     single_session_spike_ratio: spEl ? parseFloat(spEl.value) : 1.0,
     foster_monotony_7d: moEl ? parseFloat(moEl.value) : 1.2,
-    risk_tolerance: tolEl ? tolEl.value : "NORMAL",
+    risk_tolerance: getRiskTolerance(),
     pa_hr_valid_pct: parseFloat(document.getElementById("simPaHr").value),
     current_ctl: parseFloat(document.getElementById("simCtl").value),
     macrocycle_phase: document.getElementById("simPhase").value,
@@ -267,7 +252,6 @@ export function debouncedRunSimulation() {
 export async function saveCalibration() {
   return withBusyButton(async () => {
     const statusEl = document.getElementById("calStatus");
-    const tolEl = document.getElementById("calRiskTolerance");
     const payload = {
       tau1_fitness: parseFloat(document.getElementById("calTau1").value),
       tau2_fatigue: parseFloat(document.getElementById("calTau2").value),
@@ -277,10 +261,8 @@ export async function saveCalibration() {
       hr_zone_model: document.getElementById("calHrZoneModel").value,
       metabolic_chronic_floor: parseFloat(document.getElementById("calSysFloor").value),
       mechanical_chronic_floor: parseFloat(document.getElementById("calMechFloor").value),
-      max_ctl_ramp_per_week: parseFloat((document.getElementById("calCtlRamp") || {}).value) || 6.0,
-      starting_weekly_km_override: parseFloat((document.getElementById("calStartKmOverride") || {}).value) || 0.0,
+      ...readBuildSettings(),
       sleep_downgrade_hours: parseFloat(document.getElementById("calSleepMin").value),
-      risk_tolerance: tolEl ? tolEl.value : "NORMAL",
       auto_schedule_assessments: (() => {
         const el = document.getElementById("calAutoAssessments");
         return el ? !!el.checked : true;
@@ -315,9 +297,7 @@ export async function applySuggestedFloors() {
     document.getElementById("calMechFloorVal").innerText = document.getElementById("calMechFloor").value;
   }
   if (cs.ctl_ramp_deviates && document.getElementById("calCtlRamp")) {
-    const clampedRamp = Math.min(10.0, Math.max(2.5, Math.round(cs.suggested_max_ctl_ramp_per_week * 2) / 2));
-    document.getElementById("calCtlRamp").value = clampedRamp;
-    document.getElementById("calCtlRampVal").innerText = `+${clampedRamp.toFixed(1)}/wk`;
+    setBuildRate(cs.suggested_max_ctl_ramp_per_week);
   }
   await saveCalibration();
 }
@@ -345,17 +325,12 @@ export function initLabListeners() {
     if (el) el.addEventListener("input", debouncedRunSimulation);
   });
 
-  const calTolEl = document.getElementById("calRiskTolerance");
-  if (calTolEl) calTolEl.addEventListener("change", () => { updateRiskToleranceHint(); runSimulation(); });
+  initBuildRecoveryListeners(runSimulation);
 
-  ["calTau1", "calTau2", "calMaxHr", "calSysFloor", "calMechFloor", "calCtlRamp", "calSleepMin"].forEach(id => {
+  ["calTau1", "calTau2", "calMaxHr", "calSysFloor", "calMechFloor", "calSleepMin"].forEach(id => {
     const el = document.getElementById(id);
     if (!el) return;
     el.addEventListener("input", e => {
-      if (id === "calCtlRamp") {
-        document.getElementById(id + "Val").innerText = `+${Number(e.target.value).toFixed(1)}/wk`;
-        return;
-      }
       const suffix = (id === "calTau1" || id === "calTau2") ? "d" : (id === "calSleepMin" ? "h" : "");
       document.getElementById(id + "Val").innerText = e.target.value + suffix;
     });

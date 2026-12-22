@@ -276,8 +276,20 @@ if pytest is not None:
             page.locator('.tab-btn[data-tab="lab"]').click()
             page.wait_for_selector("#phase3DiagnosticsContent .p3-diag-grid")
             assert page.locator("#calAutoAssessments").is_visible()
-            opts = page.locator("#calRiskTolerance option").all_text_contents()
-            assert len(opts) == 5
+            tolerance = page.locator("#calRiskTolerance input")
+            assert tolerance.count() == 5
+            page.wait_for_selector("#planPreview .bp-stats")
+            assert page.locator("#buildUndoBtn").is_disabled()
+            with page.expect_response("**/api/plan-preview") as resp:
+                tolerance.nth(4).check()
+            assert resp.value.request.post_data_json["risk_tolerance"] == "VERY_HIGH"
+            assert page.locator("#calSaveState").inner_text() == "Unsaved changes"
+            assert "40%" in page.locator("#calRiskToleranceHint").inner_text()
+            page.locator("#calCtlRamp").fill("8")
+            assert page.locator("#calCtlRampVal").inner_text() == "up to 10.7% a week"
+            page.locator("#buildUndoBtn").click()
+            assert tolerance.nth(2).is_checked()
+            assert page.locator("#calSaveState").inner_text() == "Saved"
             page.locator('.info-tip-btn[data-term="risk_tolerance"]').first.click()
             assert pop.is_visible()
             page.keyboard.press("Escape")

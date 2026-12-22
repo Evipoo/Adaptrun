@@ -255,7 +255,7 @@ def test_v543_calibration_ctl_ramp_persistence_and_panel_ux():
         html = f.read()
     js = _read_frontend_js(base_dir)
     assert 'id="calCtlRamp"' in html and 'class="cal-advanced"' in html
-    assert "Heart Rate &amp; Zones" in html and "Recovery &amp; Ramp Guardrails" in html
+    assert "Heart Rate &amp; Zones" in html and "Build &amp; Recovery" in html
     assert "max_ctl_ramp_per_week" in js and "cs.ctl_ramp_deviates" in js
 
 

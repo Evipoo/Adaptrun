@@ -1820,6 +1820,45 @@ def build_plateau_notice(periodization: dict, rebuild, today: date, dismissed_un
     }
 
 
+PEAK_STRETCH_WARN_RATIO = 1.5  # planning heuristic, not an injury threshold
+
+
+def summarize_plan(periodization: dict, today: date, default_weeks: int = 16) -> dict:
+    """Headline numbers up to and including the next A-race week, or `default_weeks` when there is none."""
+    weeks = periodization["weeks"]
+    race_idx, race_name = next(
+        ((i, r["name"]) for i, w in enumerate(weeks) for r in w["races"] if str(r["priority"]).upper() == "A"),
+        (default_weeks - 1, None),
+    )
+    weeks = weeks[:race_idx + 1]
+    recovery_days = [d for w in weeks for d in w["recovery_days"] if d >= today.isoformat()]
+    peak_km = max(w["target_km"] for w in weeks)
+    best_km = periodization["historical_peak_km"]
+    return {
+        "peak_km": round(peak_km, 1),
+        "best_4wk_km": best_km,
+        "peak_is_stretch": bool(best_km > 0 and peak_km > PEAK_STRETCH_WARN_RATIO * best_km),
+        "build_rate_pct": periodization["effective_ramp_cap_pct"],
+        "recovery_days": len(recovery_days),
+        "first_recovery": recovery_days[0] if recovery_days else None,
+        "load_triggers_recovery": any(w["recovery_trigger"] == "LOAD_DEBT" for w in weeks),
+        "build_on_hold": periodization["compliance_throttle"],
+        "time_capped": periodization["time_ceiling_capped"],
+        "race_name": race_name,
+        "weeks": [
+            {
+                "start_date": w["start_date"],
+                "km": w["target_km"],
+                "kind": "recovery" if w["plan_mode"] == "recovery" else ("build" if w["base_phase"] in BUILD_PHASES else "race"),
+            }
+            for w in weeks
+        ],
+    }
+
+
+BUILD_PHASES = {"General Base", "Long-Term Foundation", "General Prep", "Build", "Peak / Specific"}
+
+
 def build_periodization_plan(
     races: List[RaceGoal],
     horizon_weeks: int = 52,
@@ -2396,7 +2435,7 @@ def build_periodization_plan(
             feasibility_warning = (
                 f"Projected peak ({pre_race_peak:.1f} km/wk) falls {shortfall_km:.1f} km/wk short of your "
                 f"{goal_peak_km:.1f} km/wk target before {first_a_race.name} ({first_a_idx}w out). "
-                "Increase Starting Volume Override, raise Max Weekly CTL Ramp, or lower Peak km/wk on the race."
+                "Increase Starting Volume Override, raise Build Rate, or lower Peak km/wk on the race."
             )
 
     override_guardrail_note = None

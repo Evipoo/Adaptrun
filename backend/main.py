@@ -54,7 +54,7 @@ from .gpx_pacing import parse_gpx_course, build_race_split_band
 from .selector import compute_athlete_state_vector, select_optimal_workout
 from .periodization import (
     assemble_adaptation_bundle, build_periodization_plan, recovery_inputs, build_14day_schedule, build_training_calendar,
-    build_race_pacing_plan, build_race_week_countdown, project_race_day_fitness_and_times, compute_weekly_time_budget_km,
+    summarize_plan, build_race_pacing_plan, build_race_week_countdown, project_race_day_fitness_and_times, compute_weekly_time_budget_km,
     get_primary_upcoming_race, get_target_race_distance_km, get_prev_week_phase_for_date, predict_race_times, compute_durability_profile
 )
 from .recovery import PLATEAU_SNOOZE_DAYS, normalize_athlete_recovery
@@ -183,6 +183,11 @@ class CalibrationRequest(BaseModel):
     assume_generic_strength_is_lower_body: Optional[bool] = None
     risk_tolerance: Optional[str] = None
     auto_schedule_assessments: Optional[bool] = None
+
+class PlanPreviewRequest(BaseModel):
+    risk_tolerance: str = "NORMAL"
+    max_ctl_ramp_per_week: float = 6.0
+    starting_weekly_km_override: float = 0.0
 
 class WeeklyScheduleRequest(BaseModel):
     day_constraints: Optional[Dict[str, Dict[str, Any]]] = None
@@ -421,6 +426,21 @@ def _get_live_weather(cfg_snap: Optional[EngineConfig] = None) -> Optional[dict]
 
 _compute_weekly_time_budget_km = compute_weekly_time_budget_km
 
+def _build_plan(cfg_snap: EngineConfig, races, metrics, zones, adherence, horizon_weeks: int = 52) -> dict:
+    return build_periodization_plan(
+        races,
+        horizon_weeks=horizon_weeks,
+        daily_metrics=metrics,
+        max_volume_ramp_pct=float(getattr(cfg_snap, "macrocycle_ramp_pct", 0.08)),
+        compliance_throttle=adherence["compliance_throttle"],
+        max_ctl_ramp_per_week=cfg_snap.max_ctl_ramp_per_week,
+        weekly_time_budget_km=compute_weekly_time_budget_km(cfg_snap, zones),
+        starting_weekly_km_override=cfg_snap.starting_weekly_km_override,
+        max_weekly_run_hours=cfg_snap.max_weekly_run_hours,
+        risk_tolerance=getattr(cfg_snap, "risk_tolerance", "balanced"),
+        **recovery_inputs(metrics, cfg_snap),
+    )
+
 def _build_today_adaptation_bundle(
     planned_type: str = "AUTO",
     modality: str = "HYBRID",
@@ -573,18 +593,8 @@ def get_dashboard(
     if upcoming_a is not None:
         wks_needed = ((upcoming_a.race_date - (today - timedelta(days=today.weekday()))).days // 7) + 2
         if wks_needed > len(periodization.get("weeks", [])):
-            proj_periodization = build_periodization_plan(
-                races,
-                horizon_weeks=min(104, max(horizon_weeks, wks_needed)),
-                daily_metrics=metrics,
-                max_volume_ramp_pct=float(getattr(cfg_snap, "macrocycle_ramp_pct", 0.08)),
-                compliance_throttle=adherence["compliance_throttle"],
-                max_ctl_ramp_per_week=cfg_snap.max_ctl_ramp_per_week,
-                weekly_time_budget_km=compute_weekly_time_budget_km(cfg_snap, zones),
-                starting_weekly_km_override=cfg_snap.starting_weekly_km_override,
-                max_weekly_run_hours=cfg_snap.max_weekly_run_hours,
-                risk_tolerance=getattr(cfg_snap, "risk_tolerance", "balanced"),
-                **recovery_inputs(metrics, cfg_snap),
+            proj_periodization = _build_plan(
+                cfg_snap, races, metrics, zones, adherence, horizon_weeks=min(104, max(horizon_weeks, wks_needed))
             )
     race_day_projection = project_race_day_fitness_and_times(
         upcoming_a_race=upcoming_a,
@@ -1355,6 +1365,35 @@ def download_db_backup():
         background=BackgroundTask(_cleanup_temp_file, tmp_path),
     )
 
+def _apply_build_settings(target: EngineConfig, req) -> None:
+    """Clamps and sets build rate and starting volume; shared by save and preview so they agree."""
+    target.max_ctl_ramp_per_week = round(max(2.5, min(10.0, float(req.max_ctl_ramp_per_week))), 1)
+    start_km = float(req.starting_weekly_km_override or 0.0)
+    target.starting_weekly_km_override = round(max(15.0, min(150.0, start_km)), 1) if start_km > 0 else 0.0
+
+@app.post("/api/plan-preview")
+def plan_preview(req: PlanPreviewRequest):
+    """Compares the saved plan with one built from unsaved Build & Recovery settings. Saves nothing."""
+    saved_cfg = snapshot_config(cfg)
+    sanitized, _, metrics, zones, _, _ = _get_engine_state(saved_cfg)
+    if not metrics:
+        raise HTTPException(status_code=404, detail="No wellness or activity data loaded.")
+    today = date.today()
+    races = load_races()
+    adherence = compute_adherence_profile(
+        metrics, sanitized, load_prescriptions(), zones, ref_date=today,
+        warn_only=saved_cfg.compliance_throttle_warn_only,
+        min_compliance_pct=saved_cfg.compliance_min_score_pct,
+        max_easy_creep_pct=saved_cfg.compliance_max_easy_creep_pct,
+    )
+    proposed_cfg = snapshot_config(saved_cfg)
+    proposed_cfg.risk_tolerance = normalize_risk_tolerance(req.risk_tolerance)
+    _apply_build_settings(proposed_cfg, req)
+    return {
+        name: summarize_plan(_build_plan(c, races, metrics, zones, adherence), today)
+        for name, c in (("saved", saved_cfg), ("proposed", proposed_cfg))
+    }
+
 @app.post("/api/simulate")
 def simulate_today(req: SimulationRequest):
     cfg_snap = snapshot_config(cfg)
@@ -1372,19 +1411,7 @@ def simulate_today(req: SimulationRequest):
         min_compliance_pct=cfg_snap.compliance_min_score_pct,
         max_easy_creep_pct=cfg_snap.compliance_max_easy_creep_pct,
     )
-    periodization = build_periodization_plan(
-        races,
-        horizon_weeks=52,
-        daily_metrics=metrics,
-        max_volume_ramp_pct=float(getattr(cfg_snap, "macrocycle_ramp_pct", 0.08)),
-        compliance_throttle=adherence["compliance_throttle"],
-        max_ctl_ramp_per_week=cfg_snap.max_ctl_ramp_per_week,
-        weekly_time_budget_km=compute_weekly_time_budget_km(cfg_snap, zones),
-        starting_weekly_km_override=cfg_snap.starting_weekly_km_override,
-        max_weekly_run_hours=cfg_snap.max_weekly_run_hours,
-        risk_tolerance=getattr(cfg_snap, "risk_tolerance", "balanced"),
-        **recovery_inputs(metrics, cfg_snap),
-    )
+    periodization = _build_plan(cfg_snap, races, metrics, zones, adherence)
     target_dist = req.target_race_distance_km if req.target_race_distance_km is not None else get_target_race_distance_km(races)
     phase = req.macrocycle_phase if req.macrocycle_phase is not None else periodization["active_phase"]
 
@@ -1550,9 +1577,7 @@ def update_calibration(req: CalibrationRequest):
         cfg.hr_zone_model = zm if zm in VALID_HR_ZONE_MODELS else "EMPIRICAL_LT1_LT2"
         cfg.metabolic_chronic_floor = max(5.0, min(50.0, req.metabolic_chronic_floor))
         cfg.mechanical_chronic_floor = max(5.0, min(50.0, req.mechanical_chronic_floor))
-        cfg.max_ctl_ramp_per_week = round(max(2.5, min(10.0, float(req.max_ctl_ramp_per_week))), 1)
-        raw_start_ov = float(req.starting_weekly_km_override or 0.0)
-        cfg.starting_weekly_km_override = round(max(15.0, min(150.0, raw_start_ov)), 1) if raw_start_ov > 0 else 0.0
+        _apply_build_settings(cfg, req)
         cfg.sleep_downgrade_hours = max(4.0, min(8.0, req.sleep_downgrade_hours))
         if req.macrocycle_ramp_pct is not None:
             cfg.macrocycle_ramp_pct = round(max(0.02, min(0.20, float(req.macrocycle_ramp_pct))), 3)
