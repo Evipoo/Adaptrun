@@ -1,0 +1,90 @@
+# ADR-0009: Long-Run-First Progression for Races of 42 km or More
+
+- **Status:** Proposed. Not implemented.
+- **Date:** 2026-12-22
+- **Related:** ADR-0004 (Injury Risk), ADR-0005 (Rolling Horizon), ADR-0008 (Need-Triggered Recovery, section 8)
+
+## Context
+
+The long run has no plan of its own. `allocate_day_target_km()` gives it a share of whatever weekly distance is left on the day, so midweek sessions decide its length. ADR-0008 section 8 stopped it being dropped, but it still does not grow. In the owner's simulated plan (43.2 km race on 12 Feb, 56 km on 4 Apr) it goes 7.0, 11.6, 10.8, 10.8, 13.2, 10.1, 13.9 km.
+
+Two other faults appear later in the same plan:
+
+- **After the B-race** the weekly target jumps from 28.2 to 50.4 km. The 2-week volume check then reads +102% and turns 13 March, the last useful long run before the 56 km race, into a rest day. The check is right; the jump is wrong.
+- **The race resets the long-run limit.** The 43.2 km race becomes the 30-day longest run, so the 15% single-run limit rises to 49.7 km and stops protecting anything.
+
+## Decision
+
+### 1. The plan sets a long-run distance for each week
+
+For A or B races of 42 km or more, `build_periodization_plan()` adds `long_run_km` to every week. The selector, 14-day schedule, calendar and Intervals.icu push all use it. Shorter races keep today's allocation.
+
+`reference` is the longest **training** run in the last 30 days. Races do not count.
+
+| Week | Long run |
+|---|---|
+| Build | up to `1.10 × reference` |
+| First week after a short break | repeat `reference` |
+| Planned recovery | `0.78 × reference` (as in ADR-0008) |
+| Week before a B-race of 42 km or more | `0.60 × reference` |
+| Post-race recovery | none |
+| First, second week after post-race recovery | `0.80 ×`, then `1.00 ×` the pre-race `reference` |
+| Taper | `0.70 ×`, then `0.50 ×`; none in race week |
+
+A missed or shortened long run needs no special case: the next step starts from what was actually run. The step is 10% because Frandsen (2025) found more overuse injuries when one run exceeded the 30-day longest by more than 10%. The existing 15% limit stays as the hard guard. The other multipliers are planning heuristics.
+
+### 2. Ceilings
+
+The long run is the smallest of the table value, 45% of the weekly target, the day's `max_duration_min`, and the existing duration limits (180 minutes for a marathon, 210 for an ultra). When the day limit is what stops progress, the plan says so. The default Saturday limit of 150 minutes is about 23 km at the owner's easy pace.
+
+### 3. The rest of the week fits around it
+
+The long run is reserved first and the remaining distance is shared between other days. If the week would exceed 105% of its target, sessions give way in this order:
+
+1. medium-long run
+2. second quality session
+3. easy-run length
+
+### 4. Volume returns in steps after a race
+
+After post-race recovery, weekly volume climbs back over about three weeks instead of returning at once. The volume check is not relaxed.
+
+### 5. Say when the race is out of reach
+
+When a race is more than twice the longest long run the plan can reach, the Plan tab says so and shows both distances. It informs only; it never changes the plan.
+
+## Prototype results
+
+A throwaway prototype of sections 1 and 2 (without the taper and post-race rules), on the owner's data with default settings. Km per Saturday:
+
+| | 26 Dec | 2 Jan | 9 Jan | 16 Jan | 23 Jan | 30 Jan | 6 Feb |
+|---|---|---|---|---|---|---|---|
+| Today | 7.0 | 11.6 | 10.8 | 10.8 | 13.2 | 10.1 | 13.9 |
+| Proposed | 12.4 | 13.9 | 15.5 | 17.0 | 18.6 | 14.7 | 10.8 |
+
+- The readiness gates allowed every one of these runs.
+- A 15% step gave the same runs up to 23 January, because the 15% guard rounds down to 5-minute steps. There is no reason to choose it over 10%.
+- Without section 3, weeks overshoot: 39.7 km against a 32 km target this week, and 43.9 against 40.7 in the week of 4 January.
+- Without the B-race, the long run reaches 20.1 km on 13 February and 20.7 km on 13 March. Some of those later runs were race-pace long runs that ignored the planned distance; both types must use `long_run_km`.
+
+## Acceptance criteria
+
+1. No planned long run exceeds `1.10 ×` the longest training run in the previous 30 days, allowing for 5-minute rounding.
+2. A race never raises the reference.
+3. Weekly totals stay within 105% of target when a long run is reserved.
+4. The B-race and A-race reference plan has a long run on 13 March, with the volume check unchanged.
+5. A missed long run lowers or holds the next one. It is never made up.
+6. Observed strain, amber or red readiness, and post-race recovery still remove the long run.
+7. Dashboard, Calendar, `/api/simulate` and the Intervals.icu push show the same distance.
+8. Plans for races under 42 km are unchanged.
+
+## Open questions
+
+- **Peak target.** Whether to aim for a distance (such as 30 km) as well as the duration limits. The longest-run results in Fokkema (2020) should inform this; the full text has not been read.
+- **Back-to-back long runs** for ultras stay as they are (`B2B_FATIGUE_RUN`, from 60 km/week).
+
+## Alternatives considered
+
+- **Raise the long run's share of the week.** Rejected: length would still depend on midweek sessions and would not build week to week.
+- **Relax the volume check after races.** Rejected: it would hide a real jump in load.
+- **Build backwards from a fixed peak distance.** Rejected: with little time it would force steps above 10%.
