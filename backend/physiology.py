@@ -1713,9 +1713,10 @@ def compute_calibration_suggestions(daily_metrics: List[dict], cfg: EngineConfig
     """
     Non-Destructive Empirical N=1 Calibration Guidance (v5.0):
     Analyzes >= 90 days of injury-free / non-negative-outcome history to estimate:
-    - Safe empirical 90th-percentile 7d CTL ramp vs. `cfg.max_ctl_ramp_per_week`.
     - Athlete-scaled chronic ACWR floors (`0.45 * median_90d_ctl` and `0.45 * median_90d_mech_load`,
       clamped to `[12.0, 40.0]`), flagging meaningful deviations (>= 4.0 units).
+    Build rate is not suggested: `max_ctl_ramp_per_week` scales the weekly volume step and does not cap
+    CTL, so past CTL rises say nothing about its value.
     """
     healthy = [
         m for m in daily_metrics
@@ -1731,14 +1732,6 @@ def compute_calibration_suggestions(daily_metrics: List[dict], cfg: EngineConfig
             "notes": [f"Need at least 90 injury-free days ({len(healthy)}/90 available) for N=1 calibration guidance."],
         }
 
-    # Empirical 90th-percentile safe 7d CTL ramp across positive build days
-    pos_ramps = sorted(float(m.get("ctl_ramp_7d", 0.0)) for m in healthy if float(m.get("ctl_ramp_7d", 0.0)) > 0.0)
-    if len(pos_ramps) >= 10:
-        p90_idx = min(len(pos_ramps) - 1, int(round(0.90 * (len(pos_ramps) - 1))))
-        emp_ctl_ramp = round(max(3.5, min(9.0, pos_ramps[p90_idx])), 1)
-    else:
-        emp_ctl_ramp = round(float(cfg.max_ctl_ramp_per_week), 1)
-
     recent_90 = healthy[-90:]
     med_ctl = statistics.median([float(m.get("ctl", 0.0)) for m in recent_90])
     mech_vals = [float(m.get("mech_chronic_uncoupled", 0.0)) for m in recent_90 if float(m.get("mech_chronic_uncoupled", 0.0)) > 0]
@@ -1751,17 +1744,14 @@ def compute_calibration_suggestions(daily_metrics: List[dict], cfg: EngineConfig
 
     sys_dev = abs(sug_sys_floor - float(cfg.metabolic_chronic_floor)) >= 4.0
     mech_dev = abs(sug_mech_floor - float(cfg.mechanical_chronic_floor)) >= 4.0
-    ramp_dev = abs(emp_ctl_ramp - float(cfg.max_ctl_ramp_per_week)) >= 1.0
 
     notes: List[str] = []
     if sys_dev:
         notes.append(f"Systemic chronic floor: suggested {sug_sys_floor} (0.45 × 90d median CTL {med_ctl:.1f}) vs current {cfg.metabolic_chronic_floor}.")
     if mech_dev:
         notes.append(f"Mechanical chronic floor: suggested {sug_mech_floor} (0.45 × 90d median mech {med_mech:.1f}) vs current {cfg.mechanical_chronic_floor}.")
-    if ramp_dev:
-        notes.append(f"Empirical safe 7d CTL ramp (90th pct): {emp_ctl_ramp} vs current cap {cfg.max_ctl_ramp_per_week}.")
     if not notes:
-        notes.append("Current ACWR floors and CTL ramp cap align closely with your empirical 90-day training scale.")
+        notes.append("Current ACWR floors align closely with your empirical 90-day training scale.")
 
     return {
         "available": True,
@@ -1770,11 +1760,9 @@ def compute_calibration_suggestions(daily_metrics: List[dict], cfg: EngineConfig
         "median_90d_mech_load": round(med_mech, 1),
         "suggested_metabolic_chronic_floor": sug_sys_floor,
         "suggested_mechanical_chronic_floor": sug_mech_floor,
-        "suggested_max_ctl_ramp_per_week": emp_ctl_ramp,
         "sys_floor_deviates": sys_dev,
         "mech_floor_deviates": mech_dev,
-        "ctl_ramp_deviates": ramp_dev,
-        "has_suggestions": bool(sys_dev or mech_dev or ramp_dev),
+        "has_suggestions": bool(sys_dev or mech_dev),
         "notes": notes,
     }
 

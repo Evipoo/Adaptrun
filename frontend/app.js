@@ -37,7 +37,7 @@ import {
   renderSandboxAdaptation, renderDurabilityLog, renderNigglePatterns, renderPhase3Diagnostics, syncSliders, runSimulation, applyPreset,
   saveCalibration, applySuggestedFloors, applyRecommendedThresholds, initLabListeners,
 } from "./js/lab.js";
-import { buildRatePct, refreshPlanPreview, renderBuildSettings } from "./js/build_recovery.js";
+import { refreshPlanPreview, renderBuildSettings } from "./js/build_recovery.js";
 import {
   renderLabHrZonesSection, renderCalibrationPromptBanner,
   applyZoneProposal, dismissZoneProposal, syncZonesToIntervals,
@@ -424,9 +424,6 @@ async function refreshDashboard() {
       const parts = [];
       if (cs.sys_floor_deviates || cs.mech_floor_deviates) {
         parts.push(`Floors ${cs.suggested_metabolic_chronic_floor}/${cs.suggested_mechanical_chronic_floor}`);
-      }
-      if (cs.ctl_ramp_deviates) {
-        parts.push(`Build rate ${buildRatePct(Math.min(8.5, Math.max(4, Math.round(cs.suggested_max_ctl_ramp_per_week * 2) / 2)))}%/wk`);
       }
       const applyBtnHtml = cs.has_suggestions
         ? `<button type="button" class="secondary sm" onclick="applySuggestedFloors()">Apply N=1 Suggestions (${parts.join(" &bull; ")})</button>`

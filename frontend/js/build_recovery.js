@@ -15,7 +15,7 @@ export function getRiskTolerance() {
 }
 
 // The planner scales its base weekly step by this setting / 6.
-export function buildRatePct(rampPoints) {
+function buildRatePct(rampPoints) {
   return Math.round((state.baseRampPct ?? 0.08) * (Number(rampPoints) / 6) * 1000) / 10;
 }
 
@@ -27,12 +27,16 @@ export function readBuildSettings() {
   };
 }
 
+export function savedBuildSettings() {
+  return saved || readBuildSettings();
+}
+
 function isDirty() {
   const now = readBuildSettings();
   return !!saved && Object.keys(now).some(k => now[k] !== saved[k]);
 }
 
-export function setBuildRate(rampPoints) {
+function setBuildRate(rampPoints) {
   byId("calCtlRamp").value = rampPoints; // the slider clamps out-of-range values
   updateLabels();
 }
