@@ -1940,7 +1940,7 @@ def evaluate_calibration_test_prompt(
     state_tag = str(today_metrics.get("state_tag") or "NORMAL").upper()
     phase_str = str(periodization.get("active_phase") or "Build").lower()
     is_rtr = bool(today_metrics.get("rtr_gate_active", False))
-    is_post_race = bool(today_metrics.get("post_race_recovery_active", False))
+    is_post_race = bool(today_metrics.get("post_race_recovery_active") or today_metrics.get("post_race_hard_hold"))
 
     upcoming_ab_days = [
         (r.race_date - ref_d).days

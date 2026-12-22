@@ -20,6 +20,7 @@ from .config import (
     normalize_next_quality_tss_modifier,
     normalize_risk_tolerance,
 )
+from .post_race import LONG_RACE_KM, LongRace, gate_active, gate_days, metric_fields
 from .injury_risk import evaluate_injury_risk
 from .weather import compute_heat_adjustment, compute_wbgt_shade_c
 
@@ -478,8 +479,7 @@ def compute_daily_metrics(
     consecutive_hard_days = 0
     prev_spike_ratio = 0.0
     ctl_history: List[float] = []
-    post_race_days_remaining = 0
-    post_race_total_days = 0
+    last_long_race: Optional[LongRace] = None
     hrv_history: List[Optional[float]] = []
     ln_hrv_history: List[Optional[float]] = []
     rhr_history: List[Optional[float]] = []
@@ -710,7 +710,7 @@ def compute_daily_metrics(
 
         recent_disruption = (
             (w.state_tag or "NORMAL").upper() in MEDICAL_BREAK_TAGS
-            or post_race_days_remaining > 0
+            or gate_active(last_long_race, d)
             or any(is_break_disruption(r) for r in rows[max(0, idx - 27):idx])
         )
         vol_ref_14d = rebound_volume_ref_14d(run_km_history[: idx + 1], vol_prev_14d, recent_disruption)
@@ -863,19 +863,7 @@ def compute_daily_metrics(
 
         # 5b. Verified Post-Marathon / Post-Ultra Recovery Gate
         # Deliberate conservative musculoskeletal safety margin (7d/10d/14d progressive cap after >=40k/50k/66k race).
-        post_race_recovery_active = False
-        post_race_day = 0
-        post_race_volume_cap_pct = 1.0
-        if post_race_days_remaining > 0:
-            post_race_recovery_active = True
-            post_race_day = (post_race_total_days - post_race_days_remaining) + 1
-            post_race_days_remaining -= 1
-            if post_race_day <= 2:
-                post_race_volume_cap_pct = 0.0
-            elif post_race_day <= math.ceil(post_race_total_days * 0.6):
-                post_race_volume_cap_pct = 0.45
-            else:
-                post_race_volume_cap_pct = 0.70
+        post_race_fields = metric_fields(last_long_race, d)
 
         is_rx_race_day = (d in rx_by_day and rx_by_day[d].workout_type.upper() == "RACE_EXECUTION")
         is_goal_race_day = any(abs((d - rd).days) <= 1 for rd in race_dates_40k)
@@ -895,9 +883,8 @@ def compute_daily_metrics(
             ),
             default=0.0,
         )
-        if max_race_km >= 40.0:
-            post_race_total_days = 14 if max_race_km >= 66.0 else (10 if max_race_km >= 50.0 else 7)
-            post_race_days_remaining = post_race_total_days
+        if max_race_km >= LONG_RACE_KM:
+            last_long_race = LongRace(d, gate_days(max_race_km))
 
         # 6. Validated Steady-State Pa:Hr
         valid_pahr = [a.pa_hr_decoupling for a in day_acts if a.pa_hr_valid and a.pa_hr_decoupling is not None]
@@ -977,10 +964,9 @@ def compute_daily_metrics(
             "loss_acwr": loss_acwr,
             "efficiency_factor": avg_ef_today,
             "heat_adj_efficiency_factor": avg_heat_adj_ef_today,
-            "post_race_recovery_active": post_race_recovery_active,
-            "post_race_day": post_race_day,
-            "post_race_total_days": post_race_total_days if post_race_recovery_active else 0,
-            "post_race_volume_cap_pct": post_race_volume_cap_pct if post_race_recovery_active else 1.0,
+            **post_race_fields,
+            "last_long_race_date": last_long_race.day.isoformat() if last_long_race else None,
+            "last_long_race_gate_days": last_long_race.total_days if last_long_race else 0,
             "vol_7d_km": round(vol_this_7d, 1),
             "vol_14d_km": round(vol_this_14d, 1),
             "prior_30d_max_run_km": round(prior_30d_max_run_km, 2),

@@ -727,7 +727,7 @@ def evaluate_day_candidates(
     if isinstance(sched_cal, dict) and sched_cal.get("scheduled_date") == target_day.isoformat():
         t_type = str(sched_cal.get("test_type") or "").upper()
         cal_wt = "CALIBRATION_LTHR_30M" if t_type == "LTHR_30M" else ("CALIBRATION_AET_60M" if t_type == "AET_DRIFT_60M" else None)
-        post_race_on = bool(today_metrics.get("post_race_recovery_active", False))
+        post_race_on = bool(today_metrics.get("post_race_recovery_active") or today_metrics.get("post_race_hard_hold"))
         blocked_cal_phase = phase_bucket in ("TAPER", "RECOVERY") or is_deload
         if cal_wt:
             if readiness_sev == 0 and day_role != "UNAVAILABLE" and max_dur_min >= 40 and not rtr_active and not post_race_on and not blocked_cal_phase:
@@ -815,6 +815,9 @@ def evaluate_day_candidates(
         if bool(today_metrics.get("post_race_recovery_active", False)):
             for wt in HARD_OR_LONG_TYPES | {"B2B_FATIGUE_RUN", "MEDIUM_LONG_RUN"}:
                 blocked.setdefault(wt, "Post-race musculoskeletal recovery gate active")
+        elif today_metrics.get("post_race_hard_hold"):
+            for wt in SPEEDWORK_TYPES | {"RACE_PACE_LONG", "B2B_FATIGUE_RUN"}:
+                blocked.setdefault(wt, f"No hard sessions until after {today_metrics.get('post_race_hard_hold_until')} (recent long race)")
 
         # PIN_EASY restricts to easy/strides/rest
         if day_role == "PIN_EASY":
@@ -1209,7 +1212,7 @@ def evaluate_day_candidates(
             and max_dur_min >= 45
             and not rtr_active
             and not deload_rec
-            and not bool(today_metrics.get("post_race_recovery_active", False))
+            and not (today_metrics.get("post_race_recovery_active") or today_metrics.get("post_race_hard_hold"))
             and phase_bucket not in ("TAPER", "RECOVERY")
             and rec["days_since_hard_or_long"] >= 2
             and not heavy_str_yest

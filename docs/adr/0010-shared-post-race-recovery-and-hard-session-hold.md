@@ -1,0 +1,28 @@
+# ADR-0010: Shared Post-Race Recovery Rules and a 14-Day Hold on Hard Sessions
+
+- **Status:** Accepted. Implemented in `backend/post_race.py`.
+- **Date:** 2026-12-22
+- **Related:** ADR-0005 (Rolling Horizon), ADR-0009 (Long-Run-First Progression, section 4)
+
+## Context
+
+After a race of 40 km or more, a gate caps running for 7, 10 or 14 days. Its rules existed in four copies: one for logged days and three for forecasts. They disagreed. After a 43.2 km race the live app gave two rest days and the forecast one, and the forecast reached the 70% cap a day early. Races of 66 km or more differed too. A forecast made on the evening of the race did not apply the gate at all.
+
+The gate also ended before hard running was sensible. In the owner's forecast for a 43.2 km race on 12 February, a threshold session was planned on day 11.
+
+## Decision
+
+1. **One set of rules.** Logged days and forecasts all use `backend/post_race.py`. The live version's caps are kept: two rest days, 45% up to 60% of the gate, then 70%. Gate length is unchanged.
+2. **Hard sessions wait 14 days** after a race of 40 km or more. Speedwork, race-pace long runs, back-to-back fatigue runs, fitness assessments and calibration tests are held. Easy runs, strides and easy long runs are allowed once the gate ends. A hard session the athlete picks for today is changed to easy.
+
+The race day is day 0, so hard sessions can return on day 15.
+
+## Evidence
+
+This is a safety margin. In [seven Boston Marathon runners](https://doi.org/10.1249/00005768-197901130-00003), effort at a fixed pace was still raised 6–7 days after the race and back to normal at 13–15 days. In [86 marathon runners](https://doi.org/10.1519/jsc.0000000000003167), creatine kinase took 144 hours to normalise and LDH 192 hours, while CRP was still raised at 192 hours. Only the abstracts were read. Neither study tested when to resume hard training, and the volume caps have no published source.
+
+## Consequences
+
+- Recovery follows race distance, not effort. A race run easily gets the same hold.
+- Weekly volume steps still start on Mondays, so volume recovery still depends on the race weekday.
+- In the owner's forecast, 23 February changes from threshold to easy. The first race-pace long run stays on 27 February, day 15.
