@@ -31,11 +31,13 @@ For A or B races of 42 km or more, `build_periodization_plan()` adds `long_run_k
 | First, second week after post-race recovery | `0.80 ×`, then `1.00 ×` the pre-race `reference` |
 | Taper | `0.70 ×`, then `0.50 ×`; none in race week |
 
-A missed or shortened long run needs no special case: the next step starts from what was actually run. The step is 10% because Frandsen (2025) found more overuse injuries when one run exceeded the 30-day longest by more than 10%. The existing 15% limit stays as the hard guard. The other multipliers are planning heuristics.
+A missed or shortened long run needs no special case: the next step starts from what was actually run. The step is 10% because [Frandsen (2025)](https://pmc.ncbi.nlm.nih.gov/articles/PMC12421110) found more overuse injuries when one run exceeded the 30-day longest by 10–30% (adjusted rate ratio 1.64, 95% CI 1.31–2.05). Steps of 1–10% were not shown to be safe: their estimate was +19% (−10% to +57%). The study looked at single runs and says its results do not cover several increases in a row, so a run of 10% steps is a judgement, not a finding. The existing 15% limit stays as the hard guard. The other multipliers are planning heuristics.
 
-### 2. Ceilings
+### 2. Peak and ceilings
 
-The long run is the smallest of the table value, 45% of the weekly target, the day's `max_duration_min`, and the existing duration limits (180 minutes for a marathon, 210 for an ultra). When the day limit is what stops progress, the plan says so. The default Saturday limit of 150 minutes is about 23 km at the owner's easy pace.
+The long run builds towards **30 km** and never goes past 35 km. In [Fokkema (2020)](https://pmc.ncbi.nlm.nih.gov/articles/PMC7496388/), marathon runners whose longest run was under 25 km finished about 13 minutes slower (95% CI 5–22), and going past 35 km was no better than 30–35 km. That is an association in 441 recreational marathon runners, not ultra runners, and may partly reflect faster runners training more.
+
+Each week, the long run is the smallest of the table value, 45% of the weekly target, the day's `max_duration_min`, and the existing duration limits (180 minutes for a marathon, 210 for an ultra). When the day limit is what stops progress, the plan says so. The default Saturday limit of 150 minutes is about 23 km at the owner's easy pace.
 
 ### 3. The rest of the week fits around it
 
@@ -76,11 +78,12 @@ A throwaway prototype of sections 1 and 2 (without the taper and post-race rules
 5. A missed long run lowers or holds the next one. It is never made up.
 6. Observed strain, amber or red readiness, and post-race recovery still remove the long run.
 7. Dashboard, Calendar, `/api/simulate` and the Intervals.icu push show the same distance.
-8. Plans for races under 42 km are unchanged.
+8. No long run is planned beyond 35 km.
+9. Plans for races under 42 km are unchanged.
 
 ## Open questions
 
-- **Peak target.** Whether to aim for a distance (such as 30 km) as well as the duration limits. The longest-run results in Fokkema (2020) should inform this; the full text has not been read.
+- **Step size after several increases.** Whether to hold the long run every third or fourth build week even without a recovery period, given Frandsen's caveat. Recovery periods already interrupt the reference plan after four increases.
 - **Back-to-back long runs** for ultras stay as they are (`B2B_FATIGUE_RUN`, from 60 km/week).
 
 ## Alternatives considered
