@@ -143,6 +143,9 @@ def test_a_finished_run_replaces_todays_plan():
 def test_outlook_widens_and_warns_when_the_need_is_out_of_reach():
     result = plan(MONDAY, history(MONDAY, 25.0), [race(42.2, 8, ambition="TIME")], EngineConfig())
     assert len(result["need"]["outlook"]["warnings"]) == 2
+    tune_up = race(43.0, 4).model_copy(update={"race_id": "b", "priority": "B"})
+    raced = plan(MONDAY, history(MONDAY, 25.0), [tune_up, race(42.2, 12, ambition="TIME")], EngineConfig())
+    assert len(raced["need"]["outlook"]["warnings"]) == 1  # a 43 km race on the way covers the longest run
     fine = plan(MONDAY, history(MONDAY, 55.0), [race(42.2, 16)], EngineConfig())
     assert fine["need"]["outlook"]["warnings"] == []
     spread = [f["high_km"] - f["low_km"] for f in fine["forecast"]]

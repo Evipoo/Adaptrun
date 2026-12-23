@@ -665,11 +665,12 @@ def _reach(need: RaceNeed, race: RaceGoal, inp: _Inputs, athlete: _Athlete, fact
         day += timedelta(days=1)
     peak = max(_weekly_totals(days).values(), default=0.0)
     longest = max([longest_recent_km(athlete, inp.today)] + [d["km"] for d in days if d["kind"] == "LONG"])
+    raced = max((float(r.distance_km) for r in inp.races if inp.today <= r.race_date < race.race_date), default=0.0)
     warnings = []
     if days and peak < 0.95 * need.peak_km:
         warnings.append(f"The plan reaches about {peak:.0f} km a week before {race.name}, short of the {need.peak_km:.0f} km "
                         "it aims for. A lower ambition or a later race would fit better.")
-    if days and longest < need.protected_long_km - 0.5:
+    if days and max(longest, raced) < need.protected_long_km - 0.5:
         warnings.append(f"The longest run reaches about {longest:.0f} km before {race.name}, short of "
                         f"{need.protected_long_km:.0f} km. A longer build or a lower ambition would fit better.")
     return {"peak_week_km": round(peak, 1), "longest_run_km": round(longest, 1), "warnings": warnings}
