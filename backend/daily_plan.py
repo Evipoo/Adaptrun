@@ -13,7 +13,7 @@ from datetime import date, timedelta
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from .allowance import (
-    DETRAINING_FREE_DAYS, DETRAINING_PER_DAY, REBUILD_DAYS, WEEKLY_GROWTH, Allowance, Comeback, DayFacts, available,
+    DETRAINING_FREE_DAYS, DETRAINING_PER_DAY, REBUILD_DAYS, REPAY_DAYS, WEEKLY_GROWTH, Allowance, Comeback, DayFacts, available,
     finish_day, resume, start, todays_refill, usual_break_days,
 )
 from .config import EngineConfig, normalize_risk_tolerance, resolve_day_constraint
@@ -86,6 +86,7 @@ class _Inputs:
     weekly_cap_km: float
     maintain: bool
     long_day: LongRunSettings
+    signals: bool                 # the athlete records sleep and HRV, so future days are assumed normal
     day_km: Dict[date, float] = field(default_factory=dict)  # filled in as days are looked up
 
 
@@ -178,6 +179,13 @@ def _step(athlete: _Athlete, inp_races: Sequence[RaceGoal], managed: Set[date], 
     _note_day(athlete, day, km, longest, before, facts.medical)
 
 
+def _signal_days(metrics: Sequence[dict]) -> Set[date]:
+    """Days with sleep and HRV recorded that night or the one before: one night without the watch says nothing."""
+    nights = {date.fromisoformat(str(m["date"])[:10]) for m in metrics
+              if m.get("hrv_rmssd") is not None and m.get("sleep_hours") is not None}
+    return nights | {d + timedelta(days=1) for d in nights}
+
+
 # --- History -----------------------------------------------------------------------------------------------
 
 def read_history(today: date, metrics: Sequence[dict], cfg: EngineConfig, races: Sequence[RaceGoal],
@@ -196,12 +204,14 @@ def read_history(today: date, metrics: Sequence[dict], cfg: EngineConfig, races:
     managed = _race_managed_days(list(races))
     sustained = set(compute_strain_days(list(metrics), cfg, lookback_days=len(days)))
     race_days = {r.race_date for r in races}
+    signal_days = _signal_days(metrics)
     for d in days:
         row = rows.get(d, {})
         medical = str(row.get("state_tag") or "").upper() in MEDICAL_BREAK_TAGS
         facts = DayFacts(
             strained=not medical and bool(row) and _has_autonomic_or_medical_strain(row, [row], cfg),
             medical=medical,
+            signals=d in signal_days,
             race_managed=d in managed or bool(row.get("post_race_recovery_active")),
             refill_cap=SUGGESTED_MULT if d in sustained else 1.0,
         )
@@ -441,7 +451,7 @@ class _Planner:
                 if km_week > most_this_week:
                     return False
                 # Overspending is repaid over the coming week rather than by stopping.
-                owed = min(0.0, state.balance) * (1.0 - (i + 1) / 7.0)
+                owed = min(0.0, state.balance) * (1.0 - (i + 1) / REPAY_DAYS)
                 if balance < owed - slack or load_7 > most or km_7 > week_limit + 0.5:
                     return False
             return True
@@ -507,7 +517,8 @@ class _Planner:
         """Plans one day and moves the athlete past it. `done` is (km, longest run, load) when already run."""
         inp, facts = self.inp, self.facts.get(day, DayFacts())
         mode, _ = inp.managed.get(day, (None, 1.0))
-        facts = replace(facts, race_managed=mode is not None, planned=day > inp.today)
+        facts = replace(facts, race_managed=mode is not None, planned=day > inp.today,
+                        signals=facts.signals or day > inp.today and inp.signals)
         state = resume(self.athlete.allowance)
         longest = longest_recent_km(self.athlete, day)
         balance = available(state, facts)
@@ -695,6 +706,7 @@ def build_daily_plan(
     minutes = min(day_minutes, float(cfg.max_weekly_run_hours) * 60.0) if cfg.max_weekly_run_hours else day_minutes
     weekly_cap_km = minutes * 60.0 / pace
     athlete = read_history(today, metrics, cfg, races, load_per_km, weekly_cap_km)
+    signal_days = _signal_days(metrics)
     row = next((m for m in reversed(metrics) if str(m["date"])[:10] == today.isoformat()), {})
     managed = _managed_weeks(weeks)
     race = _need_race(races, today)
@@ -705,11 +717,11 @@ def build_daily_plan(
         today=today, cfg=cfg, races=list(races), managed=managed, managed_days=set(managed), load_per_km=load_per_km,
         easy_pace=pace, typical_runs=runs, typical_other_km=other_km, build_other_km=build_other or other_km,
         weekly_cap_km=weekly_cap_km, maintain=cfg.no_race_goal != "BUILD",
-        long_day=LongRunSettings(cfg=cfg, z2_sec_km=pace),
+        long_day=LongRunSettings(cfg=cfg, z2_sec_km=pace), signals=today in signal_days,
     )
     medical = str(row.get("state_tag") or "").upper() in MEDICAL_BREAK_TAGS
     strained = bool(row) and not medical and _has_autonomic_or_medical_strain(row, metrics[-3:], cfg)
-    facts = {today: DayFacts(strained=strained, medical=medical)}
+    facts = {today: DayFacts(strained=strained, medical=medical, signals=today in signal_days)}
     if compute_adaptive_deload_status(list(metrics), cfg)["recommended"]:
         for i in range(7):
             d = today + timedelta(days=i)

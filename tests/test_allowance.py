@@ -115,3 +115,30 @@ def test_race_weeks_leave_the_refill_alone():
     for i in range(21):
         state = finish_day(state, 10.0 if i % 2 else 0.0, DayFacts(race_managed=True))
     assert state.refill == 45.0 and state.balance == 45.0
+
+
+def _overloaded(facts, days=12):
+    state = start(45.0, "NORMAL", FLOOR)
+    for _ in range(days):
+        state = finish_day(state, 110.0, facts)
+    return state
+
+
+def test_brake_is_lighter_only_while_recovery_signals_are_recorded_and_normal():
+    normal, unknown = DayFacts(signals=True), DayFacts()
+    assert _overloaded(normal).brake == pytest.approx(0.85)
+    assert _overloaded(unknown).brake == pytest.approx(0.70)
+    bad_night = finish_day(_overloaded(normal), 110.0, DayFacts(signals=True, strained=True))
+    assert bad_night.brake == pytest.approx(0.70)
+    for _ in range(2):
+        bad_night = finish_day(bad_night, 110.0, normal)
+        assert bad_night.brake == pytest.approx(0.70)
+    assert finish_day(bad_night, 110.0, normal).brake == pytest.approx(0.85)
+
+
+def test_brake_and_repayment_do_not_add_up():
+    state = _overloaded(DayFacts())
+    assert state.balance < 0.0
+    repaid = -state.balance / 7.0
+    left = todays_refill(state) - repaid
+    assert left == pytest.approx(min(state.refill * state.brake, state.refill - repaid))

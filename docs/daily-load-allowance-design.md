@@ -19,7 +19,7 @@ The allowance is a balance of training load. It refills daily and running spends
 | Daily refill | `R`, starting at the load you currently absorb per day | |
 | Growth of `R` | 3 / 4 / 5 / 6 / 7% a week, Very Low to Very High | Judgement, below the rates trials have tested (see Growth evidence) |
 | When `R` grows | Only if the last 7 days averaged at least 90% of `R`, with no comeback or fatigue brake active | Heuristic |
-| Fatigue brake | Refill falls by up to 30% as recovery debt goes from 75% to 125% of its limit | Debt from ADR-0008; threshold prototyped |
+| Fatigue brake | Refill falls by up to 30% as recovery debt goes from 75% to 125% of its limit. Up to 15% once sleep and HRV have both been recorded and normal for 3 days in a row (one missed night does not break the run) | Debt from ADR-0008; threshold prototyped; 15% and 3 days are judgement (owner decision, 2026-12-23) |
 | Poor sleep or HRV | Refill ×0.6 that day | Heuristic |
 | Maximum balance | 3 days of refill | Allows a long run; stops rest piling up |
 
@@ -157,7 +157,7 @@ Replaying the owner's logged training exposed gaps in the rules above. Runners w
 
 | Gap | Rule |
 |---|---|
-| Overspending could stop all running for weeks | The balance never falls below −1 day of refill, and is repaid over the next 7 days. Sustained overload is left to the fatigue brake |
+| Overspending could stop all running for weeks | The balance never falls below −1 day of refill, and is repaid over the next 7 days. Sustained overload is left to the fatigue brake. Only the larger of the brake and the repayment applies on a day, because both measure the same running |
 | Rest the plan itself asked for was treated as a break | Days spent repaying, and planned rest, do not count towards a break |
 | Saved allowance after time off | At most 1 day |
 | `R` drifted above real training, or lagged below it | At most 1.05 × the highest 7-day average of the last 28 ordinary days, and at least the 28-day average |

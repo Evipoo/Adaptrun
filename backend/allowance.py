@@ -18,7 +18,11 @@ WEEKLY_GROWTH = {"VERY_LOW": 0.03, "LOW": 0.04, "NORMAL": 0.05, "HIGH": 0.06, "V
 GROWTH_MIN_ABSORBED = 0.90        # refill only grows when the last 7 days averaged this share of it
 MAX_BALANCE_DAYS = 3.0
 MIN_BALANCE_DAYS = -1.0           # sustained overload is the fatigue brake's job; counting it here too would stop all running
-BRAKE_START, BRAKE_FULL, BRAKE_DEPTH = 0.75, 1.25, 0.30  # shares of the recovery-debt limit
+BRAKE_START, BRAKE_FULL = 0.75, 1.25  # shares of the recovery-debt limit
+BRAKE_DEPTH = 0.30
+BRAKE_DEPTH_RECOVERED = 0.15      # while sleep and HRV stay normal despite the load
+RECOVERED_DAYS = 3                # days in a row with normal signals before the lighter brake applies
+REPAY_DAYS = 7                    # overspending is repaid over this many days
 STRAIN_REFILL = 0.60
 MAX_REFILL_OVER_ABSORBED = 1.05   # stops the refill drifting above what is actually being run
 RECENT_DAYS = 28
@@ -56,6 +60,7 @@ class DayFacts:
     strained: bool = False        # poor sleep, HRV or another recovery signal
     medical: bool = False         # tagged ill or injured
     race_managed: bool = False    # taper, race and post-race days follow their own rules
+    signals: bool = False         # sleep and HRV were both recorded, so `strained` can be trusted
     planned: bool = False         # a future day: rest chosen by the plan is not time off
     refill_cap: float = 1.0       # e.g. a sustained-strain reduction
 
@@ -69,6 +74,7 @@ class Allowance:
     floor: float
     break_days: int = BREAK_DAYS  # consecutive days off that count as a break for this athlete
     days_off: int = 0
+    recovered_days: int = 0       # days in a row with sleep and HRV recorded and normal
     repaying: int = 0             # days of this gap that are not part of a break: repaying overspending, or planned rest
     comeback: Optional[Comeback] = None
     recent: Tuple[float, ...] = ()  # loads of the last 28 ordinary training days, newest last
@@ -85,7 +91,8 @@ class Allowance:
     @property
     def brake(self) -> float:
         over = (self.debt_ratio - BRAKE_START) / (BRAKE_FULL - BRAKE_START)
-        return 1.0 - BRAKE_DEPTH * min(1.0, max(0.0, over))
+        depth = BRAKE_DEPTH_RECOVERED if self.recovered_days >= RECOVERED_DAYS else BRAKE_DEPTH
+        return 1.0 - depth * min(1.0, max(0.0, over))
 
 
 def comeback_after(days_off: int, current: Optional[Comeback] = None) -> Comeback:
@@ -125,7 +132,11 @@ def todays_refill(state: Allowance, facts: DayFacts = DayFacts()) -> float:
     """Load added to the balance at the start of a day. On a break, pass the state through `resume()` first."""
     if facts.medical:
         return 0.0
-    share = min(state.brake, facts.refill_cap, STRAIN_REFILL if facts.strained else 1.0)
+    # Overspending and the brake are two readings of the same running, so only the larger cut applies:
+    # what is being repaid counts towards the brake.
+    repaid = max(0.0, -state.balance) / (REPAY_DAYS * state.refill)
+    braked = min(1.0, state.brake + repaid)
+    share = min(braked, facts.refill_cap, STRAIN_REFILL if facts.strained else 1.0)
     return state.refill * share * (state.comeback.share if state.comeback else 1.0)
 
 
@@ -185,8 +196,9 @@ def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need
         comeback = replace(comeback, day=comeback.day + 1, runs=comeback.runs + int(ran))
         if comeback.day >= comeback.length and comeback.runs >= EASY_RUNS_AFTER_BREAK:
             comeback = None
+    normal = facts.signals and not facts.strained and not facts.medical and facts.refill_cap >= 1.0
     return replace(
-        state, refill=refill, balance=balance, fatigue=fatigue, recent=recent, calendar=calendar, comeback=comeback,
+        state, recovered_days=state.recovered_days + 1 if normal else 0, refill=refill, balance=balance, fatigue=fatigue, recent=recent, calendar=calendar, comeback=comeback,
         days_off=0 if ran else state.days_off + 1, repaying=0 if ran else repaying,
     )
 

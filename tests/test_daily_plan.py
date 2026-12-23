@@ -7,6 +7,7 @@ from datetime import date, timedelta
 
 import pytest
 
+from backend.daily_plan import _signal_days
 from backend.config import EngineConfig
 from backend.long_run import STEP_MULT
 from tests.daily_plan_helpers import MONDAY, ZONES, follow, history, longest, plan, race, run, weekly
@@ -156,3 +157,11 @@ def test_new_athletes_get_a_small_plan():
     result = plan(MONDAY, [run(MONDAY - timedelta(days=2), 4.0)], [], EngineConfig())
     assert 0.0 < sum(d["km"] for d in result["days"][:7]) <= 24.0
     assert max(d["km"] for d in result["days"][:7]) <= 5.6
+
+
+def test_one_night_without_the_watch_still_counts_as_recorded():
+    nights = [MONDAY - timedelta(days=n) for n in (6, 5, 3)]
+    days = _signal_days([{"date": d.isoformat(), "hrv_rmssd": 55.0, "sleep_hours": 7.0} for d in nights]
+                        + [{"date": (MONDAY - timedelta(days=4)).isoformat(), "hrv_rmssd": None, "sleep_hours": None}])
+    assert MONDAY - timedelta(days=4) in days
+    assert MONDAY - timedelta(days=1) not in days
