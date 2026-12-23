@@ -41,6 +41,15 @@ def test_plan_is_stored_and_leaves_the_prescription_alone(client):
     assert [(d["kind"], d["km"]) for d in again] == [(d["kind"], d["km"]) for d in body["plan"]["days"]]
 
 
+def test_finishing_a_run_keeps_that_mornings_plan(client):
+    morning = client.get("/api/daily-plan").json()["comparison"]["days"][0]
+    db.save_activities([run(date.today(), 5.0)])
+    evening = client.get("/api/daily-plan").json()
+    assert evening["plan"]["days"][0]["kind"] == "DONE"
+    after = evening["comparison"]["days"][0]
+    assert (after["current"], after["new"], after["ran_km"]) == (morning["current"], morning["new"], 5.0)
+
+
 def test_race_fields_round_trip_and_older_forms_do_not_clear_them(client):
     base = {"name": "Spring", "race_date": (date.today() + timedelta(weeks=12)).isoformat(), "distance_km": 42.2}
     created = client.post("/api/races", json={**base, "ambition": "time", "goal_time_min": 235}).json()["race"]
@@ -75,7 +84,7 @@ def test_settings_are_saved(client):
 
 def test_missed_day_reason(client):
     yesterday = date.today() - timedelta(days=1)
-    entry = {"day": yesterday.isoformat(), "current": {"type": "EASY_AEROBIC", "km": 6, "minutes": 33}, "problems": [],
+    entry = {"day": yesterday.isoformat(), "planned": None, "current": {"type": "EASY_AEROBIC", "km": 6, "minutes": 33}, "problems": [],
              "new": {"date": yesterday.isoformat(), "days": [
                  {"date": yesterday.isoformat(), "kind": "EASY", "km": 6, "minutes": 33, "code": "NORMAL", "reason": "", "risk_pct": 9}]}}
     metrics = [{"date": yesterday.isoformat(), "run_km": 0.0, "state_tag": "NORMAL"}]
@@ -105,6 +114,6 @@ def test_limit_check_reports_breaches():
 
 def test_comparison_lines_up_with_what_was_run():
     new = plan(MONDAY, history(MONDAY) + [run(MONDAY, 9.0)], [], EngineConfig(), ran_today=True, outlook=False)
-    stored = [{"day": MONDAY.isoformat(), "current": None, "new": new, "problems": []}]
+    stored = [{"day": MONDAY.isoformat(), "current": None, "planned": None, "new": new, "problems": []}]
     out = comparison(stored, [{"date": MONDAY.isoformat(), "run_km": 9.0}])
     assert out["days"][0]["ran_km"] == 9.0 and out["problem_count"] == 0

@@ -3375,3 +3375,22 @@ a.btn:active {
   flex-wrap: wrap;
   gap: 8px;
 }
+
+/* Daily allowance plan preview (js/daily_plan.js) */
+.dp-card p { margin: 8px 0; color: var(--text-soft); max-width: 68ch; }
+.dp-card .dp-note { font-size: 0.85rem; }
+.dp-big { font-family: var(--font-display); font-size: 2.6rem; font-weight: 800; line-height: 1.05; }
+.dp-ask { background: var(--card-elevated); border-radius: var(--r-md); padding: 12px; margin: 12px 0; }
+.dp-chips, .dp-settings { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.dp-card summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; text-decoration: underline; text-underline-offset: 3px; }
+.dp-next { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border-strong); text-align: center; font-size: 0.85rem; }
+.dp-next b { display: block; font-size: 1.05rem; }
+.dp-next span { color: var(--text-soft); }
+.dp-card .dp-warn { color: var(--text); border-left: 3px solid var(--amber); padding-left: 10px; }
+.dp-chart { display: block; width: 100%; max-width: 760px; height: auto; }
+.dp-chart text { fill: var(--text-soft); font-size: 12px; }
+.dp-grid { stroke: var(--border); }
+.dp-band { fill: var(--green); fill-opacity: 0.45; stroke: var(--green); stroke-width: 1.5; }
+.dp-need { stroke: var(--cream); stroke-width: 2; stroke-dasharray: 6 5; }
+#raceNeed { justify-content: flex-end; color: var(--text-soft); font-size: 0.85rem; }
+@media (max-width: 600px) { .dp-chart text { font-size: 18px; } }

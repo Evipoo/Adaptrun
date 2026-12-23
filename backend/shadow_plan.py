@@ -46,6 +46,8 @@ def record_shadow_plan(today: date, metrics: Sequence[dict], zones: dict, cfg: E
         # Once today's run is logged the engine no longer reports what it had prescribed.
         "current": same_day["current"] if ran and same_day else None if ran else current_engine_day(bundle),
         "new": new,
+        # The new plan for today as it stood before the run.
+        "planned": same_day["planned"] if ran and same_day else None if ran else new["days"][0],
         "problems": plan_problems(new, metrics, cfg, before["new"] if before else None),
         "missed_reason": (same_day or {}).get("missed_reason"),
     }
@@ -81,8 +83,10 @@ def plan_problems(plan: dict, metrics: Sequence[dict], cfg: EngineConfig, previo
             out.append("a week above the weekly hours limit")
     if previous and cfg.plan_keep_two_days_fixed and date.fromisoformat(previous["date"]) == start - timedelta(days=1):
         old, now = previous["days"][1], plan["days"][0]
-        changed = old["kind"] != now["kind"] or abs(old["minutes"] - now["minutes"]) > 1
-        if changed and now["kind"] != "DONE" and (now["code"] not in SAFETY_CODES or now["minutes"] > old["minutes"] + 1):
+        # A new easy pace changes the minutes of an unchanged distance, and rounding the reverse.
+        same_size = abs(old["minutes"] - now["minutes"]) <= 1 or abs(old["km"] - now["km"]) <= 0.2
+        changed = old["kind"] != now["kind"] or not same_size
+        if changed and now["kind"] != "DONE" and (now["code"] not in SAFETY_CODES or now["km"] > old["km"] + 0.2):
             out.append(f"{now['date']}: fixed day changed without a safety reason")
     return out
 
@@ -108,10 +112,10 @@ def comparison(stored: Sequence[dict], metrics: Sequence[dict]) -> dict:
     ran = {str(m["date"])[:10]: float(m.get("run_km") or 0.0) for m in metrics}
     days = []
     for entry in stored:
-        new = entry["new"]["days"][0]
+        new = entry["planned"]
         days.append({
             "day": entry["day"], "current": entry["current"], "ran_km": round(ran.get(entry["day"], 0.0), 1),
-            "new": {k: new[k] for k in ("kind", "km", "minutes", "code", "reason", "risk_pct")},
+            "new": new and {k: new[k] for k in ("kind", "km", "minutes", "code", "reason", "risk_pct")},
             "problems": entry["problems"],
         })
     return {

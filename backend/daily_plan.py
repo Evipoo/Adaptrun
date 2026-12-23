@@ -421,8 +421,12 @@ class _Planner:
         most = 7.0 * state.refill * WEEK_LOAD_HEADROOM
         slack = 0.05 * state.refill  # rounding of runs to whole minutes
 
+        sunday = _monday(day) + timedelta(days=6)
+        run_this_week = sum(km for d, (km, _) in self.athlete.runs.items() if _monday(day) <= d < day)
+        most_this_week = max(week_limit, run_this_week) + 0.5
+
         def fits(easy: float, key_runs: float) -> bool:
-            balance, load_7, km_7 = credit_now, 0.0, 0.0
+            balance, load_7, km_7, km_week = credit_now, 0.0, 0.0, run_this_week
             for i in range(7):
                 d = day + timedelta(days=i)
                 if d in self.inp.managed:
@@ -433,6 +437,9 @@ class _Planner:
                 kind, km = distance(d, easy, key_runs)
                 load = km * LOAD_PER_KM.get(kind, 1.0) * self.inp.load_per_km
                 balance, load_7, km_7 = balance - load, load_7 + load, km_7 + km
+                km_week += km if d <= sunday else 0.0
+                if km_week > most_this_week:
+                    return False
                 # Overspending is repaid over the coming week rather than by stopping.
                 owed = min(0.0, state.balance) * (1.0 - (i + 1) / 7.0)
                 if balance < owed - slack or load_7 > most or km_7 > week_limit + 0.5:
@@ -505,7 +512,7 @@ class _Planner:
         longest = longest_recent_km(self.athlete, day)
         balance = available(state, facts)
         race = next((r for r in inp.races if r.race_date == day), None)
-        risk_pct, code = 0.0, "NORMAL"
+        risk_pct, code, limit_km = 0.0, "NORMAL", None
 
         if done is not None:
             km, longest_run, load = done
@@ -549,6 +556,8 @@ class _Planner:
                 usual = self.weekly_km(state.refill) / max(3, inp.typical_runs)
                 caps["RACE_RECOVERY"] = post_race["post_race_volume_cap_pct"] * usual
             tight = min(caps, key=caps.get)
+            if day == inp.today:
+                limit_km = _whole_minutes(self._limit_risk(day, "EASY", caps[tight], longest)[1], inp.easy_pace)
             if kind != "REST" and caps[tight] < km:
                 km, code = caps[tight], tight
             if kind != "REST":
@@ -581,6 +590,8 @@ class _Planner:
             "load": round(load, 1), "refill": round(refill_today, 1), "balance_before": round(balance, 1),
             "balance_after": round(self.athlete.allowance.balance, 1), "risk_pct": round(risk_pct, 1),
             "code": code, "reason": REASONS[code],
+            # Most the safety limits allow today, whatever the plan asks for.
+            "limit_km": None if limit_km is None else round(max(limit_km, km), 1),
         }
 
     def _keep_previous(self, day: date, kind: str, km: float, code: str, facts: DayFacts, balance: float):

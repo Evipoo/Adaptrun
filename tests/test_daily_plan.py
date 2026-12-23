@@ -43,6 +43,7 @@ def test_marathon_build_reaches_its_need_then_tapers():
     days = follow(EngineConfig(), [race(42.2, 13)], 15, weekly_km=55.0)
     weeks, longs = weekly(days), longest(days)
     assert max(weeks[:11]) == pytest.approx(70.0, abs=3.0)
+    assert max(weeks[:11]) <= 71.0  # never above the race's peak week
     assert max(longs[:11]) >= 25.0
     assert weeks[13] < weeks[12] < weeks[11] < 0.9 * max(weeks[:11])
     assert days[13 * 7 + 5]["km"] <= 5.0 and days[13 * 7 + 6]["kind"] == "RACE"

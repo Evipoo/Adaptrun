@@ -1,6 +1,6 @@
 # Daily load allowance: design
 
-- **Status:** Proposed (2026-12-23). No engine code has changed.
+- **Status:** Approved (2026-12-23). Steps 1–6 are built. The current engine still sets every prescription; step 7 waits for the trial.
 - **Would supersede:** weekly targets as the driver of daily distance, recovery weeks in ADR-0008, and the volume allocator in ADR-0011. A new ADR-0012 records the switch when it happens.
 - **Keeps:** injury risk (ADR-0004), 14-day optimizer (ADR-0005), taper (ADR-0007), post-race recovery (ADR-0010), workout selection.
 
@@ -151,6 +151,25 @@ After a break, the plan returns to the pre-break level, not to an average that i
 - **The injury score needs a matching rule.** After 10 days off, the prototype's score peaked at 58% because the rebuild was compared with the break's low mileage. For breaks of up to 27 days, load ratios compare against the held baseline (reduced by the same 1% a day). Every other risk factor still applies, and medical return-to-run limits (50%, then 75%) still win.
 - If time runs out, the peak is lower. The taper is not shortened.
 
+### Rules added while building
+
+Replaying the owner's logged training exposed gaps in the rules above. Runners who follow a plan exactly never triggered them. All values are judgement.
+
+| Gap | Rule |
+|---|---|
+| Overspending could stop all running for weeks | The balance never falls below −1 day of refill, and is repaid over the next 7 days. Sustained overload is left to the fatigue brake |
+| Rest the plan itself asked for was treated as a break | Days spent repaying, and planned rest, do not count towards a break |
+| Saved allowance after time off | At most 1 day |
+| `R` drifted above real training, or lagged below it | At most 1.05 × the highest 7-day average of the last 28 ordinary days, and at least the 28-day average |
+| Regular rest days looked like breaks | A break is 3 days off, or one more than the gap the athlete regularly takes (up to 7) |
+| Saved allowance could make one week jump | Any 7 planned days cost at most 1.05 × 7 × `R`, and no week exceeds the race peak |
+| Which runs shrink first | Easy runs to half, then long and hard runs to half, then all. A long or hard run cut below 70% becomes easy |
+| Run days | The athlete's recent number of runs. Missed runs move to days left in the week. Another run is added only when easy runs would grow by over 40% |
+| Runs too short to be worth it | Under 3 km becomes rest |
+| Around a race | At most 5 km the day before; easy only for 2 days after |
+
+"Tomorrow" becomes fixed on the morning it is first shown as tomorrow. A second hard session is planned only from 40 km a week.
+
 ## 5. Recovery and taper
 
 Scheduled recovery weeks go. Lighter days come from the fatigue brake and appear as a note such as "lighter for the next 4 days". Pre-race taper and post-race recovery remain fixed rules. The observed-strain detector stays as a safety reduction.
@@ -164,8 +183,8 @@ Scheduled recovery weeks go. Lighter days come from the fatigue brake and appear
 
 ## 7. Trial and acceptance
 
-1. **Replay** past data through both engines. This checks behaviour; it cannot show injury outcomes.
-2. **Side by side for four weeks:** the current engine still prescribes, and the new plan is stored and compared daily.
+1. **Replay** past data through both engines with `research/replay_daily_plan.py`. This checks behaviour; it cannot show injury outcomes.
+2. **Side by side for four weeks:** the current engine still prescribes, and the new plan is stored and compared daily (`backend/shadow_plan.py`). Opening the app once with `?daily_plan=1` shows the new screens on that device; `?daily_plan=0` hides them.
 3. **Switch** after the owner approves. There is no engine-swap setting.
 
 Reject if any of these happens in simulation or the trial:
