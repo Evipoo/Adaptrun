@@ -1,7 +1,7 @@
 """Side-by-side trial of the daily allowance plan (docs/daily-load-allowance-design.md, section 7).
 
 Each morning the new plan is stored next to what the current engine prescribed. Nothing here changes a
-prescription. Remove this module when the engine is switched.
+prescription; `follow_plan.py` does that for an athlete who opts in. Remove this module when the engine is switched.
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ def record_shadow_plan(today: date, metrics: Sequence[dict], zones: dict, cfg: E
         "new": new,
         # The new plan for today as it stood before the run.
         "planned": same_day["planned"] if ran and same_day else None if ran else new["days"][0],
+        "followed": cfg.follow_daily_plan,
         "problems": plan_problems(new, metrics, cfg, before["new"] if before else None),
         "missed_reason": (same_day or {}).get("missed_reason"),
     }
@@ -91,6 +92,12 @@ def plan_problems(plan: dict, metrics: Sequence[dict], cfg: EngineConfig, previo
     return out
 
 
+def _was_a_run_day(entry: dict) -> bool:
+    if entry.get("followed"):
+        return (entry.get("planned") or {}).get("km", 0.0) > 0.0
+    return (entry["current"] or {}).get("type", "REST") != "REST"
+
+
 def missed_days(stored: Sequence[dict], metrics: Sequence[dict], today: date) -> List[str]:
     """Recent days with a prescribed run, nothing logged and no reason given yet."""
     rows = {str(m["date"])[:10]: m for m in metrics}
@@ -99,7 +106,7 @@ def missed_days(stored: Sequence[dict], metrics: Sequence[dict], today: date) ->
         row = rows.get(entry["day"])
         if (
             row and entry["day"] < today.isoformat() and not entry.get("missed_reason")
-            and (entry["current"] or {}).get("type", "REST") != "REST"
+            and _was_a_run_day(entry)
             and not float(row.get("run_km") or 0.0)
             and str(row.get("state_tag") or "NORMAL").upper() == "NORMAL"
         ):

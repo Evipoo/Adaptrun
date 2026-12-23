@@ -79,7 +79,8 @@ def test_race_need_preview(client):
 def test_settings_are_saved(client):
     client.post("/api/system/settings", json={"plan_keep_two_days_fixed": False, "no_race_goal": "BUILD"})
     assert db.load_settings()["no_race_goal"] == "BUILD"
-    assert client.get("/api/daily-plan").json()["settings"] == {"plan_keep_two_days_fixed": False, "no_race_goal": "BUILD"}
+    assert client.get("/api/daily-plan").json()["settings"] == {
+        "plan_keep_two_days_fixed": False, "no_race_goal": "BUILD", "follow_daily_plan": False}
 
 
 def test_missed_day_reason(client):

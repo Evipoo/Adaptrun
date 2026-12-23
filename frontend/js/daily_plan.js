@@ -2,6 +2,7 @@
 // Hidden until the engine is switched: open the app once with ?daily_plan=1 to show it on this device, ?daily_plan=0 to hide it.
 import { escHtml, showToast } from "./state.js";
 import { apiFetch } from "./api.js";
+import { pushTodayToIntervals } from "./today.js";
 
 const KEY = "adaptrun.dailyPlanPreview";
 const KINDS = { EASY: "Easy run", LONG: "Long run", HARD: "Hard session", REST: "Rest", RACE: "Race", DONE: "Done" };
@@ -37,6 +38,35 @@ function panel(id, tab, before) {
   return el;
 }
 
+// While running by this plan, the other plan's card is folded away so only one plan reads as "today".
+function foldCurrentPlan(following, card) {
+  const hero = document.getElementById("heroTodayCard");
+  let fold = document.getElementById("dailyPlanOther");
+  if (following && !fold) {
+    fold = document.createElement("details");
+    fold.id = "dailyPlanOther";
+    fold.className = "card dp-card";
+    fold.innerHTML = "<summary>What the current engine would have set</summary>";
+    hero.before(fold);
+    fold.append(hero);
+  } else if (!following && fold) {
+    fold.replaceWith(hero);
+    fold = null;
+  }
+  if (following) fold.before(card); else hero.after(card);
+}
+
+async function saveSetting(body) {
+  try {
+    await apiFetch("/api/system/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    await refreshDailyPlan();
+    return true;
+  } catch (err) {
+    showToast(`Could not save the setting: ${err.message}`, true);
+    return false;
+  }
+}
+
 function limitText(day) {
   if (day.limit_km == null || day.kind === "DONE" || day.kind === "RACE") return "";
   return day.limit_km > 0 ? `Most you should run today: ${km(day.limit_km)} km.` : "Your safety limits say rest today.";
@@ -53,22 +83,36 @@ function renderToday(data) {
     </div>` : "";
   const size = day.km > 0 ? `<div class="dp-big">${km(day.km)} km</div><div>about ${day.minutes} min</div>` : `<div class="dp-big">Rest</div>`;
   const perKm = a.load_per_km;
+  const following = data.settings.follow_daily_plan;
   const saved = a.balance >= 0
     ? `You have about ${km(a.balance / perKm)} km of easy running available, and gain about ${km(a.refill_today / perKm)} km a day.`
     : `Recent running has used about ${km(-a.balance / perKm)} km more than your allowance. You gain about ${km(a.refill_today / perKm)} km a day.`;
   const el = panel("dailyPlanToday", "today", "#heroTodayCard");
   el.innerHTML = `
     <h3><span>New daily plan <span class="badge blue">Trial</span></span></h3>
-    <p class="dp-note">Your current plan above is still the one to follow.</p>
+    <p class="dp-note">${following ? "You are running by this plan. The morning sync sends it to your watch." : "Your current plan above is the one sent to your watch."}</p>
     ${ask}
     ${day.kind === "REST" ? "" : `<div>${KINDS[day.kind]}</div>`}
     ${size}
     <p>${escHtml(day.reason)}${lighter > 1 ? ` Lighter for the next ${lighter} days.` : ""}</p>
+    ${data.today_workout && day.km > 0 ? `<p>${escHtml(data.today_workout.summary)}</p>` : ""}
+    <div class="dp-settings">
+      <label class="toggle-pill"><input type="checkbox" id="dpFollow" ${following ? "checked" : ""}/><span>Run by this plan</span></label>
+      ${following ? `<button type="button" class="secondary sm" id="dpPush">Send to watch now</button>` : ""}
+    </div>
     <details><summary>Why this run</summary>
       <p>${saved}</p>
       ${day.kind === "DONE" ? "" : `<p>${limitText(day)} Injury risk after this day: ${Math.round(day.risk_pct)}%, limit ${Math.round(a.risk_ceiling_pct)}%.</p>`}
     </details>
     <div class="dp-next">${days.slice(1, 5).map(d => `<div><span>${shortDay(d.date)}</span><b>${d.km > 0 ? km(d.km) : "–"}</b><span>${SHORT[d.kind]}</span></div>`).join("")}</div>`;
+  foldCurrentPlan(following, el);
+  el.querySelector("#dpPush")?.addEventListener("click", pushTodayToIntervals);
+  el.querySelector("#dpFollow").addEventListener("change", async e => {
+    const on = e.target.checked;
+    if (await saveSetting({ follow_daily_plan: on })) {
+      showToast(on ? "Running by the new plan. Press Send to watch now to replace today's workout." : "Back to the current plan. Press Push to Intervals.icu to replace today's workout.");
+    }
+  });
   el.querySelectorAll("[data-dp-reason]").forEach(b => b.addEventListener("click", async () => {
     try {
       await apiFetch("/api/daily-plan/missed-day", {
@@ -124,20 +168,15 @@ function renderPlan(data) {
     </details>`;
   const noRace = el.querySelector("#dpNoRace");
   noRace.value = data.settings.no_race_goal;
-  const save = async body => {
-    try {
-      await apiFetch("/api/system/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      await refreshDailyPlan();
-    } catch (err) {
-      showToast(`Could not save the setting: ${err.message}`, true);
-    }
-  };
-  el.querySelector("#dpFixed").addEventListener("change", e => save({ plan_keep_two_days_fixed: e.target.checked }));
-  noRace.addEventListener("change", () => save({ no_race_goal: noRace.value }));
+  el.querySelector("#dpFixed").addEventListener("change", e => saveSetting({ plan_keep_two_days_fixed: e.target.checked }));
+  noRace.addEventListener("change", () => saveSetting({ no_race_goal: noRace.value }));
 }
 
-export async function refreshDailyPlan() {
-  if (!dailyPlanEnabled()) return;
+const followsPlan = dashboard => Boolean(dashboard?.system?.follow_daily_plan);
+
+export async function refreshDailyPlan(dashboard = null) {
+  // Someone running by this plan must see it on every device, whatever the preview switch says there.
+  if (!dailyPlanEnabled() && !document.getElementById("dailyPlanToday") && !followsPlan(dashboard)) return;
   addRaceFields();
   try {
     const data = await apiFetch("/api/daily-plan");

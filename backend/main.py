@@ -62,6 +62,7 @@ from .periodization import (
 from .race_need import goal_table, normalize_ambition, race_need
 from .recovery import PLATEAU_SNOOZE_DAYS, normalize_athlete_recovery
 from .backtester import run_backtest
+from .follow_plan import WORKOUT_TYPES, followed_adaptation, followed_schedule
 from .shadow_plan import LOOKBACK_DAYS, TRIAL_DAYS, comparison, missed_days, record_shadow_plan
 from .intervals_client import (
     IntervalsClient, IntervalsAPIError, parse_gap_patch_csv, parse_activities_csv,
@@ -225,6 +226,7 @@ class SystemSettingsRequest(BaseModel):
     shoe_alert_km: Optional[float] = None
     body_weight_kg: Optional[float] = None
     plan_keep_two_days_fixed: Optional[bool] = None
+    follow_daily_plan: Optional[bool] = None
     no_race_goal: Optional[str] = None
     max_weekly_run_hours: Optional[float] = None
     clear_max_weekly_run_hours: Optional[bool] = None
@@ -791,6 +793,7 @@ def get_dashboard(
             "heat_hr_fallback_wbgt_c": cfg_snap.heat_hr_fallback_wbgt_c,
             "preferred_run_hour": cfg_snap.preferred_run_hour,
             "push_horizon_days": cfg_snap.push_horizon_days,
+            "follow_daily_plan": cfg_snap.follow_daily_plan,
             "sync_intervals_races": cfg_snap.sync_intervals_races,
             "enable_fueling_cues": cfg_snap.enable_fueling_cues,
             "enable_shoe_alerts": cfg_snap.enable_shoe_alerts,
@@ -1072,6 +1075,15 @@ def set_shoe_role(req: ShoeRoleRequest):
     add_system_log("INFO", "shoes", f"Assigned shoe '{gid}' role -> {role}.")
     return {"status": "PERSISTED", "gear_id": gid, "role": role, "shoe_roles": out_roles}
 
+def _followed_plan(b: dict, planned_type: str) -> Optional[dict]:
+    """Puts the daily plan's workout in the bundle when the athlete runs by it. A session picked by hand wins."""
+    if not b["cfg"].follow_daily_plan or planned_type.strip().upper() != "AUTO":
+        return None
+    entry = record_shadow_plan(b["today"], b["metrics"], b["zones"], b["cfg"], b["races"], b)
+    b["adaptation"] = followed_adaptation(entry["new"], b)
+    return entry["new"]
+
+
 @app.post("/api/prescriptions/record-today")
 def record_today_prescription(planned_type: str = "AUTO", modality: str = "HYBRID", indoor_treadmill: bool = False):
     b = _build_today_adaptation_bundle(
@@ -1082,6 +1094,7 @@ def record_today_prescription(planned_type: str = "AUTO", modality: str = "HYBRI
     )
     if b["adaptation"].get("status") == "COMPLETED_TODAY":
         raise HTTPException(status_code=400, detail="Today's run is already logged. Choose a manual Session Override only if locking an extra double.")
+    _followed_plan(b, planned_type)
     rx = build_prescription_record(b["adaptation"], b["zones"])
     save_prescriptions([rx])
     add_system_log("INFO", "compliance", f"Recorded prescription for {rx.day.isoformat()}: {rx.title} ({rx.target_duration_min:.0f}m).")
@@ -1160,6 +1173,8 @@ def update_system_settings(req: SystemSettingsRequest):
             cfg.enable_weekly_digest_webhook = bool(req.enable_weekly_digest_webhook)
         if req.plan_keep_two_days_fixed is not None:
             cfg.plan_keep_two_days_fixed = req.plan_keep_two_days_fixed
+        if req.follow_daily_plan is not None:
+            cfg.follow_daily_plan = req.follow_daily_plan
         if req.no_race_goal is not None:
             cfg.no_race_goal = "BUILD" if req.no_race_goal.strip().upper() == "BUILD" else "MAINTAIN"
         if req.clear_notification_webhook:
@@ -1737,17 +1752,22 @@ def _goal_time(minutes: Optional[float]) -> Optional[float]:
 
 @app.get("/api/daily-plan")
 def get_daily_plan():
-    """The daily allowance plan and its comparison with the current engine. Trial only: it changes no prescription."""
+    """The daily allowance plan and its comparison with the current engine. It is sent to the watch only with `follow_daily_plan` on."""
     b = _build_today_adaptation_bundle(planned_type="AUTO", modality=cfg.training_modality, horizon_weeks=52)
     entry = record_shadow_plan(b["today"], b["metrics"], b["zones"], b["cfg"], b["races"], b)
     stored = load_shadow_plans(b["today"] - timedelta(days=2 * TRIAL_DAYS))
     recent = stored[-LOOKBACK_DAYS:]
+    today_workout = None
+    if entry["new"]["days"][0]["kind"] in WORKOUT_TYPES:
+        today_workout = followed_adaptation(entry["new"], b)["workout"]
     return {
         "plan": entry["new"],
+        "today_workout": today_workout and {k: today_workout[k] for k in ("title", "summary", "duration_min")},
         "missed_days": missed_days(recent, b["metrics"], b["today"]),
         "comparison": comparison(stored, b["metrics"]),
         "settings": {
             "plan_keep_two_days_fixed": b["cfg"].plan_keep_two_days_fixed, "no_race_goal": b["cfg"].no_race_goal,
+            "follow_daily_plan": b["cfg"].follow_daily_plan,
         },
     }
 
@@ -2235,6 +2255,7 @@ def push_today_to_intervals(planned_type: str = "AUTO", modality: str = "HYBRID"
     cfg_snap = b["cfg"]
     if not cfg_snap.intervals_api_key:
         raise HTTPException(status_code=400, detail="Configure your Intervals.icu API Key in Settings & Logs first.")
+    followed = _followed_plan(b, planned_type)
     today = b["today"]
     sanitized, metrics, zones = b["sanitized"], b["metrics"], b["zones"]
     races, periodization, target_dist = b["races"], b["periodization"], b["target_dist"]
@@ -2246,7 +2267,13 @@ def push_today_to_intervals(planned_type: str = "AUTO", modality: str = "HYBRID"
         with _SYNC_PUSH_LOCK:
             client = IntervalsClient(cfg_snap.intervals_athlete_id or "0", cfg_snap.intervals_api_key)
             push_days = int(cfg_snap.push_horizon_days) if int(cfg_snap.push_horizon_days) in (1, 3, 7) else 1
-            if push_days > 1:
+            if followed:
+                items = followed_schedule(followed, b, adaptation, push_days)
+                if not items:
+                    return {"status": "SKIPPED", "action": "COMPLETED_TODAY", "event": {}, "workout": adaptation["workout"]}
+                resp = client.push_schedule_horizon(items, run_hour=cfg_snap.preferred_run_hour)
+                action_lbl = f"SYNCED_{len(items)}D_DAILY_PLAN"
+            elif push_days > 1:
                 push_heat_acc = b.get("heat_acclimation")
                 push_q_mod = b.get("active_quality_tss_modifier")
                 sched_h = build_14day_schedule(

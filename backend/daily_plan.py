@@ -1,7 +1,7 @@
 """Daily training plan paid for from the load allowance (docs/daily-load-allowance-design.md).
 
 `build_daily_plan()` returns 14 exact days and a weekly forecast range. Until the owner approves the switch
-it only runs beside the current plan (see `shadow_plan.py`); nothing here changes a prescription.
+it runs beside the current plan (see `shadow_plan.py`) and is sent to the watch only by opt-in (`follow_plan.py`).
 """
 
 from __future__ import annotations

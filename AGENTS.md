@@ -22,7 +22,7 @@ FastAPI + SQLite + vanilla ES-module running coach (`Evipoo/Adaptrun`) synced wi
   - `recovery.py` (~240 lines): recovery debt state machine; decides when volume is cut (ADR-0008)
   - `long_run.py` (~330 lines): weekly long-run distances for races of 42 km or more (ADR-0009)
   - `post_race.py` (~80 lines): recovery gate and hard-session hold after races of 40 km or more (ADR-0010)
-  - Daily allowance plan, a trial that prescribes nothing yet (`docs/daily-load-allowance-design.md`): `allowance.py` (balance, fatigue brake, comeback), `race_need.py`, `daily_plan.py` (~800 lines, planner), `plan_risk.py`, `shadow_plan.py` (side-by-side storage)
+  - Daily allowance plan, a trial that prescribes only when `follow_daily_plan` is on (`docs/daily-load-allowance-design.md`): `allowance.py` (balance, fatigue brake, comeback), `race_need.py`, `daily_plan.py` (~800 lines, planner), `plan_risk.py`, `shadow_plan.py` (side-by-side storage), `follow_plan.py` (its workouts for the watch)
   - `mobility.py` (~825 lines), `scheduler.py` (~760 lines), `weather.py` (~670 lines), `config.py` (~600 lines)
   - `gpx_pacing.py` (~440 lines), `backtester.py` (~280 lines), `sanitizer.py` (~270 lines), `models.py` (~140 lines)
 - `frontend/` — Vanilla ES modules:

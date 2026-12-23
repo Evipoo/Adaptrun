@@ -17,6 +17,7 @@ from .database import (
     load_activity_streams, STREAM_RETENTION_DAYS, STREAM_BACKFILL_WINDOW_DAYS, create_rolling_backup, inspect_sqlite_counts
 )
 from .periodization import assemble_adaptation_bundle, build_14day_schedule
+from .follow_plan import followed_adaptation, followed_schedule
 from .shadow_plan import record_shadow_plan
 from .intervals_client import IntervalsClient, backfill_activity_streams
 from .hr_zones import (
@@ -622,16 +623,26 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
         state_vec = bundle["state_vec"]
         adaptation = bundle["adaptation"]
 
+        followed = None
+        try:
+            entry = record_shadow_plan(today, metrics, zones, cfg_snap, races, bundle)
+            if cfg_snap.follow_daily_plan:
+                followed = {**bundle, "zones": zones, "metrics": metrics, "races": races, "cfg": cfg_snap}
+                adaptation = followed_adaptation(entry["new"], followed)
+        except Exception as exc:
+            if cfg_snap.follow_daily_plan:
+                raise  # never swap the athlete back to the other plan unannounced
+            add_system_log("WARN", "daily-plan", f"Side-by-side daily plan was not recorded: {exc}")
+        push_days = int(cfg_snap.push_horizon_days) if int(cfg_snap.push_horizon_days) in (1, 3, 7) else 1
         already_done = adaptation.get("status") == "COMPLETED_TODAY"
         if not already_done:
             save_prescriptions([build_prescription_record(adaptation, zones)])
-        try:
-            record_shadow_plan(today, metrics, zones, cfg_snap, races, bundle)
-        except Exception as exc:
-            add_system_log("WARN", "daily-plan", f"Side-by-side daily plan was not recorded: {exc}")
-        push_days = int(cfg_snap.push_horizon_days) if int(cfg_snap.push_horizon_days) in (1, 3, 7) else 1
         today_m = next((m for m in reversed(metrics) if m["date"] <= today_str), metrics[-1])
-        if push_days > 1:
+        if followed:
+            items = followed_schedule(entry["new"], followed, adaptation, push_days)
+            push_resp = client.push_schedule_horizon(items, run_hour=cfg_snap.preferred_run_hour)
+            push_resp["action"] = f"SYNCED_{len(items)}D_DAILY_PLAN" if items else "COMPLETED_TODAY"
+        elif push_days > 1:
             push_heat_acc = bundle.get("heat_acclimation")
             push_q_mod = bundle.get("active_quality_tss_modifier")
             sched_horizon = build_14day_schedule(

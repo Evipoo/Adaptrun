@@ -185,7 +185,8 @@ Scheduled recovery weeks go. Lighter days come from the fatigue brake and appear
 
 1. **Replay** past data through both engines with `research/replay_daily_plan.py`. This checks behaviour; it cannot show injury outcomes.
 2. **Side by side for four weeks:** the current engine still prescribes, and the new plan is stored and compared daily (`backend/shadow_plan.py`). Opening the app once with `?daily_plan=1` shows the new screens on that device; `?daily_plan=0` hides them.
-3. **Switch** after the owner approves. There is no engine-swap setting.
+3. **Run by it (optional, owner request 2026-12-23):** "Run by this plan" on the trial card (`follow_daily_plan`, off by default) sends the new plan's sessions to the watch instead of the current engine's (`backend/follow_plan.py`). Heat adjusts today's targets as before. Race days, and sessions the athlete picks by hand, still come from the current engine. Both plans keep being stored.
+4. **Switch** after the owner approves. The trial setting goes with it; the finished app has no engine-swap setting.
 
 Reject if any of these happens in simulation or the trial:
 

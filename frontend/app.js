@@ -125,7 +125,7 @@ async function refreshDashboard() {
   }
   if (reqId !== dashReqSeq) return;
 
-  refreshDailyPlan();
+  refreshDailyPlan(data);
   const l = data.latest;
   state.latestActual = l;
   state.lastPeriodization = data.periodization;
