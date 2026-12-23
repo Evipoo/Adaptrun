@@ -7,7 +7,7 @@ workouts (`sessions.py`). Today, the schedule, the calendar and the watch all re
 from __future__ import annotations
 
 from datetime import date, timedelta
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 
 from .config import EngineConfig, RISK_TOLERANCE_PRESETS, normalize_day_constraints, resolve_day_constraint
 from .daily_plan import build_daily_plan
@@ -318,6 +318,7 @@ def assemble_adaptation_bundle(
     previous_plan: Optional[dict] = None,
     phase_override: Optional[str] = None,
     race_km_override: Optional[float] = None,
+    planned_rest_days: Optional[Set[date]] = None,
 ) -> dict:
     """Runs the engine once. `previous_plan` is the last stored plan, which keeps days shown as fixed."""
     modality = (modality or cfg_snap.training_modality or "HYBRID").upper()
@@ -331,7 +332,7 @@ def assemble_adaptation_bundle(
     if phase_override:
         season["weeks"][0]["phase"] = season["active_phase"] = phase_override
     plan = build_daily_plan(today, metrics, zones, cfg_snap, races, season["weeks"], previous=previous_plan,
-                            ran_today=bool(runs_today))
+                            ran_today=bool(runs_today), planned_rest_days=planned_rest_days)
     add_volumes(season, plan, races)
     phase = season["active_phase"]
     primary = get_primary_upcoming_race(races, today=today)

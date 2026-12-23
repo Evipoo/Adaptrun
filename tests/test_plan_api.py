@@ -104,7 +104,7 @@ def test_limit_check_reports_breaches():
     assert plan_problems(good, metrics, cfg, None) == []
     bad = {**good, "days": [dict(d) for d in good["days"]]}
     bad["days"][4].update(kind="EASY", km=5.0, minutes=30)      # Friday is a rest day
-    bad["days"][5].update(km=30.0)
+    bad["days"][5].update(km=40.0)
     assert len(plan_problems(bad, metrics, cfg, None)) == 3
     earlier = {"date": (MONDAY - timedelta(days=1)).isoformat(),
                "days": [good["days"][0], {**good["days"][0], "km": 4.0, "minutes": 22}]}

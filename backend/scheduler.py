@@ -16,7 +16,7 @@ from .database import (
     save_pace_curve_points, load_pace_curve_points, save_hr_curve_points, load_hr_curve_points,
     load_activity_streams, STREAM_RETENTION_DAYS, STREAM_BACKFILL_WINDOW_DAYS, create_rolling_backup, inspect_sqlite_counts
 )
-from .plan_history import previous_plan, remember_plan
+from .plan_history import planned_rest_days, previous_plan, remember_plan
 from .schedule import assemble_adaptation_bundle, workouts_to_push
 from .intervals_client import IntervalsClient, backfill_activity_streams
 from .hr_zones import (
@@ -614,6 +614,7 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
             horizon_weeks=52,
             prescriptions=prescriptions,
             previous_plan=previous_plan(today),
+            planned_rest_days=planned_rest_days(today),
         )
         remember_plan(bundle["daily_plan"])
         adaptation = bundle["adaptation"]

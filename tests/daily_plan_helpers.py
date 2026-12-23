@@ -54,18 +54,26 @@ def plan(today: date, acts: list, races: list, cfg: EngineConfig, tags: Optional
 
 def follow(cfg: EngineConfig, races: List[RaceGoal], weeks: int, weekly_km: float = 50.0,
            actual: Callable[[int, dict], Optional[float]] = lambda i, day: None,
-           tags: Optional[Dict[date, str]] = None, wellness: Optional[Dict[date, dict]] = None) -> List[dict]:
+           tags: Optional[Dict[date, str]] = None, wellness: Optional[Dict[date, dict]] = None,
+           initial_acts: Optional[list] = None, run_pace_min_km: float = 5.5) -> List[dict]:
     """Runs what is planned each day unless `actual(day index, planned)` returns a different distance."""
-    acts, out, previous = history(MONDAY, weekly_km), [], None
+    acts = list(initial_acts) if initial_acts is not None else history(MONDAY, weekly_km)
+    out, previous, planned_rest = [], None, set()
     for i in range(7 * weeks):
         today = MONDAY + timedelta(days=i)
-        result = plan(today, acts, races, cfg, tags, wellness, previous=previous, outlook=False)
+        result = plan(today, acts, races, cfg, tags, wellness, previous=previous, outlook=False,
+                      planned_rest_days=planned_rest)
         item = dict(result["days"][0], allowance=result["allowance"], horizon=result["days"])
+        if item["kind"] == "REST":
+            planned_rest.add(today)
         previous = result
         km = actual(i, item)
         km = item["km"] if km is None else km
         if km > 0:
-            acts.append(run(today, km, item["kind"] in ("HARD", "RACE")))
+            a = run(today, km, item["kind"] in ("HARD", "RACE"))
+            if run_pace_min_km != 5.5:
+                a = a.model_copy(update={"duration_min": km * run_pace_min_km})
+            acts.append(a)
         out.append(dict(item, ran_km=km))
     return out
 

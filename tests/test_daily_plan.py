@@ -17,16 +17,20 @@ OFF = {"role": "UNAVAILABLE", "max_duration_min": 0}
 
 
 def _check_long_runs(days, start_km=13.5):
-    """R3: no run beyond its single-run limit, and no long run above 45% of a normal week."""
+    """R3: no run beyond its single-run limit, and no long run above 45% of the actual week (when 3+ run days)."""
     runs = {MONDAY - timedelta(days=i): start_km for i in range(1, 31)}
-    for d in days:
-        day = date.fromisoformat(d["date"])
-        if d["kind"] != "RACE" and d["ran_km"]:
-            assert d["ran_km"] <= STEP_MULT * max(runs.values()) + 0.1, d["date"]
-            runs[day] = d["ran_km"]
-        if d["kind"] == "LONG":
-            assert d["km"] <= 0.45 * d["allowance"]["weekly_km"] + 0.5
-        runs = {k: v for k, v in runs.items() if (day - k).days < 45}
+    for i in range(0, len(days), 7):
+        wk = days[i:i + 7]
+        wk_km = sum(x["ran_km"] for x in wk if x["kind"] != "RACE")
+        run_days = sum(1 for x in wk if x["ran_km"] > 0 and x["kind"] != "RACE")
+        for d in wk:
+            day = date.fromisoformat(d["date"])
+            if d["kind"] != "RACE" and d["ran_km"]:
+                assert d["ran_km"] <= STEP_MULT * max(runs.values()) + 0.1, d["date"]
+                runs[day] = d["ran_km"]
+            if d["kind"] == "LONG" and run_days >= 3:
+                assert d["ran_km"] <= 0.45 * wk_km + 0.5, (d["date"], d["ran_km"], wk_km)
+            runs = {k: v for k, v in runs.items() if (day - k).days < 45}
 
 
 @pytest.mark.parametrize("tolerance", ["VERY_LOW", "VERY_HIGH"])

@@ -57,7 +57,7 @@ from .periodization import (
     predict_race_times, compute_durability_profile
 )
 from .daily_plan import build_daily_plan
-from .plan_history import missed_days, previous_plan, remember_plan, save_missed_reason
+from .plan_history import missed_days, planned_rest_days, previous_plan, remember_plan, save_missed_reason
 from .schedule import assemble_adaptation_bundle, build_training_calendar, logged_runs, workouts_to_push
 from .season import MAX_WEEKS, build_season
 from .race_need import goal_table, normalize_ambition, race_need
@@ -466,6 +466,7 @@ def _build_today_adaptation_bundle(
         prescriptions=prescriptions,
         indoor_treadmill=indoor_treadmill,
         previous_plan=previous_plan(today),
+        planned_rest_days=planned_rest_days(today),
     )
     remember_plan(assembled["daily_plan"])
     return {**assembled, "wellness": wellness, "gaps": gaps, "deload": deload, "adherence": adherence}
@@ -1053,6 +1054,8 @@ def update_system_settings(req: SystemSettingsRequest):
             "body_weight_kg": cfg.body_weight_kg,
             "max_weekly_run_hours": cfg.max_weekly_run_hours,
             "enable_weekly_digest_webhook": cfg.enable_weekly_digest_webhook,
+            "plan_keep_two_days_fixed": cfg.plan_keep_two_days_fixed,
+            "no_race_goal": cfg.no_race_goal,
             "notification_webhook_set": bool(cfg.notification_webhook_url),
         }
     update_scheduler_hour(sync_hr)
@@ -1540,6 +1543,10 @@ def preview_race_need(distance_km: float, ambition: Optional[str] = None, goal_t
     """Peak week and longest run for a race, for the race form."""
     if not 0 < distance_km <= 500:
         raise HTTPException(status_code=400, detail="Race distance must be between 0.1 and 500 km.")
+    if target_peak_km is not None:
+        if not math.isfinite(target_peak_km) or target_peak_km < 0:
+            raise HTTPException(status_code=400, detail="Target peak volume must be non-negative.")
+        target_peak_km = round(max(20.0, min(160.0, float(target_peak_km))), 1) if target_peak_km > 0 else None
     race = RaceGoal(race_id="preview", name="", race_date=date.today(), distance_km=distance_km,
                     ambition=normalize_ambition(ambition), goal_time_min=_goal_time(goal_time_min),
                     target_peak_km=target_peak_km or None)

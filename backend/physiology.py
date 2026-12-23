@@ -613,6 +613,7 @@ def compute_daily_metrics(
         mech_load = sum(a.mechanical_load for a in day_acts)
         strength_nm_load = sum(a.neuromuscular_load for a in day_acts if a.is_lower_body_strength)
         run_km = sum(a.distance_km for a in day_acts if a.sport_type in VALID_RUN_SPORTS)
+        run_duration_min = sum(float(a.duration_min or 0.0) for a in day_acts if a.sport_type in VALID_RUN_SPORTS)
         elev_gain_m = sum(float(a.elevation_gain_m or 0.0) for a in day_acts if a.sport_type in VALID_RUN_SPORTS)
         elev_loss_m = sum(float(a.elevation_loss_m or 0.0) for a in day_acts if a.sport_type in VALID_RUN_SPORTS)
         ef_vals = []
@@ -986,6 +987,7 @@ def compute_daily_metrics(
             "prev_strength_nm_load": round(prev_strength_nm, 1),
             "strength_nm_threshold": dyn_str_thresh,
             "run_km": round(run_km, 2),
+            "run_duration_min": round(run_duration_min, 1),
             "elevation_gain_m": round(elev_gain_m, 1),
             "elevation_loss_m": round(elev_loss_m, 1),
             "vert_7d_m": vert_7d_m,
