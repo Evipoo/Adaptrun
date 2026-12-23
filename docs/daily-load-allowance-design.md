@@ -17,27 +17,44 @@ The allowance is a balance of training load. It refills daily and running spends
 | Rule | Value | Basis |
 |---|---|---|
 | Daily refill | `R`, starting at the load you currently absorb per day | |
-| Growth of `R` | 3 / 4 / 5 / 6 / 7% a week, Very Low to Very High | Heuristic, prototyped |
+| Growth of `R` | 3 / 4 / 5 / 6 / 7% a week, Very Low to Very High | Judgement, below the rates trials have tested (see Growth evidence) |
 | When `R` grows | Only if the last 7 days averaged at least 90% of `R`, with no comeback or fatigue brake active | Heuristic |
-| Fatigue brake | Refill falls by up to 30% as recovery debt goes from half its limit to its limit | Debt from ADR-0008 |
+| Fatigue brake | Refill falls by up to 30% as recovery debt goes from 75% to 125% of its limit | Debt from ADR-0008; threshold prototyped |
 | Poor sleep or HRV | Refill ×0.6 that day | Heuristic |
 | Maximum balance | 3 days of refill | Allows a long run; stops rest piling up |
 
 `R` stops growing at the race need (section 2). Growth is still an assumed rate, but it is continuous, can be saved up, and pauses when training is not absorbed. It is not a weekly step.
 
-Risk tolerance changes growth speed, the injury-risk ceiling and the single-run limit (existing presets).
+Risk tolerance changes growth speed and the injury-risk ceiling. The single-run limit is at most 10% above the longest run of the last 30 days at every tolerance.
 
 **Prototype, 50 km/week start, no upper limit.** The real workout selector was not used.
 
 | Tolerance | Week 1 | Week 8 | Week 16 |
 |---|---|---|---|
-| Very Low | 52 | 60 | 69 |
-| Low | 53 | 64 | 76 |
-| Normal | 53 | 66 | 83 |
-| High | 53 | 69 | 92 |
-| Very High | 53 | 73 | 101 |
+| Very Low | 52 | 62 | 76 |
+| Low | 53 | 67 | 86 |
+| Normal | 53 | 72 | 95 |
+| High | 53 | 77 | 108 |
+| Very High | 53 | 83 | 124 |
 
 Rejected: a ceiling on 7-day against 42-day load. It let week 1 jump from 50 to between 66 and 77 km at modest settings.
+
+### Growth evidence
+
+No study identifies a best or safe weekly rate, or supports a different rate per tolerance level.
+
+| Study | Finding on weekly change |
+|---|---|
+| [Buist 2008](https://doi.org/10.1177/0363546507307505), randomised, 532 novices | About 10% against 24% a week: injuries 20.8% and 20.3% |
+| [Frandsen 2025](https://pmc.ncbi.nlm.nih.gov/articles/PMC12421110/), 5,205 runners | No link with week-to-week change. A single run more than 10% beyond the 30-day longest: 64% higher injury rate |
+| [Damsted 2019](https://doi.org/10.2519/jospt.2019.8541), 261 half-marathon trainees | 20–60% rises: more injuries than under 20% at day 21, no significant difference at days 56 and 98 |
+| [Nielsen 2014](https://doi.org/10.2519/jospt.2014.5164), 874 novices | Over 30%: more distance-related injuries, not statistically significant (HR 1.59, 0.96–2.66) |
+| [New York City Marathon 2023](https://doi.org/10.1136/bjsports-2022-105670), 735 runners | More days with 7-day load at least 1.5 × the 28-day average: slightly more injuries |
+
+- 3–7% is therefore cautious by the evidence. The slower end is a preference, not a proven protection. The trials were short and mostly low mileage, so they do not show that 10–24% can be sustained for months or at high mileage.
+- In the prototype the brake, not the rate, set the pace. Starting at 50% of the debt limit, it treated a steady 5% build as fatigue: rates from 5% to 20% all gave about 3–4% a week. A 30 km/week runner reached only 50 km by week 16 of a 55 km marathon build.
+- Starting at 75%, the same runner reached 55 km in week 16. The 8-week rise stays below the doubling limit at every tolerance (largest 1.66×).
+- The strongest finding concerns single runs, so the 10% cap applies at every tolerance. In the prototype the tighter cap did not slow the build.
 
 ## 2. What the race needs
 
@@ -68,7 +85,7 @@ The athlete picks an ambition per race. Values are the **peak** week and the lon
 - There is no race-pace distance target: no good basis was found. Workout selection keeps that job.
 - **No race:** the athlete picks Maintain (default) or Build. Build grows slowly up to the weekly hours limit.
 
-### Evidence
+### Volume evidence
 
 These sources show what runners did, not what a race requires. Faster runners also train more.
 
@@ -107,7 +124,7 @@ After a break, the plan returns to the pre-break level, not to an average that i
 | 28 or more | Rebuilt from current training, as for a new athlete | |
 
 - The first three runs back are easy, with no long run and no hard session in the first week. If the long-run day falls there, it becomes an easy run.
-- The fatigue baseline and longest-run reference are held through the break. Without this, a 10-day break still had not recovered to its pre-break week by week 16. With it, the prototype was back in week 8, from a break in weeks 4–5.
+- The fatigue baseline and longest-run reference are held through the break. Without this, a 10-day break still had not recovered to its pre-break week by week 16. With it, the prototype was back in week 8, after a break in weeks 4–5.
 - **The injury score needs a matching rule.** After 10 days off, the prototype's score peaked at 58% because the rebuild was compared with the break's low mileage. For breaks of up to 27 days, load ratios compare against the held baseline (reduced by the same 1% a day). Every other risk factor still applies, and medical return-to-run limits (50%, then 75%) still win.
 - If time runs out, the peak is lower. The taper is not shortened.
 
