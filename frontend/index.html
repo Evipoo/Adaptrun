@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="AdaptRun" />
-  <title>AdaptRun Engine v5.12.0</title>
+  <title>AdaptRun Engine v5.13.0</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="stylesheet" href="/static/styles.css" />
@@ -17,7 +17,7 @@
   <header class="topbar">
     <div class="brand">
       <img src="/static/icon.svg" class="brand-mark" alt="" aria-hidden="true" />
-      <h1>AdaptRun <span class="ver">v5.12.0</span></h1>
+      <h1>AdaptRun <span class="ver">v5.13.0</span></h1>
     </div>
 
     <nav class="tabs" aria-label="Primary Navigation">
@@ -56,7 +56,6 @@
 
   <main>
     <div id="deloadBanner" class="alert-banner" style="display:none;"></div>
-    <div id="plateauBanner" class="alert-banner" style="display:none;"></div>
 
     <!-- VIEW 1: MORNING-FIRST "TODAY" HERO VIEW -->
     <section id="today" class="tab-panel active">
@@ -117,6 +116,7 @@
         </div>
       </div>
 
+      <div id="dailyPlanToday" class="card dp-card" style="display:none;"></div>
       <div id="calibrationPromptBannerToday" style="display:none;"></div>
       <div id="lastExecutionStrip" style="display:none;"></div>
       <div id="weeklyReviewCard" style="display:none;"></div>
@@ -271,9 +271,10 @@
     <section id="plan" class="tab-panel">
       <div id="planThrottleBanner" class="alert-banner" style="display:none;"></div>
       <div id="planWeekProgress"></div>
+      <div id="dailyPlanRange" class="card dp-card" style="display:none;"></div>
       <div class="card">
         <h3>
-          <span>Next 7 Days Preview <span class="badge blue">Self-Adapts to History, Load &amp; Pins</span></span>
+          <span>Next 7 Days Preview <span class="badge blue">Recalculated Every Morning</span></span>
           <button type="button" class="secondary sm" onclick="switchTab('calendar')">Open Full Calendar</button>
         </h3>
         <div class="schedule-grid" id="scheduleGrid">
@@ -283,7 +284,7 @@
 
       <div class="card">
         <h3>
-          <span>104-Week Macrocycle Volume &amp; Phase Projection</span>
+          <span>Season: Phases &amp; Likely Weekly Volume</span>
           <div class="preset-bar" style="margin:0;">
             <button type="button" class="secondary sm" data-horizon="16" onclick="setHorizon(16)">16W</button>
             <button type="button" class="secondary sm" data-horizon="26" onclick="setHorizon(26)">26W</button>
@@ -291,7 +292,6 @@
             <button type="button" class="secondary sm" data-horizon="0" onclick="setHorizon(0)">Auto (Fit All)</button>
           </div>
         </h3>
-        <div id="macroFeasibilityBanner" class="alert-banner" style="display:none;margin:0 0 10px;"></div>
         <div id="macroMetaLine" class="kpi-sub" style="margin-bottom:8px;"></div>
         <div id="macroPhaseLegend" class="phase-legend"></div>
         <div class="chart-wrap macro">
@@ -365,20 +365,25 @@
             <div class="form-group"><label>Dist (km)</label><input id="raceDist" type="number" step="0.1" value="42.2" /></div>
             <div class="form-group"><label>Vert Gain (m)</label><input id="raceElev" type="number" min="0" step="50" value="0" /></div>
             <div class="form-group"><label>Vert Loss (m)</label><input id="raceElevLoss" type="number" min="0" step="50" placeholder="Auto" /></div>
-            <div class="form-group"><label>Peak km/wk</label><input id="racePeakKm" type="number" min="20" max="160" step="5" placeholder="Auto" title="Optional target peak weekly mileage; leave blank for auto physiological envelope"/></div>
+            <div class="form-group"><label>Peak km/wk</label><input id="racePeakKm" type="number" min="20" max="160" step="5" placeholder="Auto" title="Optional target peak weekly mileage; leave blank to use your ambition"/></div>
             <div class="form-group"><label>Terrain</label>
               <select id="raceTerrain"><option value="ROAD">Road</option><option value="TRAIL">Trail</option></select>
             </div>
             <div class="form-group"><label>Priority</label>
               <select id="racePriority"><option value="A">A-Race</option><option value="B">B-Race</option><option value="C">C-Race</option></select>
             </div>
+            <div class="form-group"><label for="raceAmbition">Ambition</label>
+              <select id="raceAmbition"><option value="FINISH">Finish well</option><option value="STRONG" selected>Run strongly</option><option value="TIME">Chase a time</option></select>
+            </div>
+            <div class="form-group" id="raceGoalGroup"><label for="raceGoalTime">Goal time (h:mm)</label><input id="raceGoalTime" placeholder="Optional" inputmode="numeric"/></div>
+            <div class="form-group span-2" id="raceNeed" aria-live="polite"></div>
           </div>
           <div class="form-row" style="align-items:center;">
-            <label class="toggle-pill" title="Stepping-stone seeding qualifier B-race (triggers Qualifier Mini-Taper + distance-scaled recovery before an ultra A-race)"><input id="raceIsQualifier" type="checkbox" /><span>Seeding Qualifier</span></label>
+            <label class="toggle-pill" title="Stepping-stone seeding qualifier B-race before an ultra A-race"><input id="raceIsQualifier" type="checkbox" /><span>Seeding Qualifier</span></label>
             <button type="button" id="raceSubmitBtn" onclick="addRace()">Add Race</button>
             <button type="button" id="raceCancelBtn" class="secondary" style="display:none;" onclick="cancelEditRace()">Cancel Edit</button>
           </div>
-          <div id="raceStatus" class="kpi-sub" style="margin-bottom:10px;">Add A, B, or C races to automatically generate macrocycles and tapers.</div>
+          <div id="raceStatus" class="kpi-sub" style="margin-bottom:10px;">Add A, B, or C races to set what the plan builds towards and when it tapers.</div>
           <div class="table-wrap"><table id="racesTable"></table></div>
         </div>
       </details>
@@ -492,13 +497,7 @@
           </div>
 
           <div class="cal-group">
-            <div class="cal-group-title bp-title">Build &amp; Recovery <span id="calSaveState" class="badge green">Saved</span></div>
-            <div class="bp-field">
-              <div class="bp-head"><span><label for="calCtlRamp">Build rate</label> <button type="button" class="info-tip-btn" data-term="build_rate" aria-label="Explain Build Rate" aria-expanded="false">i</button></span><strong id="calCtlRampVal">up to 8% a week</strong></div>
-              <input id="calCtlRamp" type="range" min="4" max="8.5" step="0.5" value="6" aria-describedby="calCtlRampHint">
-              <div class="bp-axis"><span>Slower</span><span>Faster</span></div>
-              <div id="calCtlRampHint" class="cal-field-hint">The most weekly volume can grow in a build week. Early phases grow more slowly, and low volumes can step up slightly more.</div>
-            </div>
+            <div class="cal-group-title bp-title">Risk &amp; Progression <span id="calSaveState" class="badge green">Saved</span></div>
             <div class="bp-field" role="radiogroup" aria-labelledby="calRiskToleranceLabel">
               <div class="bp-head"><span><span id="calRiskToleranceLabel">Risk tolerance</span> <button type="button" class="info-tip-btn" data-term="risk_tolerance" aria-label="Explain Risk Tolerance" aria-expanded="false">i</button></span></div>
               <div id="calRiskTolerance" class="bp-segments">
@@ -510,11 +509,6 @@
               </div>
               <div id="calRiskToleranceHint" class="cal-field-hint"></div>
             </div>
-            <div class="bp-field bp-start">
-              <label for="calStartKmOverride">Starting weekly volume (km, 0 = auto)</label>
-              <input id="calStartKmOverride" type="number" min="0" max="150" step="5" value="0" aria-describedby="calStartHint"/>
-            </div>
-            <div id="calStartHint" class="cal-field-hint">Set this only if recent down weeks start your plan too low.</div>
             <div id="planPreview" class="bp-preview" aria-live="polite"><div class="cal-field-hint">Loading plan preview...</div></div>
           </div>
 
@@ -542,7 +536,7 @@
             </div>
           </details>
 
-          <div class="bp-actions"><button type="button" onclick="saveCalibration()">Save &amp; Recalculate</button><button type="button" id="buildUndoBtn" class="secondary" disabled>Undo Build &amp; Recovery</button></div>
+          <div class="bp-actions"><button type="button" onclick="saveCalibration()">Save &amp; Recalculate</button><button type="button" id="buildUndoBtn" class="secondary" disabled>Undo Risk Change</button></div>
           <div id="calStatus" class="kpi-sub" style="margin-top:8px;">Changes immediately recalculate CTL, ATL, ACWR, and training zones.</div>
           <div id="calSuggestionsBox" class="cal-suggestions-box"></div>
         </div>
@@ -674,7 +668,6 @@
               <label class="toggle-pill"><input id="sysWeatherEnabled" type="checkbox" /><span>Enable Open-Meteo Weather</span></label>
               <label class="toggle-pill" title="Display-only fueling reminder on >=90m runs; never affects compliance"><input id="sysFuelingCues" type="checkbox" /><span>Optional Fueling Cues</span></label>
               <label class="toggle-pill" title="Display-only shoe retirement badge on Today when mileage reaches alert km; zero impact on readiness or compliance"><input id="sysShoeAlerts" type="checkbox" /><span>Optional Shoe Alerts</span></label>
-              <label class="toggle-pill" title="Show 14-day adherence & easy-day intensity-creep warnings without holding weekly mileage flat"><input id="sysComplianceWarnOnly" type="checkbox" /><span>Compliance Warn-Only (No Ramp Throttle)</span></label>
             </div>
           </div>
 

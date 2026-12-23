@@ -34,14 +34,12 @@ _Avoid_: Interval score, rep compliance
 A one-shot, reversible target-TSS scaling modifier applied to the athlete's next quality workout at their explicit request from a **Rep-Split Debrief**; it scales main-set work volume without downgrading the workout archetype and expires after the next quality run or 10 days.
 _Avoid_: Quality downgrade, auto-stepdown
 
-
 ## Lactate Threshold & Empirical Heart Rate Zones
 
 - **LT1 (First Lactate / Aerobic Threshold)**: The upper heart-rate boundary of steady aerobic metabolism (Zone 2 ceiling). Estimated empirically from steady non-interval runs (`>= 45 min`, `<= 25 m/km` unstreamed or `<= 40 m/km` when GAP/grade telemetry is cached) using asymmetric heat gating: runs whose internal **Pa:Hr Decoupling** stays below `5%` remain valid **Lower Bound Verified** (`LOWER_BOUND`) evidence up to `WBGT < 27.8°C`, while outdoor `>= 5%` drifting ceiling runs require verified `WBGT < 22.3°C` (or `22.3–25.7°C` `YELLOW` heat when `>= 80%` heat-acclimated on the run's own date) and are excluded when weather is unknown; indoor/treadmill drift runs stay eligible, and isolated drift outliers contradicted by a stronger cluster of stable runs at or above their HR are dropped, with a `365d` seasonal fallback at `MEDIUM` confidence when fewer than 3 qualifying runs occur within 180 days.
 - **LT2 (Second Lactate Threshold / LTHR)**: Maximal Lactate Steady State / lactate turnpoint separating tempo endurance from supra-threshold work (Zone 4 ceiling). Derived via a 4-tier hierarchy: recent formal lab/field test (`<= 90d`) > sustained `90d` peak HR (`max(0.95*20m, 0.98*30m, 1.00*60m)`) > `365d` stale fallback > `88%` Heart Rate Reserve cold start.
 - **HR Curve**: Best sustained average heart-rate duration profile ingested from Intervals.icu (`/athlete/{id}/hr-curves`) and cross-checked with compacted local stream rolling windows (`15s`, `30s`, `20m`, `30m`, `60m`).
 - **Pa:Hr Decoupling**: Ratio comparing second-half vs first-half aerobic efficiency (`GAP m/s` divided by heart rate) after trimming the first `10 min` warmup and skipping stationary samples (`< 1.0 m/s`), used to gate endurance durability and pinpoint `LT1`. In activity sanitization, outdoor runs at shade `WBGT >= 22.3°C` (`YELLOW`+) whose decoupling exceeds the `5%` alert are **heat-confounded** (`pa_hr_valid = False`, `pa_hr_heat_confounded = True`) and add no readiness strain (neither the Pa:Hr nor the cardiac-cost fallback point); stable `<= 5%` warm runs stay valid.
-
 
 ## Readiness & Probabilistic Injury Risk
 
@@ -57,13 +55,21 @@ _Avoid_: Injury override, aggression multiplier
 A 7-day training variability measure (`mean / max(stdev, 1.0)` on daily systemic load when `>= 3` active days, capped at `10.0`) paired with cumulative strain (`sum(7d load) * monotony`), capturing flat, repetitive loading that elevates overtraining and injury risk (Foster 1998).
 _Avoid_: Load variance, weekly fatigue ratio
 
-**Rolling Horizon Optimizer (Beam-Search MPC)**:
-Pure-Python chained 7-day beam-search Model Predictive Controller (`backend/horizon_optimizer.py`, `W=16, K=4`) that jointly optimizes training stimulus, 7-day Open-Meteo WBGT/storm/wind forecasts, Phase 1 probabilistic injury risk, recovery spacing, and soft-flexible user pins across Days `0..13` as the single source of truth for Today, 14-day schedule, Calendar, What-If Simulator, and Intervals.icu 1/3/7-day push.
-_Avoid_: Greedy daily scheduler, black-box solver
+**Daily Plan**:
+The next 14 days, each with a kind (easy, long, hard, rest, race) and a distance, rebuilt every morning (`backend/daily_plan.py`, ADR-0012). The single source for Today, the schedule, the calendar and the watch.
+_Avoid_: Weekly target, macrocycle allocation
 
-**Soft-Flexible Pin Shift**:
-An automatic horizon-level move of a user-pinned `PIN_SPEEDWORK` or `PIN_LONG_RUN` day to an eligible `AUTO` day within the same Mon–Sun week when severe weather (outdoor `RED`/`BLACK` WBGT, heavy rain/storm, or `>= 3.0°C` cooler relief from `>= 24.0°C` WBGT) or elevated injury risk makes the pinned day suboptimal; strictly anchored under normal conditions and surfaced as `SHIFTED` (distinct from manual `SWAPPED` date overrides).
-_Avoid_: Manual swap, hard pin override
+**Running Allowance**:
+A balance of training load that refills daily and running spends. It holds at most 3 days of refill. Hard running costs 1.5 times as much per km (`backend/allowance.py`).
+_Avoid_: Mileage budget, weekly budget
+
+**Fatigue Brake**:
+The part of the daily refill withheld while Recovery Debt is high: up to 30%, or 15% when sleep and HRV are normal.
+_Avoid_: Deload
+
+**Season**:
+The weeks ahead with their phase, taper and post-race rules (`backend/season.py`). Its distances are sums of planned days, or a range beyond 14 days.
+_Avoid_: Macrocycle target
 
 **Block Progression Memory**:
 Rolling 28-day quality execution tracker (`backend/progression.py`) per workout family (`THRESHOLD`, `VO2MAX`, `TEMPO_Z3`, `HILL_REPS`) that steps volume up `+12%` (`STEP_UP`) on clean execution, holds (`HOLD`) on borderline sessions, or consolidates `-10%` (`CONSOLIDATE`) on fade/cut-short/high-drift runs — coordinated via `min()` with any opt-in ADR-0002 `quality_tss_scale`.
@@ -78,7 +84,7 @@ Endurance (`E_l`) vs. aerobic speed/power (`v_m`) limiter classification combini
 _Avoid_: Weakness score
 
 **Automated Fitness Assessment (`ASSESSMENT_6M_MAS` / `ASSESSMENT_3K_CS`)**:
-Horizon-scheduled `6-Minute MAS` or `3.2 km CS` calibration test triggered only when short or long CS model anchors exceed `45d` staleness for an established (`>=8` runs in 45d, `CTL >= 25`) GREEN runner outside Taper/Deload/Recovery and `>14d` from A/B races (`auto_schedule_assessments`, opt-out in Lab).
+Automatically scheduled `6-Minute MAS` or `3.2 km CS` calibration test triggered only when short or long CS model anchors exceed `45d` staleness for an established (`>=8` runs in 45d, `CTL >= 25`) GREEN runner outside Taper/Deload/Recovery and `>14d` from A/B races (`auto_schedule_assessments`, opt-out in Lab).
 _Avoid_: Surprise time trial
 
 **Busso (2003) Fatigue-Gain Ratio (`k₂` ratio)**:
@@ -86,16 +92,8 @@ Nonlinear variable dose-response ratio `k_{2,t} / k_{2,0}` calibrated offline on
 _Avoid_: Fixed fatigue multiplier
 
 **Recovery Debt**:
-Planning heuristic for load above what the athlete is used to: the excess of 7-day mean running load over chronic load, fading over about 14 days (`backend/recovery.py`, ADR-0008). Reaching the limit for the athlete's `risk_tolerance` starts a Recovery Period. Not a validated physiological quantity.
+Planning heuristic for load above what the athlete is used to: the excess of 7-day mean running load over chronic load, fading over about 14 days (`backend/recovery.py`, ADR-0008). Near and above the limit for the athlete's `risk_tolerance` it applies the Fatigue Brake. Not a validated physiological quantity.
 _Avoid_: Fatigue score, build-week count
-
-**Recovery Period**:
-At least 4 days at `0.72–0.84×` normal volume, started by Recovery Debt, observed strain, or the athlete accepting a Plateau Notice. It can start or end on any day, and never starts in taper, race or post-race weeks.
-_Avoid_: Deload every 4th week
-
-**Plateau Notice**:
-Suggestion shown after 6 weeks without a low-load period. It changes nothing unless the athlete chooses "Rebuild to suggested load", which can be undone.
-_Avoid_: Automatic deload
 
 **Adaptive Taper**:
 Coordinate-search 2w/3w taper optimizer replacing static taper tables while preserving `>= 95%` intensity-adjusted fitness retention (Mujika & Padilla 2003).
@@ -113,10 +111,6 @@ _Avoid_: Static risk cap
 28-day average weekly running volume divided by the athlete's uncoupled 365-day peak weekly volume strictly prior to the current 28-day block (`[idx-393 .. idx-28]`); penalizes volume above `1.12×` to prevent Goodhart's Law compounding against ratio-only risk models.
 _Avoid_: Total mileage cap
 
-**Foster Monotony Projection**:
-Forward 7-day ratio `mean(TSS_7d) / stdev(TSS_7d)` kept `≤ 1.48` by convex variance-widening inside `allocate_week_volume_plan()` so easy/MLR/long days stay polarized without burning monotony log-odds.
-_Avoid_: Flat daily mileage
-
 **Volume per Unit Risk (`km / Risk`)**:
-Efficiency metric measuring unblocked/projected running distance accumulated per unit of 7-day injury probability across the rolling horizon optimizer and Lab 5-tier backtester sweep.
+Efficiency metric measuring unblocked running distance per unit of 7-day injury probability in the Lab 5-tier backtester sweep.
 _Avoid_: Raw mileage score

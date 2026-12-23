@@ -1,18 +1,14 @@
 """Regression tests for v5.9.3 Base-phase quality detection & 48h spacing fix."""
 
 import os
-from datetime import date, timedelta
+from datetime import date
 
 from backend.config import EngineConfig
 from backend.intervals_client import parse_intervals_activity
 from backend.models import ActivityIn, strip_phase_tag
 from backend.physiology import estimate_lthr_and_zones
 from backend.sanitizer import sanitize_activity
-from backend.selector import (
-    _is_high_intensity_activity,
-    compute_athlete_state_vector,
-    select_optimal_workout,
-)
+from backend.selector import _is_high_intensity_activity, compute_athlete_state_vector
 
 
 def _green_metrics(d: date) -> dict:
@@ -32,64 +28,6 @@ def _green_metrics(d: date) -> dict:
         "pa_hr_valid_pct": 1.8,
         "sleep_hours": 8.0,
     }
-
-
-def test_v593_base_phase_quality_workouts_enforce_48h_spacing():
-    """
-    Exact screenshot scenario:
-      2026-11-30: [AdaptRun] Hill Repeats 5x45s (Base) with Z4+Z5 < 8m and is_interval_or_race=False
-      2026-12-01: [AdaptRun] Lactate Threshold 2x5m (Base) with Z4+Z5 < 8m and is_interval_or_race=False
-    On 2026-12-02, days_since_high_intensity must be 1 (NOT 6+), days_since_hard_or_long == 1,
-    and select_optimal_workout must enforce 48h spacing (Easy/Strides/Rest, NOT Hill Repeats).
-    """
-    cfg = EngineConfig()
-    zones = estimate_lthr_and_zones([], [], cfg)
-    d_mon = date(2026, 11, 30)
-    d_tue = date(2026, 12, 1)
-    d_wed = date(2026, 12, 2)
-
-    acts = [
-        sanitize_activity(
-            ActivityIn(
-                activity_id="a_mon_hills",
-                activity_date=d_mon,
-                sport_type="Run",
-                name="[AdaptRun] Hill Repeats 5x45s (Base)",
-                duration_min=39.0,
-                distance_km=5.4,
-                avg_hr=154.0,
-                is_interval_or_race=False,
-                time_in_zones_min={"Z1": 6.0, "Z2": 26.0, "Z3": 4.0, "Z4": 2.5, "Z5": 0.5},
-            ),
-            cfg,
-        ),
-        sanitize_activity(
-            ActivityIn(
-                activity_id="a_tue_thr",
-                activity_date=d_tue,
-                sport_type="Run",
-                name="[AdaptRun] Lactate Threshold 2x5m (Base)",
-                duration_min=39.0,
-                distance_km=6.1,
-                avg_hr=157.0,
-                is_interval_or_race=False,
-                time_in_zones_min={"Z1": 5.0, "Z2": 24.0, "Z3": 4.0, "Z4": 5.5, "Z5": 0.5},
-            ),
-            cfg,
-        ),
-    ]
-
-    metrics = [_green_metrics(d_mon - timedelta(days=1)), _green_metrics(d_mon), _green_metrics(d_tue), _green_metrics(d_wed)]
-    sv = compute_athlete_state_vector(d_wed, metrics, acts, zones, cfg)
-    rec = sv["stimulus_recency"]
-    assert rec["days_since_high_intensity"] == 1
-    assert rec["days_since_hard_or_long"] == 1
-    assert rec["days_since_threshold"] == 1
-    assert rec["days_since_hills"] == 2
-
-    ad = select_optimal_workout(d_wed, sv, metrics[-1], metrics, zones, cfg, macrocycle_phase="Base")
-    assert ad["adapted_type"] in ("EASY_AEROBIC", "EASY_STRIDES", "MEDIUM_LONG_RUN", "REST")
-    assert ad["adapted_type"] != "HILL_REPS"
 
 
 def test_v593_aerobic_tempo_climb_downhill_base_quality_and_negative_controls():

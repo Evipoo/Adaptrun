@@ -10,12 +10,7 @@ from backend.gpx_pacing import compute_gpx_course_difficulty, parse_gpx_course
 from backend.intervals_client import parse_athlete_hr_profile, parse_intervals_activity
 from backend.mobility import build_strength_prehab_plan
 from backend.models import ActivityIn, PrescriptionRecord, RaceGoal, WellnessDay
-from backend.periodization import (
-    assemble_adaptation_bundle,
-    build_14day_schedule,
-    build_race_pacing_plan,
-    predict_race_times,
-)
+from backend.periodization import build_race_pacing_plan, predict_race_times
 from backend.physiology import (
     compute_aerobic_efficiency_trend,
     compute_daily_metrics,
@@ -25,57 +20,8 @@ from backend.physiology import (
 )
 from backend.planner import build_prescription_record, evaluate_daily_adaptation
 from backend.sanitizer import sanitize_activity
-from backend.selector import _evaluate_readiness_level, select_optimal_workout
-
-
-def test_v590_rank1_multiday_heat_scheduling_and_race_day_forecast():
-    cfg = EngineConfig(weather_enabled=True, heat_hr_fallback_threshold_c=45.0)
-    zones = estimate_lthr_and_zones([], [], cfg)
-    today = date(2026, 7, 1)  # Wednesday
-    race_day = today + timedelta(days=3)
-
-    # 1. build_race_pacing_plan matches exact race_date inside forecast_5d
-    race = RaceGoal(race_id="hm_hot", name="Summer Half", race_date=race_day, distance_km=21.1, priority="A")
-    weather_5d = {
-        "temp_c": 18.0,
-        "dew_point_c": 10.0,
-        "forecast_5d": [
-            {"date": today.isoformat(), "temp_c": 18.0, "dew_point_c": 10.0, "heat_sum_c": 28.0, "level": "COOL"},
-            {"date": (today + timedelta(days=1)).isoformat(), "temp_c": 32.0, "dew_point_c": 18.0, "heat_sum_c": 50.0, "level": "EXTREME"},
-            {"date": (today + timedelta(days=2)).isoformat(), "temp_c": 19.0, "dew_point_c": 10.0, "heat_sum_c": 29.0, "level": "COOL"},
-            {"date": race_day.isoformat(), "temp_c": 30.0, "dew_point_c": 18.0, "heat_sum_c": 48.0, "level": "EXTREME"},
-        ],
-    }
-    pacing = build_race_pacing_plan(race, None, zones, weather_info=weather_5d)
-    assert pacing is not None
-    assert pacing["fueling_plan"]["forecast_matched_race_day"] is True
-    assert pacing["fueling_plan"]["heat_adjusted"] is True
-    assert pacing["fueling_plan"]["weather_temp_c"] == 30.0
-
-    # 2. Multi-day schedule applies Day 1 EXTREME heat -> HR_ONLY fallback, skipped when indoor_treadmill=True
-    well = [WellnessDay(day=today - timedelta(days=i), hrv_rmssd=65.0, rhr=48.0, sleep_hours=7.5) for i in range(14, -1, -1)]
-    metrics = compute_daily_metrics(well, [], cfg, zones_info=zones, extend_to_today=True, today_ref=today)
-    bundle = assemble_adaptation_bundle(
-        today=today, sanitized=[], metrics=metrics, zones=zones, deload={"recommended": False},
-        races=[], adherence={"compliance_throttle": False, "volume_scale": 1.0}, cfg_snap=cfg,
-        weather_info=weather_5d,
-    )
-    sched_out = build_14day_schedule(
-        today_adaptation=bundle["adaptation"], zones_info=zones, modality="HYBRID",
-        current_ctl=50.0, cfg=cfg, daily_metrics=metrics, sanitized_activities=[],
-        state_vector=bundle["state_vec"], start_day=today, periodization=bundle["periodization"],
-        weather_info=weather_5d, indoor_treadmill=False,
-    )
-    day1_out = sched_out[1]
-    assert "HR" in day1_out["intervals_icu_syntax"] or day1_out["workout_type"] == "REST"
-
-    sched_tm = build_14day_schedule(
-        today_adaptation=bundle["adaptation"], zones_info=zones, modality="PACE_ONLY",
-        current_ctl=50.0, cfg=cfg, daily_metrics=metrics, sanitized_activities=[],
-        state_vector=bundle["state_vec"], start_day=today, periodization=bundle["periodization"],
-        weather_info=weather_5d, indoor_treadmill=True,
-    )
-    assert sched_tm[1]["workout_type"] != ""
+from backend.injury_risk import evaluate_injury_risk
+from backend.periodization import build_race_pacing_plan
 
 
 def test_v590_rank2_strength_checkin_coupling_and_prehab_safety():
@@ -118,50 +64,6 @@ def test_v590_rank2_strength_checkin_coupling_and_prehab_safety():
         activities=[niggle_act], today=date(2026, 7, 7),
     )
     assert sp_nig["exercises"][0]["id"] == "soleus_calf_raise"
-
-
-def test_v590_rank3_subjective_cardiac_cost_treadmill_compliance_and_niggle_replace():
-    cfg = EngineConfig()
-    zones = estimate_lthr_and_zones([], [], cfg)
-    d0 = date(2026, 7, 1)
-
-    # 1. sleep_quality=4 triggers Elevated risk when sleep_hours is normal, and does NOT double-count when sleep_hours < downgrade
-    m_sq_ok = {"state_tag": "NORMAL", "hrv_z": 0.0, "hrv_cv": 4.0, "rhr_z": 0.0, "sleep_hours": 7.5, "sleep_quality": 4, "sys_acwr": 1.0, "mech_acwr": 1.0}
-    sev1, risk1, _ = _evaluate_readiness_level(m_sq_ok, [m_sq_ok], cfg)
-    assert sev1 == 1 and risk1 >= 30.0
-
-    m_sq_short = {**m_sq_ok, "sleep_hours": 5.0}
-    m_sq_short_okq = {**m_sq_ok, "sleep_hours": 5.0, "sleep_quality": 1}
-    sev2, risk2, _ = _evaluate_readiness_level(m_sq_short, [m_sq_short], cfg)
-    _, risk2_okq, _ = _evaluate_readiness_level(m_sq_short_okq, [m_sq_short_okq], cfg)
-    assert sev2 == 1 and risk2 == risk2_okq  # sleep_quality=4 ignored when sleep_hours already flagged
-
-    # 2. cardiac_cost_elevated triggers Elevated risk when pa_hr_valid_pct is None
-    m_cc = {**m_sq_ok, "sleep_quality": 1, "pa_hr_valid_pct": None, "cardiac_cost_elevated": True}
-    sev_cc, risk_cc, _ = _evaluate_readiness_level(m_cc, [m_cc], cfg)
-    assert sev_cc == 1 and risk_cc >= 30.0
-
-    # 3. Treadmill DOWNHILL_CONDITIONING waives elevation_loss < 80m penalty
-    rx_tm = PrescriptionRecord(
-        day=d0, workout_type="DOWNHILL_CONDITIONING", title="Downhill Conditioning",
-        target_duration_min=45.0, target_zone="Z2", indoor_treadmill=True,
-    )
-    act_tm = sanitize_activity(
-        ActivityIn(activity_id="tm1", activity_date=d0, sport_type="VirtualRun", name="Treadmill Run", duration_min=45.0, distance_km=8.0, elevation_loss_m=0.0, raw_tss=42.0),
-        cfg,
-    )
-    comp_tm = evaluate_workout_compliance(rx_tm, [act_tm], zones)
-    assert comp_tm["compliance_score"] >= 95.0
-
-    # 4. log_post_run_feedback cleanly replaces existing trailing [niggle] tag instead of stacking
-    with tempfile.TemporaryDirectory() as td:
-        dbp = os.path.join(td, "niggle.db")
-        init_db(dbp)
-        save_activities([ActivityIn(activity_id="r1", activity_date=d0, sport_type="Run", name="Easy Run", duration_min=40.0, distance_km=7.0, raw_tss=40.0)], dbp)
-        log_post_run_feedback(d0, rpe=5.0, expected_rpe=4.0, niggle_notes="tight calf", db_path=dbp)
-        log_post_run_feedback(d0, rpe=5.0, expected_rpe=4.0, niggle_notes="sore achilles", db_path=dbp)
-        loaded = load_activities(dbp)[0]
-        assert loaded.name == "Easy Run [sore achilles]"
 
 
 def test_v590_rank4_gpx_difficulty_and_pacing_split_shift():
@@ -241,3 +143,77 @@ def test_v590_version_and_frontend_wiring():
     assert "v5." in html
     assert "Heat-Adjusted EF" in charts_js
     assert "heat_adj_ef" in lab_js
+
+
+def _readiness(metrics, recent, cfg):
+    found = evaluate_injury_risk(metrics, recent, cfg)
+    return found["severity"], found["risk_pct"], found["notes"]
+
+
+def test_v590_rank3_subjective_cardiac_cost_treadmill_compliance_and_niggle_replace():
+    cfg = EngineConfig()
+    zones = estimate_lthr_and_zones([], [], cfg)
+    d0 = date(2026, 7, 1)
+
+    # 1. sleep_quality=4 triggers Elevated risk when sleep_hours is normal, and does NOT double-count when sleep_hours < downgrade
+    m_sq_ok = {"state_tag": "NORMAL", "hrv_z": 0.0, "hrv_cv": 4.0, "rhr_z": 0.0, "sleep_hours": 7.5, "sleep_quality": 4, "sys_acwr": 1.0, "mech_acwr": 1.0}
+    sev1, risk1, _ = _readiness(m_sq_ok, [m_sq_ok], cfg)
+    assert sev1 == 1 and risk1 >= 30.0
+
+    m_sq_short = {**m_sq_ok, "sleep_hours": 5.0}
+    m_sq_short_okq = {**m_sq_ok, "sleep_hours": 5.0, "sleep_quality": 1}
+    sev2, risk2, _ = _readiness(m_sq_short, [m_sq_short], cfg)
+    _, risk2_okq, _ = _readiness(m_sq_short_okq, [m_sq_short_okq], cfg)
+    assert sev2 == 1 and risk2 == risk2_okq  # sleep_quality=4 ignored when sleep_hours already flagged
+
+    # 2. cardiac_cost_elevated triggers Elevated risk when pa_hr_valid_pct is None
+    m_cc = {**m_sq_ok, "sleep_quality": 1, "pa_hr_valid_pct": None, "cardiac_cost_elevated": True}
+    sev_cc, risk_cc, _ = _readiness(m_cc, [m_cc], cfg)
+    assert sev_cc == 1 and risk_cc >= 30.0
+
+    # 3. Treadmill DOWNHILL_CONDITIONING waives elevation_loss < 80m penalty
+    rx_tm = PrescriptionRecord(
+        day=d0, workout_type="DOWNHILL_CONDITIONING", title="Downhill Conditioning",
+        target_duration_min=45.0, target_zone="Z2", indoor_treadmill=True,
+    )
+    act_tm = sanitize_activity(
+        ActivityIn(activity_id="tm1", activity_date=d0, sport_type="VirtualRun", name="Treadmill Run", duration_min=45.0, distance_km=8.0, elevation_loss_m=0.0, raw_tss=42.0),
+        cfg,
+    )
+    comp_tm = evaluate_workout_compliance(rx_tm, [act_tm], zones)
+    assert comp_tm["compliance_score"] >= 95.0
+
+    # 4. log_post_run_feedback cleanly replaces existing trailing [niggle] tag instead of stacking
+    with tempfile.TemporaryDirectory() as td:
+        dbp = os.path.join(td, "niggle.db")
+        init_db(dbp)
+        save_activities([ActivityIn(activity_id="r1", activity_date=d0, sport_type="Run", name="Easy Run", duration_min=40.0, distance_km=7.0, raw_tss=40.0)], dbp)
+        log_post_run_feedback(d0, rpe=5.0, expected_rpe=4.0, niggle_notes="tight calf", db_path=dbp)
+        log_post_run_feedback(d0, rpe=5.0, expected_rpe=4.0, niggle_notes="sore achilles", db_path=dbp)
+        loaded = load_activities(dbp)[0]
+        assert loaded.name == "Easy Run [sore achilles]"
+
+
+def test_race_pacing_uses_the_forecast_for_race_day():
+    cfg = EngineConfig(weather_enabled=True, heat_hr_fallback_threshold_c=45.0)
+    zones = estimate_lthr_and_zones([], [], cfg)
+    today = date(2026, 7, 1)  # Wednesday
+    race_day = today + timedelta(days=3)
+
+    # 1. build_race_pacing_plan matches exact race_date inside forecast_5d
+    race = RaceGoal(race_id="hm_hot", name="Summer Half", race_date=race_day, distance_km=21.1, priority="A")
+    weather_5d = {
+        "temp_c": 18.0,
+        "dew_point_c": 10.0,
+        "forecast_5d": [
+            {"date": today.isoformat(), "temp_c": 18.0, "dew_point_c": 10.0, "heat_sum_c": 28.0, "level": "COOL"},
+            {"date": (today + timedelta(days=1)).isoformat(), "temp_c": 32.0, "dew_point_c": 18.0, "heat_sum_c": 50.0, "level": "EXTREME"},
+            {"date": (today + timedelta(days=2)).isoformat(), "temp_c": 19.0, "dew_point_c": 10.0, "heat_sum_c": 29.0, "level": "COOL"},
+            {"date": race_day.isoformat(), "temp_c": 30.0, "dew_point_c": 18.0, "heat_sum_c": 48.0, "level": "EXTREME"},
+        ],
+    }
+    pacing = build_race_pacing_plan(race, None, zones, weather_info=weather_5d)
+    assert pacing is not None
+    assert pacing["fueling_plan"]["forecast_matched_race_day"] is True
+    assert pacing["fueling_plan"]["heat_adjusted"] is True
+    assert pacing["fueling_plan"]["weather_temp_c"] == 30.0

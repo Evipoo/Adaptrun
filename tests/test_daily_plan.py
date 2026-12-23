@@ -149,7 +149,7 @@ def test_outlook_widens_and_warns_when_the_need_is_out_of_reach():
     assert len(raced["need"]["outlook"]["warnings"]) == 1  # a 43 km race on the way covers the longest run
     fine = plan(MONDAY, history(MONDAY, 55.0), [race(42.2, 16)], EngineConfig())
     assert fine["need"]["outlook"]["warnings"] == []
-    spread = [f["high_km"] - f["low_km"] for f in fine["forecast"]]
+    spread = [f["high_km"] - f["low_km"] for f in fine["forecast"][:fine["forecast_weeks"]]]
     assert all(s >= 0 for s in spread) and max(spread[4:12]) > spread[0]
 
 

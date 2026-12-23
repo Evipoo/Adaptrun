@@ -26,9 +26,6 @@ from .weather import compute_heat_adjustment, compute_wbgt_shade_c
 
 MEDICAL_BREAK_TAGS = {"INJURY", "ILLNESS"}
 HEAVY_STRENGTH_NM_THRESHOLD = 30.0  # Lower-body strength NM load threshold (~35m moderate or 25m hard)
-SIM_RUN_KM_HISTORY_DAYS = 35  # current week + the 4 prior weeks read by rebound_volume_ref_14d()
-
-
 def is_break_disruption(row: dict) -> bool:
     """True when a metrics row belongs to an injury, illness, return-to-run or post-race period."""
     return (
@@ -36,14 +33,6 @@ def is_break_disruption(row: dict) -> bool:
         or bool(row.get("rtr_gate_active"))
         or bool(row.get("post_race_recovery_active"))
     )
-
-
-def last_break_disruption(daily_metrics: Optional[List[dict]]) -> Optional[date]:
-    """Date of the latest injury, illness, return-to-run or post-race day in the log."""
-    for row in reversed(daily_metrics or []):
-        if is_break_disruption(row):
-            return date.fromisoformat(str(row["date"])[:10])
-    return None
 
 
 def rebound_volume_ref_14d(run_km: Sequence[float], prev_14d_km: float, recent_disruption: bool) -> float:
@@ -1609,7 +1598,7 @@ def _deload_signal(evals: List[tuple], min_streak: int, caution_pct: float) -> d
 def compute_adaptive_deload_status(daily_metrics: List[dict], cfg: EngineConfig) -> dict:
     """
     Detects sustained elevated probabilistic injury risk (scaled by 5-level `risk_tolerance`).
-    A recommendation starts a recovery period in the macrocycle plan (ADR-0008). High-intensity share is
+    A recommendation slows the daily allowance (ADR-0012). High-intensity share is
     excluded here; it still counts toward daily readiness.
     Triggers when EITHER:
     - Trailing consecutive days with `injury_risk_pct >= caution_threshold_pct` (or hard override)
@@ -1671,19 +1660,17 @@ def compute_adherence_profile(
     prescriptions: Optional[List[PrescriptionRecord]] = None,
     zones_info: Optional[dict] = None,
     ref_date: Optional[date] = None,
-    warn_only: bool = False,
     min_compliance_pct: float = 75.0,
     max_easy_creep_pct: float = 15.0,
 ) -> dict:
     """
-    Computes a 14-day closed-loop adherence profile (v5.0 + v5.9.2 warn-only option):
+    Computes a 14-day closed-loop adherence profile (v5.0):
     - `avg_compliance_14d`: mean compliance score over scored prescriptions in last 14 days.
     - `scored_count_14d`: count of scored prescriptions in last 14 days.
     - `easy_creep_pct_14d`: average Z3-Z5 percentage on completed Easy runs (`EASY_AEROBIC`,
       `EASY_STRIDES`, or easy-named runs) over the last 14 days.
     - `compliance_warning`: True when `scored_count_14d >= 3` and (`avg_compliance_14d < min_compliance_pct`
       or `easy_creep_pct_14d > max_easy_creep_pct`; default 75% / 15% are coaching heuristics).
-    - `compliance_throttle`: True when `compliance_warning` is active and `warn_only` is False.
     """
     anchor = ref_date or (date.fromisoformat(daily_metrics[-1]["date"]) if daily_metrics else date.today())
     cutoff = anchor - timedelta(days=14)
@@ -1737,31 +1724,22 @@ def compute_adherence_profile(
 
     min_comp = float(min_compliance_pct)
     max_creep = float(max_easy_creep_pct)
-    throttle_reasons = []
+    reasons = []
     if scored_cnt >= 3:
         if avg_comp is not None and avg_comp < min_comp:
-            throttle_reasons.append(f"14d adherence {avg_comp:.0f}%")
+            reasons.append(f"14d adherence {avg_comp:.0f}%")
         if easy_creep_pct > max_creep:
-            throttle_reasons.append(f"easy-day Z3–Z5 creep {easy_creep_pct:.0f}%")
+            reasons.append(f"easy-day Z3–Z5 creep {easy_creep_pct:.0f}%")
 
-    compliance_warning = bool(throttle_reasons)
-    compliance_throttle = compliance_warning and not bool(warn_only)
-    if throttle_reasons:
-        if warn_only:
-            coaching_cue = f"Compliance warning (warn-only mode; mileage ramp unthrottled): {' / '.join(throttle_reasons)}."
-        else:
-            coaching_cue = f"Compliance auto-throttle active: {' / '.join(throttle_reasons)} — holding weekly mileage flat until execution stabilizes."
-    else:
-        coaching_cue = None
+    compliance_warning = bool(reasons)
+    coaching_cue = f"Recent runs differ from the plan: {' / '.join(reasons)}." if reasons else None
 
     return {
         "avg_compliance_14d": avg_comp,
         "scored_count_14d": scored_cnt,
         "easy_creep_pct_14d": easy_creep_pct,
         "easy_runs_checked_14d": len(creep_samples),
-        "compliance_throttle": compliance_throttle,
         "compliance_warning": compliance_warning,
-        "warn_only": bool(warn_only),
         "coaching_cue": coaching_cue,
     }
 

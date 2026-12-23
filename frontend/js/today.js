@@ -265,7 +265,7 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
 
   const scaling = ad.workout.scaling || {};
   const durMin = ad.workout.duration_min ?? 0;
-  const kmPart = scaling.day_target_km ? `~${scaling.day_target_km} km &bull; ` : "";
+  const kmPart = ad.distance_km ? `${ad.distance_km} km &bull; ` : "";
   const phaseLbl = scaling.macrocycle_phase || scaling.phase_bucket || "Active";
   const keyMetricText = `${kmPart}${durMin}m &bull; ${escHtml(phaseLbl)}`;
 
@@ -347,9 +347,6 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
   if (isDoneToday && ad.compliance && ad.compliance.score != null) {
     metaItems.unshift(`<span class="hero-meta-item">Compliance <strong>${ad.compliance.score}%</strong> (${escHtml(ad.compliance.status || "")})</span>`);
   }
-  const sb = (ad.selection_rationale && Array.isArray(ad.selection_rationale.score_breakdown) && ad.selection_rationale.score_breakdown.length)
-    ? `<details style="margin-top:6px;"><summary style="cursor:pointer;font-size:0.78rem;color:var(--accent);font-weight:600;">Inspect Selector Score Breakdown (${ad.selection_rationale.score_breakdown.length} candidates)</summary><ul class="score-breakdown-list">${ad.selection_rationale.score_breakdown.map(c => `<li><strong>${escHtml(c.workout_type)}</strong> (${c.score}): ${escHtml((c.reasons || []).join(", "))}</li>`).join("")}</ul></details>`
-    : "";
   const lockedRxHtml = (isDoneToday && ad.locked_prescription)
     ? `<details style="margin-top:6px;"><summary style="cursor:pointer;font-size:0.8rem;color:var(--accent);font-weight:600;">View Morning Prescription (${escHtml(ad.locked_prescription.title)})</summary><div class="kpi-sub" style="margin-top:6px;">Type: <strong>${escHtml(ad.locked_prescription.workout_type)}</strong> &bull; Target: ${Math.round(ad.locked_prescription.target_duration_min || 0)}m &bull; Primary Zone: ${escHtml(ad.locked_prescription.target_zone || "-")}</div></details>`
     : "";
@@ -458,22 +455,13 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
         </div>`;
       }).join("")}</div>`
     : `<div class="kpi-sub" style="margin-top:4px;">No elevated load or biometric drivers active today.</div>`;
-  const hpEarly = ad.selection_rationale && ad.selection_rationale.horizon_plan;
-  const lb = ir.load_budget || (hpEarly && hpEarly.risk_budget) || null;
+  const lb = ir.load_budget || null;
   const remLogit = lb && lb.remaining_load_logit_budget != null ? Number(lb.remaining_load_logit_budget) : null;
-  const opCeil = lb && lb.operating_ceiling_pct != null ? Number(lb.operating_ceiling_pct) : null;
-  const postRunPct = hpEarly && hpEarly.day0_post_risk_pct != null ? Number(hpEarly.day0_post_risk_pct) : null;
-  const hasBudgetRow = remLogit != null;
-  const hasEffRow = hpEarly && hpEarly.projected_7d_km != null;
-  const riskBudgetStripHtml = (hasBudgetRow || hasEffRow) ? `
+  const riskBudgetStripHtml = remLogit != null ? `
     <div class="risk-budget-strip">
-      ${hasBudgetRow ? `<div class="risk-budget-row">
+      <div class="risk-budget-row">
         <span><strong>Risk Headroom</strong>${infoTip("risk_budget")}: <strong class="mono">${remLogit >= 0 ? "+" : ""}${remLogit.toFixed(2)} logit</strong>${remLogit <= 0.15 ? ' <span class="badge amber">Budget Tight</span>' : ""}</span>
-        ${postRunPct != null ? `<span class="kpi-sub mono">Post-Run: ${postRunPct.toFixed(1)}%${opCeil != null ? ` (&le;${opCeil.toFixed(0)}% op)` : ""}</span>` : ""}
-      </div>` : ""}
-      ${hasEffRow ? `<div class="risk-budget-row">
-        <span><strong>7d Efficiency</strong>${infoTip("volume_efficiency")}: <strong class="mono">${Number(hpEarly.projected_7d_km).toFixed(1)} km</strong> &bull; Monotony <span class="mono">${Number(hpEarly.projected_7d_monotony || 0).toFixed(2)}</span> &bull; <span class="mono">${hpEarly.volume_per_risk_ratio != null ? Number(hpEarly.volume_per_risk_ratio).toFixed(1) : "—"} km/risk</span></span>
-      </div>` : ""}
+      </div>
     </div>
   ` : "";
   const riskBreakdownHtml = !isDoneToday ? `
@@ -490,29 +478,6 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
     </div>
   ` : "";
 
-  const hp = ad.selection_rationale && ad.selection_rationale.horizon_plan;
-  const horizonBoxHtml = hp ? `
-    <div class="horizon-shift-box">
-      <div class="horizon-shift-head">
-        <span><strong>Horizon Optimizer</strong> ${infoTip("horizon_optimizer")}</span>
-        ${hp.horizon_shifted
-          ? `<span><span class="badge amber">SHIFTED</span> ${infoTip("soft_pin_shift")}</span>`
-          : `<span class="kpi-sub">7-day horizon aligned</span>`}
-      </div>
-      ${hp.horizon_shifted && hp.shift_reason ? `<div class="kpi-sub" style="margin-top:4px;">${escHtml(hp.shift_reason)}</div>` : ""}
-      ${Array.isArray(hp.sequence_7d) && hp.sequence_7d.length ? `
-        <div class="horizon-strip">
-          ${hp.sequence_7d.map(item => `
-            <span class="horizon-pill${item.is_today ? " today" : ""}${item.shifted ? " shifted" : ""}" title="${escHtml(item.date + " • " + item.workout_type)}">
-              <span class="hp-day">${escHtml(item.weekday)}</span>
-              <span class="hp-code mono">${escHtml(item.code || item.workout_type)}</span>
-            </span>
-          `).join("")}
-        </div>
-      ` : ""}
-    </div>
-  ` : "";
-
   const sc = (ad.workout && ad.workout.scaling) || {};
   const pmInfo = sc.progression_memory;
   const dpInfo = sc.d_prime_sizing;
@@ -521,7 +486,7 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
   const hasProgMeta = !isDoneToday && ((pmInfo && pmInfo.applied) || (dpInfo && dpInfo.applied) || bpActive);
   const progressionMetaHtml = hasProgMeta ? `
     <div class="progression-meta-box">
-      <div class="horizon-shift-head">
+      <div class="progression-meta-head">
         <span><strong>Progression &amp; Sizing</strong> ${infoTip("progression_memory")}</span>
         ${bpActive ? `<span class="badge blue">${escHtml(bpInfo.label || bpInfo.bottleneck)} ${infoTip("bottleneck_profile")}</span>` : ""}
       </div>
@@ -539,9 +504,8 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
       <summary class="hero-drawer-pill">${whyGatesLabel}</summary>
       <div class="hero-drawer-body">
         ${riskBreakdownHtml}
-        ${horizonBoxHtml}
         ${progressionMetaHtml}
-        ${ad.selection_rationale ? `<div class="rationale-box" style="margin:0 0 10px;"><strong>${isDoneToday ? "Session Status:" : "Why This Workout:"}</strong> ${escHtml(ad.selection_rationale.summary)}${ad.selection_rationale.top_alternative ? ` <span class="kpi-sub">(Next best: ${escHtml(ad.selection_rationale.top_alternative.workout_type)} [${ad.selection_rationale.top_alternative.score}])</span>` : ""}${sb}</div>` : ""}
+        ${ad.selection_rationale ? `<div class="rationale-box" style="margin:0 0 10px;"><strong>${isDoneToday ? "Session Status:" : "Why This Workout:"}</strong> ${escHtml(ad.selection_rationale.summary)}${ad.selection_rationale.why_this_session ? ` ${escHtml(ad.selection_rationale.why_this_session)}` : ""}</div>` : ""}
         <div class="kpi-label" style="margin-bottom:5px;">${isDoneToday ? "Today's Summary &amp; Next-Day Adaptation" : "Trigger Reasons &amp; Physiological Gates"}</div>
         <ul class="trigger-list" style="margin-bottom:0;">${(ad.triggers || []).map(t => `<li>${escHtml(t)}</li>`).join("")}</ul>
       </div>

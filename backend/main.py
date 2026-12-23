@@ -9,7 +9,7 @@ import threading
 import uuid
 from urllib.parse import unquote
 from datetime import date, timedelta
-from typing import Literal, Any, Dict, Optional
+from typing import Any, Dict, Optional
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, PlainTextResponse, JSONResponse
@@ -33,7 +33,7 @@ from .database import (
     seed_realistic_dataset, clear_all_training_data, replace_all_training_data,
     save_pace_curve_points, load_pace_curve_points, save_hr_curve_points, load_hr_curve_points,
     load_activity_streams, STREAM_RETENTION_DAYS, STREAM_BACKFILL_WINDOW_DAYS, get_db_version, _bump_db_version,
-    save_shadow_plan, load_shadow_plans, create_sqlite_backup, create_rolling_backup, restore_sqlite_backup, restore_sqlite_from_path, has_only_seed_data
+    create_sqlite_backup, create_rolling_backup, restore_sqlite_backup, restore_sqlite_from_path, has_only_seed_data
 )
 from .sanitizer import sanitize_activity, detect_data_gaps
 from .hr_zones import (
@@ -52,18 +52,16 @@ from .physiology import (
 from .planner import build_prescription_record
 from .mobility import build_daily_mobility_plan, compute_mobility_streak, build_strength_prehab_plan, get_mobility_library
 from .gpx_pacing import parse_gpx_course, build_race_split_band
-from .selector import compute_athlete_state_vector, select_optimal_workout
-from .long_run import long_run_settings
 from .periodization import (
-    assemble_adaptation_bundle, build_periodization_plan, recovery_inputs, apply_long_run_today, build_14day_schedule, build_training_calendar,
-    summarize_plan, build_race_pacing_plan, build_race_week_countdown, project_race_day_fitness_and_times, compute_weekly_time_budget_km,
-    get_primary_upcoming_race, get_target_race_distance_km, get_prev_week_phase_for_date, predict_race_times, compute_durability_profile
+    build_race_pacing_plan, build_race_week_countdown, project_race_day_fitness_and_times,
+    predict_race_times, compute_durability_profile
 )
+from .daily_plan import build_daily_plan
+from .plan_history import missed_days, previous_plan, remember_plan, save_missed_reason
+from .schedule import assemble_adaptation_bundle, build_training_calendar, logged_runs, workouts_to_push
+from .season import MAX_WEEKS, build_season
 from .race_need import goal_table, normalize_ambition, race_need
-from .recovery import PLATEAU_SNOOZE_DAYS, normalize_athlete_recovery
 from .backtester import run_backtest
-from .follow_plan import WORKOUT_TYPES, followed_adaptation, followed_schedule
-from .shadow_plan import LOOKBACK_DAYS, TRIAL_DAYS, comparison, missed_days, record_shadow_plan
 from .intervals_client import (
     IntervalsClient, IntervalsAPIError, parse_gap_patch_csv, parse_activities_csv,
     backfill_activity_streams,
@@ -97,7 +95,7 @@ async def lifespan(app: FastAPI):
     finally:
         stop_background_scheduler()
 
-app = FastAPI(title="AdaptRun Engine v5.12.0", version="5.12.0", lifespan=lifespan)
+app = FastAPI(title="AdaptRun Engine v5.13.0", version="5.13.0", lifespan=lifespan)
 
 def _extract_request_token(request) -> str:
     auth = request.headers.get("authorization", "")
@@ -126,9 +124,6 @@ async def api_token_guard(request, call_next):
         if not hmac.compare_digest(supplied.encode(), expected.encode()):
             return JSONResponse({"detail": "Unauthorized: missing or invalid AdaptRun access token."}, status_code=401)
     return await call_next(request)
-
-class PlateauResponseRequest(BaseModel):
-    action: Literal["accept", "dismiss", "undo"]
 
 class SimulationRequest(BaseModel):
     hrv_z: float
@@ -163,10 +158,7 @@ class CalibrationRequest(BaseModel):
     hr_zone_model: str = "EMPIRICAL_LT1_LT2"
     metabolic_chronic_floor: float = 20.0
     mechanical_chronic_floor: float = 18.0
-    max_ctl_ramp_per_week: float = 6.0
-    starting_weekly_km_override: float = 0.0
     sleep_downgrade_hours: float = 5.5
-    macrocycle_ramp_pct: Optional[float] = None
     vol_ramp_2w_pct: Optional[float] = None
     vol_ramp_low_vol_floor_km: Optional[float] = None
     single_session_spike_pct: Optional[float] = None
@@ -191,8 +183,6 @@ class CalibrationRequest(BaseModel):
 
 class PlanPreviewRequest(BaseModel):
     risk_tolerance: str = "NORMAL"
-    max_ctl_ramp_per_week: float = 6.0
-    starting_weekly_km_override: float = 0.0
 
 class WeeklyScheduleRequest(BaseModel):
     day_constraints: Optional[Dict[str, Dict[str, Any]]] = None
@@ -222,11 +212,9 @@ class SystemSettingsRequest(BaseModel):
     sync_intervals_races: Optional[bool] = None
     enable_fueling_cues: Optional[bool] = None
     enable_shoe_alerts: Optional[bool] = None
-    compliance_throttle_warn_only: Optional[bool] = None
     shoe_alert_km: Optional[float] = None
     body_weight_kg: Optional[float] = None
     plan_keep_two_days_fixed: Optional[bool] = None
-    follow_daily_plan: Optional[bool] = None
     no_race_goal: Optional[str] = None
     max_weekly_run_hours: Optional[float] = None
     clear_max_weekly_run_hours: Optional[bool] = None
@@ -438,30 +426,12 @@ def _get_live_weather(cfg_snap: Optional[EngineConfig] = None) -> Optional[dict]
     snap = cfg_snap or snapshot_config(cfg)
     return fetch_weather_for_config(snap)
 
-_compute_weekly_time_budget_km = compute_weekly_time_budget_km
-
-def _build_plan(cfg_snap: EngineConfig, races, metrics, zones, adherence, horizon_weeks: int = 52) -> dict:
-    return build_periodization_plan(
-        races,
-        horizon_weeks=horizon_weeks,
-        daily_metrics=metrics,
-        max_volume_ramp_pct=float(getattr(cfg_snap, "macrocycle_ramp_pct", 0.08)),
-        compliance_throttle=adherence["compliance_throttle"],
-        max_ctl_ramp_per_week=cfg_snap.max_ctl_ramp_per_week,
-        weekly_time_budget_km=compute_weekly_time_budget_km(cfg_snap, zones),
-        starting_weekly_km_override=cfg_snap.starting_weekly_km_override,
-        max_weekly_run_hours=cfg_snap.max_weekly_run_hours,
-        risk_tolerance=getattr(cfg_snap, "risk_tolerance", "balanced"),
-        long_run_limits=long_run_settings(cfg_snap, zones),
-        **recovery_inputs(metrics, cfg_snap),
-    )
-
 def _build_today_adaptation_bundle(
     planned_type: str = "AUTO",
     modality: str = "HYBRID",
     horizon_weeks: int = 52,
     indoor_treadmill: bool = False,
-):
+) -> dict:
     """Single-source-of-truth builder shared by dashboard, calendar, lock-prescription, and push-today."""
     cfg_snap = snapshot_config(cfg)
     sanitized, wellness, metrics, zones, gaps, deload = _get_engine_state(cfg_snap)
@@ -470,22 +440,22 @@ def _build_today_adaptation_bundle(
     today = date.today()
     today_iso = today.isoformat()
     metrics_upto_today = [m for m in metrics if m["date"] <= today_iso] or metrics
-    today_m = metrics_upto_today[-1]
     races = load_races()
     prescriptions = load_prescriptions()
     adherence = compute_adherence_profile(
         metrics_upto_today, sanitized, prescriptions, zones, ref_date=today,
-        warn_only=cfg_snap.compliance_throttle_warn_only,
         min_compliance_pct=cfg_snap.compliance_min_score_pct,
         max_easy_creep_pct=cfg_snap.compliance_max_easy_creep_pct,
     )
     weather_info = _get_live_weather(cfg_snap)
+    primary_a = next((r for r in races if r.race_date >= today and r.priority.upper() == "A"), None)
+    if primary_a is not None:  # the race-day projection needs every week up to the race
+        horizon_weeks = max(horizon_weeks, min(MAX_WEEKS, (primary_a.race_date - today).days // 7 + 3))
     assembled = assemble_adaptation_bundle(
         today=today,
         sanitized=sanitized,
         metrics=metrics_upto_today,
         zones=zones,
-        deload=deload,
         races=races,
         adherence=adherence,
         cfg_snap=cfg_snap,
@@ -495,23 +465,10 @@ def _build_today_adaptation_bundle(
         horizon_weeks=horizon_weeks,
         prescriptions=prescriptions,
         indoor_treadmill=indoor_treadmill,
+        previous_plan=previous_plan(today),
     )
-    return {
-        "cfg": cfg_snap,
-        "today": today,
-        "today_metric": today_m,
-        "sanitized": sanitized,
-        "wellness": wellness,
-        "metrics": metrics_upto_today,
-        "zones": zones,
-        "gaps": gaps,
-        "deload": deload,
-        "races": races,
-        "prescriptions": prescriptions,
-        "adherence": adherence,
-        "weather_info": weather_info,
-        **assembled,
-    }
+    remember_plan(assembled["daily_plan"])
+    return {**assembled, "wellness": wellness, "gaps": gaps, "deload": deload, "adherence": adherence}
 
 @app.get("/api/dashboard")
 def get_dashboard(
@@ -531,34 +488,12 @@ def get_dashboard(
     today = b["today"]
     sanitized, metrics, zones = b["sanitized"], b["metrics"], b["zones"]
     gaps, deload, races, adherence = b["gaps"], b["deload"], b["races"], b["adherence"]
-    periodization, target_dist, active_phase = b["periodization"], b["target_dist"], b["active_phase"]
+    periodization, active_phase = b["periodization"], b["active_phase"]
     weather_info, state_vec, adaptation = b["weather_info"], b["state_vec"], b["adaptation"]
     heat_acc = b.get("heat_acclimation")
     active_q_mod = b.get("active_quality_tss_modifier")
-    ha_pct = float((heat_acc or {}).get("acclimation_pct") or 0.0)
-    q_tss_scale = float(active_q_mod["scale"]) if active_q_mod else 1.0
     current_ctl = float(metrics[-1]["ctl"])
-
-    schedule_14d = build_14day_schedule(
-        today_adaptation=adaptation,
-        zones_info=zones,
-        modality=adaptation["modality"],
-        current_ctl=current_ctl,
-        target_race_distance_km=target_dist,
-        macrocycle_phase=active_phase,
-        cfg=cfg_snap,
-        daily_metrics=metrics,
-        sanitized_activities=sanitized,
-        state_vector=state_vec,
-        start_day=today,
-        periodization=periodization,
-        races=races,
-        weather_info=weather_info,
-        indoor_treadmill=indoor_treadmill,
-        heat_acclimation_pct=ha_pct,
-        quality_tss_scale=q_tss_scale,
-        precomputed_horizon=b.get("precomputed_horizon"),
-    )
+    schedule_14d = b["schedule"]
 
     flagged_acts = [
         a.model_dump() for a in sanitized
@@ -582,7 +517,7 @@ def get_dashboard(
     dur_prof = compute_durability_profile(metrics)
     upcoming_a = next((r for r in races if r.race_date >= today and r.priority.upper() == "A"), None)
     race_gpx = load_race_course(upcoming_a.race_id) if upcoming_a is not None else None
-    baseline_wk_km = dur_prof["weekly_km_28d"] or periodization.get("starting_weekly_km")
+    baseline_wk_km = dur_prof["weekly_km_28d"] or periodization["current_weekly_km"]
     race_predictions = predict_race_times(
         cs_pace_sec_km=zones.get("cs_pace_sec_km", 255.0),
         d_prime_m=zones.get("d_prime_m", 180.0),
@@ -604,16 +539,9 @@ def get_dashboard(
         weather_info=weather_info, gpx_course=race_gpx,
         heat_acclimation=heat_acc, today=today,
     )
-    proj_periodization = periodization
-    if upcoming_a is not None:
-        wks_needed = ((upcoming_a.race_date - (today - timedelta(days=today.weekday()))).days // 7) + 2
-        if wks_needed > len(periodization.get("weeks", [])):
-            proj_periodization = _build_plan(
-                cfg_snap, races, metrics, zones, adherence, horizon_weeks=min(104, max(horizon_weeks, wks_needed))
-            )
     race_day_projection = project_race_day_fitness_and_times(
         upcoming_a_race=upcoming_a,
-        periodization=proj_periodization,
+        periodization=periodization,
         daily_metrics=metrics,
         zones_info=zones,
         cfg=cfg_snap,
@@ -699,8 +627,11 @@ def get_dashboard(
         "heat_acclimation": heat_acc,
         "active_quality_tss_modifier": active_q_mod,
         "adaptive_deload": deload,
-        "plateau_notice": b.get("plateau_notice"),
-        "athlete_recovery": cfg_snap.athlete_recovery,
+        "daily_plan": {
+            **{k: v for k, v in b["daily_plan"].items() if k != "outline"},
+            "missed_days": missed_days(today, metrics),
+            "settings": {"plan_keep_two_days_fixed": cfg_snap.plan_keep_two_days_fixed, "no_race_goal": cfg_snap.no_race_goal},
+        },
         "adherence": adherence,
         "calibration_suggestions": cal_suggestions,
         "ef_trend": ef_trend,
@@ -747,10 +678,7 @@ def get_dashboard(
             "hr_zone_model": cfg_snap.hr_zone_model,
             "metabolic_chronic_floor": cfg_snap.metabolic_chronic_floor,
             "mechanical_chronic_floor": cfg_snap.mechanical_chronic_floor,
-            "max_ctl_ramp_per_week": cfg_snap.max_ctl_ramp_per_week,
-            "starting_weekly_km_override": cfg_snap.starting_weekly_km_override,
             "sleep_downgrade_hours": cfg_snap.sleep_downgrade_hours,
-            "macrocycle_ramp_pct": cfg_snap.macrocycle_ramp_pct,
             "vol_ramp_2w_pct": cfg_snap.vol_ramp_2w_pct,
             "vol_ramp_low_vol_floor_km": cfg_snap.vol_ramp_low_vol_floor_km,
             "single_session_spike_pct": cfg_snap.single_session_spike_pct,
@@ -793,11 +721,9 @@ def get_dashboard(
             "heat_hr_fallback_wbgt_c": cfg_snap.heat_hr_fallback_wbgt_c,
             "preferred_run_hour": cfg_snap.preferred_run_hour,
             "push_horizon_days": cfg_snap.push_horizon_days,
-            "follow_daily_plan": cfg_snap.follow_daily_plan,
             "sync_intervals_races": cfg_snap.sync_intervals_races,
             "enable_fueling_cues": cfg_snap.enable_fueling_cues,
             "enable_shoe_alerts": cfg_snap.enable_shoe_alerts,
-            "compliance_throttle_warn_only": cfg_snap.compliance_throttle_warn_only,
             "shoe_alert_km": cfg_snap.shoe_alert_km,
             "shoe_roles": cfg_snap.shoe_roles,
             "body_weight_kg": cfg_snap.body_weight_kg,
@@ -928,40 +854,13 @@ def get_calendar(
     modality: str = "HYBRID",
     indoor_treadmill: bool = False,
 ):
-    horizon_needed = max(52, min(104, int(weeks) + 4))
     b = _build_today_adaptation_bundle(
         planned_type=planned_type,
         modality=modality,
-        horizon_weeks=horizon_needed,
+        horizon_weeks=52,
         indoor_treadmill=indoor_treadmill,
     )
-    adaptation = b["adaptation"]
-    metrics = b["metrics"]
-    heat_acc = b.get("heat_acclimation")
-    active_q_mod = b.get("active_quality_tss_modifier")
-    cal = build_training_calendar(
-        today_adaptation=adaptation,
-        zones_info=b["zones"],
-        modality=adaptation["modality"],
-        current_ctl=float(metrics[-1]["ctl"]),
-        target_race_distance_km=b["target_dist"],
-        macrocycle_phase=b["active_phase"],
-        cfg=b["cfg"],
-        daily_metrics=metrics,
-        sanitized_activities=b["sanitized"],
-        state_vector=b["state_vec"],
-        start_day=b["today"],
-        periodization=b["periodization"],
-        races=b["races"],
-        weeks=weeks,
-        past_weeks=past_weeks,
-        weather_info=b["weather_info"],
-        indoor_treadmill=indoor_treadmill,
-        heat_acclimation_pct=float((heat_acc or {}).get("acclimation_pct") or 0.0),
-        quality_tss_scale=float(active_q_mod["scale"]) if active_q_mod else 1.0,
-        prescriptions=b["prescriptions"],
-        precomputed_horizon=b.get("precomputed_horizon"),
-    )
+    cal = build_training_calendar(b, weeks=weeks, past_weeks=past_weeks)
     w_info = b.get("weather_info") or {}
     cal["weather_forecast_5d"] = w_info.get("forecast_5d") or []
     cal["weather_forecast_7d"] = w_info.get("forecast_7d") or cal["weather_forecast_5d"]
@@ -1022,42 +921,6 @@ def clear_schedule_date_overrides(day: Optional[date] = None):
     add_system_log("INFO", "schedule", f"Cleared ad-hoc schedule swap override(s){f' for {day.isoformat()}' if day else ''}.")
     return {"status": "CLEARED", "date_overrides": out_ov}
 
-@app.post("/api/recovery/plateau")
-def respond_to_plateau_notice(req: PlateauResponseRequest):
-    """Accepts, dismisses or undoes the plateau recovery suggestion (ADR-0008)."""
-    today = date.today()
-    snoozed = (today + timedelta(days=PLATEAU_SNOOZE_DAYS)).isoformat()
-    if req.action == "accept":
-        notice = _build_today_adaptation_bundle().get("plateau_notice")
-        if notice is None:
-            raise HTTPException(status_code=409, detail="There is no recovery suggestion to accept right now.")
-        with CFG_LOCK:
-            cfg.athlete_recovery = dict(notice["recovery"])
-            save_settings(cfg.export_persisted())
-        log = f"Accepted suggested recovery from {notice['recovery']['start']}."
-    elif req.action == "dismiss":
-        with CFG_LOCK:
-            cfg.plateau_notice_dismissed_until = snoozed
-            save_settings(cfg.export_persisted())
-        log = f"Kept current plan; plateau notice hidden until {snoozed}."
-    else:
-        with CFG_LOCK:
-            current = normalize_athlete_recovery(cfg.athlete_recovery)
-            if current is None or today.isoformat() >= current["end"]:
-                raise HTTPException(status_code=409, detail="There is no accepted recovery to undo.")
-            # Days already spent recovering stay in history; only the rest is restored.
-            started = current["start"] <= today.isoformat()
-            cfg.athlete_recovery = {"start": current["start"], "end": today.isoformat()} if started else None
-            cfg.plateau_notice_dismissed_until = snoozed
-            save_settings(cfg.export_persisted())
-        log = "Undid accepted recovery; normal plan restored for the remaining days."
-    add_system_log("INFO", "recovery", log)
-    return {
-        "status": req.action.upper(),
-        "athlete_recovery": cfg.athlete_recovery,
-        "plateau_notice_dismissed_until": cfg.plateau_notice_dismissed_until,
-    }
-
 @app.post("/api/shoes/role")
 def set_shoe_role(req: ShoeRoleRequest):
     gid = (req.gear_id or "").strip()
@@ -1075,15 +938,6 @@ def set_shoe_role(req: ShoeRoleRequest):
     add_system_log("INFO", "shoes", f"Assigned shoe '{gid}' role -> {role}.")
     return {"status": "PERSISTED", "gear_id": gid, "role": role, "shoe_roles": out_roles}
 
-def _followed_plan(b: dict, planned_type: str) -> Optional[dict]:
-    """Puts the daily plan's workout in the bundle when the athlete runs by it. A session picked by hand wins."""
-    if not b["cfg"].follow_daily_plan or planned_type.strip().upper() != "AUTO":
-        return None
-    entry = record_shadow_plan(b["today"], b["metrics"], b["zones"], b["cfg"], b["races"], b)
-    b["adaptation"] = followed_adaptation(entry["new"], b)
-    return entry["new"]
-
-
 @app.post("/api/prescriptions/record-today")
 def record_today_prescription(planned_type: str = "AUTO", modality: str = "HYBRID", indoor_treadmill: bool = False):
     b = _build_today_adaptation_bundle(
@@ -1094,7 +948,6 @@ def record_today_prescription(planned_type: str = "AUTO", modality: str = "HYBRI
     )
     if b["adaptation"].get("status") == "COMPLETED_TODAY":
         raise HTTPException(status_code=400, detail="Today's run is already logged. Choose a manual Session Override only if locking an extra double.")
-    _followed_plan(b, planned_type)
     rx = build_prescription_record(b["adaptation"], b["zones"])
     save_prescriptions([rx])
     add_system_log("INFO", "compliance", f"Recorded prescription for {rx.day.isoformat()}: {rx.title} ({rx.target_duration_min:.0f}m).")
@@ -1161,8 +1014,6 @@ def update_system_settings(req: SystemSettingsRequest):
             cfg.enable_fueling_cues = bool(req.enable_fueling_cues)
         if req.enable_shoe_alerts is not None:
             cfg.enable_shoe_alerts = bool(req.enable_shoe_alerts)
-        if req.compliance_throttle_warn_only is not None:
-            cfg.compliance_throttle_warn_only = bool(req.compliance_throttle_warn_only)
         if req.shoe_alert_km is not None:
             cfg.shoe_alert_km = round(max(150.0, min(2000.0, float(req.shoe_alert_km))), 1)
         if req.body_weight_kg is not None:
@@ -1173,8 +1024,6 @@ def update_system_settings(req: SystemSettingsRequest):
             cfg.enable_weekly_digest_webhook = bool(req.enable_weekly_digest_webhook)
         if req.plan_keep_two_days_fixed is not None:
             cfg.plan_keep_two_days_fixed = req.plan_keep_two_days_fixed
-        if req.follow_daily_plan is not None:
-            cfg.follow_daily_plan = req.follow_daily_plan
         if req.no_race_goal is not None:
             cfg.no_race_goal = "BUILD" if req.no_race_goal.strip().upper() == "BUILD" else "MAINTAIN"
         if req.clear_notification_webhook:
@@ -1200,7 +1049,6 @@ def update_system_settings(req: SystemSettingsRequest):
             "sync_intervals_races": cfg.sync_intervals_races,
             "enable_fueling_cues": cfg.enable_fueling_cues,
             "enable_shoe_alerts": cfg.enable_shoe_alerts,
-            "compliance_throttle_warn_only": cfg.compliance_throttle_warn_only,
             "shoe_alert_km": cfg.shoe_alert_km,
             "body_weight_kg": cfg.body_weight_kg,
             "max_weekly_run_hours": cfg.max_weekly_run_hours,
@@ -1397,61 +1245,55 @@ def download_db_backup():
         background=BackgroundTask(_cleanup_temp_file, tmp_path),
     )
 
-def _apply_build_settings(target: EngineConfig, req) -> None:
-    """Clamps and sets build rate and starting volume; shared by save and preview so they agree."""
-    target.max_ctl_ramp_per_week = round(max(2.5, min(10.0, float(req.max_ctl_ramp_per_week))), 1)
-    start_km = float(req.starting_weekly_km_override or 0.0)
-    target.starting_weekly_km_override = round(max(15.0, min(150.0, start_km)), 1) if start_km > 0 else 0.0
+def _plan_summary(plan: dict) -> dict:
+    """What the plan leads to, for comparing two sets of settings."""
+    weeks = plan["forecast"][: plan["forecast_weeks"]]
+    outlook = (plan["need"] or {}).get("outlook") or {}
+    return {
+        "next_7_days_km": round(sum(d["km"] for d in plan["days"][:7] if d["kind"] != "RACE")),
+        "peak_week_km": round(outlook["peak_week_km"]) if outlook else max(w["high_km"] for w in weeks),
+        "longest_run_km": round(outlook.get("longest_run_km") or max((w["long_km"] or 0.0) for w in weeks)),
+    }
+
 
 @app.post("/api/plan-preview")
 def plan_preview(req: PlanPreviewRequest):
-    """Compares the saved plan with one built from unsaved Build & Recovery settings. Saves nothing."""
+    """Compares the saved plan with one built from an unsaved risk level. Saves nothing."""
     saved_cfg = snapshot_config(cfg)
     sanitized, _, metrics, zones, _, _ = _get_engine_state(saved_cfg)
     if not metrics:
         raise HTTPException(status_code=404, detail="No wellness or activity data loaded.")
-    today = date.today()
-    races = load_races()
-    adherence = compute_adherence_profile(
-        metrics, sanitized, load_prescriptions(), zones, ref_date=today,
-        warn_only=saved_cfg.compliance_throttle_warn_only,
-        min_compliance_pct=saved_cfg.compliance_min_score_pct,
-        max_easy_creep_pct=saved_cfg.compliance_max_easy_creep_pct,
-    )
+    today, races = date.today(), load_races()
     proposed_cfg = snapshot_config(saved_cfg)
     proposed_cfg.risk_tolerance = normalize_risk_tolerance(req.risk_tolerance)
-    _apply_build_settings(proposed_cfg, req)
-    return {
-        name: summarize_plan(_build_plan(c, races, metrics, zones, adherence), today)
-        for name, c in (("saved", saved_cfg), ("proposed", proposed_cfg))
-    }
+    out = {}
+    for name, c in (("saved", saved_cfg), ("proposed", proposed_cfg)):
+        season = build_season(races, today, metrics, c, zones)
+        out[name] = _plan_summary(build_daily_plan(
+            today, metrics, zones, c, races, season["weeks"], ran_today=bool(logged_runs(sanitized, today))))
+    return out
 
 @app.post("/api/simulate")
 def simulate_today(req: SimulationRequest):
     cfg_snap = snapshot_config(cfg)
     if req.risk_tolerance is not None:
         cfg_snap.risk_tolerance = normalize_risk_tolerance(req.risk_tolerance)
-    req_mod = (req.modality or cfg_snap.training_modality or "HYBRID").upper()
-    sanitized, _, metrics, zones, _, deload = _get_engine_state(cfg_snap)
+    sanitized, _, metrics, zones, _, _ = _get_engine_state(cfg_snap)
     if not metrics:
         raise HTTPException(status_code=404, detail="No wellness or activity data loaded.")
     today = date.today()
-    races = load_races()
     prescriptions = load_prescriptions()
     adherence = compute_adherence_profile(
         metrics, sanitized, prescriptions, zones, ref_date=today,
         min_compliance_pct=cfg_snap.compliance_min_score_pct,
         max_easy_creep_pct=cfg_snap.compliance_max_easy_creep_pct,
     )
-    periodization = _build_plan(cfg_snap, races, metrics, zones, adherence)
-    target_dist = req.target_race_distance_km if req.target_race_distance_km is not None else get_target_race_distance_km(races)
-    phase = req.macrocycle_phase if req.macrocycle_phase is not None else periodization["active_phase"]
-
     sim_weather = None
     if req.temp_c is not None and req.dew_point_c is not None:
         sim_weather = {"temp_c": req.temp_c, "dew_point_c": req.dew_point_c, "source": "sandbox"}
 
     sim_metrics = dict(metrics[-1])
+    ctl = req.current_ctl if req.current_ctl is not None else sim_metrics["ctl"]
     sim_metrics.update({
         "hrv_z": req.hrv_z,
         "hrv_cv": req.hrv_cv,
@@ -1466,92 +1308,27 @@ def simulate_today(req: SimulationRequest):
         "pa_hr_valid_pct": req.pa_hr_valid_pct,
         "heavy_strength_yesterday": req.heavy_strength_yesterday,
         "prev_strength_nm_load": 42.0 if req.heavy_strength_yesterday else 0.0,
-        "ctl": req.current_ctl if req.current_ctl is not None else sim_metrics["ctl"],
-        "run_ctl": req.current_ctl if req.current_ctl is not None else sim_metrics.get("run_ctl", sim_metrics["ctl"]),
+        "ctl": ctl,
+        "run_ctl": ctl if req.current_ctl is not None else sim_metrics.get("run_ctl", ctl),
         "state_tag": req.state_tag.upper(),
     })
-    recent = list(metrics[-7:-1]) + [sim_metrics]
-    sim_prev_phase = get_prev_week_phase_for_date(today, periodization)
-    state_vec = compute_athlete_state_vector(
-        today,
-        list(metrics[:-1]) + [sim_metrics],
-        sanitized,
-        zones,
-        cfg_snap,
-        adaptive_deload=deload,
-        week_target_km=periodization.get("active_week_target_km"),
-        week_target_vert_m=periodization.get("active_week_target_vert_m"),
-        week_target_loss_m=periodization.get("active_week_target_loss_m"),
-        target_race_distance_km=target_dist,
-        macrocycle_phase=phase,
-        prev_week_phase=sim_prev_phase,
-    )
-    apply_long_run_today(state_vec, today, periodization, metrics)
-    from backend.horizon_optimizer import solve_14day_horizon
-    from backend.periodization import _weather_for_horizon_day
-
-    is_sim_auto = (not req.planned_type) or (str(req.planned_type).strip().upper() in ("", "AUTO"))
-    sim_horizon = solve_14day_horizon(
+    b = assemble_adaptation_bundle(
         today=today,
-        zones_info=zones,
-        cfg=cfg_snap,
-        daily_metrics=list(metrics[:-1]) + [sim_metrics],
-        sanitized_activities=sanitized,
-        state_vector=state_vec,
-        periodization=periodization,
-        macrocycle_phase=phase,
-        target_race_distance_km=target_dist,
-        races=races,
+        sanitized=[a for a in sanitized if a.activity_date < today],  # answers "what would I be told before running?"
+        metrics=[*metrics[:-1], sim_metrics],
+        zones=zones,
+        races=load_races(),
+        adherence=adherence,
+        cfg_snap=cfg_snap,
         weather_info=sim_weather,
-        indoor_treadmill=bool(req.indoor_treadmill),
-        planned_override=None if is_sim_auto else req.planned_type,
+        planned_type=req.planned_type,
+        modality=req.modality,
+        prescriptions=prescriptions,
+        indoor_treadmill=req.indoor_treadmill,
+        phase_override=req.macrocycle_phase,
+        race_km_override=req.target_race_distance_km,
     )
-    sim_d0 = sim_horizon["days"][0] if sim_horizon.get("days") else None
-    sim_d0_weather = None if bool(req.indoor_treadmill) else (_weather_for_horizon_day(sim_weather, today, fallback_top_level=True) or sim_weather)
-    adaptation = select_optimal_workout(
-        target_day=today,
-        state_vector=state_vec,
-        today_metrics=sim_metrics,
-        recent_metrics=recent,
-        zones_info=zones,
-        cfg=cfg_snap,
-        target_race_distance_km=target_dist,
-        macrocycle_phase=phase,
-        weather_info=sim_d0_weather,
-        modality_override=req_mod,
-        planned_override=req.planned_type,
-        week_target_km=periodization.get("active_week_target_km"),
-        races=races,
-        target_vert_m=periodization.get("active_week_target_vert_m"),
-        target_race_terrain=periodization.get("target_race_terrain", "ROAD"),
-        adherence_profile=adherence,
-        course_profile=periodization.get("target_race_course_profile", "FLAT"),
-        indoor_treadmill=bool(req.indoor_treadmill),
-        prev_week_phase=sim_prev_phase,
-        forced_workout_type=sim_d0["workout_type"] if (sim_d0 and is_sim_auto) else None,
-        horizon_meta=sim_d0["horizon_meta"] if sim_d0 else None,
-        use_horizon_lookahead=bool(sim_d0 and is_sim_auto),
-        allow_lr_week_shift=bool(sim_d0 and sim_d0.get("allow_lr_week_shift")),
-    )
-    schedule_14d = build_14day_schedule(
-        today_adaptation=adaptation,
-        zones_info=zones,
-        modality=adaptation["modality"],
-        current_ctl=float(sim_metrics["ctl"]),
-        target_race_distance_km=target_dist,
-        macrocycle_phase=phase,
-        cfg=cfg_snap,
-        daily_metrics=list(metrics[:-1]) + [sim_metrics],
-        sanitized_activities=sanitized,
-        state_vector=state_vec,
-        start_day=today,
-        periodization=periodization,
-        races=races,
-        weather_info=sim_weather,
-        indoor_treadmill=bool(req.indoor_treadmill),
-        precomputed_horizon=sim_horizon,
-    )
-    return {"adaptation": adaptation, "schedule_14d": schedule_14d}
+    return {"adaptation": b["adaptation"], "schedule_14d": b["schedule"]}
 
 @app.post("/api/calibration")
 def update_calibration(req: CalibrationRequest):
@@ -1610,10 +1387,7 @@ def update_calibration(req: CalibrationRequest):
         cfg.hr_zone_model = zm if zm in VALID_HR_ZONE_MODELS else "EMPIRICAL_LT1_LT2"
         cfg.metabolic_chronic_floor = max(5.0, min(50.0, req.metabolic_chronic_floor))
         cfg.mechanical_chronic_floor = max(5.0, min(50.0, req.mechanical_chronic_floor))
-        _apply_build_settings(cfg, req)
         cfg.sleep_downgrade_hours = max(4.0, min(8.0, req.sleep_downgrade_hours))
-        if req.macrocycle_ramp_pct is not None:
-            cfg.macrocycle_ramp_pct = round(max(0.02, min(0.20, float(req.macrocycle_ramp_pct))), 3)
         if req.vol_ramp_2w_pct is not None:
             cfg.vol_ramp_2w_pct = round(max(0.05, min(0.60, float(req.vol_ramp_2w_pct))), 3)
         if req.vol_ramp_low_vol_floor_km is not None:
@@ -1673,10 +1447,7 @@ def update_calibration(req: CalibrationRequest):
             "hr_zone_model": cfg.hr_zone_model,
             "metabolic_chronic_floor": cfg.metabolic_chronic_floor,
             "mechanical_chronic_floor": cfg.mechanical_chronic_floor,
-            "max_ctl_ramp_per_week": cfg.max_ctl_ramp_per_week,
-            "starting_weekly_km_override": cfg.starting_weekly_km_override,
             "sleep_downgrade_hours": cfg.sleep_downgrade_hours,
-            "macrocycle_ramp_pct": cfg.macrocycle_ramp_pct,
             "vol_ramp_2w_pct": cfg.vol_ramp_2w_pct,
             "vol_ramp_low_vol_floor_km": cfg.vol_ramp_low_vol_floor_km,
             "single_session_spike_pct": cfg.single_session_spike_pct,
@@ -1701,7 +1472,7 @@ def update_calibration(req: CalibrationRequest):
         }
     add_system_log(
         "INFO", "calibration",
-        f"Saved calibration (tau1={cal_out['tau1_fitness']}, tau2={cal_out['tau2_fatigue']}, LTHR={cal_out['lthr_override_bpm'] or 'AUTO'}, model={cal_out['hr_zone_model']}, floors={cal_out['metabolic_chronic_floor']}/{cal_out['mechanical_chronic_floor']}, ctl_ramp={cal_out['max_ctl_ramp_per_week']}, risk_tolerance={cal_out['risk_tolerance']})."
+        f"Saved calibration (tau1={cal_out['tau1_fitness']}, tau2={cal_out['tau2_fatigue']}, LTHR={cal_out['lthr_override_bpm'] or 'AUTO'}, model={cal_out['hr_zone_model']}, floors={cal_out['metabolic_chronic_floor']}/{cal_out['mechanical_chronic_floor']}, risk_tolerance={cal_out['risk_tolerance']})."
     )
     return {"status": "PERSISTED", "calibration": cal_out}
 
@@ -1750,40 +1521,16 @@ def _goal_time(minutes: Optional[float]) -> Optional[float]:
     return round(float(minutes), 2)
 
 
-@app.get("/api/daily-plan")
-def get_daily_plan():
-    """The daily allowance plan and its comparison with the current engine. It is sent to the watch only with `follow_daily_plan` on."""
-    b = _build_today_adaptation_bundle(planned_type="AUTO", modality=cfg.training_modality, horizon_weeks=52)
-    entry = record_shadow_plan(b["today"], b["metrics"], b["zones"], b["cfg"], b["races"], b)
-    stored = load_shadow_plans(b["today"] - timedelta(days=2 * TRIAL_DAYS))
-    recent = stored[-LOOKBACK_DAYS:]
-    today_workout = None
-    if entry["new"]["days"][0]["kind"] in WORKOUT_TYPES:
-        today_workout = followed_adaptation(entry["new"], b)["workout"]
-    return {
-        "plan": entry["new"],
-        "today_workout": today_workout and {k: today_workout[k] for k in ("title", "summary", "duration_min")},
-        "missed_days": missed_days(recent, b["metrics"], b["today"]),
-        "comparison": comparison(stored, b["metrics"]),
-        "settings": {
-            "plan_keep_two_days_fixed": b["cfg"].plan_keep_two_days_fixed, "no_race_goal": b["cfg"].no_race_goal,
-            "follow_daily_plan": b["cfg"].follow_daily_plan,
-        },
-    }
-
-
 @app.post("/api/daily-plan/missed-day")
 def explain_missed_day(req: MissedDayRequest):
     """Records why a planned run was missed. Illness and injury also set the day's state tag."""
     reason = req.reason.strip().upper()
     if reason not in ("ILLNESS", "INJURY", "REST", "BUSY", "SKIPPED"):
         raise HTTPException(status_code=400, detail="Reason must be ILLNESS, INJURY, REST, BUSY or SKIPPED.")
-    entry = next((e for e in load_shadow_plans(req.day) if e["day"] == req.day.isoformat()), None)
-    if entry is None:
+    if not save_missed_reason(req.day, reason):
         raise HTTPException(status_code=404, detail="No plan is stored for that day.")
     if reason in MEDICAL_BREAK_TAGS:
         set_state_tag_atomic(req.day, reason, "Missed run")
-    save_shadow_plan(req.day, {**entry, "missed_reason": reason})
     return {"status": "UPDATED", "day": req.day.isoformat(), "reason": reason}
 
 
@@ -2255,11 +2002,7 @@ def push_today_to_intervals(planned_type: str = "AUTO", modality: str = "HYBRID"
     cfg_snap = b["cfg"]
     if not cfg_snap.intervals_api_key:
         raise HTTPException(status_code=400, detail="Configure your Intervals.icu API Key in Settings & Logs first.")
-    followed = _followed_plan(b, planned_type)
-    today = b["today"]
-    sanitized, metrics, zones = b["sanitized"], b["metrics"], b["zones"]
-    races, periodization, target_dist = b["races"], b["periodization"], b["target_dist"]
-    state_vec, adaptation = b["state_vec"], b["adaptation"]
+    today, zones, adaptation = b["today"], b["zones"], b["adaptation"]
     already_done = adaptation.get("status") == "COMPLETED_TODAY"
     if not already_done:
         save_prescriptions([build_prescription_record(adaptation, zones)])
@@ -2267,39 +2010,10 @@ def push_today_to_intervals(planned_type: str = "AUTO", modality: str = "HYBRID"
         with _SYNC_PUSH_LOCK:
             client = IntervalsClient(cfg_snap.intervals_athlete_id or "0", cfg_snap.intervals_api_key)
             push_days = int(cfg_snap.push_horizon_days) if int(cfg_snap.push_horizon_days) in (1, 3, 7) else 1
-            if followed:
-                items = followed_schedule(followed, b, adaptation, push_days)
-                if not items:
-                    return {"status": "SKIPPED", "action": "COMPLETED_TODAY", "event": {}, "workout": adaptation["workout"]}
+            if push_days > 1:
+                items = workouts_to_push(b, push_days)
                 resp = client.push_schedule_horizon(items, run_hour=cfg_snap.preferred_run_hour)
-                action_lbl = f"SYNCED_{len(items)}D_DAILY_PLAN"
-            elif push_days > 1:
-                push_heat_acc = b.get("heat_acclimation")
-                push_q_mod = b.get("active_quality_tss_modifier")
-                sched_h = build_14day_schedule(
-                    today_adaptation=adaptation,
-                    zones_info=zones,
-                    modality=adaptation["modality"],
-                    current_ctl=float(metrics[-1]["ctl"]),
-                    target_race_distance_km=target_dist,
-                    macrocycle_phase=periodization["active_phase"],
-                    cfg=cfg_snap,
-                    daily_metrics=metrics,
-                    sanitized_activities=sanitized,
-                    state_vector=state_vec,
-                    start_day=today,
-                    periodization=periodization,
-                    races=races,
-                    weather_info=b["weather_info"],
-                    indoor_treadmill=indoor_treadmill,
-                    heat_acclimation_pct=float((push_heat_acc or {}).get("acclimation_pct") or 0.0),
-                    quality_tss_scale=float(push_q_mod["scale"]) if push_q_mod else 1.0,
-                    precomputed_horizon=b.get("precomputed_horizon"),
-                )[:push_days]
-                if already_done:
-                    sched_h = sched_h[1:]
-                resp = client.push_schedule_horizon(sched_h, run_hour=cfg_snap.preferred_run_hour)
-                action_lbl = f"SYNCED_{len(sched_h)}D_UPCOMING" if already_done else f"SYNCED_{push_days}D"
+                action_lbl = f"SYNCED_{len(items)}D_UPCOMING" if already_done else f"SYNCED_{push_days}D"
             elif already_done:
                 return {"status": "SKIPPED", "action": "COMPLETED_TODAY", "event": {}, "workout": adaptation["workout"]}
             else:

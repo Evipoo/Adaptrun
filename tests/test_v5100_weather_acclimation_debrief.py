@@ -13,10 +13,9 @@ from unittest.mock import patch
 from backend.config import EngineConfig, normalize_next_quality_tss_modifier
 from backend.database import _merge_feedback
 from backend.intervals_client import parse_work_reps
-from backend.models import ActivityIn, PrescriptionRecord, RaceGoal, WellnessDay
-from backend.periodization import assemble_adaptation_bundle, build_14day_schedule, build_race_pacing_plan
+from backend.models import ActivityIn, PrescriptionRecord, RaceGoal
+from backend.periodization import build_race_pacing_plan
 from backend.physiology import (
-    compute_daily_metrics,
     compute_heat_acclimation,
     compute_rep_split_debrief,
     estimate_lthr_and_zones,
@@ -310,6 +309,38 @@ def test_heat_acclimation_kinetics_dampening_and_race_warning():
     assert plan_far["heat_acclimation_warning"] is None
 
 
+def test_v5100_frontend_version_and_docs_wiring():
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    fe = os.path.join(base_dir, "frontend")
+    html = open(os.path.join(fe, "index.html"), encoding="utf-8").read()
+    sw = open(os.path.join(fe, "sw.js"), encoding="utf-8").read()
+    css = open(os.path.join(fe, "styles.css"), encoding="utf-8").read()
+    app_js = open(os.path.join(fe, "app.js"), encoding="utf-8").read()
+    today_js = open(os.path.join(fe, "js", "today.js"), encoding="utf-8").read()
+    readme = open(os.path.join(base_dir, "README.md"), encoding="utf-8").read()
+    features = open(os.path.join(base_dir, "FEATURES.md"), encoding="utf-8").read()
+
+    # The release version must be consistent everywhere; v5.10.0 stays documented in FEATURES.md.
+    import re
+    main_py = open(os.path.join(base_dir, "backend", "main.py"), encoding="utf-8").read()
+    ver = re.search(r'version="([0-9.]+)"', main_py).group(1)
+    assert f"v{ver}" in html
+    assert f"adaptrun-v{ver}" in sw
+    assert f"v{ver}" in css
+    assert f"v{ver}" in readme
+    assert f"v{ver}" in features
+    assert "v5.10.0" in features
+    for fn_name in ("enableTreadmillQuick", "applyQualityTssModifier", "clearQualityTssModifier", "switchTab"):
+        assert f"export " in today_js if fn_name != "switchTab" else True
+        assert fn_name in app_js
+
+    glossary = open(os.path.join(base_dir, "GLOSSARY.md"), encoding="utf-8").read()
+    for term in ("Heat Acclimation", "Condition Advisory", "Rep-Split Debrief", "Quality Load Adjustment"):
+        assert term in glossary
+    assert os.path.isfile(os.path.join(base_dir, "docs", "adr", "0001-heat-acclimation-kinetics-and-dampening.md"))
+    assert os.path.isfile(os.path.join(base_dir, "docs", "adr", "0002-rep-split-debrief-opt-in-tss-modifier.md"))
+
+
 def test_parse_work_reps_and_debrief_verdicts_and_one_shot_modifier():
     cfg = EngineConfig()
     zones = estimate_lthr_and_zones([], [], cfg)
@@ -428,61 +459,3 @@ def test_parse_work_reps_and_debrief_verdicts_and_one_shot_modifier():
     assert ad_trim["adapted_type"] == "VO2MAX"
     assert ad_trim["workout"]["duration_min"] < ad_full["workout"]["duration_min"]
     assert ad_trim["workout"]["quality_min"] < ad_full["workout"]["quality_min"]
-
-    # 14-day schedule applies modifier to ONLY the first upcoming quality day, leaving later quality days unscaled
-    well = [WellnessDay(day=today - timedelta(days=i), hrv_rmssd=68.0, rhr=47.0, sleep_hours=8.0) for i in range(14, -1, -1)]
-    metrics = compute_daily_metrics(well, [], cfg_mod, zones_info=zones, extend_to_today=True, today_ref=today)
-    bundle = assemble_adaptation_bundle(
-        today=today, sanitized=[], metrics=metrics, zones=zones, deload={"recommended": False},
-        races=[], adherence={"compliance_throttle": False, "volume_scale": 1.0}, cfg_snap=cfg_mod,
-    )
-    sched_trimmed = build_14day_schedule(
-        today_adaptation=bundle["adaptation"], zones_info=zones, modality="HYBRID",
-        current_ctl=50.0, cfg=cfg_mod, daily_metrics=metrics, sanitized_activities=[],
-        state_vector=bundle["state_vec"], start_day=today, periodization=bundle["periodization"],
-        quality_tss_scale=0.75,
-    )
-    sched_base = build_14day_schedule(
-        today_adaptation=bundle["adaptation"], zones_info=zones, modality="HYBRID",
-        current_ctl=50.0, cfg=cfg, daily_metrics=metrics, sanitized_activities=[],
-        state_vector=bundle["state_vec"], start_day=today, periodization=bundle["periodization"],
-        quality_tss_scale=1.0,
-    )
-    q_types = {"TEMPO_Z3", "THRESHOLD", "VO2MAX", "HILL_REPS", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING"}
-    q_indices = [i for i, d in enumerate(sched_trimmed) if d["workout_type"] in q_types]
-    assert len(q_indices) >= 2
-    first_q, second_q = q_indices[0], q_indices[1]
-    assert sched_trimmed[first_q]["duration_min"] < sched_base[first_q]["duration_min"]
-    assert sched_trimmed[second_q]["duration_min"] == sched_base[second_q]["duration_min"]
-
-
-def test_v5100_frontend_version_and_docs_wiring():
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    fe = os.path.join(base_dir, "frontend")
-    html = open(os.path.join(fe, "index.html"), encoding="utf-8").read()
-    sw = open(os.path.join(fe, "sw.js"), encoding="utf-8").read()
-    css = open(os.path.join(fe, "styles.css"), encoding="utf-8").read()
-    app_js = open(os.path.join(fe, "app.js"), encoding="utf-8").read()
-    today_js = open(os.path.join(fe, "js", "today.js"), encoding="utf-8").read()
-    readme = open(os.path.join(base_dir, "README.md"), encoding="utf-8").read()
-    features = open(os.path.join(base_dir, "FEATURES.md"), encoding="utf-8").read()
-
-    # The release version must be consistent everywhere; v5.10.0 stays documented in FEATURES.md.
-    import re
-    main_py = open(os.path.join(base_dir, "backend", "main.py"), encoding="utf-8").read()
-    ver = re.search(r'version="([0-9.]+)"', main_py).group(1)
-    assert f"v{ver}" in html
-    assert f"adaptrun-v{ver}" in sw
-    assert f"v{ver}" in css
-    assert f"v{ver}" in readme
-    assert f"v{ver}" in features
-    assert "v5.10.0" in features
-    for fn_name in ("enableTreadmillQuick", "applyQualityTssModifier", "clearQualityTssModifier", "switchTab"):
-        assert f"export " in today_js if fn_name != "switchTab" else True
-        assert fn_name in app_js
-
-    glossary = open(os.path.join(base_dir, "GLOSSARY.md"), encoding="utf-8").read()
-    for term in ("Heat Acclimation", "Condition Advisory", "Rep-Split Debrief", "Quality Load Adjustment"):
-        assert term in glossary
-    assert os.path.isfile(os.path.join(base_dir, "docs", "adr", "0001-heat-acclimation-kinetics-and-dampening.md"))
-    assert os.path.isfile(os.path.join(base_dir, "docs", "adr", "0002-rep-split-debrief-opt-in-tss-modifier.md"))

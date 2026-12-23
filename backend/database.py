@@ -417,26 +417,26 @@ def save_synced_races(races: List[RaceGoal], db_path: Optional[str] = None) -> N
     ], db_path)
 
 
-_SHADOW_PLANS_TABLE = "CREATE TABLE IF NOT EXISTS shadow_plans (day TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+_DAILY_PLANS_TABLE = "CREATE TABLE IF NOT EXISTS daily_plans (day TEXT PRIMARY KEY, payload TEXT NOT NULL)"
 
 
-def save_shadow_plan(day: date, payload: dict, db_path: Optional[str] = None) -> None:
-    """Stores one day of the side-by-side trial. It feeds no prescription, so cached engine state stays valid."""
+def save_daily_plan(day: date, payload: dict, db_path: Optional[str] = None) -> None:
+    """Stores one day's plan. Engine state is computed from training data alone, so its cache stays valid."""
     conn = get_conn(resolve_db_path(db_path))
     try:
-        conn.execute(_SHADOW_PLANS_TABLE)
-        conn.execute("INSERT OR REPLACE INTO shadow_plans (day, payload) VALUES (?, ?)", (day.isoformat(), json.dumps(payload)))
+        conn.execute(_DAILY_PLANS_TABLE)
+        conn.execute("INSERT OR REPLACE INTO daily_plans (day, payload) VALUES (?, ?)", (day.isoformat(), json.dumps(payload)))
         conn.commit()
     finally:
         conn.close()
 
 
-def load_shadow_plans(since: date, db_path: Optional[str] = None) -> List[dict]:
-    """Stored trial days from `since`, oldest first."""
+def load_daily_plans(since: date, db_path: Optional[str] = None) -> List[dict]:
+    """Stored daily plans from `since`, oldest first."""
     conn = get_conn(resolve_db_path(db_path))
     try:
-        conn.execute(_SHADOW_PLANS_TABLE)
-        rows = conn.execute("SELECT payload FROM shadow_plans WHERE day >= ? ORDER BY day", (since.isoformat(),)).fetchall()
+        conn.execute(_DAILY_PLANS_TABLE)
+        rows = conn.execute("SELECT payload FROM daily_plans WHERE day >= ? ORDER BY day", (since.isoformat(),)).fetchall()
     finally:
         conn.close()
     return [json.loads(r["payload"]) for r in rows]
@@ -1207,7 +1207,7 @@ def clear_all_training_data(db_path: Optional[str] = None, clear_seed_races: boo
         cur.execute("DELETE FROM activities")
         cur.execute("DELETE FROM wellness")
         cur.execute("DELETE FROM pace_curves")
-        for opt_tbl in ("hr_curves", "activity_streams", "shadow_plans"):
+        for opt_tbl in ("hr_curves", "activity_streams", "daily_plans"):
             try:
                 cur.execute(f"DELETE FROM {opt_tbl}")
             except sqlite3.OperationalError:
@@ -1238,7 +1238,7 @@ def replace_all_training_data(
         cur.execute("DELETE FROM activities")
         cur.execute("DELETE FROM wellness")
         cur.execute("DELETE FROM pace_curves")
-        for opt_tbl in ("hr_curves", "activity_streams", "shadow_plans"):
+        for opt_tbl in ("hr_curves", "activity_streams", "daily_plans"):
             try:
                 cur.execute(f"DELETE FROM {opt_tbl}")
             except sqlite3.OperationalError:

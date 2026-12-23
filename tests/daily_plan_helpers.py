@@ -6,9 +6,10 @@ from typing import Callable, Dict, List, Optional
 from backend.config import EngineConfig
 from backend.daily_plan import build_daily_plan
 from backend.models import RaceGoal, SanitizedActivity, WellnessDay
-from backend.periodization import build_periodization_plan
 from backend.physiology import compute_daily_metrics, estimate_lthr_and_zones
 from backend.plan_risk import LOAD_PER_KM
+from backend.schedule import assemble_adaptation_bundle
+from backend.season import build_season
 
 MONDAY = date(2026, 11, 23)
 WEEK_SHAPE = (0.14, 0.17, 0.14, 0.17, 0.0, 0.27, 0.11)
@@ -47,8 +48,8 @@ def plan(today: date, acts: list, races: list, cfg: EngineConfig, tags: Optional
         values.update((wellness or {}).get(d, {}))
         days.append(WellnessDay(day=d, state_tag=(tags or {}).get(d, "NORMAL"), **values))
     metrics = compute_daily_metrics(days, acts, cfg, zones_info=ZONES, extend_to_today=True, races=races, today_ref=today)
-    macro = build_periodization_plan(races, daily_metrics=metrics, today=today, risk_tolerance=cfg.risk_tolerance)
-    return build_daily_plan(today, metrics, ZONES, cfg, races, macro["weeks"], **kwargs)
+    season = build_season(races, today, metrics, cfg, ZONES)
+    return build_daily_plan(today, metrics, ZONES, cfg, races, season["weeks"], **kwargs)
 
 
 def follow(cfg: EngineConfig, races: List[RaceGoal], weeks: int, weekly_km: float = 50.0,
@@ -75,3 +76,15 @@ def weekly(days: List[dict]) -> List[float]:
 
 def longest(days: List[dict]) -> List[float]:
     return [max(d["ran_km"] for d in days[i:i + 7] if d["kind"] != "RACE") for i in range(0, len(days), 7)]
+
+
+def bundle(today: date, acts: list, races: list, cfg: EngineConfig, wellness: Optional[Dict[date, dict]] = None, **kwargs) -> dict:
+    """The whole engine for one morning, as the app runs it."""
+    first = min(a.activity_date for a in acts)
+    days = []
+    for i in range((today - first).days + 1):
+        d = first + timedelta(days=i)
+        values = {"hrv_rmssd": 60 + (i % 5) - 2, "rhr": 50 + (i % 3), "sleep_hours": 7.8, **(wellness or {}).get(d, {})}
+        days.append(WellnessDay(day=d, **values))
+    metrics = compute_daily_metrics(days, acts, cfg, zones_info=ZONES, extend_to_today=True, races=races, today_ref=today)
+    return assemble_adaptation_bundle(today, acts, metrics, ZONES, races, {}, cfg, **kwargs)

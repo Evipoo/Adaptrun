@@ -1,6 +1,6 @@
 # ADR-0011: Risk-Budgeted Volume-Efficiency Optimizer
 
-- **Status:** Accepted (2026-12-22)
+- **Status:** Accepted (2026-12-22); the risk ceiling and chronic capacity ratio still apply. The allocator and optimizer are superseded by ADR-0012
 - **Related:** [ADR-0004](0004-probabilistic-injury-risk-model.md) (Probabilistic Injury-Risk Model), [ADR-0005](0005-rolling-horizon-beam-search-optimizer.md) (Chained 7-Day Beam-Search MPC), [ADR-0008](0008-need-triggered-recovery-replaces-3-1-cycle.md) (Need-Triggered Recovery Debt), [ADR-0009](0009-long-run-first-progression.md) (Long-Run-First Progression), [ADR-0010](0010-shared-post-race-recovery-and-hard-session-hold.md) (Post-Race Recovery Hold)
 
 ## Context

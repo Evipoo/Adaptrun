@@ -1,13 +1,11 @@
 """Regression tests for the v5.6.5 functional audit (high-severity findings)."""
-import datetime as _dt
 import os
 from datetime import date, timedelta
 
 import pytest
 
-import backend.periodization as P
 from backend.config import EngineConfig
-from backend.models import ActivityIn, RaceGoal, WellnessDay, name_has
+from backend.models import ActivityIn, WellnessDay, name_has
 from backend.physiology import compute_daily_metrics, estimate_lthr_and_zones
 from backend.planner import build_structured_workout
 from backend.sanitizer import sanitize_activity
@@ -62,31 +60,6 @@ def test_genuine_volume_spike_is_still_flagged():
 
 
 # 2. Build steps are anchored to history ----------------------------------------
-class _FakeDate(_dt.date):
-    _today = date(2026, 3, 2)
-
-    @classmethod
-    def today(cls):
-        return cls._today
-
-
-def _history(weekly_km, start):
-    out = []
-    for w, km in enumerate(weekly_km):
-        for d in range(7):
-            out.append({"date": (start + timedelta(weeks=w, days=d)).isoformat(), "run_km": km / 7, "run_tss": km, "state_tag": "NORMAL"})
-    return out
-
-
-def test_build_step_needs_three_logged_weeks():
-    assert P.last_week_supports_build_step(_history([50, 50], date(2026, 2, 16)), date(2026, 3, 2)) is False
-
-
-def test_build_step_waits_a_week_after_a_cutback():
-    hist = _history([50, 50, 50, 50, 38], date(2026, 1, 26))
-    assert P.last_week_supports_build_step(hist, date(2026, 3, 2)) is False
-    hist = _history([50, 50, 50, 38, 50], date(2026, 1, 26))
-    assert P.last_week_supports_build_step(hist, date(2026, 3, 2)) is True
 
 
 # 3. Name-based intensity classification --------------------------------------------------------
@@ -288,59 +261,6 @@ def test_volume_ramp_single_week_break_exemption_and_guards():
 
     illness_return = _flags([60, 60, 60, 0, 51, 60], week_tags={3: "ILLNESS"})
     assert illness_return[5] is True
-
-
-def test_post_race_recovery_persists_day_after_race_and_volume_progresses():
-    q = RaceGoal(race_id="q", name="Qualifier 42k", race_date=date(2026, 4, 12), distance_km=42.2, priority="B", is_qualifier=True)
-    a = RaceGoal(race_id="a", name="Two Oceans 56k", race_date=date(2026, 6, 13), distance_km=56.0, priority="A")
-    hist = [{"date": (date(2026, 2, 1) + timedelta(days=i)).isoformat(), "run_km": 8.0, "run_tss": 54.0, "state_tag": "NORMAL"} for i in range(70)]
-    p_mon = P.build_periodization_plan([q, a], horizon_weeks=16, daily_metrics=hist, today=date(2026, 4, 13))
-    assert p_mon["weeks"][0]["phase"] == "Post-B-Race Recovery"
-    assert p_mon["weeks"][0]["is_deload"] is True
-
-    # 12-week rolling progression should grow meaningfully rather than stagnating after deloads
-    race = RaceGoal(race_id="m", name="Marathon", race_date=date(2026, 12, 20), distance_km=42.2, priority="A")
-    h2 = _history([50] * 6, date(2026, 1, 19))
-    targets = []
-    for step in range(12):
-        d_now = date(2026, 3, 2) + timedelta(weeks=step)
-        plan = P.build_periodization_plan([race], horizon_weeks=26, daily_metrics=h2, today=d_now)
-        wk = plan["weeks"][0]
-        targets.append(wk["target_km"])
-        for d in range(7):
-            h2.append({"date": (d_now + timedelta(days=d)).isoformat(), "run_km": wk["target_km"] / 7.0, "run_tss": wk["target_km"], "state_tag": "NORMAL"})
-    assert max(targets) >= 62.0
-
-
-def test_midweek_quality_run_does_not_hijack_pinned_saturday_long_run(zones):
-    cfg = EngineConfig()
-    cfg.day_constraints["5"] = {"role": "PIN_LONG_RUN", "max_duration_min": 210}
-    well = [WellnessDay(day=date(2026, 3, 1) + timedelta(days=i), hrv_rmssd=62.0, rhr=48.0, sleep_hours=7.5) for i in range(65)]
-    acts = []
-    for w in range(6):
-        mon = date(2026, 3, 16) + timedelta(weeks=w)
-        acts.append(_run(mon, 8.2, 45, name="Easy Aerobic Run", hr=140))
-        acts.append(ActivityIn(
-            activity_id=f"t{w}", activity_date=mon + timedelta(days=1), sport_type="Run", name="Threshold 3x10m",
-            duration_min=65, distance_km=13.5, avg_hr=165, avg_pace_sec_km=288, gap_sec_km=284, raw_tss=84,
-            is_interval_or_race=True, time_in_zones_min={"Z1": 10, "Z2": 20, "Z3": 5, "Z4": 30, "Z5": 0},
-        ))
-        acts.append(_run(mon + timedelta(days=2), 8.2, 45, name="Easy Aerobic Run", hr=140))
-        acts.append(_run(mon + timedelta(days=3), 8.2, 45, name="Easy Aerobic Run", hr=140))
-        if w < 5:
-            acts.append(_run(mon + timedelta(days=5), 19.8, 110, name="Aerobic Long Run", hr=146))
-    san = [sanitize_activity(a, cfg) for a in acts]
-    target_sat = date(2026, 4, 25)
-    races = [RaceGoal(race_id="a", name="Two Oceans 56k", race_date=date(2026, 6, 13), distance_km=56.0, priority="A", elevation_gain_m=1150, elevation_loss_m=1150)]
-    m_sat = [m for m in compute_daily_metrics(well, san, cfg, zones_info=zones, races=races) if m["date"] <= target_sat.isoformat()]
-    sv = selector.compute_athlete_state_vector(target_sat, m_sat, san, zones, cfg, week_target_km=56.0)
-    ad = selector.select_optimal_workout(
-        target_day=target_sat, state_vector=sv, today_metrics=m_sat[-1], recent_metrics=m_sat[-7:],
-        zones_info=zones, cfg=cfg, target_race_distance_km=56.0, macrocycle_phase="Peak / Specific",
-        week_target_km=56.0, races=races, target_vert_m=1000, course_profile="UNDULATING",
-    )
-    assert ad["adapted_type"] in ("LONG_RUN", "RACE_PACE_LONG")
-    assert ad["selection_rationale"]["pin_honored"] is True
 
 
 def test_all_archetypes_respect_tight_caps_syntax_sum_and_quality_compliance(zones):

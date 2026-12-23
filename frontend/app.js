@@ -1,5 +1,4 @@
-// AdaptRun Engine v5.12.0 — ES Module Entrypoint & Coordinator
-import { renderRecoveryBanner, renderPlateauNotice, respondToPlateau } from "./js/recovery.js";
+// AdaptRun Engine v5.13.0 — ES Module Entrypoint & Coordinator
 import {
   state, FOCUS_SYNC_COOLDOWN_MS, localIsoDate, escHtml, showToast,
   updateActivePreset, updateOverridePill, suggestExpectedRpe,
@@ -37,8 +36,8 @@ import {
   renderSandboxAdaptation, renderDurabilityLog, renderNigglePatterns, renderPhase3Diagnostics, syncSliders, runSimulation, applyPreset,
   saveCalibration, applySuggestedFloors, applyRecommendedThresholds, initLabListeners,
 } from "./js/lab.js";
-import { refreshPlanPreview, renderBuildSettings } from "./js/build_recovery.js";
-import { refreshDailyPlan } from "./js/daily_plan.js";
+import { refreshPlanPreview, renderRiskTolerance } from "./js/risk_settings.js";
+import { initRaceNeed, renderDailyPlan } from "./js/daily_plan.js";
 import {
   renderLabHrZonesSection, renderCalibrationPromptBanner,
   applyZoneProposal, dismissZoneProposal, syncZonesToIntervals,
@@ -125,7 +124,7 @@ async function refreshDashboard() {
   }
   if (reqId !== dashReqSeq) return;
 
-  refreshDailyPlan(data);
+  renderDailyPlan(data.daily_plan);
   const l = data.latest;
   state.latestActual = l;
   state.lastPeriodization = data.periodization;
@@ -163,7 +162,6 @@ async function refreshDashboard() {
     setIfIdle("sysSyncRaces", data.system.sync_intervals_races, true);
     setIfIdle("sysFuelingCues", data.system.enable_fueling_cues, true);
     setIfIdle("sysShoeAlerts", data.system.enable_shoe_alerts, true);
-    setIfIdle("sysComplianceWarnOnly", data.system.compliance_throttle_warn_only, true);
     setIfIdle("sysShoeAlertKm", data.system.shoe_alert_km ?? 600);
     setIfIdle("sysBodyWeightKg", data.system.body_weight_kg ?? 70);
     setIfIdle("sysMaxWeeklyRunHours", data.system.max_weekly_run_hours ?? "");
@@ -192,8 +190,12 @@ async function refreshDashboard() {
   const sc = data.scheduler;
   document.getElementById("schedBadge").innerText = sc.running ? `Sync ${String(sc.auto_sync_hour).padStart(2, "0")}:00` : "Sync Off";
 
-  renderRecoveryBanner(data);
-  renderPlateauNotice(data.plateau_notice);
+  const strainEl = document.getElementById("deloadBanner");
+  const strained = data.adaptive_deload && data.adaptive_deload.recommended;
+  strainEl.style.display = strained ? "block" : "none";
+  strainEl.innerHTML = strained
+    ? `<strong>Sustained strain:</strong> ${escHtml(data.adaptive_deload.reasons.join(" • "))}. The plan gives you less running until this settles.`
+    : "";
 
   if (data.thresholds) {
     const btTolEl = document.getElementById("btRiskTolerance");
@@ -321,7 +323,7 @@ async function refreshDashboard() {
   const pWp = document.getElementById("planWeekProgress"); if (pWp) pWp.innerHTML = wpHtml;
   const ptEl = document.getElementById("planThrottleBanner");
   if (ptEl) {
-    if (data.adherence && (data.adherence.compliance_throttle || data.adherence.compliance_warning) && data.adherence.coaching_cue) {
+    if (data.adherence && data.adherence.coaching_cue) {
       ptEl.style.display = "block";
       ptEl.innerHTML = `<strong>⚠ ${escHtml(data.adherence.coaching_cue)}</strong>`;
     } else {
@@ -357,29 +359,9 @@ async function refreshDashboard() {
   const pWeeks = (data.periodization && data.periodization.weeks) ? data.periodization.weeks : [];
   const mmEl = document.getElementById("macroMetaLine");
   if (mmEl && data.periodization) {
-    const anchorTag = data.periodization.starting_anchor_source === "MANUAL_OVERRIDE"
-      ? ' <span class="badge blue">Manual</span>'
-      : data.periodization.starting_anchor_source === "SINGLE_WEEK_RETURN"
-        ? ' <span class="badge amber" title="Week off detected: first week back is about 85% of pre-break volume, second week back restores 100%, then building resumes">Return Step-In</span>'
-        : "";
-    const timeCapTag = data.periodization.time_ceiling_capped && data.periodization.max_weekly_run_hours
-      ? ` &bull; <span class="badge blue" title="${escHtml(data.periodization.time_ceiling_note || "")}">Time Cap: ${data.periodization.max_weekly_run_hours}h/wk (${data.periodization.weekly_time_budget_km ?? "-"} km)</span>`
-      : "";
-    mmEl.innerHTML = `Anchored to <strong>${data.periodization.starting_weekly_km ?? "-"} km/wk</strong>${anchorTag}${data.periodization.historical_peak_km ? ` (365d Best: ${data.periodization.historical_peak_km} km/wk)` : ""} &bull; Peak Projected: <strong>${data.periodization.peak_projected_km ?? "-"} km/wk</strong>${data.periodization.peak_projected_vert_m ? ` &bull; Peak Vert: <strong>+${data.periodization.peak_projected_vert_m}m/wk</strong>` : ""} &bull; Build Rate: <strong>up to ${data.periodization.effective_ramp_cap_pct ?? 8}%/wk</strong> &bull; Load Cost: <strong>${data.periodization.tss_per_km ?? 6.8} rTSS/km</strong>${infoTip("rtss")}${timeCapTag}${data.periodization.compliance_throttle ? ' &bull; <span class="badge amber">Ramp Held (Throttle)</span>' : ""}`;
-  }
-  const feasEl = document.getElementById("macroFeasibilityBanner");
-  if (feasEl && data.periodization && data.periodization.peak_feasibility) {
-    const pf = data.periodization.peak_feasibility;
-    const msgs = [];
-    if (!pf.feasible && pf.warning) msgs.push(`<strong>⚠ Goal Peak Feasibility:</strong> ${escHtml(pf.warning)}`);
-    for (const w of data.periodization.long_run_outlook?.warnings || []) msgs.push(`<strong>Long run:</strong> ${escHtml(w)}`);
-    if (pf.override_guardrail_note) msgs.push(`<strong>Note:</strong> ${escHtml(pf.override_guardrail_note)}`);
-    if (msgs.length) {
-      feasEl.style.display = "block";
-      feasEl.innerHTML = msgs.join("<br/>");
-    } else {
-      feasEl.style.display = "none";
-    }
+    const p = data.periodization;
+    const cap = p.max_weekly_run_hours ? ` &bull; Your limit: <strong>${p.max_weekly_run_hours}h/wk (${p.weekly_time_budget_km} km)</strong>` : "";
+    mmEl.innerHTML = `Now <strong>${p.current_weekly_km ?? "-"} km/wk</strong>${p.historical_peak_km ? ` (best 4 weeks in a year: ${p.historical_peak_km})` : ""} &bull; Likely peak <strong>${p.peak_projected_km} km/wk</strong>${p.peak_projected_vert_m ? ` with <strong>+${p.peak_projected_vert_m}m</strong>` : ""} &bull; Grows up to <strong>${p.weekly_growth_pct}% a week</strong> &bull; <strong>${p.tss_per_km} rTSS/km</strong>${infoTip("rtss")}${cap}`;
   }
   renderMacroChart(data, inspectWeek);
   if (pWeeks.length) {
@@ -415,7 +397,7 @@ async function refreshDashboard() {
   document.getElementById("calSysFloor").value = c.metabolic_chronic_floor; document.getElementById("calSysFloorVal").innerText = c.metabolic_chronic_floor;
   document.getElementById("calMechFloor").value = c.mechanical_chronic_floor ?? 18; document.getElementById("calMechFloorVal").innerText = c.mechanical_chronic_floor ?? 18;
   document.getElementById("calSleepMin").value = c.sleep_downgrade_hours; document.getElementById("calSleepMinVal").innerText = `${c.sleep_downgrade_hours}h`;
-  renderBuildSettings(c);
+  renderRiskTolerance(c.risk_tolerance);
   const calAutoAssEl = document.getElementById("calAutoAssessments");
   if (calAutoAssEl) calAutoAssEl.checked = c.auto_schedule_assessments !== false;
   state.lastCalibrationSuggestions = data.calibration_suggestions || null;
@@ -545,7 +527,6 @@ Object.assign(window, {
   saveStateTag,
   clearRtrGateEarly,
   restoreRtrGate,
-  respondToPlateau,
   onDowRoleChange,
   onDowMaxChange,
   saveWeeklySchedule,
@@ -760,6 +741,7 @@ if (todayChartsDrawer) {
 }
 
 initLabListeners();
+initRaceNeed();
 initInfoTooltips();
 updateOverridePill();
 refreshDashboard().then(() => triggerFocusSync());

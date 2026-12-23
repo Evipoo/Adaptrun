@@ -16,9 +16,8 @@ from .database import (
     save_pace_curve_points, load_pace_curve_points, save_hr_curve_points, load_hr_curve_points,
     load_activity_streams, STREAM_RETENTION_DAYS, STREAM_BACKFILL_WINDOW_DAYS, create_rolling_backup, inspect_sqlite_counts
 )
-from .periodization import assemble_adaptation_bundle, build_14day_schedule
-from .follow_plan import followed_adaptation, followed_schedule
-from .shadow_plan import record_shadow_plan
+from .plan_history import previous_plan, remember_plan
+from .schedule import assemble_adaptation_bundle, workouts_to_push
 from .intervals_client import IntervalsClient, backfill_activity_streams
 from .hr_zones import (
     enrich_activities_with_stream_pahr, apply_local_stream_time_in_zones, presanitize_activity_streams,
@@ -27,7 +26,7 @@ from .hr_zones import (
 from .sanitizer import sanitize_activity
 from .physiology import (
     compute_daily_metrics, estimate_lthr_and_zones, estimate_threshold_pace_prefit,
-    compute_adaptive_deload_status, compute_adherence_profile, compute_weekly_review
+    compute_adherence_profile, compute_weekly_review
 )
 from .planner import build_prescription_record
 from .weather import fetch_weather_for_config, maybe_backfill_activities_weather
@@ -598,18 +597,15 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
         prescriptions = load_prescriptions()
         adherence = compute_adherence_profile(
             metrics, all_acts, prescriptions, zones, ref_date=today,
-            warn_only=cfg_snap.compliance_throttle_warn_only,
             min_compliance_pct=cfg_snap.compliance_min_score_pct,
             max_easy_creep_pct=cfg_snap.compliance_max_easy_creep_pct,
         )
-        deload = compute_adaptive_deload_status(metrics, cfg_snap)
         weather_info = fetch_weather_for_config(cfg_snap)
         bundle = assemble_adaptation_bundle(
             today=today,
             sanitized=all_acts,
             metrics=metrics,
             zones=zones,
-            deload=deload,
             races=races,
             adherence=adherence,
             cfg_snap=cfg_snap,
@@ -617,57 +613,19 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
             modality=cfg_snap.training_modality,
             horizon_weeks=52,
             prescriptions=prescriptions,
+            previous_plan=previous_plan(today),
         )
-        periodization = bundle["periodization"]
-        target_dist = bundle["target_dist"]
-        state_vec = bundle["state_vec"]
+        remember_plan(bundle["daily_plan"])
         adaptation = bundle["adaptation"]
 
-        followed = None
-        try:
-            entry = record_shadow_plan(today, metrics, zones, cfg_snap, races, bundle)
-            if cfg_snap.follow_daily_plan:
-                followed = {**bundle, "zones": zones, "metrics": metrics, "races": races, "cfg": cfg_snap}
-                adaptation = followed_adaptation(entry["new"], followed)
-        except Exception as exc:
-            if cfg_snap.follow_daily_plan:
-                raise  # never swap the athlete back to the other plan unannounced
-            add_system_log("WARN", "daily-plan", f"Side-by-side daily plan was not recorded: {exc}")
         push_days = int(cfg_snap.push_horizon_days) if int(cfg_snap.push_horizon_days) in (1, 3, 7) else 1
         already_done = adaptation.get("status") == "COMPLETED_TODAY"
         if not already_done:
             save_prescriptions([build_prescription_record(adaptation, zones)])
-        today_m = next((m for m in reversed(metrics) if m["date"] <= today_str), metrics[-1])
-        if followed:
-            items = followed_schedule(entry["new"], followed, adaptation, push_days)
+        if push_days > 1:
+            items = workouts_to_push(bundle, push_days)
             push_resp = client.push_schedule_horizon(items, run_hour=cfg_snap.preferred_run_hour)
-            push_resp["action"] = f"SYNCED_{len(items)}D_DAILY_PLAN" if items else "COMPLETED_TODAY"
-        elif push_days > 1:
-            push_heat_acc = bundle.get("heat_acclimation")
-            push_q_mod = bundle.get("active_quality_tss_modifier")
-            sched_horizon = build_14day_schedule(
-                today_adaptation=adaptation,
-                zones_info=zones,
-                modality=adaptation["modality"],
-                current_ctl=float(today_m["ctl"]),
-                target_race_distance_km=target_dist,
-                macrocycle_phase=periodization["active_phase"],
-                cfg=cfg_snap,
-                daily_metrics=metrics,
-                sanitized_activities=all_acts,
-                state_vector=state_vec,
-                start_day=today,
-                periodization=periodization,
-                races=races,
-                weather_info=weather_info,
-                heat_acclimation_pct=float((push_heat_acc or {}).get("acclimation_pct") or 0.0),
-                quality_tss_scale=float(push_q_mod["scale"]) if push_q_mod else 1.0,
-                precomputed_horizon=bundle.get("precomputed_horizon"),
-            )[:push_days]
-            if already_done:
-                sched_horizon = sched_horizon[1:]
-            push_resp = client.push_schedule_horizon(sched_horizon, run_hour=cfg_snap.preferred_run_hour)
-            push_resp["action"] = f"SYNCED_{len(sched_horizon)}D_UPCOMING" if already_done else f"SYNCED_{push_days}D"
+            push_resp["action"] = f"SYNCED_{len(items)}D_UPCOMING" if already_done else f"SYNCED_{push_days}D"
         elif already_done:
             push_resp = {"action": "COMPLETED_TODAY"}
         else:

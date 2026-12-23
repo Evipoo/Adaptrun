@@ -1,8 +1,7 @@
 # Daily load allowance: design
 
-- **Status:** Approved (2026-12-23). Steps 1–6 are built. The current engine still sets every prescription; step 7 waits for the trial.
-- **Would supersede:** weekly targets as the driver of daily distance, recovery weeks in ADR-0008, and the volume allocator in ADR-0011. A new ADR-0012 records the switch when it happens.
-- **Keeps:** injury risk (ADR-0004), 14-day optimizer (ADR-0005), taper (ADR-0007), post-race recovery (ADR-0010), workout selection.
+- **Status:** Built, and the only engine since 2026-12-23 (ADR-0012).
+- **Supersedes and keeps:** see ADR-0012.
 
 ## Goal
 
@@ -176,32 +175,19 @@ Scheduled recovery weeks go. Lighter days come from the fatigue brake and appear
 
 ## 6. Screens
 
-- **Today:** just the run, a one-line reason, and the next four days. "Why this run" opens the allowance and today's limit. On a restricted day the reason itself states the limit ("Up to 5 km, or rest").
+- **Today:** just the run, a one-line reason, the allowance, today's limit, and the next four days. On a restricted day the reason itself states the limit ("Up to 5 km, or rest").
 - **Plan:** a likely weekly range that widens further out, with the race need marked. Exact distances only for the next 14 days.
 - **Race form:** ambition, optional goal time, and the resulting need.
 - Mockups: [Today card](https://claude.ai/artifact/XrX2UiFHy8TiRYguvzeFfE), [allowance](https://claude.ai/artifact/YT1Vdi9HL5hMNDTMkL7p9M) (private to the owner).
 
-## 7. Trial and acceptance
+## 7. Checks
 
-1. **Replay** past data through both engines with `research/replay_daily_plan.py`. This checks behaviour; it cannot show injury outcomes.
-2. **Side by side for four weeks:** the current engine still prescribes, and the new plan is stored and compared daily (`backend/shadow_plan.py`). Opening the app once with `?daily_plan=1` shows the new screens on that device; `?daily_plan=0` hides them.
-3. **Run by it (optional, owner request 2026-12-23):** "Run by this plan" on the trial card (`follow_daily_plan`, off by default) sends the new plan's sessions to the watch instead of the current engine's (`backend/follow_plan.py`). Heat adjusts today's targets as before. Race days, and sessions the athlete picks by hand, still come from the current engine. Both plans keep being stored.
-4. **Switch** after the owner approves. The trial setting goes with it; the finished app has no engine-swap setting.
+`research/replay_daily_plan.py` replays past data through the engine and reports broken limits. `tests/test_daily_plan.py` follows the plan for months. These check behaviour; they cannot show injury outcomes. The owner chose to skip the planned four-week side-by-side comparison.
 
-Reject if any of these happens in simulation or the trial:
+Reject if any of these happens in simulation or real use:
 
 1. Volume more than doubles in 8 weeks.
 2. A limit the athlete set is broken.
 3. A long run exceeds its single-run limit or 45% of the week.
 4. The plan does not recover from a break although there was time.
 5. A fixed day changes for any reason other than safety.
-
-## 8. Build order
-
-1. Allowance core: a pure module with property tests for rejection tests 1 and 4.
-2. Race need: tables, goal time, ambition field, out-of-reach warning.
-3. Daily planner on the existing optimizer.
-4. Breaks: missed-day question, comeback, risk baseline.
-5. Replay report and side-by-side storage.
-6. Screens, hidden until the switch.
-7. Switch, then delete weekly-target allocation and recovery weeks; write ADR-0012.

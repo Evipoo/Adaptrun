@@ -1,5 +1,5 @@
 import { state, DOW_LABELS, ROLE_OPTIONS, escHtml, showToast, withBusyButton } from "./state.js";
-import { dailyPlanRaceFields, fillDailyPlanRaceFields } from "./daily_plan.js";
+import { fillRaceNeedFields, raceNeedFields } from "./daily_plan.js";
 import { apiFetch } from "./api.js";
 import { renderSwapStatus } from "./calendar.js";
 import { infoTip } from "./glossary.js";
@@ -65,7 +65,7 @@ export async function saveWeeklySchedule() {
         body: JSON.stringify({ day_constraints: state.currentDayConstraints }),
       });
       if (statusEl) statusEl.innerText = "Saved flexible day constraints & per-day time caps to SQLite.";
-      showToast("Day constraints saved & 14-day schedule re-optimized.");
+      showToast("Day constraints saved & 14-day schedule recalculated.");
       await state.onRefreshDashboard();
       state.onRefreshSystemLogs();
     } catch (err) {
@@ -84,8 +84,7 @@ export function renderSchedule(list) {
   }
   const preview7 = list.slice(0, 7);
   grid.innerHTML = preview7.map(d => {
-    const isShifted = !!(d.horizon_shifted || (d.note && d.note.includes("Rescheduled")));
-    const cls = d.day_offset === 0 ? "today" : (isShifted ? "rescheduled" : "");
+    const cls = d.day_offset === 0 ? "today" : "";
     const bCls = d.workout_type === "RACE_EXECUTION" ? "purple" : ((d.workout_type === "REST" || d.workout_type === "COMPLETED_RUN") ? "green" : ((d.workout_type.startsWith("EASY") || d.workout_type === "MEDIUM_LONG_RUN") ? "blue" : "amber"));
     return `
       <div class="day-card ${cls}">
@@ -94,11 +93,10 @@ export function renderSchedule(list) {
           <span class="badge ${bCls}">${d.workout_type}</span>
           ${d.day_role && d.day_role !== "AUTO" ? `<span class="badge purple">${d.day_role.replace("PIN_", "")}</span>` : ""}
           ${d.is_date_override ? `<span class="badge amber">SWAPPED</span>` : ""}
-          ${d.horizon_shifted ? `<span class="badge amber">SHIFTED</span>` : ""}
         </div>
         <div style="font-weight:700;font-size:0.9rem;margin-bottom:4px;">${escHtml(d.title)}</div>
         <div class="kpi-sub" style="margin-bottom:6px;">${escHtml(d.summary)}</div>
-        <div style="font-size:0.74rem;color:var(--text-soft);">${escHtml(d.shift_reason || d.note)}</div>
+        <div style="font-size:0.74rem;color:var(--text-soft);">${escHtml(d.note)}</div>
       </div>
     `;
   }).join("");
@@ -109,36 +107,16 @@ export function inspectWeek(idx) {
   const w = state.lastPeriodization.weeks[idx];
   if (!w) return;
   document.querySelectorAll(".week-tile").forEach((el, i) => el.classList.toggle("selected", i === idx));
-  const hasBusso = w.busso_k2_ratio !== undefined && w.busso_k2_ratio !== null;
-  const perfNum = Number(w.busso_performance_index || 0);
-  const perfTxt = `${perfNum >= 0 ? "+" : ""}${perfNum.toFixed(1)}`;
-  const modeLabel = (w.plan_mode === "recovery" || w.plan_mode === "taper")
-    ? `<span class="badge amber">${w.plan_mode === "recovery" ? "Recovery" : "Adaptive Taper"}${w.volume_multiplier != null ? ` ${Math.round(Number(w.volume_multiplier) * 100)}%` : ""}</span>${infoTip(w.plan_mode === "recovery" ? "recovery_debt" : "adaptive_taper")}`
-    : (w.plan_mode ? `<span class="badge blue">${escHtml(w.plan_mode.replace("_", "-"))}</span>` : "");
-  const projRiskHtml = (w.projected_risk_pct !== undefined && w.projected_risk_pct !== null)
-    ? `<span><strong>Proj Risk</strong>: <span class="mono">${Number(w.projected_risk_pct).toFixed(1)}%</span></span>`
-    : "";
-  const bussoBox = hasBusso ? `
-    <div class="busso-meta-box">
-      <div class="busso-meta-row">
-        <span><strong>Busso k₂ ratio</strong>${infoTip("busso_model")}: <span class="mono">${Number(w.busso_k2_ratio).toFixed(2)}×</span></span>
-        <span><strong>Perf Index p<sub>t</sub></strong>: <span class="mono">${perfTxt}</span></span>
-        ${projRiskHtml}
-        ${modeLabel}
-      </div>
-      ${w.plan_rationale ? `<div class="kpi-sub" style="margin-top:4px;">${escHtml(w.plan_rationale)}</div>` : ""}
-    </div>
-  ` : "";
-  const maxRunPart = (w.long_run_km !== undefined && w.long_run_km !== null)
-    ? ` | Long Run <strong>${w.long_run_km} km</strong>`
-    : ((w.planned_max_run_km !== undefined && w.planned_max_run_km !== null)
-      ? ` | Longest Run &le; <strong>${w.planned_max_run_km} km</strong>`
-      : "");
+  const share = w.volume_multiplier != null ? ` ${Math.round(Number(w.volume_multiplier) * 100)}%` : "";
+  const modeHtml = w.plan_mode === "build" ? "" : `
+    <div class="kpi-sub" style="margin-top:6px;"><span class="badge amber">${escHtml(w.phase)}${share}</span>${w.plan_mode === "taper" ? infoTip("adaptive_taper") : ""} ${escHtml(w.plan_rationale)}</div>`;
+  const longPart = w.long_run_km ? ` | Long run <strong>${w.long_run_km} km</strong>` : "";
+  const range = w.low_km != null && w.low_km !== w.target_km ? `${w.low_km}–${w.target_km}` : w.target_km;
   document.getElementById("weekDetail").innerHTML = `
     <strong>Week ${w.week_num} (${w.start_date}) — ${escHtml(w.phase)}</strong><br/>
-    <span class="kpi-sub">Target: <strong>${w.target_km} km</strong>${w.target_vert_m ? ` &bull; <strong>+${w.target_vert_m}m vert</strong>` : ""} | ~${w.target_tss} rTSS${infoTip("rtss")}${maxRunPart} | Focus: ${escHtml(w.focus)}</span><br/>
+    <span class="kpi-sub">Likely: <strong>${range} km</strong>${w.target_vert_m ? ` &bull; <strong>+${w.target_vert_m}m vert</strong>` : ""} | ~${w.target_tss} rTSS${infoTip("rtss")}${longPart} | Focus: ${escHtml(w.focus)}</span><br/>
     <span style="font-size:0.82rem;color:var(--text-soft);">Key Sessions: ${escHtml(w.key_sessions)}</span>
-    ${bussoBox}
+    ${modeHtml}
     ${w.races.length ? `<div style="margin-top:6px;">${w.races.map(r => `<span class="badge purple">${escHtml(r.priority)}-Race: ${escHtml(r.name)} (${r.distance_km}km)</span>`).join(" ")}</div>` : ""}
   `;
 }
@@ -411,7 +389,7 @@ export function editRace(id) {
   const terrEl = document.getElementById("raceTerrain"); if (terrEl) terrEl.value = (r.terrain || "ROAD").toUpperCase();
   document.getElementById("racePriority").value = (r.priority || "A").toUpperCase();
   const qualEl = document.getElementById("raceIsQualifier"); if (qualEl) qualEl.checked = !!r.is_qualifier;
-  fillDailyPlanRaceFields(r);
+  fillRaceNeedFields(r);
   const subBtn = document.getElementById("raceSubmitBtn"); if (subBtn) subBtn.innerText = "Save Race Changes";
   const canBtn = document.getElementById("raceCancelBtn"); if (canBtn) canBtn.style.display = "inline-flex";
   const statusEl = document.getElementById("raceStatus");
@@ -424,7 +402,7 @@ export function cancelEditRace() {
   const lossEl = document.getElementById("raceElevLoss"); if (lossEl) lossEl.value = "";
   const peakEl = document.getElementById("racePeakKm"); if (peakEl) peakEl.value = "";
   const qualEl = document.getElementById("raceIsQualifier"); if (qualEl) qualEl.checked = false;
-  fillDailyPlanRaceFields(null);
+  fillRaceNeedFields(null);
   const subBtn = document.getElementById("raceSubmitBtn"); if (subBtn) subBtn.innerText = "Add Race";
   const canBtn = document.getElementById("raceCancelBtn"); if (canBtn) canBtn.style.display = "none";
   const statusEl = document.getElementById("raceStatus");
@@ -466,7 +444,7 @@ export async function addRace() {
       const json = await apiFetch(url, {
         method,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, race_date, distance_km, priority, elevation_gain_m, elevation_loss_m, terrain, target_peak_km, is_qualifier, ...dailyPlanRaceFields() }),
+        body: JSON.stringify({ name, race_date, distance_km, priority, elevation_gain_m, elevation_loss_m, terrain, target_peak_km, is_qualifier, ...raceNeedFields() }),
       });
       cancelEditRace();
       const verb = isEditing ? "Updated" : "Added";

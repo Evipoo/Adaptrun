@@ -183,8 +183,7 @@ def evaluate_daily_adaptation(
     is_weekday: bool = False,
     max_duration_cap_min: Optional[int] = None,
     week_target_km: Optional[float] = None,
-    day_target_km: Optional[float] = None,
-    is_ultra_b2b: bool = False,
+    target_minutes: Optional[int] = None,
     race_name: Optional[str] = None,
     race_priority: Optional[str] = None,
     target_vert_m: Optional[float] = None,
@@ -374,8 +373,7 @@ def evaluate_daily_adaptation(
         heat_pace_penalty_pct=0.0 if indoor_treadmill else effective_heat_penalty,
         max_duration_cap_min=max_dur,
         week_target_km=week_target_km,
-        day_target_km=day_target_km,
-        is_ultra_b2b=is_ultra_b2b,
+        target_minutes=target_minutes,
         race_name=race_name,
         race_priority=race_priority,
         target_vert_m=target_vert_m,
@@ -544,8 +542,7 @@ def build_structured_workout(
     heat_pace_penalty_pct: float = 0.0,
     max_duration_cap_min: int = 210,
     week_target_km: Optional[float] = None,
-    day_target_km: Optional[float] = None,
-    is_ultra_b2b: bool = False,
+    target_minutes: Optional[int] = None,
     race_name: Optional[str] = None,
     race_priority: Optional[str] = None,
     target_vert_m: Optional[float] = None,
@@ -571,8 +568,7 @@ def build_structured_workout(
         heat_pace_penalty_pct=0.0 if indoor_treadmill else heat_pace_penalty_pct,
         max_duration_cap_min=max_duration_cap_min,
         week_target_km=week_target_km,
-        day_target_km=day_target_km,
-        is_ultra_b2b=is_ultra_b2b,
+        target_minutes=target_minutes,
         race_name=race_name,
         race_priority=race_priority,
         target_vert_m=target_vert_m,
@@ -620,8 +616,7 @@ def _build_structured_workout_core(
     heat_pace_penalty_pct: float = 0.0,
     max_duration_cap_min: int = 210,
     week_target_km: Optional[float] = None,
-    day_target_km: Optional[float] = None,
-    is_ultra_b2b: bool = False,
+    target_minutes: Optional[int] = None,
     race_name: Optional[str] = None,
     race_priority: Optional[str] = None,
     target_vert_m: Optional[float] = None,
@@ -659,7 +654,7 @@ def _build_structured_workout_core(
         "TAPER": 0.70,
         "RECOVERY": 0.60,
     }
-    has_macro_budget = (day_target_km is not None and float(day_target_km) > 0) or (week_target_km is not None and float(week_target_km) > 0)
+    has_macro_budget = bool(target_minutes) or (week_target_km is not None and float(week_target_km) > 0)
     # Eliminate double-taper / double-deload: when macrocycle volume budget is supplied,
     # phase_bucket & is_deload govern structure only, not volume multiplication.
     phase_mult = 1.0 if has_macro_budget else (phase_mult_map[phase_bucket] * (0.82 if is_deload else 1.0))
@@ -672,10 +667,8 @@ def _build_structured_workout_core(
     else:
         week_vol_factor = 1.0
 
-    # Convert allocated day_target_km -> target minutes via athlete's zone pace
     z2_sec_km = (float(z["Z2"]["pace_fast_sec"]) + float(z["Z2"]["pace_slow_sec"])) / 2.0 if "Z2" in z else 330.0
     z3_sec_km = (float(z["Z3"]["pace_fast_sec"]) + float(z["Z3"]["pace_slow_sec"])) / 2.0 if "Z3" in z else 290.0
-    z4_sec_km = (float(z["Z4"]["pace_fast_sec"]) + float(z["Z4"]["pace_slow_sec"])) / 2.0 if "Z4" in z else 260.0
 
     def km_to_min(km_val: float, pace_sec_km: float) -> float:
         return (float(km_val) * float(pace_sec_km)) / 60.0
@@ -756,7 +749,7 @@ def _build_structured_workout_core(
         "is_deload": is_deload,
         "volume_scale": round(volume_scale, 2),
         "week_target_km": round(float(week_target_km), 1) if week_target_km is not None else None,
-        "day_target_km": round(float(day_target_km), 1) if day_target_km is not None else None,
+        "target_minutes": target_minutes,
         "week_vol_factor": round(week_vol_factor, 2),
         "heat_pace_penalty_pct": round(heat_pace_penalty_pct, 2),
         "target_vert_m": int(round(target_vert_m)) if (target_vert_m and target_vert_m > 0) else 0,
@@ -907,12 +900,8 @@ def _build_structured_workout_core(
         if volume_scale < 1.0:
             total_min = _round5(45.0 * volume_scale, 20, min(40, dur_cap))
             title = "Return-to-Run Easy Aerobic"
-        elif is_ultra_b2b:
-            raw_b2b = 75.0 * max(0.85, min(1.20, week_vol_factor))
-            total_min = _round5(raw_b2b, 60, min(90, dur_cap))
-            title = "Ultra Back-to-Back Aerobic Run (Peak)"
-        elif day_target_km is not None and float(day_target_km) > 0:
-            total_min = _round5(km_to_min(float(day_target_km), z2_sec_km), 20, min(85, dur_cap))
+        elif target_minutes:
+            total_min = max(20, min(int(target_minutes), dur_cap))
             title = f"Easy Aerobic Run ({phase_bucket.title()})"
         else:
             race_bonus = 1.08 if dist_km >= 35.0 else (1.00 if dist_km >= 18.0 else 0.92)
@@ -931,8 +920,8 @@ def _build_structured_workout_core(
 
     if wtype == "EASY_STRIDES":
         strides = 4 if phase_bucket in ("TAPER", "RECOVERY") else (8 if ctl_clamped >= 60 else 6)
-        if day_target_km is not None and float(day_target_km) > 0:
-            base_m = _round5(km_to_min(float(day_target_km), z2_sec_km), 20, min(75, dur_cap))
+        if target_minutes:
+            base_m = max(20, min(int(target_minutes), dur_cap))
         else:
             taper_s = 1.0 if has_macro_budget else (0.75 if phase_bucket == "TAPER" else 1.0)
             base_m = _round5(42.0 * ctl_factor * taper_s * week_vol_factor, 25, min(70, dur_cap))
@@ -1094,8 +1083,8 @@ def _build_structured_workout_core(
 
         wu_min, cd_min = 15, 10
         eff_cap = dur_cap
-        if day_target_km is not None and float(day_target_km) > 0:
-            budget_m = int(round(km_to_min(float(day_target_km), z2_sec_km * 0.55 + z4_sec_km * 0.45)))
+        if target_minutes:
+            budget_m = int(target_minutes)
             eff_cap = min(dur_cap, max(35, budget_m))
         wu_min, cd_min, reps, rep_min, rec_min, total_min = _fit_interval_session(
             wu_min, cd_min, reps, rep_min, rec_min, eff_cap, min_reps=2, min_rep_min=5
@@ -1145,8 +1134,8 @@ def _build_structured_workout_core(
 
         wu_min, cd_min = 15, 10
         eff_cap = dur_cap
-        if day_target_km is not None and float(day_target_km) > 0:
-            budget_m = int(round(km_to_min(float(day_target_km), z2_sec_km * 0.55 + z4_sec_km * 0.45)))
+        if target_minutes:
+            budget_m = int(target_minutes)
             eff_cap = min(dur_cap, max(35, budget_m))
         wu_min, cd_min, reps, rep_min, rec_min, total_min = _fit_interval_session(
             wu_min, cd_min, reps, rep_min, rec_min, eff_cap, min_reps=2, min_rep_min=3
@@ -1229,8 +1218,8 @@ def _build_structured_workout_core(
         base_mlr = 75.0 if dist_km >= 35.0 else 65.0
         mlr_hi = min(80, dur_cap)
         mlr_lo = min(60, mlr_hi)
-        if day_target_km is not None and float(day_target_km) > 0:
-            total_min = _round5(km_to_min(float(day_target_km), z2_sec_km), mlr_lo, mlr_hi)
+        if target_minutes:
+            total_min = max(mlr_lo, min(mlr_hi, int(target_minutes)))
         else:
             total_min = _round5(base_mlr * max(0.85, min(1.15, week_vol_factor)), mlr_lo, mlr_hi)
         total_min = _apply_frandsen_cap(total_min, z2_sec_km)
@@ -1263,8 +1252,8 @@ def _build_structured_workout_core(
     if wtype == "B2B_FATIGUE_RUN":
         base_b2b = 115.0 if dist_km >= 66.0 else 90.0
         b2b_hi = 150 if dist_km >= 66.0 else 115
-        if day_target_km is not None and float(day_target_km) > 0:
-            total_min = _round5(km_to_min(float(day_target_km), z2_sec_km), 70, min(b2b_hi, dur_cap))
+        if target_minutes:
+            total_min = min(b2b_hi, dur_cap, max(70, int(target_minutes)))
         else:
             total_min = _round5(base_b2b * max(0.85, min(1.25, week_vol_factor)), 70, min(b2b_hi, dur_cap))
         total_min = _apply_frandsen_cap(total_min, z2_sec_km)
@@ -1294,9 +1283,8 @@ def _build_structured_workout_core(
             base_long = 100.0
         else:
             base_long = 75.0
-        if day_target_km is not None and float(day_target_km) > 0:
-            blend_p = z2_sec_km * 0.75 + z3_sec_km * 0.25
-            total_min = _round5(km_to_min(float(day_target_km), blend_p), 50, min(lr_ceiling, dur_cap))
+        if target_minutes:
+            total_min = min(lr_ceiling, dur_cap, max(50, int(target_minutes)))
         else:
             total_min = _round5(base_long * ctl_factor * phase_mult * week_vol_factor, 65, min(lr_ceiling, dur_cap))
         rpl_cap_pace = z2_sec_km * 0.65 + z3_sec_km * 0.35
@@ -1358,8 +1346,8 @@ def _build_structured_workout_core(
     else:
         base_long = 75.0
 
-    if day_target_km is not None and float(day_target_km) > 0:
-        total_min = _round5(km_to_min(float(day_target_km), z2_sec_km), 45, min(lr_ceiling, dur_cap))
+    if target_minutes:
+        total_min = min(lr_ceiling, dur_cap, max(45, int(target_minutes)))
     else:
         total_min = _round5(base_long * ctl_factor * phase_mult * week_vol_factor, 60, min(lr_ceiling, dur_cap))
 

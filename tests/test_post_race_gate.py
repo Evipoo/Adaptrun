@@ -6,14 +6,10 @@ import pytest
 
 from backend.config import EngineConfig
 from backend.models import ActivityIn, RaceGoal, WellnessDay
-from backend.periodization import assemble_adaptation_bundle, build_14day_schedule, build_training_calendar
 from backend.physiology import compute_daily_metrics, estimate_lthr_and_zones
 from backend.planner import evaluate_daily_adaptation
 from backend.post_race import LongRace, gate_days, metric_fields
 from backend.sanitizer import sanitize_activity
-from backend.selector import SPEEDWORK_TYPES
-from tests.test_audit_regressions import _run
-from tests.test_long_run_continuity import _evaluate
 
 RACE = date(2026, 5, 8)
 
@@ -82,53 +78,3 @@ def test_hard_sessions_wait_fourteen_days(day_n, held):
     assert bool(reason) is held
     if held:
         assert adapted["adapted_type"] == "EASY_AEROBIC"
-
-
-def test_hold_blocks_race_pace_and_speedwork_but_not_an_easy_long_run():
-    blocked = _evaluate("Build", post_race_hard_hold=True, post_race_hard_hold_until="2026-06-08")["blocked"]
-    assert SPEEDWORK_TYPES | {"RACE_PACE_LONG"} <= set(blocked)
-    assert "LONG_RUN" not in blocked
-    assert not any("recent long race" in r for r in _evaluate("Build")["blocked"].values())
-
-
-def test_forecasts_rest_two_days_and_hold_hard_sessions_after_a_race():
-    today = date(2026, 7, 7)  # Tuesday
-    race = RaceGoal(race_id="b", name="Marathon B", race_date=today + timedelta(days=5), distance_km=43.2, priority="B")
-    goal = RaceGoal(race_id="a", name="Ultra A", race_date=today + timedelta(weeks=12), distance_km=56.0, priority="A")
-    cfg = EngineConfig()
-    zones = estimate_lthr_and_zones([], [], cfg)
-    days = [today - timedelta(days=i) for i in range(70, 0, -1)]
-    acts = [
-        sanitize_activity(_run(d, 16.0 if d.weekday() == 5 else 7.0, 90.0 if d.weekday() == 5 else 40.0), cfg)
-        for d in days if d.weekday() not in (0, 4)
-    ]
-    well = [WellnessDay(day=d, hrv_rmssd=66.0, rhr=48.0, sleep_hours=7.8) for d in [*days, today]]
-    metrics = compute_daily_metrics(well, acts, cfg, zones_info=zones, extend_to_today=True, today_ref=today)
-    bundle = assemble_adaptation_bundle(
-        today=today, sanitized=acts, metrics=metrics, zones=zones, deload={"recommended": False}, races=[race, goal],
-        adherence={"compliance_throttle": False, "volume_scale": 1.0}, cfg_snap=cfg,
-    )
-    shared = dict(
-        today_adaptation=bundle["adaptation"], zones_info=zones, modality=bundle["adaptation"]["modality"],
-        current_ctl=float(metrics[-1]["ctl"]), target_race_distance_km=bundle["target_dist"],
-        macrocycle_phase=bundle["active_phase"], cfg=cfg, daily_metrics=metrics, sanitized_activities=acts,
-        state_vector=bundle["state_vec"], start_day=today, periodization=bundle["periodization"],
-        races=[race, goal], precomputed_horizon=bundle["precomputed_horizon"],
-    )
-    schedule = {d["date"]: d["workout_type"] for d in build_14day_schedule(**shared)}
-    calendar = {
-        d["date"]: d["workout_type"]
-        for w in build_training_calendar(weeks=5, past_weeks=0, **shared)["weeks"] for d in w["days"]
-    }
-    hard = SPEEDWORK_TYPES | {"RACE_PACE_LONG"}
-    for plan in (schedule, calendar):
-        assert plan[race.race_date.isoformat()] == "RACE_EXECUTION"
-        for n in range(1, 15):
-            d = (race.race_date + timedelta(days=n)).isoformat()
-            if d in plan:
-                assert plan[d] not in hard, f"day {n}"
-                assert n > 2 or plan[d] == "REST", f"day {n}"
-    later = [calendar.get((race.race_date + timedelta(days=n)).isoformat()) for n in range(15, 23)]
-    assert hard & set(later), "hard sessions come back once the hold ends"
-    week = next(w for w in bundle["periodization"]["weeks"] if w["start_date"] == "2026-07-20")
-    assert "no hard sessions until after 2026-07-26" in week["key_sessions"]

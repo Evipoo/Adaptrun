@@ -197,7 +197,6 @@ export async function saveSystemSettings() {
       sync_intervals_races: !!((document.getElementById("sysSyncRaces") || {}).checked),
       enable_fueling_cues: !!((document.getElementById("sysFuelingCues") || {}).checked),
       enable_shoe_alerts: !!((document.getElementById("sysShoeAlerts") || {}).checked),
-      compliance_throttle_warn_only: !!((document.getElementById("sysComplianceWarnOnly") || {}).checked),
       shoe_alert_km: parseFloatOr((document.getElementById("sysShoeAlertKm") || {}).value, 600.0),
       body_weight_kg: parseFloatOr((document.getElementById("sysBodyWeightKg") || {}).value, 70.0),
       max_weekly_run_hours: parsedMaxHrs,

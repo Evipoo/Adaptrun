@@ -33,6 +33,7 @@ EXPECTED_GLOSSARY_KEYS = {
     "monotony",
     "risk_budget",
     "volume_efficiency",
+    "allowance",
 }
 
 EXPECTED_COLLAPSED_DRAWER_IDS = [
@@ -141,8 +142,6 @@ def test_phase5_risk_budget_strip_confined_to_collapsed_drawer():
     rb_idx = today_js.index("const riskBreakdownHtml")
     assert today_js.index("${riskBudgetStripHtml}") > rb_idx
     assert "whyGatesDrawerHtml" in today_js and "${riskBreakdownHtml}" in today_js
-    plan_js = _read_fe("js", "plan.js")
-    assert "planned_max_run_km" in plan_js and "projected_risk_pct" in plan_js and "recovery_debt" in plan_js
 
 
 # --- Optional Playwright Browser Tests (run when pytest + playwright are available) ---
@@ -248,20 +247,17 @@ if pytest is not None:
             assert "RISK" in hero_text or "LOGGED" in hero_text or "SAFETY" in hero_text
             why_drawer = page.locator("#heroTodayCard details.hero-drawer").first
             assert not why_drawer.evaluate("el => el.open")
-            assert not why_drawer.locator(".horizon-shift-box").is_visible()
             why_drawer.locator("summary.hero-drawer-pill").first.click()
             assert why_drawer.evaluate("el => el.open")
             assert why_drawer.locator(".risk-breakdown-box").count() in (0, 1)
-            assert why_drawer.locator(".horizon-shift-box").is_visible()
-            assert why_drawer.locator(".horizon-pill").count() == 7
-            why_drawer.locator('.info-tip-btn[data-term="horizon_optimizer"]').first.click()
+            assert page.locator("#dailyPlanToday .dp-next").is_visible()
+            page.locator('#dailyPlanToday .info-tip-btn[data-term="allowance"]').first.click()
             assert pop.is_visible()
             page.keyboard.press("Escape")
 
             # Verify Plan and Calendar tabs render without errors
             page.locator('.tab-btn[data-tab="plan"]').click()
             page.wait_for_selector("#scheduleGrid")
-            # Phase 4 Busso week inspector & race-day projection cues
             week_drawer = page.locator("details.section-drawer", has=page.locator("#weekStrip"))
             if week_drawer.count() > 0:
                 week_drawer.locator("summary").first.click()
@@ -269,10 +265,7 @@ if pytest is not None:
                 week_tiles = week_drawer.locator(".week-tile")
                 if week_tiles.count() > 0:
                     week_tiles.first.click()
-                    page.wait_for_selector("#weekDetail .busso-meta-box")
-                    page.locator('#weekDetail .info-tip-btn[data-term="busso_model"]').first.click()
-                    assert pop.is_visible()
-                    page.keyboard.press("Escape")
+                    page.wait_for_selector("#weekDetail > *")
             proj_drawer = page.locator("#planRaceFitnessDrawer")
             if proj_drawer.count() > 0:
                 proj_drawer.locator("summary").first.click()
@@ -297,9 +290,7 @@ if pytest is not None:
             assert resp.value.request.post_data_json["risk_tolerance"] == "VERY_HIGH"
             assert page.locator("#calSaveState").inner_text() == "Unsaved changes"
             assert "40%" in page.locator("#calRiskToleranceHint").inner_text()
-            page.locator("#calCtlRamp").fill("8")
-            assert page.locator("#calCtlRampVal").inner_text() == "up to 10.7% a week"
-            # Applying the N=1 floors must not save build settings that are only being previewed
+            # Applying the N=1 floors must not save a risk level that is only being previewed
             with page.expect_request("**/api/calibration") as applied:
                 page.evaluate("""async () => {
                     const { state } = await import('/static/js/state.js');
@@ -312,7 +303,7 @@ if pytest is not None:
                 }""")
             sent = applied.value.post_data_json
             assert sent["metabolic_chronic_floor"] == 12
-            assert (sent["max_ctl_ramp_per_week"], sent["risk_tolerance"]) == (6, "NORMAL")
+            assert sent["risk_tolerance"] == "NORMAL"
             page.locator("#buildUndoBtn").click()
             assert tolerance.nth(2).is_checked()
             assert page.locator("#calSaveState").inner_text() == "Saved"

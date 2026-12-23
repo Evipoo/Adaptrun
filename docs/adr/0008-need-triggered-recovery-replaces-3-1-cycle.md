@@ -1,6 +1,6 @@
 # ADR-0008: Need-Triggered Recovery Replaces the 3:1 Cycle
 
-- **Status:** Accepted
+- **Status:** Accepted; recovery debt and the strain detector still apply. Recovery periods and the plateau notice are superseded by ADR-0012
 - **Date:** 2026-12-22
 - **Supersedes:** the deload and build-modulation decisions in ADR-0007, and the "Keep" ruling on the 3:1 cycle in `docs/audit/physiology-evidence.md` (Model 3)
 - **Related:** ADR-0004 (Injury Risk), ADR-0005 (Rolling Horizon)
