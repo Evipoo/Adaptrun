@@ -20,7 +20,14 @@ from .config import EngineConfig, RISK_TOLERANCE_PRESETS, normalize_risk_toleran
 from .injury_risk import evaluate_injury_risk, risk_tolerance_volume_params
 from .models import RaceGoal, SanitizedActivity
 from .planner import normalize_phase
-from .physiology import SIM_RUN_KM_HISTORY_DAYS, last_break_disruption, sim_vol_ramp_2w_ratio
+from .physiology import (
+    SIM_RUN_KM_HISTORY_DAYS,
+    advance_sim_peak_week,
+    last_break_disruption,
+    sim_chronic_capacity_ratio,
+    sim_load_seed,
+    sim_vol_ramp_2w_ratio,
+)
 from .post_race import LONG_RACE_KM, LongRace, gate_active, gate_days, metric_fields
 from .long_run import apply_long_run, long_run_context, reference_from_history
 from .selector import (
@@ -33,6 +40,7 @@ from .selector import (
     crowds_out_long_run,
     estimate_workout_load_and_tid,
     evaluate_day_candidates,
+    max_session_week_share,
 )
 
 # Archetype thermal/storm sensitivity (1.0 = hardest hit by heat/storm)
@@ -470,21 +478,27 @@ def _lagrangian_risk_cost(
     wt = str(workout_type or "REST").upper()
     if wt == "REST":
         return 0.0
-    if post_risk_pct >= rest_pct:
-        return round(80.0 + (post_risk_pct - rest_pct) * 2.2, 2)
-    if post_risk_pct >= caution_pct:
-        if wt == "B2B_FATIGUE_RUN":
-            return round(4.0 + 0.5 * (post_risk_pct - caution_pct), 2)
-        if node_risk_pct >= caution_pct or post_risk_pct >= caution_pct + 8.0:
-            if wt in HARD_OR_LONG_TYPES or wt == "MEDIUM_LONG_RUN":
-                return round(38.0 + 2.0 * (post_risk_pct - caution_pct), 2)
-            return round(4.0 + 0.6 * (post_risk_pct - caution_pct), 2)
     op_excess = max(0.0, post_risk_pct - op_ceiling_pct)
-    if op_excess <= 0.0:
-        return round(0.55 * lambda_risk * max(0.0, delta_risk_pct), 2)
     marginal_cost = lambda_risk * max(0.0, delta_risk_pct)
-    barrier_w = 0.45 if (wt in HARD_OR_LONG_TYPES or wt == "MEDIUM_LONG_RUN") else 0.15
-    return round(marginal_cost + barrier_w * (op_excess ** 2), 2)
+    if op_excess <= 0.0:
+        return round(0.55 * marginal_cost, 2)
+
+    hard = wt in HARD_OR_LONG_TYPES or wt == "MEDIUM_LONG_RUN"
+
+    def caution_cost(risk_pct: float) -> float:
+        over = max(0.0, risk_pct - caution_pct)
+        if wt == "B2B_FATIGUE_RUN":
+            return 4.0 + 0.5 * over  # day 2 of a B2B is allowed under load-only caution
+        return 38.0 + 2.0 * over if hard else 4.0 + 0.6 * over
+
+    # Every branch keeps the marginal cost and none is cheaper than the one below it, so for a given
+    # starting risk the cost never falls as post-action risk rises.
+    if post_risk_pct >= rest_pct:
+        return round(marginal_cost + max(80.0, caution_cost(rest_pct)) + (post_risk_pct - rest_pct) * 2.2, 2)
+    if post_risk_pct >= caution_pct and (node_risk_pct >= caution_pct or post_risk_pct >= caution_pct + 8.0):
+        return round(marginal_cost + caution_cost(post_risk_pct), 2)
+    barrier = (0.45 if hard else 0.15) * (op_excess ** 2)
+    return round(marginal_cost + min(barrier, caution_cost(post_risk_pct)), 2)
 
 
 def _risk_penalty(risk_pct: float, caution_pct: float, rest_pct: float, workout_type: str) -> float:
@@ -540,6 +554,7 @@ def _build_day_metrics_and_state(
     day0_state_override: Optional[dict] = None,
     last_disruption: Optional[date] = None,
     long_run: Optional[dict] = None,
+    peak_wk_km: float = 0.0,
 ) -> Tuple[dict, dict, dict]:
     """Constructs (sim_state, sim_today_m, day_wp) for a beam node."""
     eff_chronic_sys = max(state.ctl, cfg.metabolic_chronic_floor)
@@ -628,6 +643,8 @@ def _build_day_metrics_and_state(
         "ctl_ramp_exceeded": False,
         "vol_ramp_exceeded": False,
         "prior_30d_max_run_km": max_run_30d_km,
+        "prior_365d_peak_wk_km": peak_wk_km,
+        "chronic_capacity_ratio": sim_chronic_capacity_ratio(state.run_km_hist, peak_wk_km),
         **risk_feats,
         "heavy_strength_yesterday": heavy_str_yest,
         "pa_hr_valid_pct": None,
@@ -725,6 +742,7 @@ def solve_horizon_window(
 
     for step_idx, d in enumerate(window_days):
         d_ctx = day_contexts[step_idx]
+        peak_wk_km = float(d_ctx.get("peak_wk_km") or 0.0)
         d_mon = d - timedelta(days=d.weekday())
         day_weather = None if indoor_treadmill else weather_by_day.get(d)
         is_d0 = is_first_window and step_idx == 0
@@ -763,6 +781,7 @@ def solve_horizon_window(
                 day0_state_override=day0_state_override,
                 last_disruption=last_disruption,
                 long_run=d_ctx.get("long_run"),
+                peak_wk_km=peak_wk_km,
             )
 
             # Locked Day 0 COMPLETED_TODAY fast path
@@ -789,6 +808,8 @@ def solve_horizon_window(
                 n_lr_done = wk_lr_done or (logged_max_km >= 18.0)
                 n_rec_done = _advance_rec_tuple(st.rec, logged_wt)
                 n_sw_cnt = wk_sw_cnt
+                logged_hard = logged_wt == "THRESHOLD" or act_tss >= 75.0
+                prior_max_km = max(st.max_run_hist[-30:], default=0.0)
                 n_rtr_a, n_rtr_d = st.rtr_active, st.rtr_day
                 if n_rtr_a:
                     if n_rtr_d < st.rtr_total:
@@ -830,8 +851,12 @@ def solve_horizon_window(
                     max_run_hist=(st.max_run_hist + (logged_max_km,))[-30:],
                     tid_hist=st.tid_hist[-7:],
                     rec=n_rec_done,
-                    consec_hard=st.consec_hard,
-                    prev_spike_ratio=st.prev_spike_ratio,
+                    consec_hard=(st.consec_hard + 1) if logged_hard else 0,
+                    prev_spike_ratio=(
+                        round(logged_max_km / prior_max_km, 3)
+                        if (prior_max_km > 0.0 and logged_max_km > spike_min_km)
+                        else 0.0
+                    ),
                     yesterday_run_km=logged_km,
                     rtr_active=n_rtr_a,
                     rtr_day=n_rtr_d,
@@ -944,11 +969,16 @@ def solve_horizon_window(
                 ):
                     eff_p = _pace_for_type(wt, z_map)
                     if rem_logit > 0.25 and (wk_comp + est_km) < wk_tgt_val:
-                        zero_cost_cap = (1.10 * max_30d_prev) if max_30d_prev > 0.0 else ev["max_single_session_km"]
+                        ext_caps = [max_session_week_share(wt) * wk_tgt_val]
+                        if max_30d_prev > 0.0:
+                            ext_caps.append(1.10 * max_30d_prev)
+                        if ev["max_single_session_km"]:
+                            ext_caps.append(float(ev["max_single_session_km"]))
+                        ext_cap_km = min(ext_caps)
                         ext_dur = min(float(max_dur_min), est_dur + 15.0)
                         ext_km = round((ext_dur * 60.0) / eff_p, 1)
-                        if zero_cost_cap is not None and zero_cost_cap > 0.0 and ext_km > zero_cost_cap:
-                            ext_km = round(float(zero_cost_cap), 1)
+                        if ext_km > ext_cap_km:
+                            ext_km = math.floor(ext_cap_km * 10.0) / 10.0
                             ext_dur = float(int((ext_km * eff_p) / 60.0 // 5) * 5)
                         if (
                             ext_dur >= est_dur + 5.0
@@ -1028,9 +1058,7 @@ def solve_horizon_window(
                         "sys_acwr": post_sys_acwr,
                         "mech_acwr": post_mech_acwr,
                     }
-                    pk_wk = float(sim_today_m.get("prior_365d_peak_wk_km") or 0.0)
-                    if pk_wk > 0.0:
-                        post_today_m["chronic_capacity_ratio"] = round((sum(n_run_km_hist[-28:]) / 4.0) / max(25.0, pk_wk), 3)
+                    post_today_m["chronic_capacity_ratio"] = sim_chronic_capacity_ratio(n_run_km_hist, peak_wk_km)
                     post_ir = evaluate_injury_risk(post_today_m, [post_today_m], cfg, planned_type=wt)
                     post_risk_pct = float(post_ir["risk_pct"])
                     delta_risk_pct = round(max(0.0, post_risk_pct - node_risk_pct), 2)
@@ -1445,6 +1473,7 @@ def solve_14day_horizon(
         tid_list.append((l_m, m_m, h_m))
 
     last_disruption = last_break_disruption(eff_dm)
+    seed_consec_hard, seed_spike_ratio, peak_wk_km = sim_load_seed(eff_dm, today)
     init_wp = state_vector.get("week_progress") or {}
     wk_comp_init = float(init_wp.get("completed_km", 0.0))
     init_state = HorizonState(
@@ -1459,8 +1488,8 @@ def solve_14day_horizon(
         max_run_hist=tuple(max_run_hist[-30:]),
         tid_hist=tuple(tid_list[-7:]),
         rec=_rec_dict_to_tuple(state_vector.get("stimulus_recency") or {}),
-        consec_hard=0,
-        prev_spike_ratio=0.0,
+        consec_hard=seed_consec_hard,
+        prev_spike_ratio=seed_spike_ratio,
         yesterday_run_km=float(state_vector.get("yesterday_run_km") or 0.0),
         rtr_active=bool(latest_m.get("rtr_gate_active", False)),
         rtr_day=int(latest_m.get("rtr_day", 0) or 0),
@@ -1478,11 +1507,13 @@ def solve_14day_horizon(
 
     days_14 = [today + timedelta(days=i) for i in range(14)]
     ctx_14 = []
-    for d in days_14:
+    for i, d in enumerate(days_14):
+        # Weeks entering the peak window during the next 14 days are already fully logged.
+        peak_wk_km = advance_sim_peak_week(peak_wk_km, run_km_hist[: i + 7] + [0.0] * 28)
         ph, wk_km, wk_vert = get_week_context_for_date(d, periodization, fallback_phase=macrocycle_phase, fallback_km=None)
         prev_ph = get_prev_week_phase_for_date(d, periodization)
         ctx_14.append({"phase": ph, "week_km": wk_km, "week_vert": wk_vert, "prev_phase": prev_ph,
-                       "long_run": long_run_context(d, periodization)})
+                       "long_run": long_run_context(d, periodization), "peak_wk_km": peak_wk_km})
 
     weather_by_day: Dict[date, Optional[dict]] = {}
     if not indoor_treadmill and isinstance(weather_info, dict):

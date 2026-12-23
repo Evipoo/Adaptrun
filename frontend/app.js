@@ -38,6 +38,7 @@ import {
   saveCalibration, applySuggestedFloors, applyRecommendedThresholds, initLabListeners,
 } from "./js/lab.js";
 import { refreshPlanPreview, renderBuildSettings } from "./js/build_recovery.js";
+import { refreshDailyPlan } from "./js/daily_plan.js";
 import {
   renderLabHrZonesSection, renderCalibrationPromptBanner,
   applyZoneProposal, dismissZoneProposal, syncZonesToIntervals,
@@ -124,6 +125,7 @@ async function refreshDashboard() {
   }
   if (reqId !== dashReqSeq) return;
 
+  refreshDailyPlan(data);
   const l = data.latest;
   state.latestActual = l;
   state.lastPeriodization = data.periodization;

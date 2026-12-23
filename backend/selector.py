@@ -449,6 +449,9 @@ def allocate_week_volume_plan(
 
     mon = _projected_monotony_7d(_est_tss_vec(allocs))
     monotony_adjusted = False
+    # The plan is rebuilt daily. Trimming today would defer volume to the weekend every day, and topping
+    # it up would starve the long run, so shaping only moves volume between later days.
+    fixed = {0} if today_type else set()
     if mon > 1.48 and len(allocs) >= 2:
         for _ in range(16):
             if mon <= 1.48:
@@ -456,6 +459,7 @@ def allocate_week_volume_plan(
             donors = [
                 i for i in range(len(allocs))
                 if kinds[i] not in ("LONG", "B2B") and allocs[i] > 4.0
+                and i not in fixed
             ]
             if not donors:
                 break
@@ -464,10 +468,12 @@ def allocate_week_volume_plan(
             receivers = [
                 i for i in range(len(allocs))
                 if i != d_idx and (caps[i] - allocs[i]) > 0.25
+                # Lower monotony must not be bought with a bigger long run.
+                and kinds[i] not in ("LONG", "B2B") and i not in fixed
             ]
             if not receivers:
                 break
-            receivers.sort(key=lambda i: (-allocs[i], 0 if kinds[i] in ("LONG", "MLR") else 1, i))
+            receivers.sort(key=lambda i: (-allocs[i], 0 if kinds[i] == "MLR" else 1, i))
             r_idx = receivers[0]
             shift = min(1.5, allocs[d_idx] - 3.5, caps[r_idx] - allocs[r_idx])
             if shift <= 0.1:
@@ -484,6 +490,13 @@ def allocate_week_volume_plan(
         "redistributed_km": round(redistributed_km, 1),
         "monotony_adjusted": monotony_adjusted,
     }
+
+
+def max_session_week_share(wtype: str) -> float:
+    """Largest share of the weekly target one session may take."""
+    if wtype in LONG_TYPES:
+        return 0.38
+    return 0.28 if wtype == "B2B_FATIGUE_RUN" else 0.26
 
 
 def allocate_day_target_km(
@@ -558,7 +571,7 @@ def allocate_day_target_km(
         )
         if plan["day_km_list"]:
             raw_alloc = float(plan["day_km_list"][0])
-            eff_max_safe = week_tgt * (0.26 if wt not in LONG_TYPES and wt != "B2B_FATIGUE_RUN" else max_share)
+            eff_max_safe = week_tgt * max_session_week_share(wt)
             return round(max(min_floor_km, min(eff_max_safe, raw_alloc)), 1)
 
     role_weight_map = {

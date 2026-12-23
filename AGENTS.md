@@ -22,11 +22,12 @@ FastAPI + SQLite + vanilla ES-module running coach (`Evipoo/Adaptrun`) synced wi
   - `recovery.py` (~240 lines): recovery debt state machine; decides when volume is cut (ADR-0008)
   - `long_run.py` (~330 lines): weekly long-run distances for races of 42 km or more (ADR-0009)
   - `post_race.py` (~80 lines): recovery gate and hard-session hold after races of 40 km or more (ADR-0010)
+  - Daily allowance plan, a trial that prescribes only when `follow_daily_plan` is on (`docs/daily-load-allowance-design.md`): `allowance.py` (balance, fatigue brake, comeback), `race_need.py`, `daily_plan.py` (~800 lines, planner), `plan_risk.py`, `shadow_plan.py` (side-by-side storage), `follow_plan.py` (its workouts for the watch)
   - `mobility.py` (~825 lines), `scheduler.py` (~760 lines), `weather.py` (~670 lines), `config.py` (~600 lines)
   - `gpx_pacing.py` (~440 lines), `backtester.py` (~280 lines), `sanitizer.py` (~270 lines), `models.py` (~140 lines)
 - `frontend/` — Vanilla ES modules:
   - `index.html`, `styles.css` (~2.7k lines), `app.js` (~710 lines): SPA shell & coordinator
-  - `js/`: tab modules (`today.js`, `calendar.js`, `charts.js`, `hr_zones.js`, `plan.js`, `mobility.js`, `system.js`, `lab.js`, `build_recovery.js`), `state.js`, `api.js`
+  - `js/`: tab modules (`today.js`, `calendar.js`, `charts.js`, `hr_zones.js`, `plan.js`, `mobility.js`, `system.js`, `lab.js`, `build_recovery.js`, `daily_plan.js` (hidden preview, `?daily_plan=1`)), `state.js`, `api.js`
   - `vendor/`: third-party bundles (exclude from searches and reads)
 - `tests/` — pytest modules named by feature/version (e.g., `test_v5120_empirical_hr_zones.py`, `test_periodization_calendar.py`, `test_physiology_sanitizer.py`, `test_planner_selector.py`, `test_sync_database_scheduler.py`, `test_api_integration.py`)
 - `docs/` — design specs (`lthr-hr-zones-design.md`, `audit/physiology-evidence.md`), `adr/`, `agents/`; root `GLOSSARY.md` and `FEATURES.md` (46 KB). `docs/archive/` is finished history — don't read it as current behaviour.
@@ -40,12 +41,13 @@ FastAPI + SQLite + vanilla ES-module running coach (`Evipoo/Adaptrun`) synced wi
 | Physiology metrics, CS, load caps (`physiology.py`, `periodization.py`, `sanitizer.py`) | `docs/audit/physiology-evidence.md` |
 | When and how volume is cut for recovery (`recovery.py`, `periodization.py`) | `docs/adr/0008-need-triggered-recovery-replaces-3-1-cycle.md` |
 | Long-run distance and week allocation (`long_run.py`, `selector.py`) | `docs/adr/0009-long-run-first-progression.md` |
+| Daily allowance plan (`allowance.py`, `daily_plan.py`, `race_need.py`) | `docs/daily-load-allowance-design.md` |
 | Recovery after long races (`post_race.py`) | `docs/adr/0010-shared-post-race-recovery-and-hard-session-hold.md` |
 | Rep-split debrief, quality-load (TSS) modifier | `docs/adr/0002-rep-split-debrief-opt-in-tss-modifier.md` |
 | Stretches / mobility (`mobility.py`, `frontend/js/mobility.js`, `stretch_*.js`) | `docs/stretches-rework-design.md` |
 | Drawers, info tooltips, glossary UI (`frontend/js/glossary.js`, `app.js`, `styles.css`) | `docs/ui-progressive-disclosure-spec.md` |
 
-Tests: the non-browser suite runs in ~10s, so run all of it (`pytest -q -m "not browser"`) instead of guessing a subset; `-m browser` (~18s) after frontend changes.
+Tests: the non-browser suite runs in ~75s (the closed-loop daily-plan tests take most of it), so run all of it (`pytest -q -m "not browser"`) instead of guessing a subset; `-m browser` (~18s) after frontend changes.
 
 ## Context & file-reading guidelines
 

@@ -779,14 +779,15 @@ def _build_structured_workout_core(
         if frandsen_cap_km is None or wtype not in ("LONG_RUN", "RACE_PACE_LONG", "B2B_FATIGUE_RUN", "MEDIUM_LONG_RUN"):
             return uncapped_min
         raw_cap_min = km_to_min(frandsen_cap_km, max(180.0, eff_pace_sec_km))
-        # Floor to 5-min increment so prescribed distance stays <= max_single_session_km
-        cap_min_5 = max(20, int(raw_cap_min // 5) * 5)
-        if uncapped_min > cap_min_5:
+        # Floor to the minute so distance stays <= max_single_session_km. A 5-min floor can swallow the
+        # whole step at low risk tolerance, and then the long run never grows.
+        cap_min = max(20, int(raw_cap_min))
+        if uncapped_min > cap_min:
             scaling_meta["frandsen_cap_applied"] = True
             scaling_meta["frandsen_max_session_km"] = round(frandsen_cap_km, 2)
             scaling_meta["frandsen_ref_30d_km"] = frandsen_ref_30d_km
             scaling_meta["frandsen_uncapped_min"] = int(uncapped_min)
-            return cap_min_5
+            return cap_min
         return uncapped_min
 
     is_trail_focus = (

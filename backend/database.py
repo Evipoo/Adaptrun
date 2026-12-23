@@ -407,6 +407,41 @@ def save_races(races: List[RaceGoal], db_path: Optional[str] = None) -> None:
         conn.close()
     _bump_db_version()
 
+def save_synced_races(races: List[RaceGoal], db_path: Optional[str] = None) -> None:
+    """Saves races from Intervals.icu, keeping the training goals the athlete set for them in AdaptRun."""
+    kept = {r.race_id: r for r in load_races(db_path)}
+    goals = ("target_peak_km", "ambition", "goal_time_min", "is_qualifier")
+    save_races([
+        r.model_copy(update={g: getattr(kept[r.race_id], g) for g in goals}) if r.race_id in kept else r
+        for r in races
+    ], db_path)
+
+
+_SHADOW_PLANS_TABLE = "CREATE TABLE IF NOT EXISTS shadow_plans (day TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+
+
+def save_shadow_plan(day: date, payload: dict, db_path: Optional[str] = None) -> None:
+    """Stores one day of the side-by-side trial. It feeds no prescription, so cached engine state stays valid."""
+    conn = get_conn(resolve_db_path(db_path))
+    try:
+        conn.execute(_SHADOW_PLANS_TABLE)
+        conn.execute("INSERT OR REPLACE INTO shadow_plans (day, payload) VALUES (?, ?)", (day.isoformat(), json.dumps(payload)))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def load_shadow_plans(since: date, db_path: Optional[str] = None) -> List[dict]:
+    """Stored trial days from `since`, oldest first."""
+    conn = get_conn(resolve_db_path(db_path))
+    try:
+        conn.execute(_SHADOW_PLANS_TABLE)
+        rows = conn.execute("SELECT payload FROM shadow_plans WHERE day >= ? ORDER BY day", (since.isoformat(),)).fetchall()
+    finally:
+        conn.close()
+    return [json.loads(r["payload"]) for r in rows]
+
+
 def prune_missing_icu_races(oldest_date: date, newest_date: date, kept_race_ids: set, db_path: Optional[str] = None) -> int:
     """Removes stale `icu_race_*` rows inside `[oldest_date, newest_date]` that were deleted upstream."""
     db_path = resolve_db_path(db_path)
@@ -1172,7 +1207,7 @@ def clear_all_training_data(db_path: Optional[str] = None, clear_seed_races: boo
         cur.execute("DELETE FROM activities")
         cur.execute("DELETE FROM wellness")
         cur.execute("DELETE FROM pace_curves")
-        for opt_tbl in ("hr_curves", "activity_streams"):
+        for opt_tbl in ("hr_curves", "activity_streams", "shadow_plans"):
             try:
                 cur.execute(f"DELETE FROM {opt_tbl}")
             except sqlite3.OperationalError:
@@ -1203,7 +1238,7 @@ def replace_all_training_data(
         cur.execute("DELETE FROM activities")
         cur.execute("DELETE FROM wellness")
         cur.execute("DELETE FROM pace_curves")
-        for opt_tbl in ("hr_curves", "activity_streams"):
+        for opt_tbl in ("hr_curves", "activity_streams", "shadow_plans"):
             try:
                 cur.execute(f"DELETE FROM {opt_tbl}")
             except sqlite3.OperationalError:

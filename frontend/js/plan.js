@@ -1,4 +1,5 @@
 import { state, DOW_LABELS, ROLE_OPTIONS, escHtml, showToast, withBusyButton } from "./state.js";
+import { dailyPlanRaceFields, fillDailyPlanRaceFields } from "./daily_plan.js";
 import { apiFetch } from "./api.js";
 import { renderSwapStatus } from "./calendar.js";
 import { infoTip } from "./glossary.js";
@@ -410,6 +411,7 @@ export function editRace(id) {
   const terrEl = document.getElementById("raceTerrain"); if (terrEl) terrEl.value = (r.terrain || "ROAD").toUpperCase();
   document.getElementById("racePriority").value = (r.priority || "A").toUpperCase();
   const qualEl = document.getElementById("raceIsQualifier"); if (qualEl) qualEl.checked = !!r.is_qualifier;
+  fillDailyPlanRaceFields(r);
   const subBtn = document.getElementById("raceSubmitBtn"); if (subBtn) subBtn.innerText = "Save Race Changes";
   const canBtn = document.getElementById("raceCancelBtn"); if (canBtn) canBtn.style.display = "inline-flex";
   const statusEl = document.getElementById("raceStatus");
@@ -422,6 +424,7 @@ export function cancelEditRace() {
   const lossEl = document.getElementById("raceElevLoss"); if (lossEl) lossEl.value = "";
   const peakEl = document.getElementById("racePeakKm"); if (peakEl) peakEl.value = "";
   const qualEl = document.getElementById("raceIsQualifier"); if (qualEl) qualEl.checked = false;
+  fillDailyPlanRaceFields(null);
   const subBtn = document.getElementById("raceSubmitBtn"); if (subBtn) subBtn.innerText = "Add Race";
   const canBtn = document.getElementById("raceCancelBtn"); if (canBtn) canBtn.style.display = "none";
   const statusEl = document.getElementById("raceStatus");
@@ -463,7 +466,7 @@ export async function addRace() {
       const json = await apiFetch(url, {
         method,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, race_date, distance_km, priority, elevation_gain_m, elevation_loss_m, terrain, target_peak_km, is_qualifier }),
+        body: JSON.stringify({ name, race_date, distance_km, priority, elevation_gain_m, elevation_loss_m, terrain, target_peak_km, is_qualifier, ...dailyPlanRaceFields() }),
       });
       cancelEditRace();
       const verb = isEditing ? "Updated" : "Added";
