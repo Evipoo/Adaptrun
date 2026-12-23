@@ -1,0 +1,334 @@
+"""Closed-loop regression tests for the adversarial review faults (#1–#14) on v5.13.0."""
+
+from datetime import date, timedelta
+import re
+
+import pytest
+
+import backend.database as db
+import backend.main as main
+from backend.config import EngineConfig
+from backend.models import RaceGoal, WellnessDay
+from backend.physiology import compute_daily_metrics
+from backend.plan_history import previous_plan, remember_plan
+from backend.schedule import assemble_adaptation_bundle
+from backend.sessions import SessionContext, build_workout
+from research.replay_daily_plan import plan_problems
+from tests.daily_plan_helpers import MONDAY, ZONES, bundle, follow, history, plan, race, run, weekly
+from tests.test_plan_api import client  # noqa: F401
+
+AUTO = {"role": "AUTO", "max_duration_min": 75}
+OFF = {"role": "UNAVAILABLE", "max_duration_min": 0}
+
+
+def _pattern_history(today: date, pattern: dict, days: int = 84) -> list:
+    out = []
+    for back in range(days, 0, -1):
+        d = today - timedelta(days=back)
+        km = pattern.get(d.weekday(), 0.0)
+        if km > 0:
+            out.append(run(d, km, hard=False))
+    return out
+
+
+# --- Fault #1: Novice floor and single-run cap ------------------------------------------------------------
+
+@pytest.mark.parametrize("start_wk_km", [10.0, 12.0])
+def test_fault1_novice_never_doubles_or_spikes_at_very_low(start_wk_km):
+    per_run = start_wk_km / 3.0
+    acts = _pattern_history(MONDAY, {0: per_run, 2: per_run, 5: per_run}, days=70)
+    cfg = EngineConfig(
+        risk_tolerance="VERY_LOW",
+        day_constraints={
+            "0": AUTO, "1": OFF, "2": AUTO, "3": OFF, "4": OFF,
+            "5": {"role": "PIN_LONG_RUN", "max_duration_min": 120}, "6": OFF,
+        },
+    )
+    days = follow(cfg, [race(10.0, 12, ambition="STRONG")], 8, initial_acts=acts)
+    weeks = weekly(days)
+    assert max(weeks) < 2.0 * start_wk_km, weeks
+    assert weeks[0] <= 1.35 * start_wk_km, weeks
+    assert weeks[-1] >= start_wk_km, weeks
+    assert days[0]["ran_km"] <= 1.10 * per_run + 0.15, days[0]
+
+
+# --- Fault #2: 28+ day break resets longest_recent_km -----------------------------------------------------
+
+@pytest.mark.parametrize("gap_days", [28, 35, 45])
+def test_fault2_long_break_resets_longest_recent_km(gap_days):
+    acts = history(MONDAY - timedelta(days=gap_days), weekly_km=65.0, days=84)
+    result = plan(MONDAY, acts, [race(42.2, 20)], EngineConfig(), outlook=False)
+    assert result["days"][0]["limit_km"] <= 6.0, result["days"][0]
+    days = follow(EngineConfig(), [race(42.2, 20)], 4, initial_acts=acts)
+    runs = {MONDAY + timedelta(days=i): d["ran_km"] for i, d in enumerate(days)}
+    for i, d in enumerate(days):
+        if d["ran_km"] <= 0:
+            continue
+        day = MONDAY + timedelta(days=i)
+        prior_max = max((km for p, km in runs.items() if day - timedelta(days=30) <= p < day and km > 0), default=0.0)
+        cap = max(5.0, 1.10 * prior_max) if prior_max == 0 else max(3.0, 1.10 * prior_max)
+        assert d["ran_km"] <= cap + 0.15, (day, d["ran_km"], prior_max)
+
+
+# --- Fault #3: Planned / UNAVAILABLE rest streaks never trigger phantom comeback loops ---------------------
+
+def test_fault3_schedule_change_to_three_unavailable_days_no_phantom_comeback():
+    acts = history(MONDAY, weekly_km=50.0, days=84)
+    cfg = EngineConfig(
+        day_constraints={
+            "0": AUTO, "1": AUTO, "2": OFF, "3": OFF, "4": OFF,
+            "5": {"role": "PIN_LONG_RUN", "max_duration_min": 150}, "6": AUTO,
+        },
+    )
+    days = follow(cfg, [race(42.2, 16)], 6, initial_acts=acts)
+    comeback_saturdays = [
+        d for d in days if date.fromisoformat(d["date"]).weekday() == 5 and d["code"] == "COMEBACK"
+    ]
+    assert comeback_saturdays == [], comeback_saturdays
+
+
+def test_fault3_poor_sleep_streak_no_multiweek_phantom_comeback():
+    # 5 bad nights in v5.13.0 triggers 8 consecutive REST_SAFETY days (severity >= 2), which is a real >7d break.
+    # Verify smooth recovery afterwards with no repeated phantom comebacks.
+    wellness = {MONDAY + timedelta(days=7 + i): {"sleep_hours": 5.3, "hrv_rmssd": 46} for i in range(5)}
+    days = follow(EngineConfig(), [race(42.2, 16)], 4, wellness=wellness)
+    assert weekly(days)[3] >= 38.0, weekly(days)
+    # 2 bad nights (<7d rest) must not trigger a phantom comeback
+    short_well = {MONDAY + timedelta(days=7 + i): {"sleep_hours": 5.3, "hrv_rmssd": 46} for i in range(2)}
+    short_days = follow(EngineConfig(), [race(42.2, 16)], 4, wellness=short_well)
+    assert all(d["code"] != "COMEBACK" for d in short_days[14:]), [(d["date"], d["code"]) for d in short_days[14:]]
+
+
+# --- Fault #4: 45% actual-week cap & weekend-only runner balance ------------------------------------------
+
+def test_fault4_tight_weekdays_respect_45pct_of_actual_week():
+    acts = _pattern_history(MONDAY, {0: 8.0, 1: 8.0, 2: 8.0, 5: 13.5}, days=84)
+    cfg = EngineConfig(
+        day_constraints={
+            "0": {"role": "AUTO", "max_duration_min": 30},
+            "1": {"role": "AUTO", "max_duration_min": 30},
+            "2": {"role": "AUTO", "max_duration_min": 30},
+            "3": OFF, "4": OFF,
+            "5": {"role": "PIN_LONG_RUN", "max_duration_min": 180},
+            "6": OFF,
+        },
+    )
+    days = follow(cfg, [race(42.2, 16)], 6, initial_acts=acts)
+    for i in range(0, len(days), 7):
+        wk = days[i:i + 7]
+        wk_km = sum(d["ran_km"] for d in wk)
+        for d in wk:
+            if d["kind"] == "LONG" and wk_km > 0:
+                assert d["ran_km"] <= 0.45 * wk_km + 0.5, (i // 7, d["ran_km"], wk_km)
+
+
+def test_fault4_weekend_only_runner_keeps_volume():
+    acts = _pattern_history(MONDAY, {5: 12.0, 6: 10.0}, days=84)
+    cfg = EngineConfig(
+        day_constraints={
+            "0": OFF, "1": OFF, "2": OFF, "3": OFF, "4": OFF,
+            "5": {"role": "PIN_LONG_RUN", "max_duration_min": 150},
+            "6": {"role": "AUTO", "max_duration_min": 150},
+        },
+    )
+    days = follow(cfg, [race(21.1, 14)], 5, initial_acts=acts)
+    weeks = weekly(days)
+    assert min(weeks) >= 18.0, weeks
+    for i in range(0, len(days), 7):
+        wk = days[i:i + 7]
+        wk_km = sum(d["ran_km"] for d in wk)
+        for d in wk:
+            if d["kind"] == "LONG" and wk_km > 0:
+                assert d["ran_km"] <= 0.60 * wk_km + 0.5, (i // 7, d["ran_km"], wk_km)
+
+
+# --- Fault #5: Medical RTR has no Day-13 long-run cliff ---------------------------------------------------
+
+@pytest.mark.parametrize("ill_days", [7, 14])
+def test_fault5_medical_rtr_no_day13_spike(ill_days):
+    tags = {MONDAY + timedelta(days=i): "ILLNESS" for i in range(ill_days)}
+    days = follow(EngineConfig(), [race(42.2, 20)], 5, tags=tags)
+    back = [d for d in days[ill_days:ill_days + 15] if d["ran_km"] > 0]
+    assert back
+    for prev, curr in zip(back, back[1:]):
+        assert curr["ran_km"] <= max(5.0, 1.8 * prev["ran_km"]), (prev, curr)
+
+
+# --- Fault #6: High-mileage runner above race need holds volume & quality ---------------------------------
+
+def test_fault6_high_mileage_above_need_keeps_volume_and_quality():
+    acts = history(MONDAY, weekly_km=110.0, days=84)
+    generous = {str(i): {"role": "AUTO", "max_duration_min": 150} for i in range(7)}
+    generous["1"] = {"role": "PIN_SPEEDWORK", "max_duration_min": 150}
+    generous["4"] = OFF
+    generous["5"] = {"role": "PIN_LONG_RUN", "max_duration_min": 180}
+    cfg = EngineConfig(day_constraints=generous)
+    days = follow(cfg, [race(5.0, 10, ambition="FINISH")], 6, initial_acts=acts)
+    weeks = weekly(days)
+    assert min(weeks) >= 95.0, weeks
+    for i in range(0, len(days), 7):
+        wk = days[i:i + 7]
+        hard_days = [d for d in wk if d["kind"] == "HARD"]
+        long_days = [d for d in wk if d["kind"] == "LONG"]
+        easy_days = [d for d in wk if d["kind"] == "EASY"]
+        assert len(hard_days) >= 1, (i // 7, wk)
+        if long_days and easy_days:
+            assert long_days[0]["km"] >= max(d["km"] for d in easy_days) - 0.5, wk
+
+
+# --- Fault #7: B-race managed consistency & race-week sharpening ------------------------------------------
+
+def test_fault7_long_b_race_has_no_late_hard_sessions_and_recovers_immediately():
+    b_race = RaceGoal(race_id="b50", name="50K Qualifier", race_date=MONDAY + timedelta(weeks=4, days=6),
+                      distance_km=50.0, priority="B")
+    a_race = race(42.2, 16)
+    days = follow(EngineConfig(), [b_race, a_race], 9, weekly_km=60.0)
+    w4 = days[28:35]
+    assert sum(1 for d in w4 if d["kind"] == "HARD") <= 1, w4
+    assert all(d["kind"] != "HARD" for d in w4[3:6]), w4
+    w5_w6 = days[35:49]
+    assert all(d["kind"] in ("EASY", "REST") for d in w5_w6), w5_w6
+    assert weekly(days)[6] < 60.0
+
+
+def test_fault7_a_marathon_race_week_has_at_most_one_early_hard_run():
+    days = follow(EngineConfig(), [race(42.2, 4, ambition="TIME")], 5, weekly_km=60.0)
+    race_wk = days[28:35]
+    assert sum(1 for d in race_wk if d["kind"] == "HARD") <= 1, race_wk
+    assert all(d["kind"] != "HARD" for d in race_wk[3:6]), race_wk
+
+
+# --- Fault #8: One-off date_overrides do not poison weekly_cap_km -----------------------------------------
+
+def test_fault8_date_overrides_do_not_collapse_forecast():
+    acts = history(MONDAY, weekly_km=55.0, days=84)
+    races = [race(42.2, 16, ambition="STRONG")]
+    baseline = plan(MONDAY, acts, races, EngineConfig())
+    overrides = {(MONDAY + timedelta(days=i)).isoformat(): OFF for i in range(5)}
+    with_trip = plan(MONDAY, acts, races, EngineConfig(date_overrides=overrides))
+    assert with_trip["need"]["outlook"]["warnings"] == baseline["need"]["outlook"]["warnings"]
+    assert with_trip["forecast"][14]["high_km"] >= 0.90 * baseline["forecast"][14]["high_km"]
+
+
+# --- Fault #9: Same-day plan_history does not lock stale pre-sync state -----------------------------------
+
+def test_fault9_same_day_previous_plan_updates_after_biometric_sync(client):  # noqa: F811
+    today = date.today()
+    acts = history(today, weekly_km=50.0, days=84)
+    cfg = EngineConfig(weather_enabled=False)
+    first_b = bundle(today, acts, [], cfg, wellness={today: {"sleep_hours": 5.2, "hrv_rmssd": 40.0}})
+    remember_plan(first_b["daily_plan"])
+    assert previous_plan(today) is None  # never feeds today's own row back
+    second_b = bundle(today, acts, [], cfg, previous_plan=previous_plan(today))
+    first_day = first_b["daily_plan"]["days"][0]
+    second_day = second_b["daily_plan"]["days"][0]
+    assert first_day["code"] in ("STRAIN", "REST_SAFETY")
+    assert first_day["risk_pct"] > 40.0
+    assert second_day["code"] not in ("STRAIN", "REST_SAFETY")
+    assert second_day["risk_pct"] < 20.0
+    assert second_day["limit_km"] > 5.0
+
+
+# --- Fault #10: Auto hard-day placement & Sunday long-run wrap --------------------------------------------
+
+def test_fault10_auto_hard_sessions_and_sunday_long_run():
+    acts35 = history(MONDAY, weekly_km=35.0, days=84)
+    all_auto = {str(i): AUTO for i in range(7)}
+    all_auto["4"] = OFF
+    all_auto["5"] = {"role": "PIN_LONG_RUN", "max_duration_min": 150}
+    res35 = plan(MONDAY, acts35, [race(21.1, 12)], EngineConfig(day_constraints=all_auto), outlook=False)
+    assert sum(1 for d in res35["days"][:7] if d["kind"] == "HARD") >= 1
+
+    acts55 = history(MONDAY, weekly_km=55.0, days=84)
+    sun_long = {
+        "0": AUTO, "1": AUTO, "2": AUTO, "3": {"role": "PIN_SPEEDWORK", "max_duration_min": 75},
+        "4": OFF, "5": AUTO, "6": {"role": "PIN_LONG_RUN", "max_duration_min": 150},
+    }
+    res55 = plan(MONDAY, acts55, [race(42.2, 16)], EngineConfig(day_constraints=sun_long), outlook=False)
+    hard_weekdays = {date.fromisoformat(d["date"]).weekday() for d in res55["days"][:7] if d["kind"] == "HARD"}
+    assert 0 not in hard_weekdays, hard_weekdays
+    assert len(hard_weekdays) == 2, hard_weekdays
+
+
+# --- Fault #11: sessions.build_workout exact short duration & balanced WU/CD ------------------------------
+
+def test_fault11_sessions_short_run_and_balanced_quality():
+    acts = history(MONDAY, weekly_km=60.0, days=84)
+    cfg = EngineConfig(weather_enabled=False)
+    b = bundle(MONDAY, acts, [race(42.2, 16)], cfg)
+    ctx = SessionContext(
+        today=MONDAY, cfg=cfg, zones=ZONES, metrics=b["daily_plan"] and compute_daily_metrics(
+            [WellnessDay(day=MONDAY - timedelta(days=i), hrv_rmssd=60, rhr=50, sleep_hours=7.8) for i in range(90)],
+            acts, cfg, zones_info=ZONES, extend_to_today=True, today_ref=MONDAY,
+        ),
+        races=[race(42.2, 16)], season={**b["periodization"], "active_phase": "Build", "active_week_target_km": 80.0},
+        modality="HYBRID", treadmill=False, weather={}, easy_pace=330.0, race_km=42.2,
+        acclimation_pct=0.0, hard_scale=1.0, progression={}, recency={}, nudges={},
+        last_hard_failed=False, intensity_high=False, test_due=None, longest_30d_km=16.0,
+    )
+    short_easy = build_workout(ctx, {"date": MONDAY.isoformat(), "kind": "EASY", "km": 3.1, "minutes": 16}, "EASY_AEROBIC")
+    assert short_easy["duration_min"] <= 16
+    long_hard = build_workout(ctx, {"date": MONDAY.isoformat(), "kind": "HARD", "km": 15.0, "minutes": 78}, "THRESHOLD")
+    wu_m = re.search(r"Warmup\n- (\d+)m", long_hard["intervals_icu_syntax"])
+    assert wu_m and int(wu_m.group(1)) <= 20, long_hard["intervals_icu_syntax"]
+    assert "(~78 min)" in long_hard["summary"], long_hard["summary"]
+    assert long_hard["duration_min"] == 78
+
+
+# --- Fault #12: Weekly hour cap uses actual logged duration -----------------------------------------------
+
+def test_fault12_weekly_hour_cap_uses_actual_duration():
+    cfg = EngineConfig(max_weekly_run_hours=3.5)
+    acts = history(MONDAY, weekly_km=30.0, days=84)
+    for i, km in ((0, 5.6), (1, 5.6), (2, 5.6), (3, 5.6)):
+        acts.append(run(MONDAY + timedelta(days=i), km).model_copy(update={"duration_min": km * 7.0}))
+    saturday = MONDAY + timedelta(days=5)
+    res = plan(saturday, acts, [race(21.1, 12)], cfg, outlook=False)
+    planned_min = sum(d["minutes"] for d in res["days"][:2])
+    assert 156.8 + planned_min <= 210.5, (planned_min, res["days"][:2])
+
+
+# --- Fault #13: Post-27-day break smooth held-baseline taper ----------------------------------------------
+
+def test_fault13_post_27d_break_no_cliff_whiplash():
+    cfg = EngineConfig(risk_tolerance="VERY_LOW")
+    days = follow(cfg, [race(42.2, 24)], 18, weekly_km=55.0,
+                  actual=lambda i, d: 0.0 if 22 <= i < 49 else None)
+    weeks = weekly(days)
+    for a, b in zip(weeks[11:16], weeks[12:17]):
+        if a > 0:
+            assert b >= 0.78 * a, weeks[10:17]
+
+
+# --- Fault #14: Minor contract & boundary bugs ------------------------------------------------------------
+
+def test_fault14_prerace_fixed_hard_downgrades_with_taper_code():
+    tuesday = MONDAY + timedelta(days=1)
+    acts = history(tuesday, weekly_km=50.0, days=84)
+    cfg = EngineConfig()
+    prev = plan(tuesday, acts, [], cfg, outlook=False)
+    assert prev["days"][0]["kind"] == "HARD"
+    b_race = RaceGoal(race_id="b", name="Wed 5K", race_date=tuesday + timedelta(days=1), distance_km=5.0, priority="B")
+    after = plan(tuesday, acts, [b_race], cfg, previous=prev, outlook=False)
+    assert after["days"][0]["kind"] == "EASY"
+    assert after["days"][0]["km"] <= 5.0
+    assert after["days"][0]["code"] == "TAPER"
+    metrics = [{"date": a.activity_date.isoformat(), "run_km": a.distance_km} for a in acts]
+    assert plan_problems(after, metrics, cfg, prev) == []
+
+
+def test_fault14_forecast_respects_medical_rtr():
+    ill_end = MONDAY + timedelta(days=9)
+    tags = {MONDAY + timedelta(days=i): "ILLNESS" for i in range(10)}
+    acts = history(MONDAY, weekly_km=50.0, days=84)
+    result = plan(ill_end + timedelta(days=1), acts, [race(42.2, 16)], EngineConfig(), tags=tags, outlook=True)
+    assert result["forecast"][0]["high_km"] < 35.0, result["forecast"][0]
+
+
+def test_fault14_api_validation_and_settings_response(client):  # noqa: F811
+    assert client.get("/api/race-need", params={"distance_km": 42.2, "target_peak_km": -10}).status_code == 400
+    resp = client.post("/api/system/settings", json={"plan_keep_two_days_fixed": False, "no_race_goal": "BUILD"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["plan_keep_two_days_fixed"] is False
+    assert body["no_race_goal"] == "BUILD"

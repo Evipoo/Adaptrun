@@ -28,6 +28,7 @@ MAX_REFILL_OVER_ABSORBED = 1.05   # stops the refill drifting above what is actu
 RECENT_DAYS = 28
 
 BREAK_DAYS = 3
+MAX_PLANNED_GAP_DAYS = 7
 REBUILD_DAYS = 28
 DETRAINING_FREE_DAYS = 13
 DETRAINING_PER_DAY = 0.01
@@ -82,7 +83,7 @@ class Allowance:
 
     @property
     def on_break(self) -> bool:
-        return self.days_off - self.repaying >= self.break_days
+        return (self.days_off - self.repaying >= self.break_days) or (self.days_off >= max(MAX_PLANNED_GAP_DAYS, self.break_days))
 
     @property
     def debt_ratio(self) -> float:
@@ -142,7 +143,8 @@ def todays_refill(state: Allowance, facts: DayFacts = DayFacts()) -> float:
 
 def available(state: Allowance, facts: DayFacts = DayFacts()) -> float:
     """Balance once the day's refill has been added."""
-    return min(MAX_BALANCE_DAYS * state.refill, state.balance + todays_refill(state, facts))
+    max_days = min(6.0, max(MAX_BALANCE_DAYS, float(state.break_days)))
+    return min(max_days * state.refill, state.balance + todays_refill(state, facts))
 
 
 def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need: Optional[float] = None,
@@ -153,7 +155,10 @@ def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need
     if ran:
         state = resume(state)
     repaying = state.repaying + int(not ran and (state.balance < 0.0 or facts.planned))
-    resting = not ran and state.days_off + 1 - repaying >= state.break_days  # this day is part of a break
+    resting = not ran and (
+        (state.days_off + 1 - repaying >= state.break_days)
+        or (state.days_off + 1 >= max(MAX_PLANNED_GAP_DAYS, state.break_days))
+    )  # this day is part of a break
     comeback = state.comeback
     refill = state.refill
 

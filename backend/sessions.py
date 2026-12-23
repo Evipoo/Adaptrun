@@ -26,9 +26,12 @@ MIN_HARD_MIN = 25          # below this a hard session has no room for its main 
 MIN_TEST_MIN = 37
 STRIDES_EVERY_DAYS = 6
 STRIDES_MIN = 25
-SHORTFALL_MIN = 3          # a warm-up is lengthened when the session is shorter than planned by this much
+SHORTFALL_MIN = 3          # warmup/cooldown are lengthened when the session is shorter than planned by this much
+MAX_WARMUP_MIN = 20
 ULTRA_KM = 50.0
 _WARMUP = re.compile(r"(Warmup\n- )(\d+)(m )")
+_COOLDOWN = re.compile(r"(Cooldown\n- )(\d+)(m )")
+_SUMMARY_TOTAL = re.compile(r"\(~\d+ min\)")
 
 # Coaching preference by phase, in points. A session also gains a point for every day since it was last done, up to 10.
 _PREFERENCE = {
@@ -219,14 +222,41 @@ def build_workout(ctx: SessionContext, item: dict, kind: str) -> dict:
     )
     if kind in (REST, RACE) or kind.startswith("CALIBRATION"):
         return out
+    if kind == EASY and 0 < minutes < int(out["duration_min"]):
+        wu = min(5, max(1, minutes // 4))
+        main = max(1, minutes - wu)
+        title = f"Easy run {round(km, 1):g} km"
+        target_part = out["summary"].split("@ ", 1)[1] if "@ " in out["summary"] else "Z2"
+        syntax = f"{title}\n- {wu}m Z1 HR\n- {main}m Z2 HR" if main else f"{title}\n- {minutes}m Z2 HR"
+        out.update(
+            title=title, duration_min=minutes, summary=f"{minutes} min steady @ {target_part}",
+            intervals_icu_syntax=syntax, steps=parse_workout_steps(syntax, minutes),
+        )
+        return out
     if out["scaling"].get("quality_tss_applied"):
         km = _trimmed_km(item, out)
     short = minutes - int(out["duration_min"])
     if kind in HARD_TYPES + TEST_TYPES and short >= SHORTFALL_MIN and not out["scaling"].get("quality_tss_applied"):
-        syntax, found = _WARMUP.subn(lambda m: f"{m[1]}{int(m[2]) + short}{m[3]}", out["intervals_icu_syntax"], count=1)
-        if found:
-            out.update(intervals_icu_syntax=syntax, duration_min=minutes, steps=parse_workout_steps(syntax, minutes))
-            out["summary"] = re.sub(r"^(\d+)m WU", lambda m: f"{int(m[1]) + short}m WU", out["summary"])
+        syntax = out["intervals_icu_syntax"]
+        summary = out["summary"]
+        wu_match = _WARMUP.search(syntax)
+        cd_match = _COOLDOWN.search(syntax)
+        if wu_match:
+            cur_wu = int(wu_match.group(2))
+            if cd_match:
+                add_wu = min(short, max(0, MAX_WARMUP_MIN - cur_wu))
+                add_cd = short - add_wu
+            else:
+                add_wu, add_cd = short, 0
+            if add_wu > 0:
+                syntax = _WARMUP.sub(lambda m: f"{m[1]}{int(m[2]) + add_wu}{m[3]}", syntax, count=1)
+                summary = re.sub(r"^(\d+)m WU", lambda m: f"{int(m[1]) + add_wu}m WU", summary)
+            if add_cd > 0 and cd_match:
+                syntax = _COOLDOWN.sub(lambda m: f"{m[1]}{int(m[2]) + add_cd}{m[3]}", syntax, count=1)
+                summary = re.sub(r"(\d+)m CD", lambda m: f"{int(m[1]) + add_cd}m CD", summary)
+            summary = _SUMMARY_TOTAL.sub(f"(~{minutes} min)", summary)
+            out.update(intervals_icu_syntax=syntax, summary=summary, duration_min=minutes,
+                       steps=parse_workout_steps(syntax, minutes))
     name = {EASY: "Easy run", LONG: "Long run", "EASY_STRIDES": "Easy run + strides"}.get(kind, out["title"])
     out["title"] = f"{name} {round(km, 1):g} km"
     return out

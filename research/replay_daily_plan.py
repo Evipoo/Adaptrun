@@ -29,7 +29,7 @@ from backend.sanitizer import sanitize_activity
 from backend.season import build_season
 
 SAFETY_CODES = {"RISK", "REST_SAFETY", "SINGLE_RUN", "STRAIN", "COMEBACK", "MEDICAL", "DAY_LIMIT", "WEEK_LIMIT",
-                "RACE_RECOVERY", "DONE"}
+                "RACE_RECOVERY", "TAPER", "DONE"}
 
 
 def load(activities: str, wellness: str, events: str | None, cfg: EngineConfig):
@@ -48,26 +48,68 @@ def load(activities: str, wellness: str, events: str | None, cfg: EngineConfig):
     return acts, [w for w in well if w.day >= first], races
 
 
+def _recent_longest_km(runs: dict, day: date) -> float:
+    """Longest run in the last 57 days, stopping at any 28+ day zero-km rebuild break."""
+    zero_streak = 0
+    longest = 0.0
+    for back in range(1, 58):
+        d = day - timedelta(days=back)
+        km = float(runs.get(d, 0.0))
+        if km > 0.0:
+            zero_streak = 0
+            if km > longest:
+                longest = km
+        else:
+            zero_streak += 1
+            if zero_streak >= 28:
+                break
+    return longest
+
+
+def _monday_of(d: date) -> date:
+    return d - timedelta(days=d.weekday())
+
+
 def plan_problems(plan: dict, metrics: Sequence[dict], cfg: EngineConfig, previous: Optional[dict]) -> List[str]:
     """Limits the plan broke, judged from one day's plan and the one before it."""
     out = []
     start = date.fromisoformat(plan["date"])
     runs = {date.fromisoformat(str(m["date"])[:10]): float(m.get("run_km") or 0.0) for m in metrics}
     minutes = {}
+    week_km: dict = {}
+    week_run_days: dict = {}
+    for d, km in runs.items():
+        if km > 0.0 and _monday_of(d) >= _monday_of(start):
+            m = _monday_of(d)
+            week_km[m] = week_km.get(m, 0.0) + km
+            week_run_days.setdefault(m, set()).add(d)
     for item in plan["days"]:
         day = date.fromisoformat(item["date"])
-        monday = day - timedelta(days=day.weekday())
+        monday = _monday_of(day)
+        if item["kind"] not in ("REST", "RACE") and item["km"] > 0.0:
+            if day not in week_run_days.get(monday, set()):
+                week_km[monday] = week_km.get(monday, 0.0) + item["km"]
+                week_run_days.setdefault(monday, set()).add(day)
+    for item in plan["days"]:
+        day = date.fromisoformat(item["date"])
+        monday = _monday_of(day)
         minutes[monday] = minutes.get(monday, 0) + item["minutes"]
         if item["kind"] in ("REST", "DONE", "RACE"):
             continue
         rule = resolve_day_constraint(cfg, day)
         if rule["role"] == "UNAVAILABLE" or item["minutes"] > int(rule["max_duration_min"]):
             out.append(f"{item['date']}: outside the day's limits")
-        # 30 training days plus a break of up to 27: the window the plan itself may look back over.
-        longest = max((km for d, km in runs.items() if day - timedelta(days=57) <= d < day), default=0.0)
-        if item["km"] > max(5.0, STEP_MULT * longest) + 0.1:
+        # 30 training days plus a break of up to 27; resets after a 28+ day rebuild break.
+        longest = _recent_longest_km(runs, day)
+        cap = max(3.0, STEP_MULT * longest) if longest > 0.0 else 5.0
+        if item["km"] > cap + 0.1:
             out.append(f"{item['date']}: longer than the single-run limit")
-        if item["kind"] == "LONG" and item["km"] > MAX_WEEK_SHARE * plan["allowance"]["weekly_km"] * 1.15:
+        if (
+            item["kind"] == "LONG"
+            and item.get("code") not in ("TAPER", "RACE")
+            and len(week_run_days.get(monday, set())) >= 3
+            and item["km"] > MAX_WEEK_SHARE * week_km.get(monday, 0.0) + 0.5
+        ):
             out.append(f"{item['date']}: long run above 45% of the week")
         runs[day] = item["km"]
     if cfg.max_weekly_run_hours:
