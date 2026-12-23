@@ -3,7 +3,7 @@ import math
 import re
 import statistics
 from datetime import date, timedelta
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 from .models import (
     SanitizedActivity,
     WellnessDay,
@@ -83,6 +83,33 @@ def sim_vol_ramp_2w_ratio(run_km: Sequence[float], recent_disruption: bool) -> f
         return 1.0
     ref = rebound_volume_ref_14d(run_km, prior_km, recent_disruption)
     return round(sum(run_km[-14:]) / max(ref, 1.0), 3)
+
+
+def sim_load_seed(daily_metrics: Sequence[dict], today: date) -> Tuple[int, float, float]:
+    """Yesterday's hard-day streak and spike ratio, plus the 365-day peak week, for seeding a simulation.
+
+    Today's own row is skipped for the first two: before today's run it reads as a rest day.
+    The peak is 0.0 when history is too short for a real one.
+    """
+    yesterday = (today - timedelta(days=1)).isoformat()
+    prev = next((m for m in reversed(daily_metrics) if str(m.get("date") or "")[:10] == yesterday), {})
+    latest = daily_metrics[-1] if daily_metrics else {}
+    peak = float(latest.get("prior_365d_peak_wk_km") or 0.0) if latest.get("chronic_capacity_known", True) else 0.0
+    return int(prev.get("consecutive_hard_days") or 0), float(prev.get("single_session_spike_ratio") or 0.0), peak
+
+
+def advance_sim_peak_week(peak_wk_km: float, run_km: Sequence[float]) -> float:
+    """Rolls the prior-peak week forward one day. `run_km` ends the day before the simulated day."""
+    if peak_wk_km <= 0.0 or len(run_km) < 35:
+        return peak_wk_km
+    return max(peak_wk_km, sum(run_km[-35:-28]))
+
+
+def sim_chronic_capacity_ratio(run_km: Sequence[float], peak_wk_km: float) -> float:
+    """28-day mean weekly km against the prior 365-day peak week; neutral when there is no real peak."""
+    if peak_wk_km <= 0.0 or len(run_km) < 28:
+        return 1.0
+    return round((sum(run_km[-28:]) / 4.0) / max(25.0, peak_wk_km), 3)
 
 
 def _heat_adjust_ef(ef_val: float, temp_c: Optional[float] = None, dew_point_c: Optional[float] = None) -> float:
@@ -702,7 +729,8 @@ def compute_daily_metrics(
         vol_this_7d = sum(run_km_history[max(0, idx - 6): idx + 1])
         vol_this_28d = sum(run_km_history[max(0, idx - 27): idx + 1])
         raw_prior_365d_peak = max(vol_7d_history[max(0, idx - 393): max(0, idx - 28)], default=0.0)
-        if idx >= 35 and active_run_days_prior >= 28 and raw_prior_365d_peak > 0.0:
+        chronic_capacity_known = idx >= 35 and active_run_days_prior >= 28 and raw_prior_365d_peak > 0.0
+        if chronic_capacity_known:
             prior_365d_peak_wk_km = round(max(25.0, float(raw_prior_365d_peak)), 1)
             chronic_capacity_ratio = round((vol_this_28d / 4.0) / prior_365d_peak_wk_km, 3)
         else:
@@ -985,6 +1013,7 @@ def compute_daily_metrics(
             "vol_28d_km": round(vol_this_28d, 2),
             "prior_365d_peak_wk_km": prior_365d_peak_wk_km,
             "chronic_capacity_ratio": chronic_capacity_ratio,
+            "chronic_capacity_known": chronic_capacity_known,
             "prior_30d_max_run_km": round(prior_30d_max_run_km, 2),
             "today_max_run_km": round(today_max_run_km, 2),
             "long_run_spike_exceeded": long_run_spike_exceeded,

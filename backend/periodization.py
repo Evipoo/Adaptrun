@@ -36,11 +36,14 @@ from .selector import (
 )
 from .physiology import (
     SIM_RUN_KM_HISTORY_DAYS,
+    advance_sim_peak_week,
     compute_heat_acclimation,
     get_active_quality_tss_modifier,
     compute_rep_split_debrief,
     compute_strain_days,
     last_break_disruption,
+    sim_chronic_capacity_ratio,
+    sim_load_seed,
     sim_vol_ramp_2w_ratio,
 )
 from .macrocycle_optimizer import (
@@ -2862,6 +2865,45 @@ def _init_rolling_max_run_hist(
     return hist
 
 
+def _logged_day_load(d_acts: List[SanitizedActivity], zones_info: Optional[dict]) -> tuple:
+    """Returns one logged day's `(TSS, high-intensity km, run km)`."""
+    d_tss = sum(float(a.sanitized_tss or 0.0) for a in d_acts)
+    d_km = sum(float(a.distance_km or 0.0) for a in d_acts if a.sport_type in VALID_RUN_SPORTS)
+    d_hi = 0.0
+    for a in d_acts:
+        if a.sport_type not in VALID_RUN_SPORTS:
+            continue
+        al, am, ah = _classify_activity_zones_min(a, zones_info)
+        tot_z = al + am + ah
+        if tot_z > 0.0:
+            d_hi += float(a.distance_km or 0.0) * ((am + ah) / tot_z)
+        elif a.is_interval_or_race:
+            d_hi += float(a.distance_km or 0.0)
+    return d_tss, d_hi, d_km
+
+
+def _absorb_logged_day(
+    runs: List[SanitizedActivity],
+    zones_info: Optional[dict],
+    tss_hist: List[float],
+    hi_km_hist: List[float],
+    run_km_hist: List[float],
+    consec_hard: int,
+    prior_max_km: float,
+    cfg: EngineConfig,
+) -> tuple:
+    """Appends today's logged runs to the simulated histories. Returns the new `(hard streak, spike ratio)`."""
+    tss, hi_km, km = _logged_day_load(runs, zones_info)
+    tss_hist.append(tss)
+    hi_km_hist.append(hi_km)
+    run_km_hist.append(km)
+    longest = max((float(a.distance_km or 0.0) for a in runs), default=0.0)
+    hard = hi_km >= 2.0 or tss >= 75.0 or any(a.is_interval_or_race for a in runs)
+    spike_min = float(getattr(cfg, "single_session_spike_min_km", 10.0))
+    spike = round(longest / prior_max_km, 3) if (prior_max_km > 0.0 and longest > spike_min) else 0.0
+    return (consec_hard + 1 if hard else 0), spike
+
+
 def _init_sim_load_histories(
     today: date,
     acts_by_day: Dict[date, List[SanitizedActivity]],
@@ -2872,20 +2914,7 @@ def _init_sim_load_histories(
     hi_km_hist: List[float] = []
     run_km_hist: List[float] = []
     for back in range(SIM_RUN_KM_HISTORY_DAYS, 0, -1):
-        d_prev = today - timedelta(days=back)
-        d_acts = acts_by_day.get(d_prev, [])
-        d_tss = sum(float(a.sanitized_tss or 0.0) for a in d_acts)
-        d_km = sum(float(a.distance_km or 0.0) for a in d_acts if a.sport_type in VALID_RUN_SPORTS)
-        d_hi = 0.0
-        for a in d_acts:
-            if a.sport_type not in VALID_RUN_SPORTS:
-                continue
-            al, am, ah = _classify_activity_zones_min(a, zones_info)
-            tot_z = al + am + ah
-            if tot_z > 0.0:
-                d_hi += float(a.distance_km or 0.0) * ((am + ah) / tot_z)
-            elif a.is_interval_or_race:
-                d_hi += float(a.distance_km or 0.0)
+        d_tss, d_hi, d_km = _logged_day_load(acts_by_day.get(today - timedelta(days=back), []), zones_info)
         run_km_hist.append(d_km)
         if back <= 7:
             tss_hist.append(d_tss)
@@ -3004,8 +3033,7 @@ def build_14day_schedule(
         acts_by_day.setdefault(a.activity_date, []).append(a)
     daily_max_run_hist = _init_rolling_max_run_hist(today, acts_by_day, state_vector)
     sim_tss_hist, sim_hi_km_hist, sim_run_km_hist = _init_sim_load_histories(today, acts_by_day, zones_info)
-    sim_consec_hard = 0
-    sim_prev_spike_ratio = 0.0
+    sim_consec_hard, sim_prev_spike_ratio, sim_peak_wk_km = sim_load_seed(eff_dm, today)
     sim_last_disruption = last_break_disruption(eff_dm)
     races_by_date_14d: Dict[date, List[RaceGoal]] = {}
     for r in (races or []):
@@ -3066,6 +3094,7 @@ def build_14day_schedule(
         if d_monday != sim_week_monday:
             sim_week_monday = d_monday
             sim_week_completed_km = 0.0
+        sim_peak_wk_km = advance_sim_peak_week(sim_peak_wk_km, sim_run_km_hist)
         day_dc = resolve_day_constraint(sim_cfg, d)
         day_role = day_dc["role"]
         day_is_override = bool(day_dc.get("is_override", False))
@@ -3150,6 +3179,8 @@ def build_14day_schedule(
                 "ctl_ramp_exceeded": False,
                 "vol_ramp_exceeded": False,
                 "prior_30d_max_run_km": sim_max_run_30d_km,
+                "prior_365d_peak_wk_km": sim_peak_wk_km,
+                "chronic_capacity_ratio": sim_chronic_capacity_ratio(sim_run_km_hist, sim_peak_wk_km),
                 **_compute_sim_risk_features(
                     sim_tss_hist,
                     sim_hi_km_hist,
@@ -3224,6 +3255,10 @@ def build_14day_schedule(
         if i == 0 and logged_today_runs:
             logged_today_km = round(sum(float(a.distance_km or 0.0) for a in logged_today_runs), 1)
             logged_today_max_km = max((float(a.distance_km or 0.0) for a in logged_today_runs), default=0.0)
+            sim_consec_hard, sim_prev_spike_ratio = _absorb_logged_day(
+                logged_today_runs, zones_info, sim_tss_hist, sim_hi_km_hist, sim_run_km_hist,
+                sim_consec_hard, max(daily_max_run_hist[-30:], default=0.0), sim_cfg,
+            )
             daily_max_run_hist.append(logged_today_max_km)
             sim_yesterday_run_km = logged_today_km
             sim_week_completed_km += logged_today_km
@@ -3445,8 +3480,7 @@ def build_training_calendar(
     daily_tid_hist: List[tuple] = []
     daily_max_run_hist = _init_rolling_max_run_hist(today, acts_by_day, state_vector)
     sim_tss_hist, sim_hi_km_hist, sim_run_km_hist = _init_sim_load_histories(today, acts_by_day, zones_info)
-    sim_consec_hard = 0
-    sim_prev_spike_ratio = 0.0
+    sim_consec_hard, sim_prev_spike_ratio, sim_peak_wk_km = sim_load_seed(eff_dm, today)
     sim_last_disruption = last_break_disruption(eff_dm)
     for back in range(7, 0, -1):
         d_prev = today - timedelta(days=back)
@@ -3501,6 +3535,7 @@ def build_training_calendar(
         if d_monday != sim_week_monday:
             sim_week_monday = d_monday
             sim_week_completed_km = 0.0
+        sim_peak_wk_km = advance_sim_peak_week(sim_peak_wk_km, sim_run_km_hist)
 
         day_dc = resolve_day_constraint(sim_cfg, d)
         day_role = day_dc["role"]
@@ -3586,6 +3621,8 @@ def build_training_calendar(
                 "ctl_ramp_exceeded": False,
                 "vol_ramp_exceeded": False,
                 "prior_30d_max_run_km": sim_max_run_30d_km,
+                "prior_365d_peak_wk_km": sim_peak_wk_km,
+                "chronic_capacity_ratio": sim_chronic_capacity_ratio(sim_run_km_hist, sim_peak_wk_km),
                 **_compute_sim_risk_features(
                     sim_tss_hist,
                     sim_hi_km_hist,
@@ -3658,6 +3695,10 @@ def build_training_calendar(
         if i == 0 and logged_today_runs:
             logged_today_km = round(sum(float(a.distance_km or 0.0) for a in logged_today_runs), 1)
             logged_today_max_km = max((float(a.distance_km or 0.0) for a in logged_today_runs), default=0.0)
+            sim_consec_hard, sim_prev_spike_ratio = _absorb_logged_day(
+                logged_today_runs, zones_info, sim_tss_hist, sim_hi_km_hist, sim_run_km_hist,
+                sim_consec_hard, max(daily_max_run_hist[-30:], default=0.0), sim_cfg,
+            )
             daily_max_run_hist.append(logged_today_max_km)
             sim_yesterday_run_km = logged_today_km
             sim_week_completed_km += logged_today_km

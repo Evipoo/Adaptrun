@@ -495,5 +495,5 @@ def test_b2b_day_target_km_and_frandsen_cap_integration():
         max_single_session_km=14.0,
         max_run_30d_km=12.17,
     )
-    assert wo_frandsen["duration_min"] == 75
+    assert wo_frandsen["duration_min"] == 77  # longest whole minute inside 14.0 km
     assert wo_frandsen["scaling"]["frandsen_cap_applied"] is True

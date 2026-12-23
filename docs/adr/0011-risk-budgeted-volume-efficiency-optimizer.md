@@ -41,4 +41,11 @@ Layer Phase 5 cleanly on top of ADR-0008, ADR-0009, and ADR-0010 so `risk_tolera
   3. Recomputed `projected_risk_pct` after finalized `target_km`, `is_deload`, and `plan_mode` cuts so Taper, Post-Race Recovery, and Deload weeks reflect reduced load.
   4. Propagated MPC `EXTENDED` / `TRIMMED` `volume_tier` and `est_km` into `select_optimal_workout(..., forced_day_target_km=...)` (gated by `post_race_active`, `rtr_active`, ADR-0009 long-run reservation, and `crowds_out_long_run()`).
   5. Replaced dormant pre-ADR-0008 `k2_deload_trigger` / `max_build_streak` keys in `RISK_TOLERANCE_VOLUME_PARAMS` with `recovery_debt_limit` (single-sourced from `RECOVERY_DEBT_LIMITS`) and tightened `base_ramp` when `max_weekly_ramp_pct < 0.08` (`VERY_LOW`: `6.0%`, `LOW`: `7.0%`).
+- **Audit fixes (2026-12-23):**
+  1. `EXTENDED` sessions respect the weekly share cap (38% long run, 26% easy/MLR) and the tolerance's session cap. Monotony shaping no longer moves volume into the long run, or into or out of today: the plan is rebuilt daily, so trimming today deferred volume to the weekend every day.
+  2. The session cap is floored to the minute, not to 5 minutes, which had frozen the long run at `VERY_LOW`.
+  3. The 365-day peak week is carried through simulated days, so `chronic_capacity_ratio` applies to the whole horizon. `chronic_capacity_known` marks whether a real peak exists.
+  4. `_lagrangian_risk_cost()` never falls as post-action risk rises.
+  5. Simulations start from yesterday's hard-day streak and spike ratio, and a run already logged today updates both.
+- **Known limits:** at `NORMAL`, steady compounding of about 13% a week still fits the budget because the 365-day peak follows the athlete up. Weekly volume is still set by the macro planner; the budget only adjusts single sessions.
 - **Deferred work:** Online **N=1 Bayesian intercept/weight shrinkage** from athlete-specific Intervals.icu soreness/niggle outcomes remains intentionally deferred.
