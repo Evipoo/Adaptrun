@@ -127,6 +127,8 @@ class RaceGoal(BaseModel):
     terrain: str = "ROAD"               # ROAD | TRAIL
     target_peak_km: Optional[float] = None  # Optional athlete-chosen peak weekly volume (km/wk); None = Auto
     target_pace_sec_km: Optional[float] = None
+    ambition: str = "STRONG"            # FINISH | STRONG | TIME: sets the peak week for the daily allowance plan
+    goal_time_min: Optional[float] = None  # Optional goal finish time; replaces ambition for half and marathon volume
     is_qualifier: bool = False          # Seeding qualifier B-race flag (triggers qualifier mini-taper + recovery)
 
     def effective_elevation_loss_m(self) -> float:

@@ -12,11 +12,12 @@ from typing import List, Optional
 from .config import EngineConfig, CFG_LOCK, snapshot_config
 from .database import (
     resolve_db_path, load_activities, load_wellness, load_races, load_prescriptions,
-    save_activities, save_wellness, save_races, prune_missing_icu_races, save_prescriptions, save_settings,
+    save_activities, save_wellness, save_synced_races, prune_missing_icu_races, save_prescriptions, save_settings,
     save_pace_curve_points, load_pace_curve_points, save_hr_curve_points, load_hr_curve_points,
     load_activity_streams, STREAM_RETENTION_DAYS, STREAM_BACKFILL_WINDOW_DAYS, create_rolling_backup, inspect_sqlite_counts
 )
 from .periodization import assemble_adaptation_bundle, build_14day_schedule
+from .shadow_plan import record_shadow_plan
 from .intervals_client import IntervalsClient, backfill_activity_streams
 from .hr_zones import (
     enrich_activities_with_stream_pahr, apply_local_stream_time_in_zones, presanitize_activity_streams,
@@ -521,7 +522,7 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
                 race_end = today + timedelta(days=365)
                 icu_races = client.fetch_race_events(today, race_end)
                 if icu_races:
-                    save_races(icu_races)
+                    save_synced_races(icu_races)
                 prune_missing_icu_races(today, race_end, {r.race_id for r in icu_races})
             except Exception:
                 pass
@@ -624,6 +625,10 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
         already_done = adaptation.get("status") == "COMPLETED_TODAY"
         if not already_done:
             save_prescriptions([build_prescription_record(adaptation, zones)])
+        try:
+            record_shadow_plan(today, metrics, zones, cfg_snap, races, bundle)
+        except Exception as exc:
+            add_system_log("WARN", "daily-plan", f"Side-by-side daily plan was not recorded: {exc}")
         push_days = int(cfg_snap.push_horizon_days) if int(cfg_snap.push_horizon_days) in (1, 3, 7) else 1
         today_m = next((m for m in reversed(metrics) if m["date"] <= today_str), metrics[-1])
         if push_days > 1:

@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 import hmac
 import math
 import os
@@ -26,13 +27,13 @@ from .config import (
 from .models import DailyOverride, BacktestRequest, WellnessDay, RaceGoal, VALID_STATE_TAGS
 from .database import (
     DB_PATH, init_db, load_activities, load_wellness, load_races, load_prescriptions,
-    save_wellness, save_activities, save_races, prune_missing_icu_races, save_prescriptions, get_race, delete_race,
+    save_wellness, save_activities, save_races, save_synced_races, prune_missing_icu_races, save_prescriptions, get_race, delete_race,
     save_race_course, load_race_course, delete_race_course,
     save_settings, load_settings, log_post_run_feedback, set_state_tag_atomic,
     seed_realistic_dataset, clear_all_training_data, replace_all_training_data,
     save_pace_curve_points, load_pace_curve_points, save_hr_curve_points, load_hr_curve_points,
     load_activity_streams, STREAM_RETENTION_DAYS, STREAM_BACKFILL_WINDOW_DAYS, get_db_version, _bump_db_version,
-    create_sqlite_backup, create_rolling_backup, restore_sqlite_backup, restore_sqlite_from_path, has_only_seed_data
+    save_shadow_plan, load_shadow_plans, create_sqlite_backup, create_rolling_backup, restore_sqlite_backup, restore_sqlite_from_path, has_only_seed_data
 )
 from .sanitizer import sanitize_activity, detect_data_gaps
 from .hr_zones import (
@@ -41,7 +42,7 @@ from .hr_zones import (
     should_clear_scheduled_calibration_test,
 )
 from .physiology import (
-    compute_daily_metrics, estimate_lthr_and_zones,
+    MEDICAL_BREAK_TAGS, compute_daily_metrics, estimate_lthr_and_zones,
     compute_adaptive_deload_status, estimate_threshold_pace_prefit,
     compute_adherence_profile, compute_calibration_suggestions,
     compute_aerobic_efficiency_trend, compute_shoe_mileage,
@@ -58,8 +59,10 @@ from .periodization import (
     summarize_plan, build_race_pacing_plan, build_race_week_countdown, project_race_day_fitness_and_times, compute_weekly_time_budget_km,
     get_primary_upcoming_race, get_target_race_distance_km, get_prev_week_phase_for_date, predict_race_times, compute_durability_profile
 )
+from .race_need import goal_table, normalize_ambition, race_need
 from .recovery import PLATEAU_SNOOZE_DAYS, normalize_athlete_recovery
 from .backtester import run_backtest
+from .shadow_plan import LOOKBACK_DAYS, TRIAL_DAYS, comparison, missed_days, record_shadow_plan
 from .intervals_client import (
     IntervalsClient, IntervalsAPIError, parse_gap_patch_csv, parse_activities_csv,
     backfill_activity_streams,
@@ -221,6 +224,8 @@ class SystemSettingsRequest(BaseModel):
     compliance_throttle_warn_only: Optional[bool] = None
     shoe_alert_km: Optional[float] = None
     body_weight_kg: Optional[float] = None
+    plan_keep_two_days_fixed: Optional[bool] = None
+    no_race_goal: Optional[str] = None
     max_weekly_run_hours: Optional[float] = None
     clear_max_weekly_run_hours: Optional[bool] = None
     enable_weekly_digest_webhook: Optional[bool] = None
@@ -270,7 +275,13 @@ class RaceCreateRequest(BaseModel):
     elevation_loss_m: Optional[float] = None
     terrain: str = "ROAD"
     target_peak_km: Optional[float] = None
+    ambition: Optional[str] = None
+    goal_time_min: Optional[float] = None
     is_qualifier: bool = False
+
+class MissedDayRequest(BaseModel):
+    day: date
+    reason: str
 
 class ClearRtrGateRequest(BaseModel):
     clear_date: Optional[date] = None
@@ -1147,6 +1158,10 @@ def update_system_settings(req: SystemSettingsRequest):
             cfg.max_weekly_run_hours = validated_max_weekly_hrs
         if req.enable_weekly_digest_webhook is not None:
             cfg.enable_weekly_digest_webhook = bool(req.enable_weekly_digest_webhook)
+        if req.plan_keep_two_days_fixed is not None:
+            cfg.plan_keep_two_days_fixed = req.plan_keep_two_days_fixed
+        if req.no_race_goal is not None:
+            cfg.no_race_goal = "BUILD" if req.no_race_goal.strip().upper() == "BUILD" else "MAINTAIN"
         if req.clear_notification_webhook:
             cfg.notification_webhook_url = ""
         elif wh_url_validated is not None:
@@ -1712,6 +1727,58 @@ def post_log_rpe(req: RpeLogRequest):
     add_system_log("INFO", "rpe", f"Logged post-run RPE {req.rpe}/{req.expected_rpe} for {req.day.isoformat()}.")
     return {"status": "LOGGED", **res}
 
+def _goal_time(minutes: Optional[float]) -> Optional[float]:
+    if not minutes:
+        return None
+    if not math.isfinite(minutes) or not 10.0 <= minutes <= 2880.0:
+        raise HTTPException(status_code=400, detail="Goal time must be between 10 minutes and 48 hours.")
+    return round(float(minutes), 2)
+
+
+@app.get("/api/daily-plan")
+def get_daily_plan():
+    """The daily allowance plan and its comparison with the current engine. Trial only: it changes no prescription."""
+    b = _build_today_adaptation_bundle(planned_type="AUTO", modality=cfg.training_modality, horizon_weeks=52)
+    entry = record_shadow_plan(b["today"], b["metrics"], b["zones"], b["cfg"], b["races"], b)
+    stored = load_shadow_plans(b["today"] - timedelta(days=2 * TRIAL_DAYS))
+    recent = stored[-LOOKBACK_DAYS:]
+    return {
+        "plan": entry["new"],
+        "missed_days": missed_days(recent, b["metrics"], b["today"]),
+        "comparison": comparison(stored, b["metrics"]),
+        "settings": {
+            "plan_keep_two_days_fixed": b["cfg"].plan_keep_two_days_fixed, "no_race_goal": b["cfg"].no_race_goal,
+        },
+    }
+
+
+@app.post("/api/daily-plan/missed-day")
+def explain_missed_day(req: MissedDayRequest):
+    """Records why a planned run was missed. Illness and injury also set the day's state tag."""
+    reason = req.reason.strip().upper()
+    if reason not in ("ILLNESS", "INJURY", "REST", "BUSY", "SKIPPED"):
+        raise HTTPException(status_code=400, detail="Reason must be ILLNESS, INJURY, REST, BUSY or SKIPPED.")
+    entry = next((e for e in load_shadow_plans(req.day) if e["day"] == req.day.isoformat()), None)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="No plan is stored for that day.")
+    if reason in MEDICAL_BREAK_TAGS:
+        set_state_tag_atomic(req.day, reason, "Missed run")
+    save_shadow_plan(req.day, {**entry, "missed_reason": reason})
+    return {"status": "UPDATED", "day": req.day.isoformat(), "reason": reason}
+
+
+@app.get("/api/race-need")
+def preview_race_need(distance_km: float, ambition: Optional[str] = None, goal_time_min: Optional[float] = None,
+                      target_peak_km: Optional[float] = None):
+    """Peak week and longest run for a race, for the race form."""
+    if not 0 < distance_km <= 500:
+        raise HTTPException(status_code=400, detail="Race distance must be between 0.1 and 500 km.")
+    race = RaceGoal(race_id="preview", name="", race_date=date.today(), distance_km=distance_km,
+                    ambition=normalize_ambition(ambition), goal_time_min=_goal_time(goal_time_min),
+                    target_peak_km=target_peak_km or None)
+    return {**asdict(race_need(race)), "goal_time_used": goal_table(distance_km) is not None}
+
+
 @app.post("/api/races")
 def add_race(req: RaceCreateRequest):
     clean_name = req.name.strip()
@@ -1741,6 +1808,8 @@ def add_race(req: RaceCreateRequest):
         elevation_loss_m=round(elev_loss, 1),
         terrain=terr,
         target_peak_km=round(max(20.0, min(160.0, float(req.target_peak_km))), 1) if (req.target_peak_km is not None and float(req.target_peak_km) > 0) else None,
+        ambition=normalize_ambition(req.ambition),
+        goal_time_min=_goal_time(req.goal_time_min),
         is_qualifier=bool(req.is_qualifier),
     )
     save_races([race])
@@ -1780,6 +1849,9 @@ def update_race(race_id: str, req: RaceCreateRequest):
         terrain=terr,
         target_peak_km=round(max(20.0, min(160.0, float(req.target_peak_km))), 1) if (req.target_peak_km is not None and float(req.target_peak_km) > 0) else None,
         target_pace_sec_km=existing.target_pace_sec_km,
+        # Left alone when the form does not send them.
+        ambition=normalize_ambition(req.ambition) if req.ambition is not None else existing.ambition,
+        goal_time_min=_goal_time(req.goal_time_min) if "goal_time_min" in req.model_fields_set else existing.goal_time_min,
         is_qualifier=bool(req.is_qualifier),
     )
     save_races([updated])
@@ -2076,7 +2148,7 @@ def sync_from_intervals(req: IntervalsSyncRequest):
                 race_end = newest + timedelta(days=365)
                 icu_races = client.fetch_race_events(newest, race_end)
                 if icu_races:
-                    save_races(icu_races)
+                    save_synced_races(icu_races)
                     n_races = len(icu_races)
                 prune_missing_icu_races(newest, race_end, {r.race_id for r in icu_races})
             except Exception:

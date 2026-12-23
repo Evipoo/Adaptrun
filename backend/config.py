@@ -109,6 +109,8 @@ PERSISTED_KEYS = {
     "risk_tolerance",
     "athlete_recovery",
     "plateau_notice_dismissed_until",
+    "plan_keep_two_days_fixed",
+    "no_race_goal",
 }
 
 VALID_SHOE_ROLES = {"DAILY", "TEMPO", "LONG_RACE", "TRAIL"}
@@ -469,6 +471,8 @@ class EngineConfig:
     adaptive_deload_streak_days: int = 4    # consecutive strain days to trigger adaptive deload
     risk_tolerance: str = "NORMAL"          # 5-level TrainAsONE-style scale: VERY_LOW | LOW | NORMAL | HIGH | VERY_HIGH
     athlete_recovery: dict = None           # accepted plateau recovery {"start", "end"} ISO dates, end exclusive (ADR-0008)
+    plan_keep_two_days_fixed: bool = True   # daily allowance plan: only safety may change today and tomorrow
+    no_race_goal: str = "MAINTAIN"          # daily allowance plan without a race: MAINTAIN | BUILD
     plateau_notice_dismissed_until: str = ""  # ISO date until which the plateau notice stays hidden
     macrocycle_ramp_pct: float = 0.08       # macrocycle weekly progression ramp target
     compliance_min_score_pct: float = 75.0  # heuristic 14d adherence warning/throttle threshold

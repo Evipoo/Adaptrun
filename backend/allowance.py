@@ -1,0 +1,217 @@
+"""Daily training-load allowance (docs/daily-load-allowance-design.md, sections 1 and 4).
+
+The allowance is a balance of running load: it refills every day and running spends it. One state machine
+is used for logged history and for the planned future, so rebuilding a plan replays the same decisions.
+
+Rates, limits and comeback steps are planning heuristics, not validated physiological quantities.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import Iterable, Optional, Sequence, Tuple
+
+from .config import normalize_risk_tolerance
+from .recovery import RecoveryState, absorb_load, debt_limit, steady_state
+
+WEEKLY_GROWTH = {"VERY_LOW": 0.03, "LOW": 0.04, "NORMAL": 0.05, "HIGH": 0.06, "VERY_HIGH": 0.07}
+GROWTH_MIN_ABSORBED = 0.90        # refill only grows when the last 7 days averaged this share of it
+MAX_BALANCE_DAYS = 3.0
+MIN_BALANCE_DAYS = -1.0           # sustained overload is the fatigue brake's job; counting it here too would stop all running
+BRAKE_START, BRAKE_FULL, BRAKE_DEPTH = 0.75, 1.25, 0.30  # shares of the recovery-debt limit
+STRAIN_REFILL = 0.60
+MAX_REFILL_OVER_ABSORBED = 1.05   # stops the refill drifting above what is actually being run
+RECENT_DAYS = 28
+
+BREAK_DAYS = 3
+REBUILD_DAYS = 28
+DETRAINING_FREE_DAYS = 13
+DETRAINING_PER_DAY = 0.01
+# (minimum days off, first refill, days until full refill)
+COMEBACK_STEPS = ((14, 0.45, 35), (7, 0.60, 21), (3, 0.85, 7))
+EASY_RUNS_AFTER_BREAK = 3
+EASY_DAYS_AFTER_BREAK = 7
+
+
+@dataclass(frozen=True, slots=True)
+class Comeback:
+    first: float                  # refill share on the first day back
+    length: int                   # days until the refill is full again
+    day: int = 0                  # completed days since returning
+    runs: int = 0                 # completed runs since returning
+
+    @property
+    def share(self) -> float:
+        return min(1.0, self.first + (1.0 - self.first) * self.day / self.length)
+
+    @property
+    def easy_only(self) -> bool:
+        return self.day < EASY_DAYS_AFTER_BREAK or self.runs < EASY_RUNS_AFTER_BREAK
+
+
+@dataclass(frozen=True, slots=True)
+class DayFacts:
+    """What is known about one day besides its load."""
+
+    strained: bool = False        # poor sleep, HRV or another recovery signal
+    medical: bool = False         # tagged ill or injured
+    race_managed: bool = False    # taper, race and post-race days follow their own rules
+    planned: bool = False         # a future day: rest chosen by the plan is not time off
+    refill_cap: float = 1.0       # e.g. a sustained-strain reduction
+
+
+@dataclass(frozen=True, slots=True)
+class Allowance:
+    refill: float                 # R: load per day before any reduction
+    balance: float
+    fatigue: RecoveryState
+    tolerance: str
+    floor: float
+    break_days: int = BREAK_DAYS  # consecutive days off that count as a break for this athlete
+    days_off: int = 0
+    repaying: int = 0             # days of this gap that are not part of a break: repaying overspending, or planned rest
+    comeback: Optional[Comeback] = None
+    recent: Tuple[float, ...] = ()  # loads of the last 28 ordinary training days, newest last
+    calendar: Tuple[float, ...] = ()  # loads of the last 28 days of any kind
+
+    @property
+    def on_break(self) -> bool:
+        return self.days_off - self.repaying >= self.break_days
+
+    @property
+    def debt_ratio(self) -> float:
+        return self.fatigue.debt / debt_limit(self.tolerance)
+
+    @property
+    def brake(self) -> float:
+        over = (self.debt_ratio - BRAKE_START) / (BRAKE_FULL - BRAKE_START)
+        return 1.0 - BRAKE_DEPTH * min(1.0, max(0.0, over))
+
+
+def comeback_after(days_off: int, current: Optional[Comeback] = None) -> Comeback:
+    first, length = next(((f, n) for least, f, n in COMEBACK_STEPS if days_off >= least), COMEBACK_STEPS[-1][1:])
+    if current is not None and current.share < first:
+        # A second break during a comeback resumes from where the first one had got to.
+        first, length = current.share, max(length, current.length - current.day)
+    return Comeback(first, length)
+
+
+def start(daily_load: float, tolerance: str, floor: float, break_days: int = BREAK_DAYS) -> Allowance:
+    """An athlete in steady training at `daily_load`."""
+    load = max(float(daily_load), floor)
+    return Allowance(
+        refill=load, balance=load, fatigue=steady_state(load, floor), floor=floor,
+        tolerance=normalize_risk_tolerance(tolerance), break_days=max(BREAK_DAYS, int(break_days)), recent=(load,) * RECENT_DAYS,
+        calendar=(load,) * RECENT_DAYS,
+    )
+
+
+def resume(state: Allowance) -> Allowance:
+    """The state an athlete on a break returns to if they run today. Unchanged when not on a break."""
+    if not state.on_break:
+        return state
+    if state.days_off >= REBUILD_DAYS:
+        fresh = start(state.floor, state.tolerance, state.floor, state.break_days)
+        return replace(fresh, balance=state.floor, comeback=comeback_after(BREAK_DAYS), calendar=state.calendar)
+    kept = 1.0 - DETRAINING_PER_DAY * max(0, state.days_off - DETRAINING_FREE_DAYS)
+    fatigue = replace(state.fatigue, chronic=max(state.floor, state.fatigue.chronic * kept))
+    return replace(
+        state, refill=max(state.floor, state.refill * kept), fatigue=fatigue, days_off=0, repaying=0,
+        comeback=comeback_after(state.days_off, state.comeback),
+    )
+
+
+def todays_refill(state: Allowance, facts: DayFacts = DayFacts()) -> float:
+    """Load added to the balance at the start of a day. On a break, pass the state through `resume()` first."""
+    if facts.medical:
+        return 0.0
+    share = min(state.brake, facts.refill_cap, STRAIN_REFILL if facts.strained else 1.0)
+    return state.refill * share * (state.comeback.share if state.comeback else 1.0)
+
+
+def available(state: Allowance, facts: DayFacts = DayFacts()) -> float:
+    """Balance once the day's refill has been added."""
+    return min(MAX_BALANCE_DAYS * state.refill, state.balance + todays_refill(state, facts))
+
+
+def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need: Optional[float] = None,
+               weekly_growth: Optional[float] = None) -> Allowance:
+    """Moves the state past one completed or planned day. `need` is the refill at which growth stops."""
+    load = max(0.0, float(load))
+    ran = load > 0.0
+    if ran:
+        state = resume(state)
+    repaying = state.repaying + int(not ran and (state.balance < 0.0 or facts.planned))
+    resting = not ran and state.days_off + 1 - repaying >= state.break_days  # this day is part of a break
+    comeback = state.comeback
+    refill = state.refill
+
+    if facts.race_managed:
+        balance = refill
+    elif resting or facts.medical and not ran:
+        # Rest repays overspending, but time off saves up no more than one day of running.
+        repaid = max(state.balance, min(0.0, state.balance + refill))
+        balance = min(refill, repaid if facts.medical else available(state, facts))
+    else:
+        balance = max(MIN_BALANCE_DAYS * refill, available(state, facts) - load)
+
+    ordinary = not (resting or facts.medical or facts.race_managed or comeback is not None)
+    fatigue = absorb_load(state.fatigue, load)
+    if not ordinary and fatigue.chronic < state.fatigue.chronic:
+        fatigue = absorb_load(state.fatigue, load, hold_chronic=True)  # held: it may rise but not fall
+    recent = state.recent
+    if ordinary:
+        # Plain 7-day means: a decaying average ripples through the week and would ratchet the refill upward.
+        recent = (recent + (load,))[-RECENT_DAYS:]
+        weeks = [sum(recent[i:i + 7]) / 7.0 for i in range(RECENT_DAYS - 6)]
+        growing = (
+            weeks[-1] >= GROWTH_MIN_ABSORBED * refill
+            and state.brake >= 1.0
+            and facts.refill_cap >= 1.0
+            and not facts.strained
+            and (need is None or refill < need)
+        )
+        if growing:
+            refill *= 1.0 + (WEEKLY_GROWTH[state.tolerance] if weekly_growth is None else weekly_growth) / 7.0
+            refill = refill if need is None else min(refill, need)
+        # Follow real training in both directions, so a deliberately lighter spell lowers the allowance.
+        refill = min(refill, MAX_REFILL_OVER_ABSORBED * max(weeks))
+        refill = max(refill, sum(recent) / RECENT_DAYS, state.floor)
+    calendar = (state.calendar + (load,))[-RECENT_DAYS:]
+    if not facts.race_managed:
+        refill = max(refill, sum(calendar) / RECENT_DAYS)  # what is actually being run, comeback or not
+
+    if comeback is not None and not resting:
+        comeback = replace(comeback, day=comeback.day + 1, runs=comeback.runs + int(ran))
+        if comeback.day >= comeback.length and comeback.runs >= EASY_RUNS_AFTER_BREAK:
+            comeback = None
+    return replace(
+        state, refill=refill, balance=balance, fatigue=fatigue, recent=recent, calendar=calendar, comeback=comeback,
+        days_off=0 if ran else state.days_off + 1, repaying=0 if ran else repaying,
+    )
+
+
+def usual_break_days(loads: Sequence[float]) -> int:
+    """Days off that count as a break. Someone who only runs at weekends is not on a break every Friday."""
+    gaps, gap = [], 0
+    for load in loads[-84:]:
+        if load > 0.0:
+            gaps.append(gap)
+            gap = 0
+        else:
+            gap += 1
+    gaps = sorted((g for g in gaps if g > 0), reverse=True)
+    regular = gaps[5] if len(gaps) >= 6 else 0  # reached at least six times in 12 weeks
+    return max(BREAK_DAYS, min(7, regular + 1))
+
+
+def replay(loads: Sequence[float], facts: Iterable[DayFacts], tolerance: str, floor: float) -> Allowance:
+    """Runs logged days (oldest first) through the allowance."""
+    loads = list(loads)
+    if not loads:
+        return start(floor, tolerance, floor)
+    head = loads[:14]
+    state = start(sum(head) / len(head), tolerance, floor, usual_break_days(loads))
+    for load, day_facts in zip(loads, facts):
+        state = finish_day(state, load, day_facts)
+    return state
