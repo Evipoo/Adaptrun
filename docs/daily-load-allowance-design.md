@@ -54,7 +54,9 @@ No study identifies a best or safe weekly rate, or supports a different rate per
 - 3–7% is therefore cautious by the evidence. The slower end is a preference, not a proven protection. The trials were short and mostly low mileage, so they do not show that 10–24% can be sustained for months or at high mileage.
 - In the prototype the brake, not the rate, set the pace. Starting at 50% of the debt limit, it treated a steady 5% build as fatigue: rates from 5% to 20% all gave about 3–4% a week. A 30 km/week runner reached only 50 km by week 16 of a 55 km marathon build.
 - Starting at 75%, the same runner reached 55 km in week 16. The 8-week rise stays below the doubling limit at every tolerance (largest 1.66×).
-- The strongest finding concerns single runs, so the 10% cap applies at every tolerance. In the prototype the tighter cap did not slow the build.
+- The strongest finding concerns single runs, so the 10% cap applies at every tolerance (owner decision, 2026-12-23).
+- The cap can slow a build. At 40 km/week with a longest run of 11 km, it trailed a 15% cap by up to 4.7 km and caught up in week 11 of a 16-week marathon build. Starting from 14 km, the gap closed by week 6. [Mockup](https://claude.ai/artifact/JwdijkhYhotCkEUV3v9jyC) (private to the owner).
+- Long runs are rounded to the minute, never above the cap. Rounding to 5 minutes cut growth to about 8% a week in the current engine.
 
 ## 2. What the race needs
 
@@ -80,7 +82,7 @@ The athlete picks an ambition per race. Values are the **peak** week and the lon
 
 - The athlete's own `target_peak_km` overrides both. Weekly hours cap everything.
 - Someone already above the need holds their volume, and gains go into quality.
-- If the need cannot be reached in time, the plan says so early and shows what is realistic. It never speeds up the build.
+- If the need, including the longest run, cannot be reached in time, the plan says so early and shows what is realistic. It never speeds up the build.
 - Ultra rows are labelled low confidence in the app.
 - There is no race-pace distance target: no good basis was found. Workout selection keeps that job.
 - **No race:** the athlete picks Maintain (default) or Build. Build grows slowly up to the weekly hours limit.
