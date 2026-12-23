@@ -43,8 +43,6 @@ PERSISTED_KEYS = {
     "hr_zone_model",
     "metabolic_chronic_floor",
     "mechanical_chronic_floor",
-    "max_ctl_ramp_per_week",
-    "starting_weekly_km_override",
     "ctl_scale_min",
     "ctl_scale_max",
     "ctl_factor_min",
@@ -65,7 +63,6 @@ PERSISTED_KEYS = {
     "single_session_spike_pct",
     "single_session_spike_min_km",
     "adaptive_deload_streak_days",
-    "macrocycle_ramp_pct",
     "compliance_min_score_pct",
     "compliance_max_easy_creep_pct",
     "sleep_downgrade_hours",
@@ -89,7 +86,6 @@ PERSISTED_KEYS = {
     "sync_intervals_races",
     "enable_fueling_cues",
     "enable_shoe_alerts",
-    "compliance_throttle_warn_only",
     "shoe_alert_km",
     "shoe_roles",
     "date_overrides",
@@ -107,10 +103,7 @@ PERSISTED_KEYS = {
     "max_weekday_run_min",
     "max_weekly_run_hours",
     "risk_tolerance",
-    "athlete_recovery",
-    "plateau_notice_dismissed_until",
     "plan_keep_two_days_fixed",
-    "follow_daily_plan",
     "no_race_goal",
 }
 
@@ -459,24 +452,16 @@ class EngineConfig:
     # Heuristic chronic floors & load ramp caps (prevents low-volume return-to-run false positives)
     metabolic_chronic_floor: float = 20.0   # heuristic minimum rTSS/day denominator
     mechanical_chronic_floor: float = 18.0  # heuristic minimum mechanical load/day denominator
-    max_ctl_ramp_per_week: float = 6.0      # coaching convention max +CTL/week
-    starting_weekly_km_override: float = 0.0  # 0.0 = Auto; >0 = manual Week 1 macrocycle anchor (km/wk)
-    max_volume_ramp_pct: float = 0.12       # legacy weekly ramp reference (retained for compatibility)
+    max_ctl_ramp_per_week: float = 6.0      # coaching convention max +CTL/week, used only for the ramp flag
     min_volume_ramp_km: float = 5.0         # minimum absolute km ramp floor
     vol_ramp_2w_pct: float = 0.25           # +25% 2-week running volume cap (Nielsen 2014: >30% over 2w raises risk)
     vol_ramp_low_vol_floor_km: float = 20.0 # exempt low-volume comebacks <= 20 km/wk from 2w volume ramp caution
     single_session_spike_pct: float = 0.15  # Frandsen (2025) single-session spike >15% above 30d longest run
     single_session_spike_min_km: float = 10.0  # minimum run distance (km) before single-session spike guard fires
-    b2b_min_weekly_km: float = 60.0         # minimum weekly target km required before B2B_FATIGUE_RUN unlocks
-    b2b_max_weekend_share: float = 0.50     # max combined 48h share (Sat Long Run + Sun B2B) of week_target_km
     adaptive_deload_streak_days: int = 4    # consecutive strain days to trigger adaptive deload
     risk_tolerance: str = "NORMAL"          # 5-level TrainAsONE-style scale: VERY_LOW | LOW | NORMAL | HIGH | VERY_HIGH
-    athlete_recovery: dict = None           # accepted plateau recovery {"start", "end"} ISO dates, end exclusive (ADR-0008)
-    plan_keep_two_days_fixed: bool = True   # daily allowance plan: only safety may change today and tomorrow
-    follow_daily_plan: bool = False         # trial: send the daily allowance plan to the watch instead of the engine in charge
-    no_race_goal: str = "MAINTAIN"          # daily allowance plan without a race: MAINTAIN | BUILD
-    plateau_notice_dismissed_until: str = ""  # ISO date until which the plateau notice stays hidden
-    macrocycle_ramp_pct: float = 0.08       # macrocycle weekly progression ramp target
+    plan_keep_two_days_fixed: bool = True   # only safety may change today and tomorrow
+    no_race_goal: str = "MAINTAIN"          # without a race: MAINTAIN | BUILD
     compliance_min_score_pct: float = 75.0  # heuristic 14d adherence warning/throttle threshold
     compliance_max_easy_creep_pct: float = 15.0  # heuristic 14d easy-day Z3-Z5 creep threshold
 
@@ -559,7 +544,6 @@ class EngineConfig:
     sync_intervals_races: bool = False      # Import RACE_A/B/C events from Intervals.icu calendar
     enable_fueling_cues: bool = False       # Opt-in display-only fueling cues on >=90m runs (zero compliance impact)
     enable_shoe_alerts: bool = False        # Opt-in display-only shoe retirement badge (zero readiness/compliance impact)
-    compliance_throttle_warn_only: bool = False  # True = warn on low 14d adherence/creep without holding weekly ramp flat
     shoe_alert_km: float = 600.0            # Midsole replacement alert threshold (km)
     shoe_roles: dict = None                 # gear_id -> DAILY | TEMPO | LONG_RACE | TRAIL
     date_overrides: dict = None             # YYYY-MM-DD -> {role, max_duration_min} for ad-hoc single-week swaps
@@ -634,7 +618,6 @@ class EngineConfig:
                 "hr_test_anchors",
                 "scheduled_calibration_test",
                 "dismissed_calibration_prompts",
-                "athlete_recovery",
             ):
                 continue
             if k in PERSISTED_KEYS and hasattr(self, k) and v is not None:
@@ -676,9 +659,6 @@ class EngineConfig:
             self.scheduled_calibration_test = normalize_scheduled_calibration_test(data.get("scheduled_calibration_test"))
         if "dismissed_calibration_prompts" in data:
             self.dismissed_calibration_prompts = normalize_dismissed_calibration_prompts(data.get("dismissed_calibration_prompts"))
-        if "athlete_recovery" in data:
-            raw_rec = data.get("athlete_recovery")
-            self.athlete_recovery = dict(raw_rec) if isinstance(raw_rec, dict) else None
         if "max_weekly_run_hours" in data:
             self.max_weekly_run_hours = normalize_max_weekly_run_hours(data.get("max_weekly_run_hours"))
         zm = str(self.hr_zone_model or "EMPIRICAL_LT1_LT2").strip().upper()
@@ -731,7 +711,6 @@ def snapshot_config(cfg: EngineConfig) -> EngineConfig:
                 else None
             ),
             dismissed_calibration_prompts=dict(cfg.dismissed_calibration_prompts or {}),
-            athlete_recovery=dict(cfg.athlete_recovery) if isinstance(cfg.athlete_recovery, dict) else None,
             mobility_completed_dates=list(cfg.mobility_completed_dates or []),
             mobility_prefs=normalize_mobility_prefs(cfg.mobility_prefs),
             strength_completed_dates=list(cfg.strength_completed_dates or []),

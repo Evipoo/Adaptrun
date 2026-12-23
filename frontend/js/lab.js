@@ -2,7 +2,7 @@ import { state, escHtml, showToast, withBusyButton, isTreadmillEnabled } from ".
 import { apiFetch } from "./api.js";
 import { statusMeta, renderWorkoutStepBar } from "./today.js";
 import { infoTip } from "./glossary.js";
-import { getRiskTolerance, initBuildRecoveryListeners, readBuildSettings, savedBuildSettings } from "./build_recovery.js";
+import { getRiskTolerance, initRiskListeners, savedRiskTolerance } from "./risk_settings.js";
 
 let simDebounceTimer = null;
 
@@ -249,7 +249,7 @@ export function debouncedRunSimulation() {
   simDebounceTimer = setTimeout(() => runSimulation(), 180);
 }
 
-export async function saveCalibration(buildSettings = readBuildSettings()) {
+export async function saveCalibration(riskTolerance = getRiskTolerance()) {
   return withBusyButton(async () => {
     const statusEl = document.getElementById("calStatus");
     const payload = {
@@ -261,7 +261,7 @@ export async function saveCalibration(buildSettings = readBuildSettings()) {
       hr_zone_model: document.getElementById("calHrZoneModel").value,
       metabolic_chronic_floor: parseFloat(document.getElementById("calSysFloor").value),
       mechanical_chronic_floor: parseFloat(document.getElementById("calMechFloor").value),
-      ...buildSettings,
+      risk_tolerance: riskTolerance,
       sleep_downgrade_hours: parseFloat(document.getElementById("calSleepMin").value),
       auto_schedule_assessments: (() => {
         const el = document.getElementById("calAutoAssessments");
@@ -296,7 +296,7 @@ export async function applySuggestedFloors() {
     document.getElementById("calMechFloor").value = Math.min(35, Math.max(10, Math.round(cs.suggested_mechanical_chronic_floor)));
     document.getElementById("calMechFloorVal").innerText = document.getElementById("calMechFloor").value;
   }
-  await saveCalibration(savedBuildSettings()); // unsaved Build & Recovery edits are not part of the suggestion
+  await saveCalibration(savedRiskTolerance()); // an unsaved risk tolerance is not part of the suggestion
 }
 
 export async function applyRecommendedThresholds() {
@@ -322,7 +322,7 @@ export function initLabListeners() {
     if (el) el.addEventListener("input", debouncedRunSimulation);
   });
 
-  initBuildRecoveryListeners(runSimulation);
+  initRiskListeners(runSimulation);
 
   ["calTau1", "calTau2", "calMaxHr", "calSysFloor", "calMechFloor", "calSleepMin"].forEach(id => {
     const el = document.getElementById(id);

@@ -1,0 +1,321 @@
+"""Turns the daily plan's days into workouts (ADR-0012).
+
+The plan decides kind and distance. This module picks which hard session or stride run fills the day,
+applies the forecast heat, and builds the Intervals.icu workout.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, replace
+from datetime import date, timedelta
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from .config import EngineConfig, resolve_day_constraint
+from .models import RaceGoal
+from .planner import build_structured_workout, evaluate_daily_adaptation, normalize_phase, parse_workout_steps
+from .selector import effective_single_session_cap_km
+from .weather import compute_heat_adjustment
+
+EASY, LONG, REST, RACE = "EASY_AEROBIC", "LONG_RUN", "REST", "RACE_EXECUTION"
+HARD_TYPES = ("THRESHOLD", "TEMPO_Z3", "HILL_REPS", "VO2MAX", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING")
+TEST_TYPES = ("ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS", "CALIBRATION_LTHR_30M")
+INTERVAL_TYPES = ("THRESHOLD", "HILL_REPS", "VO2MAX", "EASY_STRIDES", *TEST_TYPES)  # half the heat penalty: rests cool you
+CALIBRATION_WORKOUTS = {"LTHR_30M": ("CALIBRATION_LTHR_30M", 55), "AET_DRIFT_60M": ("CALIBRATION_AET_60M", 80)}
+MIN_HARD_MIN = 25          # below this a hard session has no room for its main set
+MIN_TEST_MIN = 37
+STRIDES_EVERY_DAYS = 6
+STRIDES_MIN = 25
+SHORTFALL_MIN = 3          # a warm-up is lengthened when the session is shorter than planned by this much
+ULTRA_KM = 50.0
+_WARMUP = re.compile(r"(Warmup\n- )(\d+)(m )")
+
+# Coaching preference by phase, in points. A session also gains a point for every day since it was last done, up to 10.
+_PREFERENCE = {
+    "BASE": {"HILL_REPS": 10, "TEMPO_Z3": 8, "THRESHOLD": 2, "VO2MAX": -8},
+    "BUILD": {"THRESHOLD": 12, "VO2MAX": 8, "HILL_REPS": 6, "TEMPO_Z3": 4},
+    "PEAK": {"THRESHOLD": 12, "VO2MAX": 12, "TEMPO_Z3": 6, "HILL_REPS": -4},
+    "TAPER": {"THRESHOLD": 4, "TEMPO_Z3": 0, "VO2MAX": -16, "HILL_REPS": -18},
+    "RECOVERY": {"TEMPO_Z3": 0, "THRESHOLD": 0, "VO2MAX": -15, "HILL_REPS": -15},
+}
+_LONG_RACE_CHANGES = {"BUILD": {"TEMPO_Z3": 10, "VO2MAX": 2}, "PEAK": {"VO2MAX": 0, "HILL_REPS": -6}}  # 35 km or more
+LONG_RACE_KM = 35.0
+_SINCE = {"THRESHOLD": "days_since_threshold", "VO2MAX": "days_since_vo2max", "HILL_REPS": "days_since_hills",
+          "SUSTAINED_CLIMB": "days_since_hills", "DOWNHILL_CONDITIONING": "days_since_hills",
+          "TEMPO_Z3": "days_since_tempo"}
+
+
+@dataclass
+class SessionContext:
+    """What the workouts need besides the plan. Built once per plan."""
+
+    today: date
+    cfg: EngineConfig
+    zones: dict
+    metrics: Sequence[dict]
+    races: Sequence[RaceGoal]
+    season: dict
+    race_km: float
+    recency: Dict[str, int]
+    nudges: Dict[str, float]           # session preferences from the athlete's limiter (progression.py)
+    last_hard_failed: bool
+    intensity_high: bool               # too much hard running in the last 7 days for another high-intensity session
+    test_due: Optional[str]
+    modality: str
+    treadmill: bool
+    weather: Dict[str, Optional[dict]]  # ISO date -> forecast
+    acclimation_pct: float
+    hard_scale: float
+    progression: Optional[dict]
+    easy_pace: float                   # seconds per km
+    longest_30d_km: float
+
+    def phase(self, day: date) -> str:
+        monday = (day - timedelta(days=day.weekday())).isoformat()
+        week = next((w for w in self.season["weeks"] if w["start_date"] == monday), self.season["weeks"][-1])
+        return week["phase"]
+
+
+def _climbing_choices(ctx: SessionContext, day: date, bucket: str) -> Dict[str, float]:
+    """Extra preference for sessions that suit a hilly course, where recent load allows them."""
+    profile, row = ctx.season["target_race_course_profile"], ctx.metrics[-1]
+    if bucket not in ("BUILD", "PEAK"):
+        return {}
+    out = {}
+    if profile in ("UPHILL", "UNDULATING"):
+        out["SUSTAINED_CLIMB"] = 14.0
+    next_a = min(((r.race_date - day).days for r in ctx.races if r.priority.upper() == "A" and r.race_date > day), default=999)
+    if (
+        profile in ("DOWNHILL", "UNDULATING") and next_a > 14 and int(row.get("soreness") or 0) < 3
+        and float(row.get("loss_acwr") or 1.0) < ctx.cfg.loss_acwr_block and float(row.get("mech_acwr") or 1.0) < 1.25
+    ):
+        out["DOWNHILL_CONDITIONING"] = 14.0 if profile == "DOWNHILL" else 8.0
+    return out
+
+
+def choose_hard_session(ctx: SessionContext, day: date, minutes: int, recency: Dict[str, int]) -> Tuple[str, str]:
+    """(workout type, why) for a hard day."""
+    bucket = normalize_phase(ctx.phase(day))[0]
+    race_near = any(r.priority.upper() in ("A", "B") and 0 <= (r.race_date - day).days <= 14 for r in ctx.races)
+    if ctx.test_due and minutes >= MIN_TEST_MIN and bucket not in ("TAPER", "RECOVERY") and not race_near:
+        return ctx.test_due, "A short test is due to keep your paces accurate."
+    points = dict(_PREFERENCE[bucket])
+    if ctx.race_km >= LONG_RACE_KM:
+        points.update(_LONG_RACE_CHANGES.get(bucket, {}))
+    points.update(_climbing_choices(ctx, day, bucket))
+    if float(ctx.metrics[-1].get("vert_acwr") or 1.0) >= ctx.cfg.vert_acwr_block:
+        points.pop("HILL_REPS", None)
+        points.pop("SUSTAINED_CLIMB", None)
+    for kind in points:
+        points[kind] += min(10, int(recency[_SINCE[kind]])) + float(ctx.nudges.get(kind, 0.0))
+    why = "Chosen for this phase and what you have done least recently."
+    if ctx.last_hard_failed and day == ctx.today:
+        points["VO2MAX"] -= 30
+        points["THRESHOLD"] -= 20
+        points["TEMPO_Z3"] += 8
+        why = "A controlled session, because the last hard one went badly."
+    elif ctx.intensity_high and day == ctx.today:
+        points = {"TEMPO_Z3": 0.0}
+        why = "Tempo rather than intervals: the last 7 days already held enough high intensity."
+    return max(points, key=lambda k: (points[k], -HARD_TYPES.index(k))), why
+
+
+def advance_recency(recency: Dict[str, int], done: str) -> Dict[str, int]:
+    """Days since each kind of session, one day later, after `done`."""
+    out = {k: min(30, int(v) + 1) if k.startswith("days_since") else v for k, v in recency.items()}
+    reset = {
+        "THRESHOLD": ("threshold",), "CALIBRATION_LTHR_30M": ("threshold",), "ASSESSMENT_3K_CS": ("threshold",),
+        "VO2MAX": ("vo2max",), "ASSESSMENT_6M_MAS": ("vo2max",), "TEMPO_Z3": ("tempo",),
+        "HILL_REPS": ("hills",), "SUSTAINED_CLIMB": ("hills",), "DOWNHILL_CONDITIONING": ("hills",),
+        "EASY_STRIDES": ("strides",), REST: ("rest",), LONG: ("long_run",), "CALIBRATION_AET_60M": ("long_run",),
+        RACE: ("long_run", "high_intensity"),
+    }.get(done, ())
+    if done in HARD_TYPES + TEST_TYPES:
+        reset += ("high_intensity",)
+    for name in reset:
+        out[f"days_since_{name}"] = 1
+    out["days_since_hard_or_long"] = min(out["days_since_long_run"], out["days_since_high_intensity"])
+    return out
+
+
+def _calibration_on(ctx: SessionContext, day: date, item: dict) -> Optional[str]:
+    """The test the athlete booked for this day, unless the day is protected."""
+    booked = ctx.cfg.scheduled_calibration_test
+    if not isinstance(booked, dict) or booked.get("scheduled_date") != day.isoformat():
+        return None
+    workout, minutes = CALIBRATION_WORKOUTS.get(str(booked.get("test_type") or "").upper(), (None, 0))
+    rule = resolve_day_constraint(ctx.cfg, day)
+    if (
+        workout is None or rule["role"] == "UNAVAILABLE" or int(rule["max_duration_min"]) < 40
+        or item["kind"] in ("RACE", "DONE") or item["code"] not in ("NORMAL", "ALLOWANCE", "REST_DAY", "DAY_LIMIT")
+        or normalize_phase(ctx.phase(day))[0] in ("TAPER", "RECOVERY")
+    ):
+        return None
+    return workout
+
+
+def _day_type(ctx: SessionContext, item: dict, recency: Dict[str, int]) -> Tuple[str, str]:
+    """(workout type, extra explanation) for one plan day."""
+    day, kind, minutes = date.fromisoformat(item["date"]), item["kind"], int(item["minutes"])
+    booked = _calibration_on(ctx, day, item)
+    if booked:
+        return booked, "The test you booked for this day."
+    if kind in ("REST", "RACE", "LONG"):
+        return {"REST": REST, "RACE": RACE, "LONG": LONG}[kind], ""
+    if kind == "HARD":
+        if recency["days_since_high_intensity"] < 2:
+            return EASY, "Easy instead of hard: you ran hard yesterday."
+        if minutes < MIN_HARD_MIN:
+            return ("EASY_STRIDES", "Too short for a hard session, so strides keep some speed.") if minutes >= 20 else (EASY, "")
+        return choose_hard_session(ctx, day, minutes, recency)
+    if item["code"] == "NORMAL" and minutes >= STRIDES_MIN and recency["days_since_strides"] >= STRIDES_EVERY_DAYS:
+        return "EASY_STRIDES", "Short strides at the end keep your legs quick."
+    return EASY, ""
+
+
+def _heat(ctx: SessionContext, day: date, kind: str) -> Tuple[float, bool]:
+    """(pace penalty %, run by heart rate instead of pace) from the forecast."""
+    weather = None if ctx.treadmill else ctx.weather.get(day.isoformat())
+    if not weather or weather.get("temp_c") is None or weather.get("dew_point_c") is None:
+        return 0.0, False
+    found = compute_heat_adjustment(
+        weather["temp_c"], weather["dew_point_c"], hr_fallback_threshold_c=ctx.cfg.heat_hr_fallback_threshold_c,
+        heat_acclimation_pct=ctx.acclimation_pct, max_dampening_pct=ctx.cfg.max_heat_dampening_pct,
+        hr_fallback_wbgt_c=ctx.cfg.heat_hr_fallback_wbgt_c,
+    )
+    return float(found["pace_penalty_pct"]) * (0.5 if kind in INTERVAL_TYPES else 1.0), bool(found["force_hr_fallback"])
+
+
+def _trimmed_km(item: dict, workout: dict) -> float:
+    """The day's distance after its hard part was cut because the last hard session went badly."""
+    return float(item["km"]) * min(1.0, int(workout["duration_min"]) / max(1, int(item["minutes"])))
+
+
+def build_workout(ctx: SessionContext, item: dict, kind: str) -> dict:
+    """The structured workout for a plan day, at the plan's distance."""
+    day, km, minutes = date.fromisoformat(item["date"]), float(item["km"]), int(item["minutes"])
+    target = minutes or None
+    heat_pct, by_hr = _heat(ctx, day, kind)
+    phase, race_km, extra = ctx.phase(day), ctx.race_km, {}
+    if kind == LONG:
+        phase = "Base"  # steady: the plan does not pay for the faster finish the builder adds in later phases
+        race_km = max(ULTRA_KM, race_km)  # the plan has set the length: lift the builder's shorter-race ceiling
+    elif kind == RACE:
+        race = next(r for r in ctx.races if r.race_date == day)
+        race_km, minutes, target = float(race.distance_km), 360, None
+        extra = {"race_name": race.name, "race_priority": race.priority,
+                 "race_elevation_gain_m": float(race.elevation_gain_m or 0.0)}
+    elif kind.startswith("CALIBRATION"):
+        minutes, target = next(m for w, m in CALIBRATION_WORKOUTS.values() if w == kind), None
+    row = ctx.metrics[-1]
+    out = build_structured_workout(
+        kind, ctx.zones, modality="HR_ONLY" if by_hr else ctx.modality,
+        current_ctl=float(row.get("run_ctl") or row.get("ctl") or 50.0),
+        target_race_distance_km=race_km, macrocycle_phase=phase, heat_pace_penalty_pct=round(heat_pct, 2),
+        max_duration_cap_min=max(20, minutes), target_minutes=target, indoor_treadmill=ctx.treadmill,
+        enable_fueling_cues=ctx.cfg.enable_fueling_cues, course_profile=ctx.season["target_race_course_profile"],
+        target_race_terrain=ctx.season["target_race_terrain"], progression_memory=ctx.progression,
+        quality_tss_scale=ctx.hard_scale if day == ctx.today and kind in HARD_TYPES else 1.0, **extra,
+    )
+    if kind in (REST, RACE) or kind.startswith("CALIBRATION"):
+        return out
+    if out["scaling"].get("quality_tss_applied"):
+        km = _trimmed_km(item, out)
+    short = minutes - int(out["duration_min"])
+    if kind in HARD_TYPES + TEST_TYPES and short >= SHORTFALL_MIN and not out["scaling"].get("quality_tss_applied"):
+        syntax, found = _WARMUP.subn(lambda m: f"{m[1]}{int(m[2]) + short}{m[3]}", out["intervals_icu_syntax"], count=1)
+        if found:
+            out.update(intervals_icu_syntax=syntax, duration_min=minutes, steps=parse_workout_steps(syntax, minutes))
+            out["summary"] = re.sub(r"^(\d+)m WU", lambda m: f"{int(m[1]) + short}m WU", out["summary"])
+    name = {EASY: "Easy run", LONG: "Long run", "EASY_STRIDES": "Easy run + strides"}.get(kind, out["title"])
+    out["title"] = f"{name} {round(km, 1):g} km"
+    return out
+
+
+def today_adaptation(ctx: SessionContext, item: dict, recent: List[dict], chosen: Optional[str] = None) -> dict:
+    """Today's prescription with its readiness, weather and gate details.
+
+    `chosen` is a session the athlete picked by hand. It is checked against today's gates but not resized.
+    """
+    day = ctx.today
+    race = next((r for r in ctx.races if r.race_date == day), None)
+    kind, why = (chosen, "") if chosen else _day_type(ctx, item, ctx.recency)
+    limit = int(resolve_day_constraint(ctx.cfg, day)["max_duration_min"]) or 180
+    race_args = {}
+    if kind == RACE and race is not None:
+        limit = 360
+        race_args = {"race_name": race.name, "race_priority": race.priority,
+                     "race_elevation_gain_m": float(race.elevation_gain_m or 0.0)}
+    out = evaluate_daily_adaptation(
+        ctx.metrics[-1], recent, kind, ctx.zones, ctx.cfg,
+        target_race_distance_km=float(race.distance_km) if race_args else ctx.race_km,
+        macrocycle_phase=ctx.phase(day), weather_info=ctx.weather.get(day.isoformat()), modality_override=ctx.modality,
+        max_duration_cap_min=limit, target_race_terrain=ctx.season["target_race_terrain"],
+        course_profile=ctx.season["target_race_course_profile"], indoor_treadmill=ctx.treadmill,
+        heat_acclimation_pct=ctx.acclimation_pct, quality_tss_scale=ctx.hard_scale if kind in HARD_TYPES else 1.0,
+        progression_memory=ctx.progression,
+        max_single_session_km=effective_single_session_cap_km(ctx.longest_30d_km, ctx.cfg) if chosen else None,
+        max_run_30d_km=ctx.longest_30d_km if chosen else None, **race_args,
+    )
+    reason = "You chose this session yourself." if chosen else item["reason"]
+    sized_by_plan = not chosen and kind != RACE and not kind.startswith("CALIBRATION")
+    if sized_by_plan:
+        final = out["adapted_type"]
+        if kind == LONG and final == EASY:
+            # The plan already keeps a long run inside the risk limits, so caution does not remove it.
+            final, out["status"] = LONG, "AS_PLANNED"
+        elif kind.startswith("EASY") and final == EASY:
+            final = kind
+        if final != kind:
+            why = ""
+        size = item if final != REST else {**item, "km": 0.0, "minutes": 0}
+        workout = build_workout(ctx, size, final)
+        km = _trimmed_km(size, workout) if workout["scaling"].get("quality_tss_applied") else float(size["km"])
+        out.update(adapted_type=final, workout=workout, distance_km=round(km, 1))
+    else:
+        out["distance_km"] = _distance(ctx, day, out["adapted_type"], out["workout"])
+    out["triggers"] = [t for t in (reason, why) if t] + [
+        t for t in out["triggers"] if not t.startswith("All biometric")]
+    out["selection_rationale"] = {
+        "selected_type": out["adapted_type"], "summary": reason, "why_this_session": why,
+        "day_role": resolve_day_constraint(ctx.cfg, day)["role"], "max_duration_min": limit,
+        "stimulus_recency": ctx.recency,
+    }
+    return out
+
+
+def _distance(ctx: SessionContext, day: date, kind: str, workout: dict) -> float:
+    """Distance of a session the plan did not size, at easy pace."""
+    if kind == RACE:
+        return round(next(float(r.distance_km) for r in ctx.races if r.race_date == day), 1)
+    return 0.0 if kind == REST else round(int(workout["duration_min"]) * 60.0 / ctx.easy_pace, 1)
+
+
+def plan_schedule(ctx: SessionContext, plan: dict, today_item: dict) -> List[dict]:
+    """The 14 days with their workouts. `today_item` is today's adaptation, already built."""
+    out, recency = [], dict(ctx.recency)
+    for i, item in enumerate(plan["days"]):
+        day = date.fromisoformat(item["date"])
+        rule = resolve_day_constraint(ctx.cfg, day)
+        if i == 0:
+            kind, workout, km = today_item["adapted_type"], today_item["workout"], today_item["distance_km"]
+            note = item["reason"] if kind == "COMPLETED_RUN" else today_item["selection_rationale"]["summary"]
+        else:
+            kind, why = _day_type(ctx, item, recency)
+            workout = build_workout(ctx, item, kind)
+            km = _distance(ctx, day, kind, workout) if kind.startswith("CALIBRATION") else item["km"]
+            note = " ".join(t for t in (item["reason"], why) if t)
+        minutes = int(workout.get("duration_min") or 0)
+        out.append({
+            "day_offset": i, "date": item["date"], "weekday": day.strftime("%a"),
+            "day_role": rule["role"], "is_date_override": bool(rule.get("is_override")),
+            "macrocycle_phase": ctx.phase(day), "workout_type": kind, "title": workout["title"],
+            "distance_km": round(km, 1), "duration_min": minutes,
+            "load": round(item["load"] * km / item["km"]) if item["km"] else round(km * plan["allowance"]["load_per_km"]),
+            "summary": workout["summary"], "intervals_icu_syntax": workout["intervals_icu_syntax"],
+            "steps": workout.get("steps", []), "code": item["code"], "note": note, "risk_pct": item["risk_pct"],
+        })
+        recency = advance_recency(recency, kind)
+        if kind in TEST_TYPES:
+            ctx = replace(ctx, test_due=None)
+    return out

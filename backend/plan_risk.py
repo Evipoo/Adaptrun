@@ -1,6 +1,6 @@
 """Injury-risk check for the daily allowance plan.
 
-Uses the same risk model as the current plan (ADR-0004). The one difference is after a break of up to 27
+Uses the shared injury-risk model (ADR-0004). The one difference is after a break of up to 27
 days: load ratios compare with the level held from before the break, not with the break's low mileage.
 Every other risk factor, and the medical return-to-run limits, apply unchanged.
 """
@@ -8,11 +8,11 @@ Every other risk factor, and the medical return-to-run limits, apply unchanged.
 from __future__ import annotations
 
 import math
+import statistics
 from datetime import date, timedelta
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from .config import RISK_TOLERANCE_PRESETS, EngineConfig, normalize_risk_tolerance
-from .horizon_optimizer import _fast_sim_risk_features, _sim_rtr_cap
 from .injury_risk import evaluate_injury_risk, risk_tolerance_volume_params
 from .physiology import advance_sim_peak_week, sim_chronic_capacity_ratio, sim_load_seed, sim_vol_ramp_2w_ratio
 from .post_race import LongRace, gate_active, metric_fields
@@ -29,6 +29,45 @@ def risk_ceiling(cfg: EngineConfig) -> float:
     tolerance = normalize_risk_tolerance(cfg.risk_tolerance)
     ratio = float(risk_tolerance_volume_params(tolerance)["operating_ceiling_ratio"])
     return ratio * float(RISK_TOLERANCE_PRESETS[tolerance]["caution_pct"])
+
+
+def _rolling_features(
+    tss_hist: Tuple[float, ...],
+    hi_km_hist: Tuple[float, ...],
+    run_km_hist: Tuple[float, ...],
+    consec_hard: int,
+    max_run_30d_km: float,
+    prev_day_km: float,
+    prev_spike_ratio: float,
+    spike_min_km: float = 10.0,
+    recent_disruption: bool = False,
+) -> dict:
+    """The rolling inputs of the injury-risk model for a planned day."""
+    loads_7d = tss_hist[-7:]
+    if sum(1 for x in loads_7d if x > 0.0) >= 3:
+        monotony = round(min(10.0, statistics.mean(loads_7d) / max(statistics.stdev(loads_7d), 1.0)), 2)
+    else:
+        monotony = 0.0
+    vol_7d = sum(run_km_hist[-7:])
+    hi_7d = sum(hi_km_hist[-7:])
+    hi_share = round(max(0.0, min(1.0, hi_7d / max(vol_7d, 1.0))), 3) if vol_7d >= 5.0 else 0.0
+    cur_spike = (
+        round(prev_day_km / max_run_30d_km, 3)
+        if (max_run_30d_km > 0.0 and prev_day_km > spike_min_km)
+        else (1.0 if prev_day_km > 0.0 else 0.0)
+    )
+    return {
+        "single_session_spike_ratio": cur_spike,
+        "recent_spike_ratio": round(max(cur_spike, prev_spike_ratio), 3),
+        "foster_monotony_7d": monotony,
+        "high_intensity_share_7d": hi_share,
+        "consecutive_hard_days": consec_hard,
+        "vol_ramp_2w_ratio": sim_vol_ramp_2w_ratio(run_km_hist, recent_disruption),
+    }
+
+
+def _return_to_run_cap(day_n: int, tot_n: int) -> float:
+    return 0.50 if day_n <= max(1, tot_n // 2) else 0.75
 
 
 class PlanRisk:
@@ -83,7 +122,7 @@ class PlanRisk:
     @property
     def medical_cap(self) -> float:
         """Share of normal volume allowed by the return-to-run gate."""
-        return _sim_rtr_cap(self.rtr_day, self.rtr_total) if self.rtr_day else 1.0
+        return _return_to_run_cap(self.rtr_day, self.rtr_total) if self.rtr_day else 1.0
 
     def _after(self, km: float, tss: float, kind: str) -> dict:
         cfg = self.cfg
@@ -101,7 +140,7 @@ class PlanRisk:
         km_hist, km_base = self.km + [km], self.km_base + [km]
         ramp_hist = km_base[-35:-14] + km_hist[-14:]
         recovering = bool(self.rtr_day) or gate_active(self.long_race, self.day)
-        features = _fast_sim_risk_features(
+        features = _rolling_features(
             tuple((self.tss + [tss])[-14:]), tuple((self.hard_km + [a["hard"]])[-7:]), tuple(km_hist[-35:]),
             a["streak"], longest_km, km, self.prev_spike, cfg.single_session_spike_min_km, recovering,
         )

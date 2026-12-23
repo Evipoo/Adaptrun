@@ -10,9 +10,7 @@ from backend.physiology import (
     estimate_threshold_pace_prefit, evaluate_workout_compliance
 )
 from backend.planner import evaluate_daily_adaptation, build_structured_workout
-from backend.periodization import (
-    resolve_planned_workout_for_day, predict_race_times, build_14day_schedule, build_periodization_plan
-)
+from backend.periodization import predict_race_times
 from backend.backtester import run_backtest
 from backend.intervals_client import parse_activities_csv, parse_intervals_activity, _convert_gap_to_sec_km, IntervalsClient, _parse_zone_times
 from backend.database import (

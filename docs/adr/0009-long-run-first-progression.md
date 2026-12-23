@@ -1,6 +1,6 @@
 # ADR-0009: Long-Run-First Progression for Races of 42 km or More
 
-- **Status:** Accepted. Implemented in `backend/long_run.py`.
+- **Status:** Accepted; the 10% step and 30 km ceiling still apply (`backend/long_run.py`). Week allocation is superseded by ADR-0012
 - **Date:** 2026-12-22
 - **Related:** ADR-0004 (Injury Risk), ADR-0005 (Rolling Horizon), ADR-0008 (Need-Triggered Recovery, section 8)
 

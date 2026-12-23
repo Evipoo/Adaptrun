@@ -1,6 +1,15 @@
-# AdaptRun Engine — Canonical Feature Manifest (v5.12.0)
+# AdaptRun Engine — Canonical Feature Manifest (v5.13.0)
 
 Every release MUST preserve all items below and pass the modular regression test suite (`tests/`):
+
+## v5.13.0 — One Engine: Daily Load Allowance (ADR-0012)
+- [x] **Daily Plan Everywhere (`backend/daily_plan.py`, `backend/schedule.py`, `backend/main.py`, `backend/scheduler.py`)** (the next 14 days come from a running allowance; Today, schedule, calendar, simulator, race projection and watch push read the same plan)
+- [x] **Season & Sessions (`backend/season.py`, `backend/sessions.py`)** (phases, taper and post-race weeks; hard days become threshold, VO2max, tempo, hills or a due test)
+- [x] **Missed-Run Question & Fixed Days (`backend/plan_history.py`, `frontend/js/daily_plan.js`)** (asks why a planned run was missed; today and tomorrow can stay fixed unless safety changes them)
+- [x] **Likely Weeks (`frontend/js/daily_plan.js`)** (a range beyond 14 days, with the race need marked)
+- [x] **Risk Tolerance Preview (`frontend/js/risk_settings.js`, `POST /api/plan-preview`)** (next 7 days, peak week and longest run at an unsaved level)
+
+Removed: the rolling horizon optimizer, weekly target allocation, scheduled recovery periods, the plateau notice, build rate and starting volume settings, the compliance mileage hold, and automatic pin shifts, medium-long and back-to-back runs. Older sections below describe these as they were built.
 
 ## Core Engine & Physiology
 - [x] Banister EWMA Systemic Load (CTL/ATL/TSB) with customizable $\tau_1, \tau_2$ and Dynamic EWMA Seeding from initial data window (v1.4)

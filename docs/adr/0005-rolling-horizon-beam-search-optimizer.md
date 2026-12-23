@@ -1,6 +1,6 @@
 # ADR-0005: Chained 7-Day Beam-Search MPC Rolling Horizon Optimizer
 
-- **Status:** Accepted
+- **Status:** Superseded by ADR-0012
 - **Date:** 2026-12-21
 - **Related:** ADR-0003 (True Hadley WBGT Heat Model), ADR-0004 (Probabilistic Injury-Risk Model)
 

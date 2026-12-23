@@ -3,7 +3,6 @@ import json
 from datetime import date, timedelta
 
 from backend import weather
-from backend.periodization import _weather_for_horizon_day, _weather_for_sim_day
 
 
 class _FakeResp:
@@ -87,93 +86,3 @@ def test_fetch_open_meteo_7d_and_cache_refresh(monkeypatch):
     assert len(captured_urls) == 1  # served from cache
     assert all(d["force_hr_fallback"] is True for d in res_low_thr["forecast_7d"])
     assert res_low_thr["forecast_5d"] == res_low_thr["forecast_7d"][:5]
-
-
-def test_weather_for_horizon_day_acsm_wbgt_and_legacy_levels():
-    today = date(2026, 7, 1)
-    w_info = {
-        "temp_c": 19.0,
-        "dew_point_c": 10.0,
-        "forecast_7d": [
-            {
-                "date": today.isoformat(),
-                "temp_c": 19.0,
-                "dew_point_c": 10.0,
-                "wbgt_c": 16.2,
-                "wbgt_band": "GREEN",
-                "pace_penalty_pct": 0.0,
-                "force_hr_fallback": False,
-                "level": "GREEN",
-            },
-            {
-                "date": (today + timedelta(days=1)).isoformat(),
-                "temp_c": 31.0,
-                "dew_point_c": 22.0,
-                "wbgt_c": 27.6,
-                "wbgt_band": "RED",
-                "pace_penalty_pct": 8.4,
-                "force_hr_fallback": True,
-                "level": "RED",
-                "is_heavy_rain_or_storm": True,
-                "is_strong_wind": True,
-                "precip_mm": 9.0,
-                "precip_prob": 90.0,
-                "wind_kph": 34.0,
-                "weather_code": 95,
-            },
-            {
-                "date": (today + timedelta(days=2)).isoformat(),
-                "temp_c": 18.0,
-                "dew_point_c": 10.0,
-                "wbgt_c": 15.6,
-                "wbgt_band": "GREEN",
-                "pace_penalty_pct": 0.0,
-                "force_hr_fallback": False,
-                "level": "GREEN",
-            },
-            {
-                "date": (today + timedelta(days=6)).isoformat(),
-                "temp_c": 26.0,
-                "dew_point_c": 18.0,
-                "wbgt_c": 23.0,
-                "wbgt_band": "YELLOW",
-                "pace_penalty_pct": 3.1,
-                "force_hr_fallback": False,
-                "level": "YELLOW",
-            },
-        ],
-    }
-    d1 = _weather_for_horizon_day(w_info, today + timedelta(days=1))
-    assert d1 is not None
-    assert d1["wbgt_c"] == 27.6
-    assert d1["wbgt_band"] == "RED"
-    assert d1["pace_penalty_pct"] == 8.4
-    assert d1["force_hr_fallback"] is True
-    assert d1["cooler_day_ahead"] is True
-    assert d1["is_heavy_rain_or_storm"] is True
-    assert d1["is_strong_wind"] is True
-
-    d6 = _weather_for_sim_day(w_info, today + timedelta(days=6))
-    assert d6 is not None
-    assert d6["wbgt_band"] == "YELLOW"
-    assert d6["wbgt_c"] == 23.0
-
-    # Legacy forecast_5d fixture without wbgt_c/wbgt_band preserves EXTREME level & populates WBGT
-    legacy = {
-        "forecast_5d": [
-            {"date": today.isoformat(), "temp_c": 32.0, "dew_point_c": 18.0, "heat_sum_c": 50.0, "level": "EXTREME"},
-            {"date": (today + timedelta(days=1)).isoformat(), "temp_c": 19.0, "dew_point_c": 10.0, "heat_sum_c": 29.0, "level": "COOL"},
-        ]
-    }
-    ld0 = _weather_for_horizon_day(legacy, today)
-    assert ld0 is not None
-    assert ld0["level"] == "EXTREME"
-    assert ld0["wbgt_c"] > 20.0
-    assert ld0["cooler_day_ahead"] is True
-
-    # fallback_top_level works when forecast list does not contain target day
-    top_only = {"temp_c": 28.0, "dew_point_c": 20.0}
-    assert _weather_for_horizon_day(top_only, today, fallback_top_level=False) is None
-    fb = _weather_for_horizon_day(top_only, today, fallback_top_level=True)
-    assert fb is not None
-    assert fb["wbgt_c"] > 22.0

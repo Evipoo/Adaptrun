@@ -296,7 +296,6 @@ export function renderMacroChart(data, onInspectWeek) {
   const phaseColors = {
     Build: "#6e854c",
     Peak: "#89b87a",
-    Deload: "#4b5a36",
     Taper: "#d4a359",
     Race: "#b89bbd",
     Recovery: "#354025",
@@ -328,14 +327,13 @@ export function renderMacroChart(data, onInspectWeek) {
 
   const macroDatasets = [{
     type: "bar",
-    label: "Target Volume (km)",
+    label: "Likely Volume (km)",
     yAxisID: "y",
     data: pWeeks.map(w => w.target_km),
     backgroundColor: pWeeks.map(w =>
       w.phase.includes("Race Week") ? phaseColors.Race :
       w.phase.includes("Taper") ? phaseColors.Taper :
       w.phase.includes("Recovery") ? phaseColors.Recovery :
-      w.is_deload ? phaseColors.Deload :
       w.phase.includes("Peak") ? phaseColors.Peak : phaseColors.Build
     ),
     borderRadius: 5,

@@ -167,15 +167,28 @@ export function toDayRow(d, weatherByDate) {
     isRest,
     typeClass: dayTypeClass(d),
     badgeClass: calBadgeClass(d.workout_type),
-    badgeLabel: isDone ? "DONE" : calShortType(d.workout_type),
-    title: d.title || "",
+    badgeLabel: isDone ? "DONE" : dayLabel(d),
+    title: plainTitle(d),
     km: d.estimated_km,
     duration: d.duration_fmt,
     race: race ? { name: race.name, priority: race.priority } : null,
     swapped: !!d.is_date_override,
-    shifted: !!d.horizon_shifted,
+    exact: d.is_exact,
     weather: weatherFlag(weatherByDate[d.date]),
   };
+}
+
+// The watch title ends in the distance, which the calendar already shows beside it.
+const plainTitle = d => String(d.title || "").replace(/ [\d.]+ km$/, "");
+
+// Beyond the 14 planned days only the kind of day is known, not which hard session it is.
+function dayLabel(d) {
+  return !d.is_exact && d.workout_type === "THRESHOLD" ? "HARD" : calShortType(d.workout_type);
+}
+
+// Weeks beyond the 14 planned days are a likely range, not a distance.
+function weekKm(wk) {
+  return wk.low_km != null && wk.low_km !== wk.estimated_total_km ? `${wk.low_km}–${wk.estimated_total_km}` : wk.estimated_total_km;
 }
 
 function toWeekRow(wk) {
@@ -188,7 +201,7 @@ function toWeekRow(wk) {
     isCurrent: !!wk.is_current_week,
     isPast: !!wk.is_past_week,
     phase: wk.phase || "",
-    km: wk.estimated_total_km,
+    km: weekKm(wk),
     time: wk.estimated_time_fmt,
     actual: !!wk.is_past_week,
     runs: wk.run_days_count,
@@ -249,10 +262,9 @@ function renderDayRowHtml(r, expanded, detailHtml) {
   const markers = [
     r.race ? `<span class="badge purple">${escHtml(r.race.priority)}-Race: ${escHtml(r.race.name)}</span>` : "",
     r.swapped ? `<span class="badge amber cal-row-mark">SWAPPED</span>` : "",
-    r.shifted ? `<span class="badge amber cal-row-mark">SHIFTED</span>` : "",
     r.weather ? `<span class="badge ${r.weather.severe ? "red" : "amber"} cal-row-mark cal-row-weather" title="${escHtml(r.weather.label)}">${escHtml(r.weather.label)}</span>` : "",
   ].join("");
-  const metrics = r.isRest
+  const metrics = r.isRest || !r.exact
     ? ""
     : `<span class="cal-row-metrics"><span class="cal-row-km">${escHtml(r.km)} km</span><span class="cal-row-dur">${escHtml(r.duration)}</span></span>`;
   return `
@@ -474,7 +486,7 @@ export function renderCalendar(cal) {
     const wkTag = wk.is_current_week
       ? `<span class="badge blue">THIS WEEK</span>`
       : (wk.is_past_week ? `<span class="badge green">LAST WEEK</span>` : `<span class="badge purple">W+${wk.week_index}</span>`);
-    const targetLine = wk.target_km ? `Target: ${wk.target_km} km` : "Logged totals";
+    const targetLine = wk.is_past_week ? "Logged totals" : (wk.is_exact ? "Planned day by day" : "Likely range");
     const vertLine = wk.target_vert_m ? ` &bull; +${wk.target_vert_m}m` : "";
     const doneLine = (wk.is_current_week && wk.completed_km > 0)
       ? `<div class="kpi-sub" style="color:var(--green);font-weight:600;">Done: ${wk.completed_km} km</div>`
@@ -489,7 +501,7 @@ export function renderCalendar(cal) {
           </div>
           <div style="font-size:0.74rem;color:var(--text-soft);font-weight:700;margin-bottom:6px;">${escHtml(wk.phase)}</div>
           <div class="cal-wk-metrics">
-            <div class="cal-wk-stat"><div class="val">${wk.estimated_total_km} km</div><div class="lbl">${wk.is_past_week ? "Actual" : "Est."} Dist</div></div>
+            <div class="cal-wk-stat"><div class="val">${weekKm(wk)} km</div><div class="lbl">${wk.is_past_week ? "Actual" : "Est."} Dist</div></div>
             <div class="cal-wk-stat"><div class="val">${escHtml(wk.estimated_time_fmt)}</div><div class="lbl">${wk.is_past_week ? "Actual" : "Est."} Time</div></div>
           </div>
         </div>
@@ -515,8 +527,9 @@ export function renderCalendar(cal) {
       if (state.selectedCalDate === d.date) clsParts.push("selected");
 
       const bCls = calBadgeClass(d.workout_type);
-      const shortLbl = calShortType(d.workout_type);
-      const metricsHtml = d.workout_type === "REST"
+      const metricsHtml = !d.is_exact
+        ? ""
+        : d.workout_type === "REST"
         ? `<div class="cal-day-metrics"><span class="time-chip">Rest &bull; 0 km</span></div>`
         : `<div class="cal-day-metrics"><span>${d.estimated_km} km</span><span class="time-chip">&bull; ${escHtml(d.duration_fmt)}</span></div>`;
       const raceChip = (d.races && d.races.length)
@@ -525,10 +538,7 @@ export function renderCalendar(cal) {
       const swapChip = d.is_date_override
         ? `<span class="badge amber" style="font-size:0.62rem;padding:1px 5px;">SWAPPED</span>`
         : "";
-      const shiftChip = d.horizon_shifted
-        ? `<span class="badge amber" style="font-size:0.62rem;padding:1px 5px;">SHIFTED</span>`
-        : "";
-      const doneTag = d.workout_type === "COMPLETED_RUN" ? "DONE" : shortLbl;
+      const doneTag = d.workout_type === "COMPLETED_RUN" ? "DONE" : dayLabel(d);
 
       return `
         <div class="${clsParts.join(" ")}" data-cal-date="${escHtml(d.date)}">
@@ -537,7 +547,7 @@ export function renderCalendar(cal) {
               <strong><span class="cal-dow-mobile">${escHtml(d.weekday)}</span>${escHtml(d.date.slice(5))}</strong>
               <span class="badge ${bCls}">${d.is_today ? "TODAY • " : ""}${escHtml(doneTag)}</span>
             </div>
-            <div class="cal-day-title" style="margin-top:5px;">${escHtml(d.title)} ${swapChip} ${shiftChip}</div>
+            <div class="cal-day-title" style="margin-top:5px;">${escHtml(plainTitle(d))} ${swapChip}</div>
             ${raceChip}
           </div>
           <div>
@@ -571,20 +581,20 @@ export function calendarDayDetailHtml(day, { inline = false } = {}) {
     ? `<button type="button" class="secondary sm" data-fill-swap="${escHtml(day.date)}">Use in Swap</button>`
     : "";
   const closeBtn = inline ? "" : `<button type="button" class="secondary sm" onclick="closeCalendarDayDetail()">Close</button>`;
-  const shiftBadge = day.horizon_shifted ? `<span class="badge amber">SHIFTED</span>` : "";
+  const sizeBadge = day.is_exact
+    ? `<span class="badge blue">${day.estimated_km} km &bull; ${escHtml(day.duration_fmt)} &bull; ~${day.estimated_tss} TSS</span>`
+    : "";
   const heading = inline
     ? `<div class="cal-row-detail-head">
          <span class="badge ${bCls}">${escHtml(day.workout_type)}</span>
-         ${shiftBadge}
-         <span class="badge blue">${day.estimated_km} km &bull; ${escHtml(day.duration_fmt)} &bull; ~${day.estimated_tss} TSS</span>
+         ${sizeBadge}
          ${swapActionBtn}
        </div>`
     : `<h3>
       <span>${escHtml(day.weekday)} ${escHtml(day.date)} &mdash; ${escHtml(day.title)}</span>
       <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
         <span class="badge ${bCls}">${escHtml(day.workout_type)}</span>
-        ${shiftBadge}
-        <span class="badge blue">${day.estimated_km} km &bull; ${escHtml(day.duration_fmt)} &bull; ~${day.estimated_tss} TSS</span>
+        ${sizeBadge}
         ${swapActionBtn}
         ${closeBtn}
       </div>
@@ -593,7 +603,7 @@ export function calendarDayDetailHtml(day, { inline = false } = {}) {
     ${heading}
     <p style="margin:0 0 6px;">${escHtml(day.summary)}</p>
     ${stepBarHtml}
-    <div class="kpi-sub">${escHtml(day.shift_reason || day.note || "")}${day.logged_today_km ? ` &bull; Logged today: ${day.logged_today_km} km (${day.logged_today_min}m)` : ""}</div>
+    <div class="kpi-sub">${escHtml(day.note || "")}${day.logged_today_km ? ` &bull; Logged today: ${day.logged_today_km} km (${day.logged_today_min}m)` : ""}</div>
     ${day.rep_debrief ? renderRepDebriefBox(day.rep_debrief, day.date || "", null, { compact: true }) : ""}
     ${syntaxHtml}
   `;

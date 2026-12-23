@@ -43,7 +43,6 @@ from backend.intervals_client import (
 from backend.models import ActivityIn, PrescriptionRecord, RaceGoal, SanitizedActivity, WellnessDay
 from backend.physiology import estimate_lthr_and_zones, evaluate_workout_compliance
 from backend.planner import build_structured_workout
-from backend.selector import compute_athlete_state_vector, select_optimal_workout
 from backend.weather import compute_wbgt_shade_c
 
 
@@ -470,99 +469,6 @@ def test_intervals_parsers_backfill_put_zones_and_sqlite_crud(tmp_path):
     assert requests_sent[1][2]["max_hr"] == 202
 
 
-def test_calibration_prompts_workouts_selection_and_auto_detection():
-    today = date(2026, 6, 3)  # Wednesday
-    cfg = EngineConfig(max_hr_default=195, resting_hr_default=48)
-    zones_stale = estimate_lthr_and_zones([], [], cfg)
-    zones_stale.update({
-        "lt1_bpm": 150,
-        "lt2_bpm": 175,
-        "lthr_bpm": 175,
-        "lt2_is_stale": True,
-        "lt2_anchor_age_days": 110,
-        "lt1_is_lower_bound": False,
-        "lt1_unbracketed_span_days": 0,
-    })
-    green_metrics = {"state_tag": "NORMAL", "rtr_gate_active": False, "post_race_recovery_active": False}
-    green_adapt = {"severity": 0, "status": "READY"}
-
-    # Prompt triggers LTHR_30M on GREEN readiness in Build phase
-    prompt = evaluate_calibration_test_prompt(zones_stale, green_metrics, green_adapt, {"active_phase": "Build"}, [], cfg, today=today)
-    assert prompt["available"] is True
-    assert prompt["status"] == "PROMPT"
-    assert prompt["test_type"] == "LTHR_30M"
-
-    # Blocked in Taper / Deload / AMBER+ severity / upcoming A race <= 14d
-    for bad_phase, bad_sev, near_races in [
-        ("Taper", 0, []),
-        ("Deload", 0, []),
-        ("Build", 1, []),
-        ("Build", 0, [RaceGoal(race_id="rA", name="10K", race_date=today + timedelta(days=10), distance_km=10.0, priority="A")]),
-    ]:
-        gated = evaluate_calibration_test_prompt(zones_stale, green_metrics, {"severity": bad_sev, "status": "READY"}, {"active_phase": bad_phase}, near_races, cfg, today=today)
-        assert gated["status"] == "GATED"
-
-    # Scheduled override integrates with workout selector, planner syntax, and compliance
-    cfg.scheduled_calibration_test = normalize_scheduled_calibration_test({"test_type": "LTHR_30M", "scheduled_date": today.isoformat()})
-    sched_p = evaluate_calibration_test_prompt(zones_stale, green_metrics, green_adapt, {"active_phase": "Build"}, [], cfg, today=today)
-    assert sched_p["status"] == "SCHEDULED"
-
-    today_m = {
-        "day": today, "date": today.isoformat(), "ctl": 50.0, "atl": 48.0, "tsb": 2.0,
-        "hrv_z": 0.2, "hrv_cv": 3.0, "hrv_cv_pct": 3.0, "rhr_z": 0.0, "sleep_hours": 7.6,
-        "sys_acwr": 1.0, "mech_acwr": 1.0, "vert_acwr": 1.0, "loss_acwr": 1.0,
-        "state_tag": "NORMAL", "rtr_gate_active": False, "post_race_recovery_active": False,
-        "rhr": 48.0, "rolling_4w_km": 45.0,
-    }
-    state_vec = compute_athlete_state_vector(today, [today_m], [], zones_stale, cfg)
-    sel = select_optimal_workout(today, state_vec, today_m, [today_m], zones_stale, cfg, races=[])
-    assert sel["adapted_type"] == "CALIBRATION_LTHR_30M"
-    assert sel["selection_rationale"]["selected_type"] == "CALIBRATION_LTHR_30M"
-
-    # Safety check: suppressed HRV overrides scheduled hard LTHR calibration test cleanly
-    amber_m = {**today_m, "hrv_z": -1.5}
-    amber_vec = compute_athlete_state_vector(today, [amber_m], [], zones_stale, cfg)
-    sel_amber = select_optimal_workout(today, amber_vec, amber_m, [amber_m], zones_stale, cfg, races=[])
-    assert sel_amber["adapted_type"] != "CALIBRATION_LTHR_30M"
-
-    wo_lthr = build_structured_workout("CALIBRATION_LTHR_30M", zones_stale)
-    wo_aet = build_structured_workout("CALIBRATION_AET_60M", zones_stale)
-    assert "30m LTHR" in wo_lthr["title"] and "30m" in wo_lthr["intervals_icu_syntax"]
-    assert "60m AeT" in wo_aet["title"] and "60m" in wo_aet["intervals_icu_syntax"]
-
-    comp = evaluate_workout_compliance(
-        PrescriptionRecord(
-            day=today,
-            workout_type="CALIBRATION_LTHR_30M",
-            title="30m LTHR Calibration Test",
-            target_duration_min=55,
-            target_zone="Z4",
-            target_quality_min=30.0,
-        ),
-        [_san_run("cal_done", today, duration_min=52.0, distance_km=10.5, avg_hr=168.0, is_interval=True, name="[AdaptRun] 30m LTHR Calibration Test")],
-        zones_info=zones_stale,
-    )
-    assert comp["compliance_score"] >= 90
-
-    # Auto-detection: 15m warmup @ 135 bpm, then 30m max block (10m @ 166 bpm + 20m @ 178 bpm), then 5m @ 130 bpm
-    t_test = list(range(0, 3000, 5))
-    hr_test = []
-    for ts in t_test:
-        if ts < 900:
-            hr_test.append(135.0)
-        elif ts < 1500:
-            hr_test.append(166.0)
-        elif ts < 2700:
-            hr_test.append(178.0)
-        else:
-            hr_test.append(130.0)
-    cal_act = _san_run("cal_auto_1", today, duration_min=50.0, distance_km=11.0, avg_hr=158.0, is_interval=True, name="[AdaptRun] 30m LTHR Calibration Test")
-    detected = detect_completed_calibration_tests([cal_act], {"cal_auto_1": {"time": t_test, "heartrate": hr_test}})
-    assert len(detected) == 1
-    assert detected[0]["test_type"] == "LTHR_30M"
-    assert detected[0]["lt2_bpm"] == 178
-
-
 def test_api_zone_governance_sync_preservation_and_frontend_wiring(monkeypatch):
     with tempfile.TemporaryDirectory() as tmpdir:
         test_db = os.path.join(tmpdir, "zones_api.db")
@@ -983,3 +889,78 @@ def test_stream_hr_curve_fallbacks_priority_and_focus_backfill(tmp_path):
         with sched_mod._SCHEDULER_LOCK:
             sched_mod._last_focus_sync_ts = None
             sched_mod._focus_sync_in_progress = False
+
+
+def test_calibration_prompts_workouts_selection_and_auto_detection():
+    today = date(2026, 6, 3)  # Wednesday
+    cfg = EngineConfig(max_hr_default=195, resting_hr_default=48)
+    zones_stale = estimate_lthr_and_zones([], [], cfg)
+    zones_stale.update({
+        "lt1_bpm": 150,
+        "lt2_bpm": 175,
+        "lthr_bpm": 175,
+        "lt2_is_stale": True,
+        "lt2_anchor_age_days": 110,
+        "lt1_is_lower_bound": False,
+        "lt1_unbracketed_span_days": 0,
+    })
+    green_metrics = {"state_tag": "NORMAL", "rtr_gate_active": False, "post_race_recovery_active": False}
+    green_adapt = {"severity": 0, "status": "READY"}
+
+    # Prompt triggers LTHR_30M on GREEN readiness in Build phase
+    prompt = evaluate_calibration_test_prompt(zones_stale, green_metrics, green_adapt, {"active_phase": "Build"}, [], cfg, today=today)
+    assert prompt["available"] is True
+    assert prompt["status"] == "PROMPT"
+    assert prompt["test_type"] == "LTHR_30M"
+
+    # Blocked in Taper / Deload / AMBER+ severity / upcoming A race <= 14d
+    for bad_phase, bad_sev, near_races in [
+        ("Taper", 0, []),
+        ("Deload", 0, []),
+        ("Build", 1, []),
+        ("Build", 0, [RaceGoal(race_id="rA", name="10K", race_date=today + timedelta(days=10), distance_km=10.0, priority="A")]),
+    ]:
+        gated = evaluate_calibration_test_prompt(zones_stale, green_metrics, {"severity": bad_sev, "status": "READY"}, {"active_phase": bad_phase}, near_races, cfg, today=today)
+        assert gated["status"] == "GATED"
+
+    # Scheduled override integrates with workout selector, planner syntax, and compliance
+    cfg.scheduled_calibration_test = normalize_scheduled_calibration_test({"test_type": "LTHR_30M", "scheduled_date": today.isoformat()})
+    sched_p = evaluate_calibration_test_prompt(zones_stale, green_metrics, green_adapt, {"active_phase": "Build"}, [], cfg, today=today)
+    assert sched_p["status"] == "SCHEDULED"
+
+    wo_lthr = build_structured_workout("CALIBRATION_LTHR_30M", zones_stale)
+    wo_aet = build_structured_workout("CALIBRATION_AET_60M", zones_stale)
+    assert "30m LTHR" in wo_lthr["title"] and "30m" in wo_lthr["intervals_icu_syntax"]
+    assert "60m AeT" in wo_aet["title"] and "60m" in wo_aet["intervals_icu_syntax"]
+
+    comp = evaluate_workout_compliance(
+        PrescriptionRecord(
+            day=today,
+            workout_type="CALIBRATION_LTHR_30M",
+            title="30m LTHR Calibration Test",
+            target_duration_min=55,
+            target_zone="Z4",
+            target_quality_min=30.0,
+        ),
+        [_san_run("cal_done", today, duration_min=52.0, distance_km=10.5, avg_hr=168.0, is_interval=True, name="[AdaptRun] 30m LTHR Calibration Test")],
+        zones_info=zones_stale,
+    )
+    assert comp["compliance_score"] >= 90
+
+    # Auto-detection: 15m warmup @ 135 bpm, then 30m max block (10m @ 166 bpm + 20m @ 178 bpm), then 5m @ 130 bpm
+    t_test = list(range(0, 3000, 5))
+    hr_test = []
+    for ts in t_test:
+        if ts < 900:
+            hr_test.append(135.0)
+        elif ts < 1500:
+            hr_test.append(166.0)
+        elif ts < 2700:
+            hr_test.append(178.0)
+        else:
+            hr_test.append(130.0)
+    cal_act = _san_run("cal_auto_1", today, duration_min=50.0, distance_km=11.0, avg_hr=158.0, is_interval=True, name="[AdaptRun] 30m LTHR Calibration Test")
+    detected = detect_completed_calibration_tests([cal_act], {"cal_auto_1": {"time": t_test, "heartrate": hr_test}})
+    assert len(detected) == 1
+    assert detected[0]["test_type"] == "LTHR_30M"
+    assert detected[0]["lt2_bpm"] == 178

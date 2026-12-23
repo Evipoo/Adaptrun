@@ -13,7 +13,7 @@ from backend.database import (
     load_activities, create_rolling_backup, restore_sqlite_backup,
 )
 from backend.models import ActivityIn, WellnessDay, RaceGoal, PrescriptionRecord
-from backend.periodization import build_race_pacing_plan, build_training_calendar
+from backend.periodization import build_race_pacing_plan
 from backend.physiology import (
     estimate_lthr_and_zones, compute_daily_metrics, compute_shoe_mileage,
     recommend_shoe_for_workout, compute_last_execution_summary,
@@ -21,7 +21,7 @@ from backend.physiology import (
 from backend.planner import build_structured_workout, evaluate_daily_adaptation, parse_workout_steps
 from backend.sanitizer import sanitize_activity
 from backend.scheduler import get_backup_status, send_morning_digest_webhook
-from backend.selector import select_optimal_workout, compute_athlete_state_vector
+from backend.selector import compute_athlete_state_vector
 
 
 def _default_zones():

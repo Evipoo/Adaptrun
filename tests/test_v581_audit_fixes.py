@@ -35,16 +35,7 @@ from backend.intervals_client import (
 )
 from backend.mobility import build_strength_prehab_plan
 from backend.models import ActivityIn, PrescriptionRecord, RaceGoal, WellnessDay
-from backend.periodization import (
-    _is_deload_week,
-    assemble_adaptation_bundle,
-    build_14day_schedule,
-    build_periodization_plan,
-    build_race_pacing_plan,
-    build_training_calendar,
-    last_week_supports_build_step,
-    robust_build_anchor_km,
-)
+from backend.periodization import build_race_pacing_plan
 from backend.physiology import (
     compute_daily_metrics,
     compute_weekly_review,
@@ -173,39 +164,6 @@ def test_v581_cadence_lock_guards_compliance_tiz_selector_and_ef():
     clean_san = sanitize_activity(clean_run, cfg, threshold_pace_sec_km=255.0)
     m_ef = compute_daily_metrics([WellnessDay(day=d0)], [clean_san], cfg, zones_info=zones, today_ref=d0)
     assert m_ef[-1]["efficiency_factor"] is not None and m_ef[-1]["efficiency_factor"] > 1.0
-
-
-def test_v581_layoff_zero_km_week_not_deload_and_same_week_post_race():
-    # 0 km layoff week must NOT be classified as a planned deload or rebounded to pre-layoff volume
-    wks = [45.0, 48.0, 50.0, 0.0]
-    assert _is_deload_week(wks, 3) is False
-    mon = date(2026, 6, 1)
-    dm_layoff = []
-    for w_idx, km in enumerate(wks):
-        w_start = mon - timedelta(weeks=4 - w_idx)
-        for d_off in range(7):
-            dm_layoff.append({"date": (w_start + timedelta(days=d_off)).isoformat(), "run_km": km / 7.0})
-    assert last_week_supports_build_step(dm_layoff, mon) is False
-    assert robust_build_anchor_km(dm_layoff, mon) is None
-
-    # Same-week past A-race (Mon-Sun) must transition Week 0 to Post-Race Recovery
-    today = date(2026, 6, 4)  # Thursday
-    tuesday_race = RaceGoal(
-        race_id="past_a",
-        name="Tuesday Marathon",
-        race_date=date(2026, 6, 2),
-        distance_km=42.2,
-        priority="A",
-    )
-    plan = build_periodization_plan([tuesday_race], horizon_weeks=8, today=today)
-    assert plan["active_phase"] == "Post-Race Recovery"
-    assert plan["weeks"][0]["phase"] == "Post-Race Recovery"
-
-    # Half marathon threshold lowered to 21.0 km
-    zones = estimate_lthr_and_zones([], [], EngineConfig())
-    hm_race = RaceGoal(race_id="hm21", name="City 21K", race_date=today + timedelta(days=30), distance_km=21.0, priority="A")
-    pacing = build_race_pacing_plan(hm_race, None, zones)
-    assert pacing is not None and pacing["first_half"]["hr_ceiling_bpm"] < zones["lthr_bpm"]
 
 
 def test_v581_backtester_final_day_and_strength_prehab_pin_guards():
@@ -404,43 +362,6 @@ def test_v581_config_reset_and_webhook_header_sanitization():
     captured_reqs[0].headers["Title"].encode("latin-1")
 
 
-def test_v581_weather_coord_timezone_and_future_tag_isolation():
-    clear_weather_cache()
-    # Open-Meteo coordinate timezone is a different calendar date than host date.today()
-    coord_date = "2099-01-02"
-    payload = {
-        "current": {"time": f"{coord_date}T05:30", "temperature_2m": 20.0, "dew_point_2m": 12.0, "relative_humidity_2m": 60.0},
-        "hourly": {
-            "time": [f"{coord_date}T06:00", f"{coord_date}T07:00"],
-            "temperature_2m": [24.0, 26.0],
-            "dew_point_2m": [15.0, 15.0],
-            "relative_humidity_2m": [65.0, 60.0],
-        },
-    }
-    class _FakeMeteo:
-        def __enter__(self): return self
-        def __exit__(self, *a): return False
-        def read(self): return json.dumps(payload).encode("utf-8")
-
-    with patch("urllib.request.urlopen", return_value=_FakeMeteo()):
-        w = fetch_open_meteo_weather(35.0, 139.0, preferred_run_hour=6)
-    assert w is not None and w["temp_c"] == 24.0 and len(w["forecast_5d"]) >= 1
-
-    # Future state_tag row (next week TRAVEL) must not hijack today's adaptation in assemble_adaptation_bundle
-    cfg = EngineConfig()
-    today = date(2026, 6, 1)
-    well = [WellnessDay(day=today, hrv_rmssd=65.0, rhr=48.0, sleep_hours=7.6, state_tag="NORMAL"),
-            WellnessDay(day=today + timedelta(days=5), state_tag="TRAVEL")]
-    zones = estimate_lthr_and_zones([], well, cfg)
-    metrics = compute_daily_metrics(well, [], cfg, zones_info=zones, extend_to_today=True, today_ref=today)
-    bundle = assemble_adaptation_bundle(
-        today=today, sanitized=[], metrics=metrics, zones=zones, deload={"recommended": False},
-        races=[], adherence={"compliance_throttle": False, "volume_scale": 1.0}, cfg_snap=cfg,
-    )
-    assert bundle["adaptation"]["date"] == today.isoformat()
-    assert bundle["adaptation"]["status"] != "STATE_TAG_OVERRIDE"
-
-
 def test_v581_frontend_wiring_and_version():
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     fe = os.path.join(base_dir, "frontend")
@@ -462,3 +383,26 @@ def test_v581_frontend_wiring_and_version():
     assert "calReqSeq" in cal_js
     assert "Failed to save modality preference" in app_js
     assert "locked_prescription" in app_js
+
+
+def test_v581_weather_coord_timezone_and_future_tag_isolation():
+    clear_weather_cache()
+    # Open-Meteo coordinate timezone is a different calendar date than host date.today()
+    coord_date = "2099-01-02"
+    payload = {
+        "current": {"time": f"{coord_date}T05:30", "temperature_2m": 20.0, "dew_point_2m": 12.0, "relative_humidity_2m": 60.0},
+        "hourly": {
+            "time": [f"{coord_date}T06:00", f"{coord_date}T07:00"],
+            "temperature_2m": [24.0, 26.0],
+            "dew_point_2m": [15.0, 15.0],
+            "relative_humidity_2m": [65.0, 60.0],
+        },
+    }
+    class _FakeMeteo:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return json.dumps(payload).encode("utf-8")
+
+    with patch("urllib.request.urlopen", return_value=_FakeMeteo()):
+        w = fetch_open_meteo_weather(35.0, 139.0, preferred_run_hour=6)
+    assert w is not None and w["temp_c"] == 24.0 and len(w["forecast_5d"]) >= 1

@@ -1,11 +1,11 @@
-"""Replays logged training through the current engine and the daily allowance plan, side by side.
+"""Replays logged training through the plan, one morning at a time, and checks its limits.
 
 Usage:
     python -m research.replay_daily_plan activities.json wellness.json [--races events.json]
         [--start 2026-05-01] [--end 2026-12-22] [--jobs 4]
 
-Each morning both engines see only what was logged before that day, and the athlete then does what was
-actually logged. This checks behaviour; it cannot show what either engine would have done to injuries.
+Each morning the plan sees only what was logged before that day, and the athlete then does what was
+actually logged. This checks behaviour; it cannot show what the plan would have done to injuries.
 Two things are not reconstructed: settings are the defaults, and the races are today's list.
 
 The inputs are raw Intervals.icu API responses. They are personal data: keep them outside the repository.
@@ -18,16 +18,18 @@ import json
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from datetime import date, timedelta
+from typing import List, Optional, Sequence
 
-from backend.config import EngineConfig
-from backend.daily_plan import build_daily_plan
+from backend.config import EngineConfig, resolve_day_constraint
+from backend.daily_plan import MAX_WEEK_SHARE, build_daily_plan
 from backend.intervals_client import IntervalsClient, parse_intervals_activity, parse_intervals_wellness_row
-from backend.periodization import assemble_adaptation_bundle
-from backend.physiology import (
-    compute_adaptive_deload_status, compute_adherence_profile, compute_daily_metrics, estimate_lthr_and_zones,
-)
+from backend.long_run import STEP_MULT
+from backend.physiology import compute_daily_metrics, estimate_lthr_and_zones
 from backend.sanitizer import sanitize_activity
-from backend.shadow_plan import current_engine_day, plan_problems
+from backend.season import build_season
+
+SAFETY_CODES = {"RISK", "REST_SAFETY", "SINGLE_RUN", "STRAIN", "COMEBACK", "MEDICAL", "DAY_LIMIT", "WEEK_LIMIT",
+                "RACE_RECOVERY", "DONE"}
 
 
 def load(activities: str, wellness: str, events: str | None, cfg: EngineConfig):
@@ -46,6 +48,42 @@ def load(activities: str, wellness: str, events: str | None, cfg: EngineConfig):
     return acts, [w for w in well if w.day >= first], races
 
 
+def plan_problems(plan: dict, metrics: Sequence[dict], cfg: EngineConfig, previous: Optional[dict]) -> List[str]:
+    """Limits the plan broke, judged from one day's plan and the one before it."""
+    out = []
+    start = date.fromisoformat(plan["date"])
+    runs = {date.fromisoformat(str(m["date"])[:10]): float(m.get("run_km") or 0.0) for m in metrics}
+    minutes = {}
+    for item in plan["days"]:
+        day = date.fromisoformat(item["date"])
+        monday = day - timedelta(days=day.weekday())
+        minutes[monday] = minutes.get(monday, 0) + item["minutes"]
+        if item["kind"] in ("REST", "DONE", "RACE"):
+            continue
+        rule = resolve_day_constraint(cfg, day)
+        if rule["role"] == "UNAVAILABLE" or item["minutes"] > int(rule["max_duration_min"]):
+            out.append(f"{item['date']}: outside the day's limits")
+        # 30 training days plus a break of up to 27: the window the plan itself may look back over.
+        longest = max((km for d, km in runs.items() if day - timedelta(days=57) <= d < day), default=0.0)
+        if item["km"] > max(5.0, STEP_MULT * longest) + 0.1:
+            out.append(f"{item['date']}: longer than the single-run limit")
+        if item["kind"] == "LONG" and item["km"] > MAX_WEEK_SHARE * plan["allowance"]["weekly_km"] * 1.15:
+            out.append(f"{item['date']}: long run above 45% of the week")
+        runs[day] = item["km"]
+    if cfg.max_weekly_run_hours:
+        full_weeks = [m for d, m in minutes.items() if d > start]
+        if any(m > cfg.max_weekly_run_hours * 60.0 + 1 for m in full_weeks):
+            out.append("a week above the weekly hours limit")
+    if previous and cfg.plan_keep_two_days_fixed and date.fromisoformat(previous["date"]) == start - timedelta(days=1):
+        old, now = previous["days"][1], plan["days"][0]
+        # A new easy pace changes the minutes of an unchanged distance, and rounding the reverse.
+        same_size = abs(old["minutes"] - now["minutes"]) <= 1 or abs(old["km"] - now["km"]) <= 0.2
+        changed = old["kind"] != now["kind"] or not same_size
+        if changed and now["kind"] != "DONE" and (now["code"] not in SAFETY_CODES or now["km"] > old["km"] + 0.2):
+            out.append(f"{now['date']}: fixed day changed without a safety reason")
+    return out
+
+
 def replay(args, cfg: EngineConfig, start: date, end: date) -> list:
     """One row per day in [start, end]."""
     acts, well, races = load(args.activities, args.wellness, args.races, cfg)
@@ -56,21 +94,15 @@ def replay(args, cfg: EngineConfig, start: date, end: date) -> list:
         days = [w for w in well if w.day <= today]
         zones = estimate_lthr_and_zones(known, days, cfg)
         metrics = compute_daily_metrics(days, known, cfg, zones_info=zones, extend_to_today=True, races=races, today_ref=today)
-        bundle = assemble_adaptation_bundle(
-            today, known, metrics, zones, compute_adaptive_deload_status(metrics, cfg), races,
-            compute_adherence_profile(metrics, known, [], zones, ref_date=today), cfg,
-        )
-        new = build_daily_plan(today, metrics, zones, cfg, races, bundle["periodization"]["weeks"], previous=previous,
-                               outlook=False)
+        season = build_season(races, today, metrics, cfg, zones)
+        plan = build_daily_plan(today, metrics, zones, cfg, races, season["weeks"], previous=previous, outlook=False)
         rows.append({
-            "day": today.isoformat(), "current": current_engine_day(bundle), "new": new["days"][0],
-            "allowance": new["allowance"], "problems": plan_problems(new, metrics, cfg, previous),
+            "day": today.isoformat(), "plan": plan["days"][0],
+            "allowance": plan["allowance"], "problems": plan_problems(plan, metrics, cfg, previous),
             "ran_km": sum(a.distance_km for a in acts if a.activity_date == today and "Run" in a.sport_type),
-            "next_week": (
-                sum(d["est_km"] for d in bundle["precomputed_horizon"]["days"][:7]), sum(d["km"] for d in new["days"][:7]),
-            ),
+            "next_week_km": sum(d["km"] for d in plan["days"][:7]),
         })
-        previous = new
+        previous = plan
     return rows
 
 
@@ -96,20 +128,17 @@ def main() -> int:
         futures = [pool.submit(replay, args, cfg, a, b) for a, b in parts]
         rows = [r for f in futures for r in f.result()]
 
-    print("week        ran  | prescribed each morning | planned for the next 7 days on Monday | allowance")
-    print("                 | current   new           | current   new                         | km/wk  fatigue")
+    print("week        ran  prescribed  next 7 days, seen on Monday  allowance km/wk  fatigue")
     for i in range(0, len(rows), 7):
         wk = rows[i:i + 7]
         a = wk[0]["allowance"]
-        print(f"{wk[0]['day']} {sum(r['ran_km'] for r in wk):5.0f} | {sum(r['current']['km'] for r in wk):7.0f} "
-              f"{sum(r['new']['km'] for r in wk):5.0f}           | {wk[0]['next_week'][0]:7.0f} {wk[0]['next_week'][1]:5.0f}"
-              f"                         | {a['weekly_km']:5.0f}  {a['fatigue_pct']:4.0f}%"
+        print(f"{wk[0]['day']} {sum(r['ran_km'] for r in wk):5.0f} {sum(r['plan']['km'] for r in wk):11.0f} "
+              f"{wk[0]['next_week_km']:28.0f} {a['weekly_km']:16.0f} {a['fatigue_pct']:7.0f}%"
               + (f"  after {a['days_off']} days off" if a["days_off"] >= 3 else ""))
-    print("\nReasons:", dict(Counter(r["new"]["code"] for r in rows).most_common()))
-    print("Rest days: current", sum(r["current"]["type"] == "REST" for r in rows), "new",
-          sum(r["new"]["kind"] == "REST" for r in rows), "of", len(rows))
+    print("\nReasons:", dict(Counter(r["plan"]["code"] for r in rows).most_common()))
+    print("Rest days:", sum(r["plan"]["kind"] == "REST" for r in rows), "of", len(rows))
     problems = [p for r in rows for p in r["problems"]]
-    print(f"Limit breaches in the new plan: {len(problems)}", *sorted(set(problems))[:20], sep="\n  ")
+    print(f"Limit breaches: {len(problems)}", *sorted(set(problems))[:20], sep="\n  ")
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:
             json.dump(rows, fh)

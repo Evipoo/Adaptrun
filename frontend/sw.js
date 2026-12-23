@@ -1,4 +1,4 @@
-const CACHE_NAME = "adaptrun-v5.12.0-daily-plan";
+const CACHE_NAME = "adaptrun-v5.13.0-one-plan";
 const STATIC_ASSETS = [
   "/",
   "/static/styles.css",
@@ -12,7 +12,6 @@ const STATIC_ASSETS = [
   "/static/app.js",
   "/static/js/state.js",
   "/static/js/api.js",
-  "/static/js/recovery.js",
   "/static/js/glossary.js",
   "/static/js/charts.js",
   "/static/js/today.js",
@@ -22,7 +21,7 @@ const STATIC_ASSETS = [
   "/static/js/stretch_diagrams.js",
   "/static/js/stretch_figure.js",
   "/static/js/lab.js",
-  "/static/js/build_recovery.js",
+  "/static/js/risk_settings.js",
   "/static/js/daily_plan.js",
   "/static/js/system.js",
   "/static/icon.svg",

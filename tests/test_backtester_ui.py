@@ -9,10 +9,7 @@ from backend.physiology import (
     compute_daily_metrics, estimate_lthr_and_zones, compute_adaptive_deload_status,
     estimate_threshold_pace_prefit, evaluate_workout_compliance
 )
-from backend.planner import evaluate_daily_adaptation, build_structured_workout
-from backend.periodization import (
-    resolve_planned_workout_for_day, predict_race_times, build_14day_schedule, build_periodization_plan
-)
+from backend.planner import evaluate_daily_adaptation
 from backend.backtester import run_backtest
 from backend.intervals_client import parse_activities_csv, parse_intervals_activity, _convert_gap_to_sec_km, IntervalsClient, _parse_zone_times
 from backend.database import (
@@ -20,6 +17,7 @@ from backend.database import (
     save_settings, load_settings, log_post_run_feedback, save_prescriptions,
     load_prescriptions, save_races, load_races, delete_race, get_conn
 )
+from backend.injury_risk import evaluate_injury_risk
 
 
 def test_full_730d_pipeline_lthr_and_backtester():
@@ -95,111 +93,6 @@ def test_v20_automated_workout_compliance_loop_and_walk_forward():
             os.remove(db_path)
 
 
-def test_v22_and_v30_weekly_schedule_new_archetypes_race_predictor_and_4tab_ui():
-    cfg = EngineConfig()
-    zones = estimate_lthr_and_zones([], [], cfg)
-
-    # 1. Weekly schedule resolution by weekday & phase
-    mon = date(2026, 11, 23)  # Monday (weekday 0)
-    tue = date(2026, 11, 24)  # Tuesday (weekday 1)
-    sat = date(2026, 11, 28)  # Saturday (weekday 5)
-    assert resolve_planned_workout_for_day(mon, "Build", cfg.weekly_schedule) == "EASY_STRIDES"
-    assert resolve_planned_workout_for_day(tue, "Build", cfg.weekly_schedule) == "THRESHOLD"
-    assert resolve_planned_workout_for_day(sat, "Peak / Specific", cfg.weekly_schedule) == "RACE_PACE_LONG"
-
-    # 2. Expanded workout archetypes & valid Intervals.icu syntax
-    for wtype in ("EASY_STRIDES", "TEMPO_Z3", "HILL_REPS", "RACE_PACE_LONG"):
-        wo = build_structured_workout(wtype, zones, "HYBRID", current_ctl=65.0, target_race_distance_km=42.2, macrocycle_phase="Peak / Specific")
-        assert wo["duration_min"] > 0
-        assert len(wo["intervals_icu_syntax"].strip()) > 10
-
-    # 3. Race time predictor across 5k, 10k, 21.1k, 42.2k
-    preds = predict_race_times(cs_pace_sec_km=250.0, d_prime_m=180.0, ctl=65.0)
-    assert [p["event"] for p in preds] == ["5 km", "10 km", "21.1 km (Half)", "42.2 km (Marathon)"]
-    assert preds[0]["pace_sec_km"] < preds[1]["pace_sec_km"] < preds[2]["pace_sec_km"] < preds[3]["pace_sec_km"]
-
-    # 4. Non-mutating modality_override on evaluate_daily_adaptation
-    base_m = {
-        "date": "2026-11-22", "state_tag": "NORMAL", "hrv_z": 0.0, "hrv_cv": 5.0, "rhr_z": 0.0,
-        "sys_acwr": 1.0, "mech_acwr": 1.0, "ctl_ramp_7d": 1.0, "ctl_ramp_exceeded": False,
-        "vol_ramp_exceeded": False, "pa_hr_valid_pct": 2.0, "sleep_hours": 7.5, "ctl": 55.0
-    }
-    ad_hr = evaluate_daily_adaptation(base_m, [base_m], "THRESHOLD", zones, cfg, modality_override="HR_ONLY")
-    assert ad_hr["modality"] == "HR_ONLY"
-    assert cfg.training_modality == "HYBRID"
-
-    # 5. Consolidated 5-tab UI audit
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    with open(os.path.join(base_dir, "frontend", "index.html"), "r", encoding="utf-8") as f:
-        html = f.read()
-    js = _read_frontend_js(base_dir)
-
-    tab_buttons = re.findall(r'class="tab-btn[^"]*"\s+data-tab="([^"]+)"', html)
-    assert tab_buttons == ["today", "calendar", "plan", "mobility", "lab", "system"]
-    assert "GAP &amp; Heat / Dew Point Sandbox" not in html
-
-    defined_funcs = set(re.findall(r"(?:export\s+)?(?:async\s+)?function\s+([a-zA-Z0-9_]+)\s*\(", js))
-    for src in (html, js):
-        for handler in re.findall(r'on(?:click|input|change)="([^"]+)"', src):
-            m = re.match(r"\s*([a-zA-Z0-9_]+)\s*\(", handler)
-            assert m and m.group(1) in defined_funcs, f"Unwired handler: {handler}"
-
-
-def test_v43_backtester_matches_live_readiness_engine():
-    from backend.backtester import evaluate_thresholds
-    from backend.selector import _evaluate_readiness_level
-
-    # Build 35 days of metrics: days 0..29 warmup, days 30..34 test distinct readiness paths
-    base = date(2026, 9, 1)
-    metrics = []
-    for i in range(35):
-        metrics.append({
-            "date": (base + timedelta(days=i)).isoformat(),
-            "state_tag": "NORMAL",
-            "hrv_z": 0.1,
-            "hrv_cv": 5.0,
-            "rhr_z": 0.0,
-            "sleep_hours": 7.5,
-            "sys_acwr": 1.0,
-            "mech_acwr": 1.0,
-            "ctl_ramp_7d": 1.0,
-            "ctl_ramp_exceeded": False,
-            "vol_ramp_exceeded": False,
-            "pa_hr_valid_pct": None,
-            "negative_outcome": False,
-        })
-
-    # Day 30: green (severity 0)
-    # Day 31: sleep deficit 5.0h -> live readiness flags severity=1 (previously ignored by old backtester!)
-    metrics[31]["sleep_hours"] = 5.0
-    metrics[31]["negative_outcome"] = True
-    # Day 32: Acute single-session spike + high monotony -> live readiness flags severity>=1
-    metrics[32]["recent_spike_ratio"] = 1.9
-    metrics[32]["foster_monotony_7d"] = 2.8
-    # Day 33: green
-    # Day 34: HRV Z = -1.4 -> live readiness flags severity=1
-    metrics[34]["hrv_z"] = -1.4
-    metrics[34]["negative_outcome"] = True
-
-    cand_cfg = EngineConfig(
-        hrv_z_downgrade=-1.2, hrv_cv_alert=10.0, rhr_z_alert=1.5, acwr_caution=1.35, acwr_danger=1.50
-    )
-    res = evaluate_thresholds(metrics, -1.2, 10.0, 1.5, 1.35, lead_window_days=1, start_idx=30, end_idx=35)
-    flagged_dates = {ev["date"] for ev in res["sample_flagged_days"]}
-
-    expected_flagged = set()
-    for i in range(30, 35):
-        sev, _, _ = _evaluate_readiness_level(metrics[i], metrics[max(0, i - 2): i + 1], cand_cfg)
-        if sev >= 1:
-            expected_flagged.add(metrics[i]["date"])
-
-    assert flagged_dates == expected_flagged
-    assert metrics[31]["date"] in flagged_dates  # Sleep deficit flagged via unified engine
-    assert metrics[32]["date"] in flagged_dates  # Continuous load risk flagged via unified engine
-    assert metrics[34]["date"] in flagged_dates  # HRV Z flagged via unified engine
-    assert metrics[30]["date"] not in flagged_dates
-
-
 def test_v44_backtester_inherits_live_calibration_config():
     from backend.backtester import evaluate_thresholds
     base = date(2026, 9, 1)
@@ -238,25 +131,6 @@ def test_v54_cream_sage_ui_theme_charts_and_controls():
     assert 'value="SUSTAINED_CLIMB"' in html and 'value="DOWNHILL_CONDITIONING"' in html and 'value="B2B_FATIGUE_RUN"' in html
     # Analytics chart upgrades (corridor plugin + dual-axis vert + index tooltips)
     assert "normalCorridorBand" in js and "yVert" in js and 'mode: "index"' in js
-
-
-def test_v543_calibration_ctl_ramp_persistence_and_panel_ux():
-    # 1. max_ctl_ramp_per_week persists cleanly through export_persisted / apply_persisted
-    cfg = EngineConfig(max_ctl_ramp_per_week=3.5, metabolic_chronic_floor=12.0, mechanical_chronic_floor=12.0)
-    dumped = cfg.export_persisted()
-    assert dumped["max_ctl_ramp_per_week"] == 3.5
-    cfg2 = EngineConfig()
-    cfg2.apply_persisted(dumped)
-    assert cfg2.max_ctl_ramp_per_week == 3.5
-
-    # 2. Redesigned Calibration panel exposes calCtlRamp, progressive-disclosure Advanced block; N=1 apply leaves build rate alone
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    with open(os.path.join(base_dir, "frontend", "index.html"), "r", encoding="utf-8") as f:
-        html = f.read()
-    js = _read_frontend_js(base_dir)
-    assert 'id="calCtlRamp"' in html and 'class="cal-advanced"' in html
-    assert "Heart Rate &amp; Zones" in html and "Build &amp; Recovery" in html
-    assert "max_ctl_ramp_per_week" in js and "ctl_ramp_deviates" not in js
 
 
 def test_v545_backtester_causality_onset_and_unbiased_fold_selection():
@@ -466,21 +340,6 @@ def test_v560_race_pacing_qualifier_backup_and_shoe_ui_wiring():
             assert m and m.group(1) in defined_funcs, f"Unwired handler: {handler}"
 
 
-def test_v561_starting_volume_override_and_feasibility_ui_wiring():
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    with open(os.path.join(base_dir, "frontend", "index.html"), "r", encoding="utf-8") as f:
-        html = f.read()
-    js = _read_frontend_js(base_dir)
-    with open(os.path.join(base_dir, "frontend", "sw.js"), "r", encoding="utf-8") as f:
-        sw = f.read()
-
-    assert 'id="calStartKmOverride"' in html
-    assert 'id="macroFeasibilityBanner"' in html
-    assert "starting_weekly_km_override" in js
-    assert "peak_feasibility" in js
-    assert "adaptrun-v5." in sw
-
-
 def test_v562_race_day_fitness_and_times_ui_wiring():
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     with open(os.path.join(base_dir, "frontend", "index.html"), "r", encoding="utf-8") as f:
@@ -551,3 +410,62 @@ def test_phase5_backtester_volume_per_risk_metrics_and_ui_columns():
         lab_js = f.read()
     assert "Allow Vol" in lab_js and "km / Risk" in lab_js
     assert "unblocked_volume_pct" in lab_js and "km_per_risk_unit" in lab_js
+
+
+def _readiness(metrics, recent, cfg):
+    found = evaluate_injury_risk(metrics, recent, cfg)
+    return found["severity"], found["risk_pct"], found["notes"]
+
+
+def test_v43_backtester_matches_live_readiness_engine():
+    from backend.backtester import evaluate_thresholds
+
+    # Build 35 days of metrics: days 0..29 warmup, days 30..34 test distinct readiness paths
+    base = date(2026, 9, 1)
+    metrics = []
+    for i in range(35):
+        metrics.append({
+            "date": (base + timedelta(days=i)).isoformat(),
+            "state_tag": "NORMAL",
+            "hrv_z": 0.1,
+            "hrv_cv": 5.0,
+            "rhr_z": 0.0,
+            "sleep_hours": 7.5,
+            "sys_acwr": 1.0,
+            "mech_acwr": 1.0,
+            "ctl_ramp_7d": 1.0,
+            "ctl_ramp_exceeded": False,
+            "vol_ramp_exceeded": False,
+            "pa_hr_valid_pct": None,
+            "negative_outcome": False,
+        })
+
+    # Day 30: green (severity 0)
+    # Day 31: sleep deficit 5.0h -> live readiness flags severity=1 (previously ignored by old backtester!)
+    metrics[31]["sleep_hours"] = 5.0
+    metrics[31]["negative_outcome"] = True
+    # Day 32: Acute single-session spike + high monotony -> live readiness flags severity>=1
+    metrics[32]["recent_spike_ratio"] = 1.9
+    metrics[32]["foster_monotony_7d"] = 2.8
+    # Day 33: green
+    # Day 34: HRV Z = -1.4 -> live readiness flags severity=1
+    metrics[34]["hrv_z"] = -1.4
+    metrics[34]["negative_outcome"] = True
+
+    cand_cfg = EngineConfig(
+        hrv_z_downgrade=-1.2, hrv_cv_alert=10.0, rhr_z_alert=1.5, acwr_caution=1.35, acwr_danger=1.50
+    )
+    res = evaluate_thresholds(metrics, -1.2, 10.0, 1.5, 1.35, lead_window_days=1, start_idx=30, end_idx=35)
+    flagged_dates = {ev["date"] for ev in res["sample_flagged_days"]}
+
+    expected_flagged = set()
+    for i in range(30, 35):
+        sev, _, _ = _readiness(metrics[i], metrics[max(0, i - 2): i + 1], cand_cfg)
+        if sev >= 1:
+            expected_flagged.add(metrics[i]["date"])
+
+    assert flagged_dates == expected_flagged
+    assert metrics[31]["date"] in flagged_dates  # Sleep deficit flagged via unified engine
+    assert metrics[32]["date"] in flagged_dates  # Continuous load risk flagged via unified engine
+    assert metrics[34]["date"] in flagged_dates  # HRV Z flagged via unified engine
+    assert metrics[30]["date"] not in flagged_dates

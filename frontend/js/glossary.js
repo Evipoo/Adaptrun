@@ -99,23 +99,8 @@ export const GLOSSARY = {
   },
   risk_tolerance: {
     title: "Risk Tolerance",
-    body: "Sets how much load can build up before the plan adds recovery, and the daily injury-risk levels for Caution/Rest (Very Low 22%/42% through Very High 40%/70%). Hard safety stops (injury/illness tags, critical HRV, severe sleep loss) always apply.",
+    body: "Sets how fast your running can grow, and the daily injury-risk levels for Caution/Rest (Very Low 22%/42% through Very High 40%/70%). Hard safety stops (injury/illness tags, critical HRV, severe sleep loss) always apply.",
     cue: "Lower if injury-prone or returning from break · Normal suits most consistent runners",
-  },
-  build_rate: {
-    title: "Build Rate",
-    body: "The largest step up in weekly volume the plan can take in a build week. It does not limit how fast your Fitness (CTL) score rises. A faster rate builds recovery debt sooner, and Risk Tolerance decides when that debt triggers recovery.",
-    cue: "Raising it at Normal tolerance often adds recovery days rather than a higher peak",
-  },
-  horizon_optimizer: {
-    title: "Rolling Horizon Optimizer",
-    body: "Chained 7-day beam-search planner that looks up to 14 days ahead to jointly balance training stimulus, 7-day WBGT/storm forecasts, recovery spacing, and injury risk — keeping Today, Calendar, and Intervals.icu in sync.",
-    cue: "Automatically re-optimizes whenever your logged runs, readiness, or weather forecast change",
-  },
-  soft_pin_shift: {
-    title: "Soft-Flexible Pin Shift",
-    body: "Your pinned Speedwork and Long Run days stay anchored under normal weather and low risk. When RED/BLACK WBGT heat, heavy storms, ≥3°C cooler relief, or elevated injury risk hit a pinned day, AdaptRun may shift it to an eligible AUTO day in the same week.",
-    cue: "SHIFTED marks automatic horizon moves · SWAPPED marks manual one-off date overrides",
   },
   progression_memory: {
     title: "Block Progression Memory",
@@ -134,38 +119,38 @@ export const GLOSSARY = {
   },
   assessment_freshness: {
     title: "Assessment Freshness (6m MAS & 3.2k CS)",
-    body: "Tracks how recently you logged a hard short (2.5–8m -> v_m / MAS) or sustained (10–35m -> CS / E_l) effort. When stale (>45d) with an established base and GREEN readiness, the horizon optimizer can schedule one assessment every 28+ days (opt-out in Lab).",
-    cue: "Automatically blocked during Taper, Deload, Recovery, heatwaves, or within 14d of an A/B race",
+    body: "Tracks how recently you logged a hard short (2.5–8m -> v_m / MAS) or sustained (10–35m -> CS / E_l) effort. When stale (>45d) with an established base and GREEN readiness, the plan can schedule one assessment every 28+ days (opt-out in Lab).",
+    cue: "Automatically blocked during Taper, Recovery, heatwaves, or within 14d of an A/B race",
   },
   busso_model: {
     title: "Busso (2003) Fatigue-Gain Model",
     body: "Nonlinear variable dose-response model calibrated on 1,021 GoldenCheetah OpenData runners (192,560 runs). Unlike flat-multiplier Banister models, fatigue gain (k₂) rises under sustained heavy training and relaxes during recovery weeks.",
-    cue: "Used for taper depth and race-day projections. It does not set build steps or recovery weeks",
+    cue: "Used for taper depth and race-day projections. It does not set how fast you build",
   },
   emig_endurance: {
     title: "Emig–Peltonen (2020) Endurance Factor (E_l)",
     body: "Quantifies aerobic durability (E_l = exp(0.1 / γ_l)) from sustained running volume, cardiac drift (Pa:Hr), aerobic base (CTL), and taper freshness. Higher E_l reflects flatter speed decay at longer race durations.",
     cue: "Critical Speed remains strictly anchored (0% speculative CTL→CS gain); E_l captures endurance readiness",
   },
-  recovery_debt: {
-    title: "Recovery Debt",
-    body: "Rises when your last 7 days of running load exceed the load you are used to, and fades over about two weeks. When it passes your limit, or strain persists, volume drops to 72–84% until the debt is repaid. There is no fixed number of build weeks.",
-    cue: "A planning heuristic, not a measured quantity. A lower risk tolerance sets a lower limit, so recovery comes sooner",
+  allowance: {
+    title: "Running Allowance",
+    body: "Like a bank balance for running. It fills a little every day, each run spends from it, and hard running costs 1.5 times as much per km. It holds at most three days' worth. Running more than planned slows the refill, and so do poor sleep and HRV.",
+    cue: "Grows slowly when you train as planned · A planning heuristic, not a measured quantity",
+  },
+  volume_efficiency: {
+    title: "Volume per Unit Risk (km / Risk)",
+    body: "How much running each risk level would have allowed for each percent of 7-day injury risk, when tested on your own history.",
+    cue: "Higher means more running for the same risk",
   },
   adaptive_taper: {
     title: "Adaptive Taper",
     body: "Coordinate-search optimizer sets progressive 2w/3w tapers targeting ≥95% intensity-preserved fitness retention (Mujika & Padilla 2003).",
-    cue: "Taper weeks keep their own volume; recovery periods never start inside them",
+    cue: "Running drops, some intensity stays",
   },
   risk_budget: {
     title: "Risk Budget & Headroom",
     body: "Inverts your selected risk tolerance into a controllable load log-odds budget after subtracting today's HRV, RHR, sleep, soreness, and neuromuscular stress.",
     cue: "Positive logit headroom allows safe volume progression; ≤0.15 logit signals a tight budget—keep easy runs controlled",
-  },
-  volume_efficiency: {
-    title: "Volume per Unit Risk (km / Risk)",
-    body: "Measures how much safe running volume you accumulate per unit of 7-day injury probability. Maximized by flat Z1–Z2/MLR volume, varied daily load (monotony ≤1.50), ≤18% high-intensity share, and single-session distances inside the Frandsen cap.",
-    cue: "Higher km / Risk means more aerobic base built for the same injury budget",
   },
 };
 
