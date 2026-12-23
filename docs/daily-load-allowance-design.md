@@ -1,0 +1,147 @@
+# Daily load allowance: design
+
+- **Status:** Proposed (2026-12-23). No engine code has changed.
+- **Would supersede:** weekly targets as the driver of daily distance, recovery weeks in ADR-0008, and the volume allocator in ADR-0011. A new ADR-0012 records the switch when it happens.
+- **Keeps:** injury risk (ADR-0004), 14-day optimizer (ADR-0005), taper (ADR-0007), post-race recovery (ADR-0010), workout selection.
+
+## Goal
+
+Each day gets the run that best serves the race, paid for from a load allowance. The weekly total is a result, not an input.
+
+The injury-risk budget cannot do this alone. Filled to its limit, it let a steady 50 km/week runner exceed 110 km/week within 8 weeks at every tolerance, including Very Low. It stays as a separate hard stop.
+
+## 1. The allowance
+
+The allowance is a balance of training load. It refills daily and running spends it. Hard running costs more per km than easy running.
+
+| Rule | Value | Basis |
+|---|---|---|
+| Daily refill | `R`, starting at the load you currently absorb per day | |
+| Growth of `R` | 3 / 4 / 5 / 6 / 7% a week, Very Low to Very High | Heuristic, prototyped |
+| When `R` grows | Only if the last 7 days averaged at least 90% of `R`, with no comeback or fatigue brake active | Heuristic |
+| Fatigue brake | Refill falls by up to 30% as recovery debt goes from half its limit to its limit | Debt from ADR-0008 |
+| Poor sleep or HRV | Refill ×0.6 that day | Heuristic |
+| Maximum balance | 3 days of refill | Allows a long run; stops rest piling up |
+
+`R` stops growing at the race need (section 2). Growth is still an assumed rate, but it is continuous, can be saved up, and pauses when training is not absorbed. It is not a weekly step.
+
+Risk tolerance changes growth speed, the injury-risk ceiling and the single-run limit (existing presets).
+
+**Prototype, 50 km/week start, no upper limit.** The real workout selector was not used.
+
+| Tolerance | Week 1 | Week 8 | Week 16 |
+|---|---|---|---|
+| Very Low | 52 | 60 | 69 |
+| Low | 53 | 64 | 76 |
+| Normal | 53 | 66 | 83 |
+| High | 53 | 69 | 92 |
+| Very High | 53 | 73 | 101 |
+
+Rejected: a ceiling on 7-day against 42-day load. It let week 1 jump from 50 to between 66 and 77 km at modest settings.
+
+## 2. What the race needs
+
+The athlete picks an ambition per race. Values are the **peak** week and the longest run.
+
+| Race | Finish well | Run strongly | Chase a time | Evidence |
+|---|---|---|---|---|
+| Up to 12 km | 25 / 10 km | 40 / 13 km | 60 / 16 km | Fair for volume; long run is judgement |
+| Half (12–25 km) | 35 / 16 km | 50 / 19 km | 70 / 22 km | Good for volume, fair for long run |
+| Marathon (25–45 km) | 55 / 27 km | 70 / 30 km | 85 / 32 km | Good |
+| Ultra 45–65 km | 60 / 30 km | 80 / 32 km | 100 / 35 km | Judgement |
+| Ultra over 65 km | 70 / 30 km | 90 / 32 km | 110 / 35 km | Weak; nothing solid beyond 100 km |
+
+- **Goal time:** for a half or marathon it replaces the ambition's peak week. The longest run comes from the ambition column with the nearest peak week.
+
+| Half goal | Peak week | Marathon goal | Peak week |
+|---|---|---|---|
+| Under 1:30 | 80 km | Under 3:00 | 100 km (data: 121, capped by judgement) |
+| 1:30–1:45 | 56 km | 3:00–3:30 | 89 km |
+| 1:45–2:00 | 48 km | 3:30–4:00 | 80 km |
+| 2:00–2:15 | 40 km | 4:00–4:30 | 68 km |
+| Over 2:15 | 35 km | Over 4:30 | 64 km |
+
+- The athlete's own `target_peak_km` overrides both. Weekly hours cap everything.
+- Someone already above the need holds their volume, and gains go into quality.
+- If the need cannot be reached in time, the plan says so early and shows what is realistic. It never speeds up the build.
+- Ultra rows are labelled low confidence in the app.
+- There is no race-pace distance target: no good basis was found. Workout selection keeps that job.
+- **No race:** the athlete picks Maintain (default) or Build. Build grows slowly up to the weekly hours limit.
+
+### Evidence
+
+These sources show what runners did, not what a race requires. Faster runners also train more.
+
+- [Vickers & Vertosick 2016](https://link.springer.com/article/10.1186/s13102-016-0052-y), raw data: 2,160 of 2,303 runners had usable mileage. Peak week was a median 1.26 × the typical week. The goal-time table uses median peak weeks for runners whose longest race was that distance. Against times predicted from shorter races, marathoners peaking at 48–64 km were 9.3% slower and those at 80–97 km 5.8% slower; half marathoners 3.0% and 1.5%.
+- [Fokkema 2020](https://pmc.ncbi.nlm.nih.gov/articles/PMC7496388/): marathoners averaging over 65 km/week were faster, under 40 km slower. A longest run under 25 km went with a 13-minute slower marathon; over 21 km with a 4-minute faster half.
+- [Training intensity of 119,452 marathoners](https://repository.londonmet.ac.uk/9883/3/The_TID_of_recreational_runners_-_v3_-_clean.pdf): average 45 km/week over 16 weeks.
+- [100 km racers](https://pmc.ncbi.nlm.nih.gov/articles/PMC4425319/) averaged 70 km/week and [2018 Comrades runners](https://pmc.ncbi.nlm.nih.gov/articles/PMC12327882/) 54 km/week. Converting to peaks with the marathon ratio is an assumption.
+
+## 3. Choosing each day
+
+Never overridden: rest days, long-run day, maximum weekly hours, maximum daily time. The system may change the number of run days and hard sessions, with at most two hard sessions a week and never on consecutive days.
+
+Each day the optimizer plans the next 14 days so the balance never goes below zero and every day stays under the injury-risk ceiling and single-run limit. Spare allowance goes first to the long run for races of 42 km or more, and to the hard session for shorter races. Easy days take the rest.
+
+**Stability setting:** "Keep today and tomorrow fixed" is on by default. Only safety may change a fixed day, and only to make it shorter, easier or rest. When off, any day may change until today's run has started. Later changes under 10% are ignored.
+
+**Extra running** spends the balance, so later easy days shrink and the long run is protected.
+
+## 4. Missed days and breaks
+
+After a missed day the app asks why. The question can be skipped.
+
+| Situation | Allowance |
+|---|---|
+| 1–2 days, rest, busy or skipped | Keeps refilling; the coming days are recalculated |
+| Ill or injured, any length | No refill |
+| 3 or more days, any reason | Counts as a break |
+
+After a break, the plan returns to the pre-break level, not to an average that includes the break:
+
+| Days off | First refill | Back to full refill after |
+|---|---|---|
+| 3–6 | 85% | 1 week |
+| 7–13 | 60% | 3 weeks |
+| 14–27 | 45%, and `R` falls 1% for each day past 13 | 5 weeks |
+| 28 or more | Rebuilt from current training, as for a new athlete | |
+
+- The first three runs back are easy, with no long run and no hard session in the first week. If the long-run day falls there, it becomes an easy run.
+- The fatigue baseline and longest-run reference are held through the break. Without this, a 10-day break still had not recovered to its pre-break week by week 16. With it, the prototype was back in week 8, from a break in weeks 4–5.
+- **The injury score needs a matching rule.** After 10 days off, the prototype's score peaked at 58% because the rebuild was compared with the break's low mileage. For breaks of up to 27 days, load ratios compare against the held baseline (reduced by the same 1% a day). Every other risk factor still applies, and medical return-to-run limits (50%, then 75%) still win.
+- If time runs out, the peak is lower. The taper is not shortened.
+
+## 5. Recovery and taper
+
+Scheduled recovery weeks go. Lighter days come from the fatigue brake and appear as a note such as "lighter for the next 4 days". Pre-race taper and post-race recovery remain fixed rules. The observed-strain detector stays as a safety reduction.
+
+## 6. Screens
+
+- **Today:** just the run, a one-line reason, and the next four days. "Why this run" opens the allowance and today's limit. On a restricted day the reason itself states the limit ("Up to 5 km, or rest").
+- **Plan:** a likely weekly range that widens further out, with the race need marked. Exact distances only for the next 14 days.
+- **Race form:** ambition, optional goal time, and the resulting need.
+- Mockups: [Today card](https://claude.ai/artifact/XrX2UiFHy8TiRYguvzeFfE), [allowance](https://claude.ai/artifact/YT1Vdi9HL5hMNDTMkL7p9M) (private to the owner).
+
+## 7. Trial and acceptance
+
+1. **Replay** past data through both engines. This checks behaviour; it cannot show injury outcomes.
+2. **Side by side for four weeks:** the current engine still prescribes, and the new plan is stored and compared daily.
+3. **Switch** after the owner approves. There is no engine-swap setting.
+
+Reject if any of these happens in simulation or the trial:
+
+1. Volume more than doubles in 8 weeks.
+2. A limit the athlete set is broken.
+3. A long run exceeds its single-run limit.
+4. The plan does not recover from a break although there was time.
+5. A fixed day changes for any reason other than safety.
+
+## 8. Build order
+
+1. Allowance core: a pure module with property tests for rejection tests 1 and 4.
+2. Race need: tables, goal time, ambition field, out-of-reach warning.
+3. Daily planner on the existing optimizer.
+4. Breaks: missed-day question, comeback, risk baseline.
+5. Replay report and side-by-side storage.
+6. Screens, hidden until the switch.
+7. Switch, then delete weekly-target allocation and recovery weeks; write ADR-0012.
