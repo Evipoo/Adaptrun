@@ -60,15 +60,15 @@ No study identifies a best or safe weekly rate, or supports a different rate per
 
 ## 2. What the race needs
 
-The athlete picks an ambition per race. Values are the **peak** week and the longest run.
+The athlete picks an ambition per race. Values are the **peak** week and the longest run. The longest run is a flexible guide (see Long runs below).
 
 | Race | Finish well | Run strongly | Chase a time | Evidence |
 |---|---|---|---|---|
-| Up to 12 km | 25 / 10 km | 40 / 13 km | 60 / 16 km | Fair for volume; long run is judgement |
-| Half (12–25 km) | 35 / 16 km | 50 / 19 km | 70 / 22 km | Good for volume, fair for long run |
-| Marathon (25–45 km) | 55 / 27 km | 70 / 30 km | 85 / 32 km | Good |
+| Up to 12 km | 25 / 10 km | 40 / 13 km | 60 / 16 km | Volume fair; long run judgement |
+| Half (12–25 km) | 35 / 16 km | 50 / 19 km | 70 / 22 km | Volume good; long run: only 22 km is supported |
+| Marathon (25–45 km) | 55 / 27 km | 70 / 30 km | 85 / 32 km | Volume good; long run fair |
 | Ultra 45–65 km | 60 / 30 km | 80 / 32 km | 100 / 35 km | Judgement |
-| Ultra over 65 km | 70 / 30 km | 90 / 32 km | 110 / 35 km | Weak; nothing solid beyond 100 km |
+| Ultra over 65 km | 70 / 30 km | 90 / 32 km | 110 / 35 km | Weak; long run judgement; nothing solid beyond 100 km |
 
 - **Goal time:** for a half or marathon it replaces the ambition's peak week. The longest run comes from the ambition column with the nearest peak week.
 
@@ -82,17 +82,38 @@ The athlete picks an ambition per race. Values are the **peak** week and the lon
 
 - The athlete's own `target_peak_km` overrides both. Weekly hours cap everything.
 - Someone already above the need holds their volume, and gains go into quality.
-- If the need, including the longest run, cannot be reached in time, the plan says so early and shows what is realistic. It never speeds up the build.
+- If the peak week or the protected long run cannot be reached in time, the plan says so early and shows what is realistic. It never speeds up the build.
 - Ultra rows are labelled low confidence in the app.
 - There is no race-pace distance target: no good basis was found. Workout selection keeps that job.
 - **No race:** the athlete picks Maintain (default) or Build. Build grows slowly up to the weekly hours limit.
 
-### Volume evidence
+### Long runs
+
+**Just enough growth.** Each week the long run grows by the steady rate that reaches its target one week before the build ends, recalculated weekly:
+
+`rate = (target / longest run in the last 30 days) ^ (1 / weeks left)`
+
+- Never more than 10% beyond the longest run of the last 30 days, or 45% of the week, for any race distance. Easy runs get the rest.
+- From 40 km/week and a 14 km longest run, growth is about 6% a week. Missing the week 5 and week 10 long runs, the prototype still reached 30 km.
+
+**Protected distance.** Below it, the long run has priority. Above it, the long run grows only while the week's other runs average at least 80% of their length at the start of the build.
+
+| Race | Protected up to |
+|---|---|
+| Marathon and ultra | 25 km, or the target if lower |
+| Half, "chase a time" | 22 km |
+| Other half, and up to 12 km | None |
+
+- Only a missed protected distance triggers a warning, with a longer build or lower ambition suggested. Missing a guide does not.
+- The 80% floor, 45% ceiling and ultra protection are judgement. A strict "never shorten other runs" rule was rejected: it froze the long run of anyone already at peak volume.
+
+### Volume and long-run evidence
 
 These sources show what runners did, not what a race requires. Faster runners also train more.
 
 - [Vickers & Vertosick 2016](https://link.springer.com/article/10.1186/s13102-016-0052-y), raw data: 2,160 of 2,303 runners had usable mileage. Peak week was a median 1.26 × the typical week. The goal-time table uses median peak weeks for runners whose longest race was that distance. Against times predicted from shorter races, marathoners peaking at 48–64 km were 9.3% slower and those at 80–97 km 5.8% slower; half marathoners 3.0% and 1.5%.
-- [Fokkema 2020](https://pmc.ncbi.nlm.nih.gov/articles/PMC7496388/): marathoners averaging over 65 km/week were faster, under 40 km slower. A longest run under 25 km went with a 13-minute slower marathon; over 21 km with a 4-minute faster half.
+- [Fokkema 2020](https://pmc.ncbi.nlm.nih.gov/articles/PMC7496388/): marathoners averaging over 65 km/week were faster, under 40 km slower. Adjusted for volume and pace, a longest run under 25 km went with a 13.4-minute slower marathon than 30–35 km; 25–30 km with 6.4 minutes (not quite significant); over 35 km showed no clear difference. For the half, over 21 km went with a 3.9-minute faster finish than 15–21 km; under 15 km showed no difference.
+- [161 km race](https://pmc.ncbi.nlm.nih.gov/articles/PMC5609674/), 26 runners: finishers' longest run was 56 km, non-finishers' 38 km. The app keeps its 35 km cap, so its ultra long runs are not evidence-based.
 - [Training intensity of 119,452 marathoners](https://repository.londonmet.ac.uk/9883/3/The_TID_of_recreational_runners_-_v3_-_clean.pdf): average 45 km/week over 16 weeks.
 - [100 km racers](https://pmc.ncbi.nlm.nih.gov/articles/PMC4425319/) averaged 70 km/week and [2018 Comrades runners](https://pmc.ncbi.nlm.nih.gov/articles/PMC12327882/) 54 km/week. Converting to peaks with the marathon ratio is an assumption.
 
@@ -100,7 +121,7 @@ These sources show what runners did, not what a race requires. Faster runners al
 
 Never overridden: rest days, long-run day, maximum weekly hours, maximum daily time. The system may change the number of run days and hard sessions, with at most two hard sessions a week and never on consecutive days.
 
-Each day the optimizer plans the next 14 days so the balance never goes below zero and every day stays under the injury-risk ceiling and single-run limit. Spare allowance goes first to the long run for races of 42 km or more, and to the hard session for shorter races. Easy days take the rest.
+Each day the optimizer plans the next 14 days so the balance never goes below zero and every day stays under the injury-risk ceiling and single-run limit. For races of 42 km or more, the long run is paid for first, up to its just-enough distance; for shorter races the hard session is. Easy days take the rest.
 
 **Stability setting:** "Keep today and tomorrow fixed" is on by default. Only safety may change a fixed day, and only to make it shorter, easier or rest. When off, any day may change until today's run has started. Later changes under 10% are ignored.
 
@@ -151,7 +172,7 @@ Reject if any of these happens in simulation or the trial:
 
 1. Volume more than doubles in 8 weeks.
 2. A limit the athlete set is broken.
-3. A long run exceeds its single-run limit.
+3. A long run exceeds its single-run limit or 45% of the week.
 4. The plan does not recover from a break although there was time.
 5. A fixed day changes for any reason other than safety.
 
