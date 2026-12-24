@@ -100,6 +100,7 @@ class PlanRisk:
         self.rtr_day = int(self.today_row.get("rtr_day") or 0) if self.today_row.get("rtr_gate_active") else 0
         self.rtr_total = int(self.today_row.get("rtr_total_days") or 0)
         self.rtr_type = self.today_row.get("rtr_break_type")
+        self.recent_metrics: Optional[List[dict]] = list(metrics[-7:]) if metrics else None
 
     def _baseline(self, actual: List[float]) -> List[float]:
         out, usual = [], 0.0
@@ -159,7 +160,14 @@ class PlanRisk:
             "rtr_volume_cap_pct": self.medical_cap, "rtr_break_type": self.rtr_type if self.rtr_day else None,
             **metric_fields(self.long_race, self.day),
         }
-        return evaluate_injury_risk(row, None, cfg)
+        if self.today_row.get("_simulated"):
+            for key in (
+                "sys_acwr", "mech_acwr", "ctl", "single_session_spike_ratio",
+                "recent_spike_ratio", "foster_monotony_7d", "high_intensity_share_7d",
+            ):
+                if key in self.today_row and self.today_row[key] is not None:
+                    row[key] = self.today_row[key]
+        return evaluate_injury_risk(row, self.recent_metrics, cfg)
 
     def finish_day(self, km: float, tss: float, kind: str, longest_km: float, held: Optional[float]) -> None:
         a = self._after(km, tss, kind)
@@ -175,4 +183,5 @@ class PlanRisk:
         if self.rtr_day:
             self.rtr_day = self.rtr_day + 1 if self.rtr_day < self.rtr_total else 0
         self.today_row = {}
+        self.recent_metrics = None
         self.day += timedelta(days=1)

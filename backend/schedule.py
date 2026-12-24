@@ -379,6 +379,11 @@ def assemble_adaptation_bundle(
         adaptation["distance_km"] = round(sum(float(a.distance_km or 0.0) for a in runs_today), 1)
     else:
         adaptation = today_adaptation(ctx, plan["days"][0], metrics[-7:], chosen)
+        adapt_risk = (adaptation.get("injury_risk") or {}).get("risk_pct")
+        if adapt_risk is not None:
+            plan["days"][0]["risk_pct"] = round(float(adapt_risk), 1)
+        if chosen is None and adaptation["adapted_type"] == "REST" and plan["days"][0]["kind"] != "REST":
+            plan["days"][0].update(kind="REST", km=0.0, minutes=0, load=0.0, code="REST_SAFETY")
         adaptation.update(week_progress=state["week_progress"], tid_7d=share)
         adaptation["selection_rationale"]["bottleneck_profile"] = limiter
         if adherence.get("coaching_cue"):
