@@ -142,3 +142,18 @@ def test_brake_and_repayment_do_not_add_up():
     repaid = -state.balance / 7.0
     left = todays_refill(state) - repaid
     assert left == pytest.approx(min(state.refill * state.brake, state.refill - repaid))
+
+
+def test_brake_onset_softens_with_normal_recovery_signals():
+    from backend.recovery import debt_limit
+
+    target_debt = 0.90 * debt_limit("NORMAL")
+    base = start(45.0, "NORMAL", FLOOR)
+    moderate_unknown = replace(base, fatigue=replace(base.fatigue, debt=target_debt), recovered_days=0)
+    moderate_recovered = replace(base, fatigue=replace(base.fatigue, debt=target_debt), recovered_days=3)
+    assert moderate_unknown.brake < 1.0
+    assert moderate_recovered.brake == 1.0
+    heavy_unknown = replace(base, fatigue=replace(base.fatigue, debt=1.60 * debt_limit("NORMAL")), recovered_days=0)
+    heavy_recovered = replace(base, fatigue=replace(base.fatigue, debt=1.60 * debt_limit("NORMAL")), recovered_days=3)
+    assert heavy_unknown.brake == pytest.approx(0.70)
+    assert heavy_recovered.brake == pytest.approx(0.85)

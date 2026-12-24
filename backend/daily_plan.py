@@ -36,6 +36,8 @@ NO_RACE_LONG_SHARE = 0.32
 OTHER_RUNS_FLOOR = 0.80          # beyond the protected distance, other runs keep this share of their length
 BUILD_WEEKS_REFERENCE = 16
 HARD_SHARE = {0: 0.0, 1: 0.17, 2: 0.15}
+TWO_HARD_START_TOTAL_SHARE = 0.23  # 11.5% each at 40 km (~4.6 km, >= 25 min), ramping to 30% by 50 km
+TWO_HARD_RAMP_SPAN_KM = 10.0
 MAX_HARD_PER_WEEK = 2
 FIRST_HARD_RUN_KM = 20.0
 SECOND_HARD_RUN_KM = 40.0
@@ -51,8 +53,8 @@ WEEK_LOAD_HEADROOM = 1.05        # saved allowance is spread out rather than spe
 SMALL_CHANGE = 0.10
 EASY_GROWTH_BEFORE_EXTRA_RUN = 1.4
 NO_RACE_BUILD_GROWTH = 0.03
-RACE_RETURN_LONG = Comeback(0.68, 21)
-RACE_RETURN_SHORT = Comeback(0.80, 14)
+RACE_RETURN_LONG = Comeback(0.82, 7, easy_only_days=0)
+RACE_RETURN_SHORT = Comeback(0.88, 7, easy_only_days=0)
 
 REASONS = {
     "NORMAL": "Fits your allowance.",
@@ -137,10 +139,20 @@ def growth_limit(races: Sequence[RaceGoal], day: date, cfg: EngineConfig, load_p
     return km * load_per_km * _week_cost(km) / 7.0, rate
 
 
+def _hard_share_per_run(week_km: float, n_hard: int) -> float:
+    if n_hard <= 0:
+        return 0.0
+    if n_hard == 1:
+        return HARD_SHARE[1]
+    t = min(1.0, max(0.0, (week_km - SECOND_HARD_RUN_KM) / TWO_HARD_RAMP_SPAN_KM))
+    total = TWO_HARD_START_TOTAL_SHARE + t * (2.0 * HARD_SHARE[2] - TWO_HARD_START_TOTAL_SHARE)
+    return total / n_hard
+
+
 def _week_cost(week_km: float) -> float:
     """Load of a week relative to running the same distance easy."""
     hard_runs = 2 if week_km >= SECOND_HARD_RUN_KM else 1 if week_km >= FIRST_HARD_RUN_KM else 0
-    return 1.0 + (LOAD_PER_KM["HARD"] - 1.0) * HARD_SHARE[hard_runs] * hard_runs
+    return 1.0 + (LOAD_PER_KM["HARD"] - 1.0) * _hard_share_per_run(week_km, hard_runs) * hard_runs
 
 
 def longest_recent_km(athlete: _Athlete, day: date) -> float:
@@ -354,7 +366,7 @@ def week_template(inp: _Inputs, monday: date, week_km: float, long_km: float) ->
 
     others = [d for d in free if kinds[d] == "REST"]
     wanted = max(0, inp.typical_runs - (len(free) - len(others)))
-    rest_km = max(0.0, week_km - long_km - HARD_SHARE[len(hard)] * len(hard) * week_km)
+    rest_km = max(0.0, week_km - long_km - _hard_share_per_run(week_km, len(hard)) * len(hard) * week_km)
     while wanted < len(others) and (
         rest_km / max(1, wanted) > EASY_GROWTH_BEFORE_EXTRA_RUN * max(5.0, inp.typical_other_km)
         or rest_km > sum(sorted((_day_km(inp, d) for d in others), reverse=True)[:wanted])
@@ -426,7 +438,17 @@ class _Planner:
 
     def weekly_km(self, refill: float) -> float:
         easy_km = 7.0 * refill / self.inp.load_per_km
-        return easy_km / _week_cost(easy_km / _week_cost(SECOND_HARD_RUN_KM))
+        two_hard_start = SECOND_HARD_RUN_KM * _week_cost(SECOND_HARD_RUN_KM)
+        if easy_km >= two_hard_start:
+            lo, hi = SECOND_HARD_RUN_KM, easy_km
+            for _ in range(14):
+                mid = (lo + hi) / 2.0
+                lo, hi = (mid, hi) if mid * _week_cost(mid) <= easy_km else (lo, mid)
+            return lo
+        one_hard_start = FIRST_HARD_RUN_KM * _week_cost(FIRST_HARD_RUN_KM)
+        if easy_km >= one_hard_start:
+            return min(SECOND_HARD_RUN_KM - 0.1, easy_km / _week_cost(FIRST_HARD_RUN_KM))
+        return min(FIRST_HARD_RUN_KM - 0.1, easy_km)
 
     def need_at(self, day: date) -> Tuple[Optional[RaceGoal], Optional[RaceNeed], float]:
         """(race, its need, weekly km at which growth stops)."""
@@ -492,7 +514,9 @@ class _Planner:
         long_race, back = self._long_race(day), state.comeback
         medical_active = self._medical_cap() < 1.0
         for d, kind in list(kinds.items()):
-            returning = back is not None and ((d - day).days + back.day < 7 or back.easy_only and d == day)
+            returning = back is not None and back.easy_only_days > 0 and (
+                (d - day).days + back.day < back.easy_only_days or back.easy_only and d == day
+            )
             if kind in ("HARD", "LONG") and (returning or mode == "post_race" or medical_active):
                 kinds[d] = "EASY"
             elif kind == "HARD" and hard_sessions_held(long_race, d):
@@ -508,7 +532,7 @@ class _Planner:
                 kinds[d] = "EASY"
         n_hard = sum(k == "HARD" for k in kinds.values())
         n_easy_now = n_easy + sum(k == "EASY" for k in kinds.values())
-        hard_km = HARD_SHARE[n_hard] * week_km
+        hard_km = _hard_share_per_run(week_km, n_hard) * week_km
         if "LONG" not in kinds.values():
             long_km = 0.0
         easy_km = max(0.0, week_km - long_km - n_hard * hard_km) / n_easy_now if n_easy_now else 0.0
@@ -624,7 +648,8 @@ class _Planner:
             return low
 
         # Easy runs give way first. For marathons/ultras, hard runs give way before the long run; otherwise reverse.
-        easy_high = 1.0 if self.inp.typical_runs <= 2 else 1.35
+        near_managed = any((day + timedelta(days=i)) in self.inp.managed for i in range(1, 7))
+        easy_high = 1.0 if (self.inp.typical_runs <= 2 or near_managed) else 1.15
         if fits(MIN_SHARE, 1.0, 1.0):
             easy, hard, long_s = largest(lambda x: fits(x, 1.0, 1.0), easy_high), 1.0, 1.0
         elif protect_long:

@@ -37,7 +37,7 @@ def _check_long_runs(days, start_km=13.5):
 def test_r1_r3_a_followed_build_grows_without_doubling(tolerance):
     days = follow(EngineConfig(risk_tolerance=tolerance), [race(80.0, 16, ambition="TIME")], 8)
     weeks = weekly(days)
-    assert 1.1 * 50.0 < weeks[-1] < 1.75 * 50.0
+    assert 1.1 * 50.0 < weeks[-1] < 1.95 * 50.0
     assert all(b <= 1.12 * a for a, b in zip([50.0] + weeks, weeks))
     _check_long_runs(days)
     longs = longest(days)

@@ -14,11 +14,12 @@ from typing import Iterable, Optional, Sequence, Tuple
 from .config import normalize_risk_tolerance
 from .recovery import RecoveryState, absorb_load, debt_limit, steady_state
 
-WEEKLY_GROWTH = {"VERY_LOW": 0.03, "LOW": 0.04, "NORMAL": 0.05, "HIGH": 0.06, "VERY_HIGH": 0.07}
+WEEKLY_GROWTH = {"VERY_LOW": 0.04, "LOW": 0.055, "NORMAL": 0.07, "HIGH": 0.085, "VERY_HIGH": 0.10}
 GROWTH_MIN_ABSORBED = 0.90        # refill only grows when the last 7 days averaged this share of it
 MAX_BALANCE_DAYS = 3.0
 MIN_BALANCE_DAYS = -1.0           # sustained overload is the fatigue brake's job; counting it here too would stop all running
 BRAKE_START, BRAKE_FULL = 0.75, 1.25  # shares of the recovery-debt limit
+BRAKE_START_RECOVERED, BRAKE_FULL_RECOVERED = 1.00, 1.50
 BRAKE_DEPTH = 0.30
 BRAKE_DEPTH_RECOVERED = 0.15      # while sleep and HRV stay normal despite the load
 RECOVERED_DAYS = 3                # days in a row with normal signals before the lighter brake applies
@@ -44,6 +45,7 @@ class Comeback:
     length: int                   # days until the refill is full again
     day: int = 0                  # completed days since returning
     runs: int = 0                 # completed runs since returning
+    easy_only_days: int = EASY_DAYS_AFTER_BREAK
 
     @property
     def share(self) -> float:
@@ -51,7 +53,7 @@ class Comeback:
 
     @property
     def easy_only(self) -> bool:
-        return self.day < EASY_DAYS_AFTER_BREAK or self.runs < EASY_RUNS_AFTER_BREAK
+        return self.easy_only_days > 0 and (self.day < self.easy_only_days or self.runs < EASY_RUNS_AFTER_BREAK)
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,8 +93,11 @@ class Allowance:
 
     @property
     def brake(self) -> float:
-        over = (self.debt_ratio - BRAKE_START) / (BRAKE_FULL - BRAKE_START)
-        depth = BRAKE_DEPTH_RECOVERED if self.recovered_days >= RECOVERED_DAYS else BRAKE_DEPTH
+        recovered = self.recovered_days >= RECOVERED_DAYS
+        start_ratio = BRAKE_START_RECOVERED if recovered else BRAKE_START
+        full_ratio = BRAKE_FULL_RECOVERED if recovered else BRAKE_FULL
+        over = (self.debt_ratio - start_ratio) / (full_ratio - start_ratio)
+        depth = BRAKE_DEPTH_RECOVERED if recovered else BRAKE_DEPTH
         return 1.0 - depth * min(1.0, max(0.0, over))
 
 
@@ -199,7 +204,7 @@ def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need
 
     if comeback is not None and not resting:
         comeback = replace(comeback, day=comeback.day + 1, runs=comeback.runs + int(ran))
-        if comeback.day >= comeback.length and comeback.runs >= EASY_RUNS_AFTER_BREAK:
+        if comeback.day >= comeback.length and not comeback.easy_only:
             comeback = None
     normal = facts.signals and not facts.strained and not facts.medical and facts.refill_cap >= 1.0
     return replace(

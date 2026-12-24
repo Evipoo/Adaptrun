@@ -610,3 +610,52 @@ def test_t12_api_contracts_preview_races_and_cache(client):  # noqa: F811
     normal_key = (db.get_db_version(), date.today().isoformat(), "NORMAL")
     with main._STATE_CACHE_LOCK:
         assert main._STATE_CACHE["key"] != normal_key
+
+
+# --- Build rate & recovery smoothness regressions ---------------------------------------------------------
+
+def test_second_hard_session_transition_is_monotonic():
+    from backend.daily_plan import _Inputs, _Planner, _week_cost, read_history
+    from backend.long_run import LongRunSettings
+
+    cfg = EngineConfig()
+    acts = history(MONDAY, weekly_km=40.0, days=60)
+    metrics = compute_daily_metrics(
+        [WellnessDay(day=MONDAY - timedelta(days=i), hrv_rmssd=60, rhr=50, sleep_hours=7.8) for i in range(60)],
+        acts, cfg, zones_info=ZONES, extend_to_today=True, today_ref=MONDAY,
+    )
+    athlete = read_history(MONDAY, metrics, cfg, [], load_per_km=6.0, weekly_cap_km=120.0)
+    inp = _Inputs(
+        today=MONDAY, cfg=cfg, races=[], managed={}, managed_days=set(), load_per_km=6.0,
+        easy_pace=330.0, typical_runs=5, typical_other_km=6.0, build_other_km=6.0,
+        weekly_cap_km=120.0, maintain=False, long_day=LongRunSettings(cfg=cfg, z2_sec_km=330.0), signals=True,
+    )
+    planner = _Planner(inp, athlete, None, {})
+    prev_km = 0.0
+    for refill in [r * 0.5 for r in range(20, 140)]:
+        wk = planner.weekly_km(refill)
+        assert wk >= prev_km - 1e-6, (refill, prev_km, wk)
+        prev_km = wk
+    # Smooth load transition: 40 km with 2 hard runs must not jump by more than 4% over 39.9 km with 1 hard run.
+    assert _week_cost(40.0) - _week_cost(39.9) <= 0.04
+
+
+def test_long_b_race_does_not_stack_21d_comeback_after_recovery_week():
+    b_race = RaceGoal(race_id="b43", name="43K B-Race", race_date=MONDAY + timedelta(weeks=4, days=4),
+                      distance_km=43.2, priority="B")
+    a_race = race(56.0, 12)
+    days = follow(EngineConfig(), [b_race, a_race], 11, weekly_km=35.0)
+    wks = weekly(days)
+    pre_b = wks[3]
+    # Week 5 is B-race week; week 6 is post-B recovery week (ADR-0010 holds hard sessions for 14 days).
+    recovery_wk = days[5 * 7:6 * 7]
+    assert all(d["kind"] in ("EASY", "REST") for d in recovery_wk)
+    assert wks[5] < pre_b
+    # Days 1-14 after Fri race (through wk 7 Fri) hold hard sessions; week 7 resumes above pre-B-race volume
+    # without a 5-week comeback freeze and without a spike over week 8.
+    week7 = days[6 * 7:7 * 7]
+    assert all(d["kind"] != "HARD" for d in week7[:5]), week7[:5]
+    assert wks[6] >= pre_b * 0.95, wks
+    assert wks[7] >= wks[6] * 0.93, wks
+    assert wks[8] > pre_b, wks
+    assert max(d["risk_pct"] for d in days[6 * 7:]) <= days[6 * 7]["allowance"]["risk_ceiling_pct"] + 0.5
