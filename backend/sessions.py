@@ -21,13 +21,14 @@ EASY, LONG, REST, RACE = "EASY_AEROBIC", "LONG_RUN", "REST", "RACE_EXECUTION"
 HARD_TYPES = ("THRESHOLD", "TEMPO_Z3", "HILL_REPS", "VO2MAX", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING")
 TEST_TYPES = ("ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS", "CALIBRATION_LTHR_30M")
 INTERVAL_TYPES = ("THRESHOLD", "HILL_REPS", "VO2MAX", "EASY_STRIDES", *TEST_TYPES)  # half the heat penalty: rests cool you
-CALIBRATION_WORKOUTS = {"LTHR_30M": ("CALIBRATION_LTHR_30M", 55), "AET_DRIFT_60M": ("CALIBRATION_AET_60M", 80)}
+CALIBRATION_WORKOUTS = {"LTHR_30M": ("CALIBRATION_LTHR_30M", 55, 40), "AET_DRIFT_60M": ("CALIBRATION_AET_60M", 80, 60)}
 MIN_HARD_MIN = 25          # below this a hard session has no room for its main set
 MIN_TEST_MIN = 37
 STRIDES_EVERY_DAYS = 6
 STRIDES_MIN = 25
 SHORTFALL_MIN = 3          # warmup/cooldown are lengthened when the session is shorter than planned by this much
 MAX_WARMUP_MIN = 20
+MAX_COOLDOWN_MIN = 20
 ULTRA_KM = 50.0
 _WARMUP = re.compile(r"(Warmup\n- )(\d+)(m )")
 _COOLDOWN = re.compile(r"(Cooldown\n- )(\d+)(m )")
@@ -146,11 +147,18 @@ def _calibration_on(ctx: SessionContext, day: date, item: dict) -> Optional[str]
     booked = ctx.cfg.scheduled_calibration_test
     if not isinstance(booked, dict) or booked.get("scheduled_date") != day.isoformat():
         return None
-    workout, minutes = CALIBRATION_WORKOUTS.get(str(booked.get("test_type") or "").upper(), (None, 0))
+    workout, _, min_valid_min = CALIBRATION_WORKOUTS.get(str(booked.get("test_type") or "").upper(), (None, 0, 0))
     rule = resolve_day_constraint(ctx.cfg, day)
+    limit_km = item.get("limit_km")
+    exceeds_limit = (
+        limit_km is not None
+        and ctx.easy_pace > 0
+        and (min_valid_min * 60.0 / ctx.easy_pace) > float(limit_km) + 0.5
+    )
     if (
-        workout is None or rule["role"] == "UNAVAILABLE" or int(rule["max_duration_min"]) < 40
-        or item["kind"] in ("RACE", "DONE") or item["code"] not in ("NORMAL", "ALLOWANCE", "REST_DAY", "DAY_LIMIT")
+        workout is None or rule["role"] == "UNAVAILABLE" or int(rule["max_duration_min"]) < min_valid_min
+        or item["kind"] in ("RACE", "DONE") or item["code"] not in ("NORMAL", "ALLOWANCE", "DAY_LIMIT")
+        or exceeds_limit
         or normalize_phase(ctx.phase(day))[0] in ("TAPER", "RECOVERY")
     ):
         return None
@@ -209,7 +217,9 @@ def build_workout(ctx: SessionContext, item: dict, kind: str) -> dict:
         extra = {"race_name": race.name, "race_priority": race.priority,
                  "race_elevation_gain_m": float(race.elevation_gain_m or 0.0)}
     elif kind.startswith("CALIBRATION"):
-        minutes, target = next(m for w, m in CALIBRATION_WORKOUTS.values() if w == kind), None
+        full_min = next(m for w, m, _ in CALIBRATION_WORKOUTS.values() if w == kind)
+        day_cap = int(resolve_day_constraint(ctx.cfg, day)["max_duration_min"]) or full_min
+        minutes, target = min(full_min, day_cap), None
     row = ctx.metrics[-1]
     out = build_structured_workout(
         kind, ctx.zones, modality="HR_ONLY" if by_hr else ctx.modality,
@@ -236,25 +246,46 @@ def build_workout(ctx: SessionContext, item: dict, kind: str) -> dict:
     if out["scaling"].get("quality_tss_applied"):
         km = _trimmed_km(item, out)
     short = minutes - int(out["duration_min"])
-    if kind in HARD_TYPES + TEST_TYPES and short >= SHORTFALL_MIN and not out["scaling"].get("quality_tss_applied"):
+    if kind in HARD_TYPES and short >= SHORTFALL_MIN and not out["scaling"].get("quality_tss_applied"):
         syntax = out["intervals_icu_syntax"]
         summary = out["summary"]
         wu_match = _WARMUP.search(syntax)
         cd_match = _COOLDOWN.search(syntax)
         if wu_match:
             cur_wu = int(wu_match.group(2))
+            cur_cd = int(cd_match.group(2)) if cd_match else 0
+            add_wu = min(short, max(0, MAX_WARMUP_MIN - cur_wu))
             if cd_match:
-                add_wu = min(short, max(0, MAX_WARMUP_MIN - cur_wu))
-                add_cd = short - add_wu
+                add_cd = min(short - add_wu, max(0, MAX_COOLDOWN_MIN - cur_cd))
             else:
-                add_wu, add_cd = short, 0
+                add_cd = 0
+            extra = short - add_wu - add_cd
             if add_wu > 0:
                 syntax = _WARMUP.sub(lambda m: f"{m[1]}{int(m[2]) + add_wu}{m[3]}", syntax, count=1)
                 summary = re.sub(r"^(\d+)m WU", lambda m: f"{int(m[1]) + add_wu}m WU", summary)
             if add_cd > 0 and cd_match:
                 syntax = _COOLDOWN.sub(lambda m: f"{m[1]}{int(m[2]) + add_cd}{m[3]}", syntax, count=1)
                 summary = re.sub(r"(\d+)m CD", lambda m: f"{int(m[1]) + add_cd}m CD", summary)
-            summary = _SUMMARY_TOTAL.sub(f"(~{minutes} min)", summary)
+            if extra > 0 and cd_match:
+                syntax = re.sub(
+                    r"\n\nCooldown\n- ",
+                    f"\n\nAerobic Extension\n- {extra}m Z2 HR\n\nCooldown\n- ",
+                    syntax,
+                    count=1,
+                )
+                summary = re.sub(
+                    r"\| (\d+m CD)",
+                    lambda m: f"| {extra}m Z2 cruise | {m.group(1)}",
+                    summary,
+                    count=1,
+                )
+            elif extra > 0:
+                syntax = f"{syntax}\n\nAerobic Extension\n- {extra}m Z2 HR"
+                summary = f"{summary} | {extra}m Z2 cruise"
+            if _SUMMARY_TOTAL.search(summary):
+                summary = _SUMMARY_TOTAL.sub(f"(~{minutes} min)", summary)
+            else:
+                summary = f"{summary} (~{minutes} min)"
             out.update(intervals_icu_syntax=syntax, summary=summary, duration_min=minutes,
                        steps=parse_workout_steps(syntax, minutes))
     name = {EASY: "Easy run", LONG: "Long run", "EASY_STRIDES": "Easy run + strides"}.get(kind, out["title"])
@@ -336,12 +367,17 @@ def plan_schedule(ctx: SessionContext, plan: dict, today_item: dict) -> List[dic
             km = _distance(ctx, day, kind, workout) if kind.startswith("CALIBRATION") else item["km"]
             note = " ".join(t for t in (item["reason"], why) if t)
         minutes = int(workout.get("duration_min") or 0)
+        downgraded_from_hard = item["kind"] == "HARD" and kind not in HARD_TYPES + TEST_TYPES
+        if downgraded_from_hard:
+            load = round(km * plan["allowance"]["load_per_km"])
+        else:
+            load = round(item["load"] * km / item["km"]) if item["km"] else round(km * plan["allowance"]["load_per_km"])
         out.append({
             "day_offset": i, "date": item["date"], "weekday": day.strftime("%a"),
             "day_role": rule["role"], "is_date_override": bool(rule.get("is_override")),
             "macrocycle_phase": ctx.phase(day), "workout_type": kind, "title": workout["title"],
             "distance_km": round(km, 1), "duration_min": minutes,
-            "load": round(item["load"] * km / item["km"]) if item["km"] else round(km * plan["allowance"]["load_per_km"]),
+            "load": load,
             "summary": workout["summary"], "intervals_icu_syntax": workout["intervals_icu_syntax"],
             "steps": workout.get("steps", []), "code": item["code"], "note": note, "risk_pct": item["risk_pct"],
         })

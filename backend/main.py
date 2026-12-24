@@ -379,7 +379,8 @@ _STATE_CACHE = {"key": None, "value": None}
 
 def _get_engine_state(cfg_snap: Optional[EngineConfig] = None):
     today = date.today()
-    cache_key = (get_db_version(), today.isoformat())
+    snap = cfg_snap or snapshot_config(cfg)
+    cache_key = (get_db_version(), today.isoformat(), normalize_risk_tolerance(snap.risk_tolerance))
     with _STATE_CACHE_LOCK:
         if _STATE_CACHE["key"] == cache_key and _STATE_CACHE["value"] is not None:
             return _STATE_CACHE["value"]
@@ -391,7 +392,6 @@ def _get_engine_state(cfg_snap: Optional[EngineConfig] = None):
     pace_curves = load_pace_curve_points()
     hr_curves = load_hr_curve_points(db_path=DB_PATH)
     act_streams = load_activity_streams(cutoff_date=today - timedelta(days=STREAM_RETENTION_DAYS), db_path=DB_PATH)
-    snap = cfg_snap or snapshot_config(cfg)
     # Pre-fit CS pace from raw activities (no stream dependency), then sanitize each cached stream
     # exactly once with CS/GAP-aware cadence-lock scrubbing and reuse it for Pa:Hr, zones, and TIZ.
     prefit_pace = estimate_threshold_pace_prefit(raw_acts, snap, pace_curve_points=pace_curves)
@@ -1269,11 +1269,17 @@ def plan_preview(req: PlanPreviewRequest):
     today, races = date.today(), load_races()
     proposed_cfg = snapshot_config(saved_cfg)
     proposed_cfg.risk_tolerance = normalize_risk_tolerance(req.risk_tolerance)
+    prev = previous_plan(today)
+    rest_days = planned_rest_days(today)
     out = {}
     for name, c in (("saved", saved_cfg), ("proposed", proposed_cfg)):
         season = build_season(races, today, metrics, c, zones)
         out[name] = _plan_summary(build_daily_plan(
-            today, metrics, zones, c, races, season["weeks"], ran_today=bool(logged_runs(sanitized, today))))
+            today, metrics, zones, c, races, season["weeks"],
+            previous=prev if name == "saved" else None,
+            ran_today=bool(logged_runs(sanitized, today)),
+            planned_rest_days=rest_days,
+        ))
     return out
 
 @app.post("/api/simulate")
@@ -1314,6 +1320,7 @@ def simulate_today(req: SimulationRequest):
         "ctl": ctl,
         "run_ctl": ctl if req.current_ctl is not None else sim_metrics.get("run_ctl", ctl),
         "state_tag": req.state_tag.upper(),
+        "_simulated": True,
     })
     b = assemble_adaptation_bundle(
         today=today,
@@ -1537,19 +1544,24 @@ def explain_missed_day(req: MissedDayRequest):
     return {"status": "UPDATED", "day": req.day.isoformat(), "reason": reason}
 
 
+def _validate_target_peak_km(val: Optional[float]) -> Optional[float]:
+    if val is None:
+        return None
+    if not math.isfinite(val) or val < 0:
+        raise HTTPException(status_code=400, detail="Target peak volume must be non-negative.")
+    return round(max(20.0, min(160.0, float(val))), 1) if val > 0 else None
+
+
 @app.get("/api/race-need")
 def preview_race_need(distance_km: float, ambition: Optional[str] = None, goal_time_min: Optional[float] = None,
                       target_peak_km: Optional[float] = None):
     """Peak week and longest run for a race, for the race form."""
     if not 0 < distance_km <= 500:
         raise HTTPException(status_code=400, detail="Race distance must be between 0.1 and 500 km.")
-    if target_peak_km is not None:
-        if not math.isfinite(target_peak_km) or target_peak_km < 0:
-            raise HTTPException(status_code=400, detail="Target peak volume must be non-negative.")
-        target_peak_km = round(max(20.0, min(160.0, float(target_peak_km))), 1) if target_peak_km > 0 else None
+    peak = _validate_target_peak_km(target_peak_km)
     race = RaceGoal(race_id="preview", name="", race_date=date.today(), distance_km=distance_km,
                     ambition=normalize_ambition(ambition), goal_time_min=_goal_time(goal_time_min),
-                    target_peak_km=target_peak_km or None)
+                    target_peak_km=peak)
     return {**asdict(race_need(race)), "goal_time_used": goal_table(distance_km) is not None}
 
 
@@ -1581,7 +1593,7 @@ def add_race(req: RaceCreateRequest):
         elevation_gain_m=round(elev, 1),
         elevation_loss_m=round(elev_loss, 1),
         terrain=terr,
-        target_peak_km=round(max(20.0, min(160.0, float(req.target_peak_km))), 1) if (req.target_peak_km is not None and float(req.target_peak_km) > 0) else None,
+        target_peak_km=_validate_target_peak_km(req.target_peak_km),
         ambition=normalize_ambition(req.ambition),
         goal_time_min=_goal_time(req.goal_time_min),
         is_qualifier=bool(req.is_qualifier),
@@ -1621,7 +1633,7 @@ def update_race(race_id: str, req: RaceCreateRequest):
         elevation_gain_m=round(elev, 1),
         elevation_loss_m=round(elev_loss, 1),
         terrain=terr,
-        target_peak_km=round(max(20.0, min(160.0, float(req.target_peak_km))), 1) if (req.target_peak_km is not None and float(req.target_peak_km) > 0) else None,
+        target_peak_km=_validate_target_peak_km(req.target_peak_km),
         target_pace_sec_km=existing.target_pace_sec_km,
         # Left alone when the form does not send them.
         ambition=normalize_ambition(req.ambition) if req.ambition is not None else existing.ambition,
