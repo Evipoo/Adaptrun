@@ -659,3 +659,31 @@ def test_long_b_race_does_not_stack_21d_comeback_after_recovery_week():
     assert wks[7] >= wks[6] * 0.93, wks
     assert wks[8] > pre_b, wks
     assert max(d["risk_pct"] for d in days[6 * 7:]) <= days[6 * 7]["allowance"]["risk_ceiling_pct"] + 0.5
+
+
+def test_weekday_easy_run_after_schedule_change_does_not_cancel_hard_sessions():
+    # Seed 6-day/wk history at 40 km/wk (typical other ~5.6 km, long ~12 km)
+    acts = history(MONDAY, weekly_km=40.0, days=84)
+    # Switch to a 5-day/wk schedule (Mon/Tue/Wed/Thu/Sat) so weekday easy runs get slightly longer
+    cfg = EngineConfig(
+        risk_tolerance="NORMAL",
+        day_constraints={
+            "0": {"role": "AUTO", "max_duration_min": 65},
+            "1": {"role": "PIN_SPEEDWORK", "max_duration_min": 75},
+            "2": {"role": "AUTO", "max_duration_min": 65},
+            "3": {"role": "AUTO", "max_duration_min": 75},
+            "4": OFF,
+            "5": {"role": "PIN_LONG_RUN", "max_duration_min": 180},
+            "6": OFF,
+        },
+        auto_schedule_assessments=False,
+    )
+    days = follow(cfg, [race(42.2, 14)], 3, initial_acts=acts)
+    for wk_idx in range(3):
+        wk = days[wk_idx * 7:(wk_idx + 1) * 7]
+        assert any(d["kind"] == "HARD" for d in wk), (wk_idx, wk)
+    # Unplanned long run on Monday (16 km) must still downgrade Tuesday's hard session to EASY
+    monday_long = acts + [run(MONDAY, 16.0, hard=False)]
+    tuesday = MONDAY + timedelta(days=1)
+    tue_plan = plan(tuesday, monday_long, [race(42.2, 14)], cfg, outlook=False)["days"][0]
+    assert tue_plan["kind"] == "EASY" and tue_plan["code"] in ("RISK", "ALLOWANCE"), tue_plan

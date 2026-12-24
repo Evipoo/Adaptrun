@@ -468,6 +468,7 @@ def optimize_taper_multipliers(
     best_obj, best_p, best_ret, best_tsb, best_k2 = _score(mults)
 
     # Pure-Python multi-pass coordinate search (coarse -> fine)
+    min_step = 0.10
     for step in (0.06, 0.03, 0.01):
         improved = True
         iters = 0
@@ -479,10 +480,10 @@ def optimize_taper_multipliers(
                     cand = list(mults)
                     val = round(_clamp(cand[idx] + delta, m_min, m_max), 2)
                     cand[idx] = val
-                    # Enforce strictly monotonic decreasing shape
-                    if idx > 0 and cand[idx] >= cand[idx - 1] - 0.03:
+                    # Enforce strictly progressive decreasing shape (at least 10% step-down per taper week)
+                    if idx > 0 and cand[idx] >= cand[idx - 1] - min_step + 1e-9:
                         continue
-                    if idx < l_wks - 1 and cand[idx] <= cand[idx + 1] + 0.03:
+                    if idx < l_wks - 1 and cand[idx] <= cand[idx + 1] + min_step - 1e-9:
                         continue
                     obj, p_r, ret, tsb, k2_r = _score(cand)
                     if obj > best_obj + 1e-6:

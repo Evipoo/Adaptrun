@@ -264,7 +264,13 @@ def compute_athlete_state_vector(
     long_run_thresh_min = compute_dynamic_long_run_threshold(prior_runs, target_day)
     d_long = days_since(lambda a: _is_long_run_activity(a, min_duration_min=long_run_thresh_min))
     d_mlr = days_since(lambda a: _is_mlr_activity(a, long_run_threshold_min=long_run_thresh_min, zones_info=zones_info))
-    d_thr = days_since(lambda a: name_has(a.name, "threshold") or (a.is_interval_or_race and not name_has(a.name, "vo2", "vo2max", "vo2 max", "hill")))
+    d_thr = days_since(
+        lambda a: name_has(a.name, "threshold")
+        or (
+            a.is_interval_or_race
+            and not name_has(a.name, "vo2", "vo2max", "vo2 max", "hill", "climb", "climbing", "descent", "downhill", "tempo")
+        )
+    )
     d_vo2 = days_since(lambda a: name_has(a.name, "vo2", "vo2max", "vo2 max") or (not a.cadence_lock_flagged and (a.time_in_zones_min or {}).get("Z5", 0.0) >= 6.0))
     d_hills = days_since(lambda a: name_has(a.name, "hill", "climb", "climbing", "descent", "downhill"))
     d_tempo = days_since(

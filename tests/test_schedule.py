@@ -165,3 +165,39 @@ def test_an_adjustment_after_a_failed_session_shrinks_only_the_next_hard_session
     assert after["adaptation"]["workout"]["quality_min"] < before["adaptation"]["workout"]["quality_min"]
     assert after["adaptation"]["distance_km"] < before["adaptation"]["distance_km"]
     assert after["schedule"][1:] == before["schedule"][1:]
+
+
+def test_hard_sessions_do_not_repeat_same_stimulus_within_week():
+    from backend.selector import compute_athlete_state_vector
+
+    cfg = EngineConfig(auto_schedule_assessments=False, risk_tolerance="HIGH")
+    # Hilly 56K ultra in Peak and flat Marathon in Peak must not schedule the same hard workout twice inside 5 days.
+    for goal in (
+        race(56.0, 5, elevation_gain_m=950.0, terrain="ROAD"),
+        race(42.2, 5),
+    ):
+        found = bundle(MONDAY, history(MONDAY, 60.0), [goal], cfg)
+        hard = [(i, s["workout_type"]) for i, s in enumerate(found["schedule"]) if s["workout_type"] in HARD_TYPES]
+        assert len(hard) >= 2, (goal.distance_km, hard)
+        for (i1, t1), (i2, t2) in zip(hard, hard[1:]):
+            if i2 - i1 <= 5:
+                assert t1 != t2, (goal.distance_km, hard)
+
+    # Logged TEMPO_Z3 / SUSTAINED_CLIMB sessions must not reset days_since_threshold to 1.
+    acts = history(MONDAY, 50.0) + [
+        run(MONDAY - timedelta(days=1), 9.0, hard=True).model_copy(
+            update={"name": "Aerobic Tempo 25m Z3", "is_interval_or_race": True}
+        ),
+    ]
+    vec = compute_athlete_state_vector(MONDAY, [], acts, ZONES, cfg)
+    assert vec["stimulus_recency"]["days_since_tempo"] == 1
+    assert vec["stimulus_recency"]["days_since_threshold"] > 1
+
+    acts_climb = history(MONDAY, 50.0) + [
+        run(MONDAY - timedelta(days=1), 9.0, hard=True).model_copy(
+            update={"name": "Sustained Climb 25m", "is_interval_or_race": True}
+        ),
+    ]
+    vec_climb = compute_athlete_state_vector(MONDAY, [], acts_climb, ZONES, cfg)
+    assert vec_climb["stimulus_recency"]["days_since_hills"] == 1
+    assert vec_climb["stimulus_recency"]["days_since_threshold"] > 1

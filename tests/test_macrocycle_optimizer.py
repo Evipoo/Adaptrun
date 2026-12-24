@@ -51,6 +51,7 @@ def test_taper_optimizer_l2_and_l3_constraints():
         assert len(mults) == taper_wks
         assert all(0.42 <= m <= 0.88 for m in mults)
         assert all(mults[i] > mults[i + 1] for i in range(len(mults) - 1))
+        assert all(mults[i] - mults[i + 1] >= 0.09 for i in range(len(mults) - 1))
         assert res["predicted_fitness_retention"] >= 0.95
         est_ctl = (peak_km * 6.8) / 7.0
         max_tsb = max(25.0, est_ctl * 0.42)

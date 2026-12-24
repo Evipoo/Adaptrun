@@ -68,20 +68,31 @@ class _Volumes:
     """Rough weekly volumes, used only to shape the taper. The daily plan sets the real ones."""
 
     def __init__(self, metrics: Sequence[dict], cfg: EngineConfig, budget_km: float, tss_per_km: float):
-        self.km = estimate_current_weekly_km(list(metrics)) if metrics else 25.0
+        self.metrics = list(metrics)
+        self.km = estimate_current_weekly_km(self.metrics) if self.metrics else 25.0
         self.growth = WEEKLY_GROWTH[cfg.risk_tolerance]
         self.budget_km, self.tss_per_km = budget_km, tss_per_km
         steady = self.km * tss_per_km / 7.0
-        self.state = (seed_busso_state_from_metrics(list(metrics), fallback_daily_tss=steady) if metrics
+        self.state = (seed_busso_state_from_metrics(self.metrics, fallback_daily_tss=steady) if self.metrics
                       else steady_state_busso_state(steady))
         self.cfg = cfg
         self.tapers: Dict[str, dict] = {}
 
     def taper(self, race: RaceGoal, length: int) -> dict:
         if race.race_id not in self.tapers:
+            taper_start = _monday(race.race_date) - timedelta(weeks=length)
+            taper_iso = taper_start.isoformat()
+            peak_km, pre_state = self.km, self.state
+            if any(str(m.get("date") or "")[:10] >= taper_iso for m in self.metrics):
+                pre_metrics = [m for m in self.metrics if str(m.get("date") or "")[:10] < taper_iso]
+                if len(pre_metrics) >= 14:
+                    peak_km = estimate_current_weekly_km(pre_metrics)
+                    pre_state = seed_busso_state_from_metrics(
+                        pre_metrics, fallback_daily_tss=peak_km * self.tss_per_km / 7.0,
+                    )
             self.tapers[race.race_id] = optimize_taper_multipliers(
-                peak_weekly_km=self.km, tss_per_km=self.tss_per_km, taper_weeks=length,
-                pre_taper_busso=self.state, risk_tolerance=self.cfg.risk_tolerance,
+                peak_weekly_km=peak_km, tss_per_km=self.tss_per_km, taper_weeks=length,
+                pre_taper_busso=pre_state, risk_tolerance=self.cfg.risk_tolerance,
             )
         return self.tapers[race.race_id]
 

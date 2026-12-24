@@ -544,9 +544,11 @@ class _Planner:
             kinds[d] = "EASY"
         yest_day = day - timedelta(days=1)
         yesterday = self.athlete.runs.get(yest_day, (0.0, 0.0))[0]
+        ref_easy = max(self.inp.typical_other_km, easy_km, MIN_RUN_KM)
+        ref_long = max(longest_recent_km(self.athlete, day), long_km)
         if kinds[day] == "HARD" and (
             yest_day in self.athlete.hard_days
-            or yesterday >= max(0.8 * (long_km or 2.0 * max(easy_km, MIN_RUN_KM)), 1.35 * max(easy_km, MIN_RUN_KM))
+            or (ref_long > 0.0 and yesterday >= max(1.35 * ref_easy, 0.80 * ref_long))
         ):
             kinds[day] = "EASY"
         for race in self.inp.races:
@@ -807,10 +809,12 @@ class _Planner:
             yest = day - timedelta(days=1)
             yest_km = self.athlete.runs.get(yest, (0.0, 0.0))[0]
             yest_was_hard = yest in self.athlete.hard_days
-            yest_was_long = (
-                yest_km >= max(1.35 * max(inp.typical_other_km, MIN_RUN_KM), 0.8 * longest)
-                if longest > 0 else False
-            )
+            yest_was_long = False
+            if kind == "HARD" and yest_km > 0.0 and not yest_was_hard:
+                _, week_long_km, _, week_easy_km = self.week_shape(day, state, facts)
+                ref_easy = max(inp.typical_other_km, week_easy_km, MIN_RUN_KM)
+                ref_long = max(longest, week_long_km)
+                yest_was_long = ref_long > 0.0 and yest_km >= max(1.35 * ref_easy, 0.80 * ref_long)
             if kind == "HARD" and (yest_was_hard or yest_was_long):
                 kind, km, code = "EASY", min(km, fresh_km or km), "RISK"
 

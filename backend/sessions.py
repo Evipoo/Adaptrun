@@ -34,7 +34,10 @@ _WARMUP = re.compile(r"(Warmup\n- )(\d+)(m )")
 _COOLDOWN = re.compile(r"(Cooldown\n- )(\d+)(m )")
 _SUMMARY_TOTAL = re.compile(r"\(~\d+ min\)")
 
-# Coaching preference by phase, in points. A session also gains a point for every day since it was last done, up to 10.
+# Coaching preference by phase, in points. A session also gains a point for every day since it was last done, up to 14.
+MAX_RECENCY_BONUS = 14
+SAME_WEEK_REPEAT_DAYS = 5
+SAME_WEEK_REPEAT_PENALTY = 18.0
 _PREFERENCE = {
     "BASE": {"HILL_REPS": 10, "TEMPO_Z3": 8, "THRESHOLD": 2, "VO2MAX": -8},
     "BUILD": {"THRESHOLD": 12, "VO2MAX": 8, "HILL_REPS": 6, "TEMPO_Z3": 4},
@@ -42,7 +45,7 @@ _PREFERENCE = {
     "TAPER": {"THRESHOLD": 4, "TEMPO_Z3": 0, "VO2MAX": -16, "HILL_REPS": -18},
     "RECOVERY": {"TEMPO_Z3": 0, "THRESHOLD": 0, "VO2MAX": -15, "HILL_REPS": -15},
 }
-_LONG_RACE_CHANGES = {"BUILD": {"TEMPO_Z3": 10, "VO2MAX": 2}, "PEAK": {"VO2MAX": 0, "HILL_REPS": -6}}  # 35 km or more
+_LONG_RACE_CHANGES = {"BUILD": {"TEMPO_Z3": 10, "VO2MAX": 4}, "PEAK": {"VO2MAX": 4, "HILL_REPS": -6}}  # 35 km or more
 LONG_RACE_KM = 35.0
 _SINCE = {"THRESHOLD": "days_since_threshold", "VO2MAX": "days_since_vo2max", "HILL_REPS": "days_since_hills",
           "SUSTAINED_CLIMB": "days_since_hills", "DOWNHILL_CONDITIONING": "days_since_hills",
@@ -111,7 +114,10 @@ def choose_hard_session(ctx: SessionContext, day: date, minutes: int, recency: D
         points.pop("HILL_REPS", None)
         points.pop("SUSTAINED_CLIMB", None)
     for kind in points:
-        points[kind] += min(10, int(recency[_SINCE[kind]])) + float(ctx.nudges.get(kind, 0.0))
+        days = int(recency[_SINCE[kind]])
+        points[kind] += min(MAX_RECENCY_BONUS, days) + float(ctx.nudges.get(kind, 0.0))
+        if days <= SAME_WEEK_REPEAT_DAYS:
+            points[kind] -= SAME_WEEK_REPEAT_PENALTY
     why = "Chosen for this phase and what you have done least recently."
     if ctx.last_hard_failed and day == ctx.today:
         points["VO2MAX"] -= 30
