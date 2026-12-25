@@ -19,7 +19,7 @@ def test_a_long_ultra_gets_a_longer_taper_and_recovery():
     phases = [w["phase"] for w in season["weeks"]]
     taper = [w["target_km"] for w in season["weeks"] if w["phase"] == "Taper"]
     assert len(taper) == 3 and taper == sorted(taper, reverse=True)
-    assert phases.count("Post-Race Recovery") == 3 and phases.count("Post-B-Race Recovery") == 1
+    assert phases.count("Post-Race Recovery") == 3 and phases.count("Post-B-Race Recovery") == 2
     assert season["target_race_course_profile"] == "DOWNHILL"
     build = max(season["weeks"], key=lambda w: w["target_loss_m"])
     assert build["target_loss_m"] > build["target_vert_m"] > 0
@@ -83,3 +83,38 @@ def test_taper_week2_stays_below_taper_week1_when_re_evaluated_mid_taper():
     assert tw2["volume_multiplier"] <= tw1["volume_multiplier"] - 0.09
     assert tw2["volume_multiplier"] == pytest.approx(tw2_proj["volume_multiplier"], abs=0.01)
     assert tw2["target_km"] < tw1["target_km"]
+
+
+def test_s3_5k_a_race_has_no_recovery_weeks_and_midweek_marathon_has_exact_two():
+    from backend.models import RaceGoal
+
+    s5 = _season([race(5.0, 4)], 40.0)
+    assert all(w["phase"] != "Post-Race Recovery" for w in s5["weeks"])
+
+    wed = MONDAY + timedelta(days=2)
+    thu = MONDAY + timedelta(days=3)
+    mid_m = RaceGoal(race_id="mm", name="Mid Marathon", race_date=wed, distance_km=42.2, priority="A")
+    from backend.season import build_season
+    s_mid = build_season([mid_m], thu, [], EngineConfig())
+    assert s_mid["weeks"][0]["phase"] == "Race Week (A)"
+    post_wks = [w for w in s_mid["weeks"] if w["phase"] == "Post-Race Recovery"]
+    assert len(post_wks) == 2
+    assert [w["volume_multiplier"] for w in post_wks] == [0.45, 0.68]
+
+
+def test_s3_add_volumes_excludes_finished_trail_race_vert():
+    from backend.daily_plan import build_daily_plan
+    from backend.models import RaceGoal
+    from backend.season import add_volumes, build_season
+
+    wed = MONDAY + timedelta(days=2)
+    thu = MONDAY + timedelta(days=3)
+    trail = RaceGoal(
+        race_id="t50", name="Trail 50K", race_date=wed, distance_km=50.0, priority="A",
+        elevation_gain_m=2500.0, elevation_loss_m=2500.0, terrain="TRAIL",
+    )
+    cfg = EngineConfig()
+    season = build_season([trail], thu, [], cfg)
+    dp = build_daily_plan(thu, [], None, cfg, [trail], season["weeks"])
+    add_volumes(season, dp, [trail], today=thu)
+    assert season["weeks"][0]["target_vert_m"] == 0

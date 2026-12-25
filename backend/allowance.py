@@ -14,25 +14,24 @@ from typing import Iterable, Optional, Sequence, Tuple
 from .config import normalize_risk_tolerance
 from .recovery import RecoveryState, absorb_load, debt_limit, steady_state
 
-WEEKLY_GROWTH = {"VERY_LOW": 0.04, "LOW": 0.055, "NORMAL": 0.07, "HIGH": 0.085, "VERY_HIGH": 0.10}
+WEEKLY_GROWTH = {"VERY_LOW": 0.025, "LOW": 0.035, "NORMAL": 0.045, "HIGH": 0.055, "VERY_HIGH": 0.065}
 GROWTH_MIN_ABSORBED = 0.90        # refill only grows when the last 7 days averaged this share of it
 MAX_BALANCE_DAYS = 3.0
 MIN_BALANCE_DAYS = -1.0           # sustained overload is the fatigue brake's job; counting it here too would stop all running
-BRAKE_START, BRAKE_FULL = 0.75, 1.25  # shares of the recovery-debt limit
-BRAKE_START_RECOVERED, BRAKE_FULL_RECOVERED = 1.00, 1.50
+BRAKE_START, BRAKE_FULL = 0.75, 1.25  # shares of the recovery-debt limit (no wearable mileage bonus)
 BRAKE_DEPTH = 0.30
-BRAKE_DEPTH_RECOVERED = 0.15      # while sleep and HRV stay normal despite the load
-RECOVERED_DAYS = 3                # days in a row with normal signals before the lighter brake applies
 REPAY_DAYS = 7                    # overspending is repaid over this many days
 STRAIN_REFILL = 0.60
 MAX_REFILL_OVER_ABSORBED = 1.05   # stops the refill drifting above what is actually being run
 RECENT_DAYS = 28
 
 BREAK_DAYS = 3
-MAX_PLANNED_GAP_DAYS = 7
-REBUILD_DAYS = 28
+MAX_PLANNED_GAP_DAYS = 7          # absolute calendar-gap cap before a gap counts as a break
+MAX_WEEKEND_BALANCE_DAYS = 6.0    # balance-cap ceiling for weekend-only runners
+REBUILD_DAYS = 28                 # historical reference marker; detraining is continuous across days 13..63
 DETRAINING_FREE_DAYS = 13
 DETRAINING_PER_DAY = 0.01
+DETRAINING_MIN_KEEP = 0.50        # continuous decay across days 14..63 bottoms out at 0.50x pre-break refill
 # (minimum days off, first refill, days until full refill)
 COMEBACK_STEPS = ((14, 0.45, 35), (7, 0.60, 21), (3, 0.85, 7))
 EASY_RUNS_AFTER_BREAK = 3
@@ -94,12 +93,8 @@ class Allowance:
 
     @property
     def brake(self) -> float:
-        recovered = self.recovered_days >= RECOVERED_DAYS
-        start_ratio = BRAKE_START_RECOVERED if recovered else BRAKE_START
-        full_ratio = BRAKE_FULL_RECOVERED if recovered else BRAKE_FULL
-        over = (self.debt_ratio - start_ratio) / (full_ratio - start_ratio)
-        depth = BRAKE_DEPTH_RECOVERED if recovered else BRAKE_DEPTH
-        return 1.0 - depth * min(1.0, max(0.0, over))
+        over = (self.debt_ratio - BRAKE_START) / (BRAKE_FULL - BRAKE_START)
+        return 1.0 - BRAKE_DEPTH * min(1.0, max(0.0, over))
 
 
 def comeback_after(days_off: int, current: Optional[Comeback] = None) -> Comeback:
@@ -124,14 +119,22 @@ def resume(state: Allowance) -> Allowance:
     """The state an athlete on a break returns to if they run today. Unchanged when not on a break."""
     if not state.on_break:
         return state
-    if state.days_off >= REBUILD_DAYS:
-        fresh = start(state.floor, state.tolerance, state.floor, state.break_days)
-        return replace(fresh, balance=state.floor, comeback=comeback_after(BREAK_DAYS), calendar=state.calendar)
-    kept = 1.0 - DETRAINING_PER_DAY * max(0, state.days_off - DETRAINING_FREE_DAYS)
+    effective_off = max(0, state.days_off - state.repaying)
+    # Continuous detraining past day 13 down to DETRAINING_MIN_KEEP (0.50x) across days 14..63.
+    # Never collapses to stale floor < 20 km/wk for established athletes (Split 2 Option B).
+    kept = max(DETRAINING_MIN_KEEP, 1.0 - DETRAINING_PER_DAY * max(0, effective_off - DETRAINING_FREE_DAYS))
+    new_refill = max(state.floor, state.refill * kept)
     fatigue = replace(state.fatigue, chronic=max(state.floor, state.fatigue.chronic * kept))
+    recent = tuple(max(0.0, r * kept) for r in state.recent)
     return replace(
-        state, refill=max(state.floor, state.refill * kept), fatigue=fatigue, days_off=0, repaying=0,
-        comeback=comeback_after(state.days_off, state.comeback),
+        state,
+        refill=new_refill,
+        balance=min(state.balance, new_refill),
+        fatigue=fatigue,
+        recent=recent,
+        days_off=0,
+        repaying=0,
+        comeback=comeback_after(effective_off, state.comeback),
     )
 
 
@@ -139,17 +142,17 @@ def todays_refill(state: Allowance, facts: DayFacts = DayFacts()) -> float:
     """Load added to the balance at the start of a day. On a break, pass the state through `resume()` first."""
     if facts.medical:
         return 0.0
-    # Overspending and the brake are two readings of the same running, so only the larger cut applies:
-    # what is being repaid counts towards the brake.
+    # Overspending repayment and the strictest reduction (brake / sustained strain / poor night)
+    # are unified so they do not double-penalize (M-21).
     repaid = max(0.0, -state.balance) / (REPAY_DAYS * state.refill)
-    braked = min(1.0, state.brake + repaid)
-    share = min(braked, facts.refill_cap, STRAIN_REFILL if facts.strained else 1.0)
+    base_share = min(state.brake, facts.refill_cap, STRAIN_REFILL if facts.strained else 1.0)
+    share = min(1.0, base_share + repaid)
     return state.refill * share * (state.comeback.share if state.comeback else 1.0)
 
 
 def available(state: Allowance, facts: DayFacts = DayFacts()) -> float:
     """Balance once the day's refill has been added."""
-    max_days = min(6.0, max(MAX_BALANCE_DAYS, float(state.break_days)))
+    max_days = min(MAX_WEEKEND_BALANCE_DAYS, max(MAX_BALANCE_DAYS, float(state.break_days)))
     return min(max_days * state.refill, state.balance + todays_refill(state, facts))
 
 
@@ -170,10 +173,12 @@ def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need
 
     if facts.race_managed:
         balance = refill
-    elif resting or facts.medical and not ran:
+    elif facts.medical and not ran:
+        # Illness or injury earns zero refill even when the balance is negative (M-21).
+        balance = state.balance
+    elif resting:
         # Rest repays overspending, but time off saves up no more than one day of running.
-        repaid = max(state.balance, min(0.0, state.balance + refill))
-        balance = min(refill, repaid if facts.medical else available(state, facts))
+        balance = min(refill, available(state, facts))
     else:
         balance = max(MIN_BALANCE_DAYS * refill, available(state, facts) - load)
 
@@ -186,15 +191,18 @@ def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need
         # Plain 7-day means: a decaying average ripples through the week and would ratchet the refill upward.
         recent = (recent + (load,))[-RECENT_DAYS:]
         weeks = [sum(recent[i:i + 7]) / 7.0 for i in range(RECENT_DAYS - 6)]
+        # Proportional growth scaling replaces the binary `brake >= 1.0` cliff (Split 1 Option B).
+        brake_factor = max(0.0, (state.brake - (1.0 - BRAKE_DEPTH)) / BRAKE_DEPTH)
         growing = (
             weeks[-1] >= GROWTH_MIN_ABSORBED * refill
-            and state.brake >= 1.0
+            and brake_factor > 0.0
             and facts.refill_cap >= 1.0
             and not facts.strained
             and (need is None or refill < need)
         )
         if growing:
-            refill *= 1.0 + (WEEKLY_GROWTH[state.tolerance] if weekly_growth is None else weekly_growth) / 7.0
+            nominal = WEEKLY_GROWTH[state.tolerance] if weekly_growth is None else weekly_growth
+            refill *= (1.0 + nominal * brake_factor) ** (1.0 / 7.0)
             refill = refill if need is None else min(refill, need)
         # Follow real training in both directions, so a deliberately lighter spell lowers the allowance.
         refill = min(refill, MAX_REFILL_OVER_ABSORBED * max(weeks))

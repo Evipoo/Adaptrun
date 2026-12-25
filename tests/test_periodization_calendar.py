@@ -234,7 +234,7 @@ def test_v53_grade_weighted_load_course_profiles_and_up_down_prediction():
 
 def _season(races, metrics, cfg, zones, today):
     season = build_season(races, today, metrics, cfg, zones)
-    add_volumes(season, build_daily_plan(today, metrics, zones, cfg, races, season["weeks"]), races)
+    add_volumes(season, build_daily_plan(today, metrics, zones, cfg, races, season["weeks"]), races, today=today)
     return season
 
 
@@ -303,6 +303,14 @@ def test_v562_race_day_fitness_and_times_projection_85_vs_100_with_capped_cs():
     assert com_row["is_target_race"] is True
     assert com_row["ceiling_100_delta_sec"] < com_row["realistic_85_delta_sec"] < 0
     assert com_row["ceiling_100_pace_sec_km"] < com_row["realistic_85_pace_sec_km"]
+
+    # 5. Split 3A: Busso projection keys removed while Emig E_l and PMC CTL/ATL/TSB remain.
+    assert "current_busso_performance_index" not in proj
+    assert "current_emig_endurance_el" in proj
+    for scen in (s85, s100):
+        for dead in ("busso_performance_index", "busso_fatigue_gain_k2", "busso_readiness_delta_pct"):
+            assert dead not in scen
+        assert scen["emig_endurance_el"] > 0.0
 
 
 def test_race_day_projection_forwards_gpx_course_and_never_slower_than_current():

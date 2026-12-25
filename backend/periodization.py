@@ -8,7 +8,51 @@ from datetime import date, timedelta
 from typing import List, Optional
 from .config import EngineConfig, normalize_day_constraints
 from .models import RaceGoal
-from .macrocycle_optimizer import compute_emig_endurance_factor, seed_busso_state_from_metrics, step_busso_day_state
+
+# Emig & Peltonen (2020) endurance-decay calibration scalars (formerly busso_emig_priors.json).
+_EMIG_GAMMA_L_MEDIAN = 0.07513
+_EMIG_GAMMA_L_MIN = 0.04
+_EMIG_GAMMA_L_MAX = 0.16
+_EMIG_REF_WEEKLY_KM = 15.0
+_EMIG_VOL_SLOPE_PER_10KM = -0.0015
+_EMIG_PAHR_PENALTY_PER_PCT = 0.0022
+
+
+def compute_emig_endurance_factor(
+    weekly_km: float,
+    median_pahr_90d: Optional[float] = None,
+    ctl: Optional[float] = None,
+    taper_tsb: Optional[float] = None,
+) -> dict:
+    """Compute Emig & Peltonen (2020) endurance factor E_l = exp(0.1 / gamma_l).
+
+    Higher sustained weekly volume and lower Pa:Hr cardiac drift reduce decay gamma_l
+    and monotonically increase endurance factor E_l.
+    """
+    km = max(0.0, float(weekly_km or 0.0))
+    gamma = _EMIG_GAMMA_L_MEDIAN + _EMIG_VOL_SLOPE_PER_10KM * ((km - _EMIG_REF_WEEKLY_KM) / 10.0)
+
+    if median_pahr_90d is not None and math.isfinite(float(median_pahr_90d)):
+        # Pa:Hr <= 5% neutral/mild bonus; > 5% raises decay gamma_l (lowers E_l)
+        gamma += _EMIG_PAHR_PENALTY_PER_PCT * (float(median_pahr_90d) - 5.0)
+
+    if ctl is not None and math.isfinite(float(ctl)):
+        # Gentle aerobic-depth refinement centered around CTL 45
+        gamma += -0.00012 * (float(ctl) - 45.0)
+
+    if taper_tsb is not None and math.isfinite(float(taper_tsb)):
+        # Optimal taper freshness (+10..+25) yields minor endurance readiness polish
+        if 10.0 <= float(taper_tsb) <= 25.0:
+            gamma -= 0.0020
+        elif float(taper_tsb) < 0.0:
+            gamma += min(0.0060, abs(float(taper_tsb)) * 0.00025)
+
+    gamma_c = max(_EMIG_GAMMA_L_MIN, min(_EMIG_GAMMA_L_MAX, gamma))
+    e_l = math.exp(0.1 / gamma_c)
+    return {
+        "gamma_l": round(gamma_c, 5),
+        "emig_endurance_el": round(e_l, 3),
+    }
 
 
 def get_primary_upcoming_race(races: List[RaceGoal], today: Optional[date] = None) -> Optional[RaceGoal]:
@@ -734,8 +778,6 @@ def project_race_day_fitness_and_times(
 
     alpha_ctl = 1.0 - math.exp(-1.0 / max(10.0, float(cfg.tau1_fitness)))
     alpha_atl = 1.0 - math.exp(-1.0 / max(2.0, float(cfg.tau2_fatigue)))
-    base_busso_state = seed_busso_state_from_metrics(daily_metrics, fallback_daily_tss=max(10.0, cur_ctl))
-    cur_busso_p = float(base_busso_state.get("p", 0.0))
     cur_emig = compute_emig_endurance_factor(
         weekly_km=cur_wk_km,
         median_pahr_90d=cur_pahr,
@@ -747,7 +789,6 @@ def project_race_day_fitness_and_times(
     def _simulate_scenario(compliance_ratio: float, label: str) -> dict:
         sim_ctl = cur_ctl
         sim_atl = cur_atl
-        sim_busso = dict(base_busso_state)
         peak_ctl = cur_ctl
         pre_taper_week_kms: List[float] = []
         seen_pre_taper_wks = set()
@@ -760,17 +801,21 @@ def project_race_day_fitness_and_times(
             phase = str(wk.get("phase") or "Build")
             wk_tss = float(wk.get("target_tss", 0.0) or 0.0)
             wk_km = float(wk.get("target_km", 0.0) or 0.0)
+            wk_low = wk.get("low_km")
             wk_num = int(wk.get("week_num", 0))
             is_taper = "taper" in phase.lower()
             is_race_wk = "race week" in phase.lower()
 
             if is_race_wk:
-                # Pre-race shakeout days carry reduced load (exclude race-day TSS itself); day before race = rest
+                # Race-week target_tss already reflects the halved pre-race load (no extra 0.45 cut);
+                # spread across pre-race shakeout days and keep the day before the race as rest.
                 if d == (upcoming_a_race.race_date - timedelta(days=1)):
                     daily_run_tss = 0.0
                     daily_xt = 0.0
                 else:
-                    daily_run_tss = (wk_tss * 0.45 / 5.0) * compliance_ratio
+                    ws_rw = d - timedelta(days=d.weekday())
+                    n_pre = max(1, (upcoming_a_race.race_date - ws_rw).days - 1)
+                    daily_run_tss = (wk_tss / n_pre) * compliance_ratio
                     daily_xt = avg_xt_tss * 0.25 * compliance_ratio
             elif is_taper:
                 daily_run_tss = (wk_tss / 7.0) * compliance_ratio
@@ -780,12 +825,16 @@ def project_race_day_fitness_and_times(
                 daily_xt = avg_xt_tss * compliance_ratio
                 if wk_num not in seen_pre_taper_wks:
                     seen_pre_taper_wks.add(wk_num)
-                    pre_taper_week_kms.append(wk_km * compliance_ratio)
+                    eff_wk_km = (
+                        0.5 * (float(wk_low) + wk_km)
+                        if compliance_ratio < 0.99 and wk_low is not None
+                        else wk_km * compliance_ratio
+                    )
+                    pre_taper_week_kms.append(eff_wk_km)
 
             day_tss = daily_run_tss + daily_xt
             sim_ctl = sim_ctl + alpha_ctl * (day_tss - sim_ctl)
             sim_atl = sim_atl + alpha_atl * (day_tss - sim_atl)
-            sim_busso = step_busso_day_state(sim_busso, day_tss)
             if not is_taper and not is_race_wk:
                 peak_ctl = max(peak_ctl, sim_ctl)
 
@@ -831,9 +880,6 @@ def project_race_day_fitness_and_times(
             upcoming_a_race=upcoming_a_race,
             gpx_course=gpx_course,
         )
-        busso_p_race = round(float(sim_busso.get("p", 0.0)), 2)
-        busso_k2_race = round(float(sim_busso.get("busso_k2_ratio", 1.0)), 3)
-        busso_delta_pct = round(((busso_p_race - cur_busso_p) / max(abs(cur_busso_p), 10.0)) * 100.0, 1)
         emig_scen = compute_emig_endurance_factor(
             weekly_km=eff_peak_wk_km,
             median_pahr_90d=proj_pahr,
@@ -854,9 +900,6 @@ def project_race_day_fitness_and_times(
             "projected_cs_pace_fmt": f"{_fmt_duration(proj_cs_s)}/km",
             "cs_gain_pct": cs_gain_pct,
             "projected_pahr_pct": proj_pahr,
-            "busso_performance_index": busso_p_race,
-            "busso_fatigue_gain_k2": busso_k2_race,
-            "busso_readiness_delta_pct": busso_delta_pct,
             "emig_endurance_el": emig_scen["emig_endurance_el"],
             "predictions": preds,
         }
@@ -904,7 +947,6 @@ def project_race_day_fitness_and_times(
         "current_atl": round(cur_atl, 1),
         "current_tsb": cur_tsb,
         "carried_daily_cross_train_tss": round(avg_xt_tss, 1),
-        "current_busso_performance_index": round(cur_busso_p, 2),
         "current_emig_endurance_el": round(cur_emig_el, 3),
         "cs_gain_cap_pct": 0.0,
         "realistic_85": scen_85,

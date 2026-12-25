@@ -45,10 +45,14 @@ class LongRunSettings:
 
 
 def post_race_recovery_weeks(race: RaceGoal) -> int:
-    """Full weeks of post-race recovery the plan schedules after the race week."""
+    """Full weeks of post-race recovery the plan schedules after the race week (unified across A/B races)."""
+    if race.priority.upper() not in ("A", "B"):
+        return 0
     dist = float(race.distance_km)
-    if race.priority.upper() == "A":
-        return 3 if dist > 65.0 else 2
-    if race.priority.upper() == "B":
-        return 2 if dist >= 50.0 else (1 if dist >= 40.0 else 0)
-    return 0
+    if dist < 15.0:
+        return 0
+    if dist < 30.0:
+        return 1
+    if dist <= 65.0:
+        return 2
+    return 3

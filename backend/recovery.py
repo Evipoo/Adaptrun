@@ -18,14 +18,15 @@ TAU_DEBT_DAYS = 14.0
 _K_CHRONIC = 1.0 - math.exp(-1.0 / TAU_CHRONIC_DAYS)
 _D_DEBT = math.exp(-1.0 / TAU_DEBT_DAYS)
 
-# Debt at which running stops growing. Plausibility-checked against one athlete's history,
+# Debt at which running stops growing. Calibrated above 58 * WEEKLY_GROWTH * margin / BRAKE_START
+# so steady on-plan builds do not oscillate against the fatigue brake. Plausibility heuristic,
 # not evidence of injury reduction.
 RECOVERY_DEBT_LIMITS: Dict[str, float] = {
-    "VERY_LOW": 1.75,
-    "LOW": 2.25,
-    "NORMAL": 2.75,
-    "HIGH": 3.25,
-    "VERY_HIGH": 3.75,
+    "VERY_LOW": 2.40,
+    "LOW": 3.40,
+    "NORMAL": 4.35,
+    "HIGH": 5.30,
+    "VERY_HIGH": 6.30,
 }
 SUGGESTED_MULT = 0.78
 

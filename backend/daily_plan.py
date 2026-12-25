@@ -13,8 +13,8 @@ from datetime import date, timedelta
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from .allowance import (
-    BREAK_DAYS, DETRAINING_FREE_DAYS, DETRAINING_PER_DAY, REBUILD_DAYS, REPAY_DAYS, WEEKLY_GROWTH, Allowance, Comeback, DayFacts, available,
-    finish_day, resume, start, todays_refill, usual_break_days,
+    BREAK_DAYS, DETRAINING_FREE_DAYS, DETRAINING_MIN_KEEP, DETRAINING_PER_DAY, REPAY_DAYS, WEEKLY_GROWTH, Allowance,
+    Comeback, DayFacts, available, finish_day, resume, start, todays_refill, usual_break_days,
 )
 from .config import EngineConfig, normalize_day_constraints, normalize_risk_tolerance, resolve_day_constraint
 from .long_run import MAX_KM, MAX_WEEKS_OUT, REFERENCE_DAYS, STEP_MULT, TAPER_MULTS, LongRunSettings, post_race_recovery_weeks
@@ -25,6 +25,7 @@ from .plan_risk import LOAD_PER_KM, PlanRisk, _return_to_run_cap, risk_ceiling
 from .post_race import LONG_RACE_KM, LongRace, gate_active, gate_days, hard_sessions_held, metric_fields
 from .race_need import RaceNeed, race_need
 from .recovery import SUGGESTED_MULT, daily_run_loads
+from .season import LONG_ULTRA_KM, POST_RACE_SHARES_BY_WEEKS, RACE_WEEK_SHARE, TAPER_SHARES
 from .selector import _has_autonomic_or_medical_strain
 
 PLAN_DAYS = 14
@@ -36,6 +37,7 @@ NO_RACE_LONG_SHARE = 0.32
 OTHER_RUNS_FLOOR = 0.80          # beyond the protected distance, other runs keep this share of their length
 BUILD_WEEKS_REFERENCE = 16
 HARD_SHARE = {0: 0.0, 1: 0.17, 2: 0.15}
+ONE_HARD_RAMP_SPAN_KM = 10.0     # 1st hard session ramps continuously from 20 -> 30 km (T1-17)
 TWO_HARD_START_TOTAL_SHARE = 0.23  # 11.5% each at 40 km (~4.6 km, >= 25 min), ramping to 30% by 50 km
 TWO_HARD_RAMP_SPAN_KM = 10.0
 MAX_HARD_PER_WEEK = 2
@@ -44,6 +46,12 @@ SECOND_HARD_RUN_KM = 40.0
 COLD_START_WEEKLY_KM = 20.0
 MIN_FLOOR_WEEKLY_KM = 8.0
 POST_COMEBACK_HOLD_DAYS = 14
+POST_RACE_RETURN_DAYS = 14       # week 1 at 0.80x pre-taper long run, week 2 at 1.00x (ADR-0009, Split 2B)
+POST_RACE_WK1_LONG_MULT = 0.80
+LONGEST_DECAY_MIN = 0.70         # smooth break decay floor for longest_recent_km (Split 2B)
+PEAK_PLATEAU_DIV = 1.26          # T1-13: hold build target at peak/1.26 until final build ramp weeks
+PEAK_RAMP_WEEKS = 5
+HOLD_WEEK_ANCHOR = date(2020, 1, 6)  # calendar Monday anchor for deterministic 4th-week long-run hold (T1-14)
 MIN_RUN_KM = 3.0
 MIN_HARD_MIN = 25                # aligned with sessions.py: below this a hard session has no room for its main set
 HARD_PACE_MULT = 0.90            # blended Z2/Z4 pace relative to easy pace when converting HARD km <-> minutes
@@ -118,6 +126,7 @@ class _Athlete:
     held: Dict[date, float] = field(default_factory=dict)
     rebuild_date: Optional[date] = None
     post_comeback_days: int = 0
+    post_race_return_days: int = 0
 
 
 def _monday(d: date) -> date:
@@ -134,8 +143,41 @@ def _need_race(races: Sequence[RaceGoal], day: date) -> Optional[RaceGoal]:
     return None
 
 
+def _total_hard_share(week_km: float, max_hard: int = 2) -> float:
+    """Continuous total weekly share of hard running (zero flat spots at 19.9 or 39.9 km, T1-17)."""
+    if max_hard <= 0 or week_km <= FIRST_HARD_RUN_KM:
+        return 0.0
+    one_full_km = FIRST_HARD_RUN_KM + ONE_HARD_RAMP_SPAN_KM
+    if week_km <= one_full_km:
+        t = (week_km - FIRST_HARD_RUN_KM) / ONE_HARD_RAMP_SPAN_KM
+        return t * HARD_SHARE[1]
+    if max_hard == 1:
+        return HARD_SHARE[1]
+    if week_km < SECOND_HARD_RUN_KM:
+        span = max(1.0, SECOND_HARD_RUN_KM - one_full_km)
+        t = (week_km - one_full_km) / span
+        return HARD_SHARE[1] + t * (TWO_HARD_START_TOTAL_SHARE - HARD_SHARE[1])
+    t = min(1.0, (week_km - SECOND_HARD_RUN_KM) / TWO_HARD_RAMP_SPAN_KM)
+    return TWO_HARD_START_TOTAL_SHARE + t * (2.0 * HARD_SHARE[2] - TWO_HARD_START_TOTAL_SHARE)
+
+
+def _hard_share_per_run(week_km: float, n_hard: int, max_hard: int = 2) -> float:
+    if n_hard <= 0:
+        return 0.0
+    eff_max = min(max_hard, max(1, n_hard)) if n_hard == 1 else max(max_hard, n_hard)
+    total = _total_hard_share(week_km, eff_max)
+    return total / n_hard
+
+
+def _week_cost(week_km: float, max_hard: int = 2) -> float:
+    """Load of a week relative to running the same distance easy, parameterized by allowed hard days."""
+    if max_hard <= 0:
+        return 1.0
+    return 1.0 + (LOAD_PER_KM["HARD"] - 1.0) * _total_hard_share(week_km, max_hard)
+
+
 def growth_limit(races: Sequence[RaceGoal], day: date, cfg: EngineConfig, load_per_km: float,
-                 weekly_cap_km: float) -> Tuple[float, float]:
+                 weekly_cap_km: float, max_hard: int = 2) -> Tuple[float, float]:
     """(refill at which growth stops, weekly growth rate) for this day's race or no-race setting."""
     rate = WEEKLY_GROWTH[normalize_risk_tolerance(cfg.risk_tolerance)]
     race = _need_race(races, day)
@@ -145,38 +187,40 @@ def growth_limit(races: Sequence[RaceGoal], day: date, cfg: EngineConfig, load_p
         km, rate = weekly_cap_km, min(rate, NO_RACE_BUILD_GROWTH)
     else:
         km = 0.0
-    return km * load_per_km * _week_cost(km) / 7.0, rate
-
-
-def _hard_share_per_run(week_km: float, n_hard: int) -> float:
-    if n_hard <= 0:
-        return 0.0
-    if n_hard == 1:
-        return HARD_SHARE[1]
-    t = min(1.0, max(0.0, (week_km - SECOND_HARD_RUN_KM) / TWO_HARD_RAMP_SPAN_KM))
-    total = TWO_HARD_START_TOTAL_SHARE + t * (2.0 * HARD_SHARE[2] - TWO_HARD_START_TOTAL_SHARE)
-    return total / n_hard
-
-
-def _week_cost(week_km: float) -> float:
-    """Load of a week relative to running the same distance easy."""
-    hard_runs = 2 if week_km >= SECOND_HARD_RUN_KM else 1 if week_km >= FIRST_HARD_RUN_KM else 0
-    return 1.0 + (LOAD_PER_KM["HARD"] - 1.0) * _hard_share_per_run(week_km, hard_runs) * hard_runs
+    return km * load_per_km * _week_cost(km, max_hard) / 7.0, rate
 
 
 def longest_recent_km(athlete: _Athlete, day: date) -> float:
-    """Longest training run in the last 30 days, looking back past a break of under 28 days."""
+    """Longest training run in the last 30 ordinary days.
+
+    Pauses `athlete.ordinary` aging during `race_managed` blocks (Split 2 Option B) so a 3w taper +
+    race + 3w recovery retains the pre-taper long run (0.80x week 1 -> 1.00x week 2), and applies
+    smooth break decay down to 0.70x instead of resetting to 0 km at day 28.
+    """
     window = [d for d in athlete.ordinary[-(REFERENCE_DAYS + 1):] if d < day][-REFERENCE_DAYS:]
     lookback = day - timedelta(days=REFERENCE_DAYS)
-    since = min(window[0], lookback) if len(window) >= REFERENCE_DAYS else lookback
-    since = max(since, day - timedelta(days=REFERENCE_DAYS + REBUILD_DAYS - 1))
     if athlete.rebuild_date is not None:
-        since = max(since, athlete.rebuild_date)
-    return max((longest for d, (_, longest) in athlete.runs.items() if since <= d < day), default=0.0)
+        lookback = max(lookback, athlete.rebuild_date)
+    window_max = max((athlete.runs[d][1] for d in window if d in athlete.runs), default=0.0)
+    cal_max = max((longest for d, (_, longest) in athlete.runs.items() if lookback <= d < day), default=0.0)
+    raw = max(window_max, cal_max)
+    if raw <= 0.0:
+        return 0.0
+    if athlete.post_race_return_days > 7:
+        return raw * POST_RACE_WK1_LONG_MULT
+    # Smooth decay during/after a break (no 27->28d cliff to 5 km)
+    off = athlete.allowance.days_off
+    if off > DETRAINING_FREE_DAYS:
+        break_mult = max(LONGEST_DECAY_MIN, 1.0 - DETRAINING_PER_DAY * (off - DETRAINING_FREE_DAYS))
+        return raw * break_mult
+    if athlete.post_comeback_days > 0 or athlete.allowance.comeback is not None:
+        held_mult = athlete.held.get(day - timedelta(days=1), 1.0)
+        return raw * max(LONGEST_DECAY_MIN, held_mult)
+    return raw
 
 
 def _note_day(athlete: _Athlete, day: date, km: float, longest: float, before: Allowance, medical: bool,
-              duration_min: float = 0.0, is_hard: bool = False) -> None:
+              duration_min: float = 0.0, is_hard: bool = False, race_managed: bool = False) -> None:
     """Keeps the running record that the longest-run and risk baselines read."""
     if km > 0.0:
         athlete.runs[day] = (km, longest)
@@ -188,23 +232,26 @@ def _note_day(athlete: _Athlete, day: date, km: float, longest: float, before: A
     on_break = athlete.allowance.on_break
     if before.comeback is not None and athlete.allowance.comeback is None:
         athlete.post_comeback_days = POST_COMEBACK_HOLD_DAYS
+    if race_managed and not medical and not on_break:
+        # Pause ordinary-day aging during taper, race, and post-race recovery blocks (Split 2 Option B).
+        return
     if on_break or medical or athlete.allowance.comeback is not None:
-        if off >= REBUILD_DAYS:
-            athlete.held.clear()
-            athlete.ordinary.clear()
-            athlete.rebuild_date = day
-            athlete.post_comeback_days = 0
-        else:
-            athlete.post_comeback_days = 0
-            lost = max(0, max(off, before.days_off) - DETRAINING_FREE_DAYS)
-            previous = athlete.held.get(day - timedelta(days=1), 1.0)
-            athlete.held[day] = min(previous, 1.0 - DETRAINING_PER_DAY * lost)
+        athlete.post_comeback_days = 0
+        lost = max(0, max(off, before.days_off) - DETRAINING_FREE_DAYS)
+        previous = athlete.held.get(day - timedelta(days=1), 1.0)
+        athlete.held[day] = min(previous, max(LONGEST_DECAY_MIN, 1.0 - DETRAINING_PER_DAY * lost))
+        if not medical and not on_break and athlete.post_race_return_days > 0:
+            athlete.post_race_return_days -= 1
     elif athlete.post_comeback_days > 0:
         athlete.held[day] = athlete.held.get(day - timedelta(days=1), 1.0)
         athlete.post_comeback_days -= 1
         athlete.ordinary.append(day)
+        if athlete.post_race_return_days > 0:
+            athlete.post_race_return_days -= 1
     else:
         athlete.ordinary.append(day)
+        if athlete.post_race_return_days > 0:
+            athlete.post_race_return_days -= 1
 
 
 def _return_from_race(race: Optional[RaceGoal]) -> Optional[Comeback]:
@@ -236,8 +283,10 @@ def _step(athlete: _Athlete, inp_races: Sequence[RaceGoal], managed: Set[date], 
             and not facts.medical
         ):
             after = replace(after, comeback=back, days_off=0)
+            athlete.post_race_return_days = POST_RACE_RETURN_DAYS
     athlete.allowance = after
-    _note_day(athlete, day, km, longest, before, facts.medical, duration_min, is_hard=is_hard)
+    _note_day(athlete, day, km, longest, before, facts.medical, duration_min,
+              is_hard=is_hard, race_managed=facts.race_managed)
 
 
 def _signal_days(metrics: Sequence[dict]) -> Set[date]:
@@ -263,7 +312,8 @@ def read_history(today: date, metrics: Sequence[dict], cfg: EngineConfig, races:
     """Replays logged days before `today` through the allowance."""
     rows = {date.fromisoformat(str(m["date"])[:10]): m for m in metrics}
     loads = {d: x for d, x in daily_run_loads(metrics, load_per_km).items() if d < today}
-    _, configured_break = _configured_schedule_profile(cfg)
+    configured_avail, configured_break = _configured_schedule_profile(cfg)
+    max_hard = 2 if configured_avail >= 5 else 1 if configured_avail >= 3 else 0
     run_days = [d for d, x in loads.items() if x > 0.0]
     if not run_days:
         cold_floor = COLD_START_WEEKLY_KM * load_per_km / 7.0
@@ -292,9 +342,9 @@ def read_history(today: date, metrics: Sequence[dict], cfg: EngineConfig, races:
     for d in days:
         row = rows.get(d, {})
         medical = str(row.get("state_tag") or "").upper() in MEDICAL_BREAK_TAGS
-        rule = resolve_day_constraint(cfg, d)
-        scheduled_off = rule["role"] == "UNAVAILABLE" or int(rule["max_duration_min"]) < 20
-        planned_rest = scheduled_off or (planned_rest_days is not None and d in planned_rest_days)
+        # Recurring UNAVAILABLE days are already covered by `configured_break`; only one-off planned rest
+        # days increment `repaying` (fixes M-21 double-counting).
+        planned_rest = planned_rest_days is not None and d in planned_rest_days
         recent_slice = [rows[d - timedelta(days=k)] for k in (2, 1, 0) if (d - timedelta(days=k)) in rows]
         facts = DayFacts(
             strained=not medical and bool(row) and _has_autonomic_or_medical_strain(row, recent_slice, cfg),
@@ -310,7 +360,8 @@ def read_history(today: date, metrics: Sequence[dict], cfg: EngineConfig, races:
         is_hard = km > 0.0 and day_load >= 1.25 * km * load_per_km
         longest = 0.0 if d in race_days else float(row.get("today_max_run_km") or km)
         _step(athlete, races, managed_days, d, day_load, km, longest, facts,
-              *growth_limit(races, d, cfg, load_per_km, weekly_cap_km), duration_min=duration_min, is_hard=is_hard)
+              *growth_limit(races, d, cfg, load_per_km, weekly_cap_km, max_hard=max_hard),
+              duration_min=duration_min, is_hard=is_hard)
     return athlete
 
 
@@ -459,26 +510,42 @@ class _Planner:
             return self.risk.medical_cap
         return _return_to_run_cap(self.rtr_day, self.rtr_total) if self.rtr_day else 1.0
 
-    def weekly_km(self, refill: float) -> float:
+    def _max_hard_days(self) -> int:
+        avail, _ = _configured_schedule_profile(self.inp.cfg)
+        effective = min(avail, self.inp.typical_runs) if avail else self.inp.typical_runs
+        return 2 if effective >= 5 else 1 if effective >= 3 else 0
+
+    def weekly_km(self, refill: float, n_hard: Optional[int] = None) -> float:
+        """Weekly km funded by `refill` given the actual scheduled hard-day count `n_hard` (M-01)."""
         easy_km = 7.0 * refill / self.inp.load_per_km
-        two_hard_start = SECOND_HARD_RUN_KM * _week_cost(SECOND_HARD_RUN_KM)
-        if easy_km >= two_hard_start:
-            lo, hi = SECOND_HARD_RUN_KM, easy_km
-            for _ in range(14):
-                mid = (lo + hi) / 2.0
-                lo, hi = (mid, hi) if mid * _week_cost(mid) <= easy_km else (lo, mid)
-            return lo
-        one_hard_start = FIRST_HARD_RUN_KM * _week_cost(FIRST_HARD_RUN_KM)
-        if easy_km >= one_hard_start:
-            return min(SECOND_HARD_RUN_KM - 0.1, easy_km / _week_cost(FIRST_HARD_RUN_KM))
-        return min(FIRST_HARD_RUN_KM - 0.1, easy_km)
+        max_hard = self._max_hard_days() if n_hard is None else max(0, min(MAX_HARD_PER_WEEK, int(n_hard)))
+        if max_hard <= 0 or easy_km <= FIRST_HARD_RUN_KM:
+            return easy_km
+        lo, hi = 0.0, easy_km
+        for _ in range(20):
+            mid = (lo + hi) / 2.0
+            lo, hi = (mid, hi) if mid * _week_cost(mid, max_hard) <= easy_km else (lo, mid)
+        return lo
 
     def need_at(self, day: date) -> Tuple[Optional[RaceGoal], Optional[RaceNeed], float]:
         """(race, its need, weekly km at which growth stops)."""
         race = _need_race(self.inp.races, day)
         if race is not None:
             need = race_need(race)
-            return race, need, min(self.inp.weekly_cap_km, need.peak_km)
+            full_peak = min(self.inp.weekly_cap_km, need.peak_km)
+            # T1-13: hold at peak / 1.26 until the final build ramp weeks before taper.
+            # Use nominal rate (not growth_share-scaled) so cautious forecast never starts ramping earlier than full.
+            weeks_left = self._build_weeks_left(day, race)
+            rate = WEEKLY_GROWTH[normalize_risk_tolerance(self.inp.cfg.risk_tolerance)]
+            ramp_weeks = max(PEAK_RAMP_WEEKS, math.ceil(math.log(PEAK_PLATEAU_DIV) / math.log(1.0 + max(rate, 0.01))))
+            if weeks_left > ramp_weeks:
+                target = full_peak / PEAK_PLATEAU_DIV
+            elif weeks_left > 0 and ramp_weeks > 0:
+                frac = 1.0 - (weeks_left / ramp_weeks)
+                target = (full_peak / PEAK_PLATEAU_DIV) + frac * (full_peak - full_peak / PEAK_PLATEAU_DIV)
+            else:
+                target = full_peak
+            return race, need, min(full_peak, max(target, min(self.hold_km, full_peak)))
         target = self.hold_km if self.inp.maintain else self.inp.weekly_cap_km
         return None, None, min(self.inp.weekly_cap_km, target)
 
@@ -495,7 +562,10 @@ class _Planner:
     def long_km(self, day: date, week_km: float, runs: int) -> float:
         """Just-enough long run for the week containing `day`."""
         reference = longest_recent_km(self.athlete, day)
-        cap = STEP_MULT * reference if reference else MIN_SINGLE_RUN_CAP_KM
+        # T1-14: deterministic periodic long-run hold every 4th calendar week (4-week cumulative cap).
+        is_hold_week = ((_monday(day) - HOLD_WEEK_ANCHOR).days // 7) % 4 == 3
+        step_mult = 1.0 if is_hold_week else STEP_MULT
+        cap = step_mult * reference if reference else MIN_SINGLE_RUN_CAP_KM
         share_cap = WEEKEND_ONLY_MAX_SHARE if runs <= 2 else MAX_WEEK_SHARE
         ceiling = min(MAX_KM, share_cap * week_km)
         race, need, _ = self.need_at(day)
@@ -514,7 +584,7 @@ class _Planner:
                 keep = need.long_km
             return min(ceiling, keep)
         rate = (need.long_km / reference) ** (1.0 / max(1, self._build_weeks_left(day, race)))
-        km = min(ceiling, reference * min(STEP_MULT, rate), need.long_km)
+        km = min(ceiling, reference * min(step_mult, rate), need.long_km)
         if runs <= 2:
             km = max(km, min(ceiling, cap, 0.50 * week_km))
         room = week_km - max(1, runs - 1) * OTHER_RUNS_FLOOR * self.inp.build_other_km
@@ -527,15 +597,28 @@ class _Planner:
         monday = _monday(day)
         mode, share = self.inp.managed.get(day, (None, 1.0))
         _, _, target = self.need_at(day)
-        full = min(self.weekly_km(state.refill), max(target, min(self.hold_km, self.inp.weekly_cap_km)))
+        long_race, back = self._long_race(day), state.comeback
+        medical_active = self._medical_cap() < 1.0
+        returning_day = back is not None and back.easy_only_days > 0 and back.easy_only
+        risk_gated = (
+            self.risk is not None
+            and self.risk.score(0.0, 0.0, "EASY", longest_recent_km(self.athlete, day))["severity"] >= 1
+        )
+        hard_blocked = (
+            returning_day or mode == "post_race" or medical_active or gate_active(long_race, day)
+            or hard_sessions_held(long_race, day) or risk_gated
+        )
+        allowed_hard = 0 if hard_blocked else self._max_hard_days()
+        full = min(
+            self.weekly_km(state.refill, n_hard=allowed_hard),
+            max(target, min(self.hold_km, self.inp.weekly_cap_km)),
+        )
         if mode is None:
             share = todays_refill(state, replace(facts, medical=False, strained=False)) / state.refill
         week_km = max(MIN_RUN_KM, full * share)
         runs = self.inp.typical_runs
         long_km = self.long_km(day, week_km, runs)
         kinds, easy_days, n_easy = week_template(self.inp, monday, week_km, long_km)
-        long_race, back = self._long_race(day), state.comeback
-        medical_active = self._medical_cap() < 1.0
         for d, kind in list(kinds.items()):
             returning = back is not None and back.easy_only_days > 0 and (
                 (d - day).days + back.day < back.easy_only_days or back.easy_only and d == day
@@ -545,7 +628,7 @@ class _Planner:
                 returning or mode == "post_race" or medical_active or gate_active(d_race, d)
             ):
                 kinds[d] = "EASY"
-            elif kind == "HARD" and hard_sessions_held(d_race, d):
+            elif kind == "HARD" and (hard_sessions_held(d_race, d) or risk_gated):
                 kinds[d] = "EASY"
         # Race-week sharpening: no hard run within 3 days before any race, and at most 1 hard run in a race week.
         for race in self.inp.races:
@@ -557,12 +640,12 @@ class _Planner:
             for d in hard_days[1:]:
                 kinds[d] = "EASY"
         n_hard = sum(k == "HARD" for k in kinds.values())
-        hard_km = _hard_share_per_run(week_km, n_hard) * week_km
+        hard_km = _hard_share_per_run(week_km, n_hard, max(1, allowed_hard)) * week_km
         while n_hard > 1 and hard_km * _pace_for_kind(self.inp.easy_pace, "HARD") / 60.0 < MIN_HARD_MIN:
             extra_hard = max(d for d, k in kinds.items() if k == "HARD")
             kinds[extra_hard] = "EASY"
             n_hard -= 1
-            hard_km = _hard_share_per_run(week_km, n_hard) * week_km
+            hard_km = _hard_share_per_run(week_km, n_hard, max(1, allowed_hard)) * week_km
         n_easy_now = n_easy + sum(k == "EASY" for k in kinds.values())
         if "LONG" not in kinds.values():
             long_km = 0.0
@@ -786,7 +869,9 @@ class _Planner:
         """Plans one day and moves the athlete past it. `done` is (km, longest run, load) when already run."""
         inp, facts = self.inp, self.facts.get(day, DayFacts())
         mode, _ = inp.managed.get(day, (None, 1.0))
-        facts = replace(facts, race_managed=mode is not None, planned=day > inp.today,
+        rule = resolve_day_constraint(inp.cfg, day)
+        scheduled_off = rule["role"] == "UNAVAILABLE" or int(rule["max_duration_min"]) < 20
+        facts = replace(facts, race_managed=mode is not None, planned=day > inp.today and not scheduled_off,
                         signals=facts.signals or day > inp.today and inp.signals)
         state = resume(self.athlete.allowance)
         longest = longest_recent_km(self.athlete, day)
@@ -928,7 +1013,8 @@ class _Planner:
             load, longest_run = km * inp.load_per_km * LOAD_PER_KM.get(kind, 1.0), km
             duration_min = km * pace_k / 60.0
 
-        need_refill, rate = growth_limit(inp.races, day, inp.cfg, inp.load_per_km, inp.weekly_cap_km)
+        need_refill, rate = growth_limit(inp.races, day, inp.cfg, inp.load_per_km, inp.weekly_cap_km,
+                                         max_hard=self._max_hard_days())
         refill_today = todays_refill(state, facts)
         is_hard_day = kind in ("HARD", "RACE") or (done is not None and km > 0.0 and load >= 1.25 * km * inp.load_per_km)
         _step(self.athlete, inp.races, inp.managed_days, day, load, km, longest_run, facts, need_refill,
@@ -1005,38 +1091,38 @@ def _managed_weeks(weeks: Sequence[dict]) -> Dict[date, Tuple[str, float]]:
 def _daily_managed_schedule(races: Sequence[RaceGoal], weeks: Sequence[dict]) -> Dict[date, Tuple[str, float]]:
     """Shared taper, race and post-race days for both history replay and future planning.
 
-    A-races keep full taper, race week, and post-race recovery.
-    Long B-races (>= 40 km) get race week and post-race recovery so recovery starts immediately after the race.
-    Short B-races (< 40 km) stay ordinary training weeks (only pre/post-day rules apply).
+    Uses the unified static taper and distance-scaled post-race recovery tables from `season.py`
+    (Split 3A, M-17) so A and B races follow identical distance-based recovery schedules.
     """
     out = _managed_weeks(weeks)
     for r in races:
         prio, dist = r.priority.upper(), float(r.distance_km)
         race_monday = _monday(r.race_date)
         if prio == "A":
-            before = 3 if dist > 65.0 else 2
+            before = 3 if dist > LONG_ULTRA_KM else 2
+            taper_shares = TAPER_SHARES[before]
             after = post_race_recovery_weeks(r)
-            for w in range(-before, 0):
-                mult = 0.85 if w == -before else 0.70
+            post_shares = POST_RACE_SHARES_BY_WEEKS[after]
+            for idx, w in enumerate(range(-before, 0)):
                 wk = race_monday + timedelta(weeks=w)
                 if wk not in out:
-                    out.update({wk + timedelta(days=i): ("taper", mult) for i in range(7)})
+                    out.update({wk + timedelta(days=i): ("taper", taper_shares[idx]) for i in range(7)})
             if race_monday not in out:
-                out.update({race_monday + timedelta(days=i): ("race", 0.70) for i in range(7)})
+                out.update({race_monday + timedelta(days=i): ("race", RACE_WEEK_SHARE) for i in range(7)})
             for w in range(1, after + 1):
-                mult = 0.50 if w == 1 else 0.70
                 wk = race_monday + timedelta(weeks=w)
                 if wk not in out:
-                    out.update({wk + timedelta(days=i): ("post_race", mult) for i in range(7)})
-        elif prio == "B" and dist >= LONG_RACE_KM:
+                    out.update({wk + timedelta(days=i): ("post_race", post_shares[w - 1]) for i in range(7)})
+        elif prio == "B":
             after = post_race_recovery_weeks(r)
-            if race_monday not in out:
-                out.update({race_monday + timedelta(days=i): ("race", 0.70) for i in range(7)})
-            for w in range(1, after + 1):
-                mult = 0.50 if w == 1 else 0.70
-                wk = race_monday + timedelta(weeks=w)
-                if wk not in out:
-                    out.update({wk + timedelta(days=i): ("post_race", mult) for i in range(7)})
+            if after > 0:
+                post_shares = POST_RACE_SHARES_BY_WEEKS[after]
+                if dist >= LONG_RACE_KM and race_monday not in out:
+                    out.update({race_monday + timedelta(days=i): ("race", RACE_WEEK_SHARE) for i in range(7)})
+                for w in range(1, after + 1):
+                    wk = race_monday + timedelta(weeks=w)
+                    if wk not in out:
+                        out.update({wk + timedelta(days=i): ("post_race", post_shares[w - 1]) for i in range(7)})
     return out
 
 

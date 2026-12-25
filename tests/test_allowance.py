@@ -60,8 +60,10 @@ def test_fatigue_and_strain_slow_the_refill():
     for _ in range(12):
         tired = finish_day(tired, 110.0)
     assert 0.70 <= tired.brake < 1.0
-    # The brake and a poor night do not multiply.
-    assert todays_refill(tired, DayFacts(strained=True)) == pytest.approx(tired.refill * STRAIN_REFILL)
+    # Unified repaid offset (M-21): strain and repayment do not double-penalize.
+    repaid = max(0.0, -tired.balance) / (7.0 * tired.refill) * tired.refill
+    left = todays_refill(tired, DayFacts(strained=True)) - repaid
+    assert left == pytest.approx(min(tired.refill * STRAIN_REFILL, tired.refill - repaid))
 
 
 @pytest.mark.parametrize("days_off, share, weeks", [(2, 1.0, 0), (3, 0.85, 1), (7, 0.60, 3), (14, 0.45, 5)])
@@ -78,20 +80,57 @@ def test_comeback_steps(days_off, share, weeks):
 
 def test_refill_after_long_breaks():
     state = start(60.0, "NORMAL", FLOOR)
-    for n in range(1, 41):
+    prev = 60.0
+    for n in range(1, 65):
         state = finish_day(state, 0.0)
+        cur = resume(state).refill
+        assert prev - cur <= 0.61, (n, prev, cur)
         if n == 13:
-            assert resume(state).refill == 60.0
+            assert cur == 60.0
         if n == 20:
-            assert resume(state).refill == pytest.approx(60.0 * 0.93)
+            assert cur == pytest.approx(60.0 * 0.93)
+        if n == 27:
+            assert cur == pytest.approx(60.0 * 0.86)
         if n == 28:
-            assert resume(state).refill == FLOOR
+            # Smooth continuation past day 27 (no cliff to FLOOR).
+            assert cur == pytest.approx(60.0 * 0.85)
+        if n == 63:
+            assert cur == pytest.approx(60.0 * 0.50)
+        prev = cur
+
+
+def test_resume_scales_recent_so_detraining_is_not_undone():
+    state = start(60.0, "NORMAL", FLOOR)
+    for _ in range(27):
+        state = finish_day(state, 0.0)
+    pre_mean = sum(state.recent) / len(state.recent)
+    resumed = resume(state)
+    assert resumed.refill == pytest.approx(60.0 * 0.86)
+    assert sum(resumed.recent) / len(resumed.recent) == pytest.approx(pre_mean * 0.86)
+    assert max(sum(resumed.recent[i:i + 7]) / 7.0 for i in range(len(resumed.recent) - 6)) <= 60.0 * 0.86 + 1e-9
 
 
 def test_illness_earns_nothing_from_the_first_day():
     state = start(45.0, "NORMAL", FLOOR)
     ill = finish_day(state, 0.0, DayFacts(medical=True))
     assert ill.balance == state.balance and ill.refill == state.refill
+    # Even with negative balance, illness earns zero refill (M-21).
+    neg = replace(state, balance=-20.0)
+    ill_neg = finish_day(neg, 0.0, DayFacts(medical=True))
+    assert ill_neg.balance == -20.0
+
+
+def test_break_severity_grades_on_days_off_minus_repaying():
+    state = start(45.0, "NORMAL", FLOOR)
+    # 3 planned rest days + 3 unplanned days off -> effective_off = 3 -> lightest comeback (0.85, 7d)
+    for _ in range(3):
+        state = finish_day(state, 0.0, DayFacts(planned=True))
+    for _ in range(3):
+        state = finish_day(state, 0.0, DayFacts(planned=False))
+    resumed = resume(state)
+    assert resumed.comeback is not None
+    assert resumed.comeback.first == pytest.approx(0.85)
+    assert resumed.comeback.length == 7
 
 
 def test_a_second_break_continues_from_where_the_comeback_was():
@@ -124,16 +163,16 @@ def _overloaded(facts, days=12):
     return state
 
 
-def test_brake_is_lighter_only_while_recovery_signals_are_recorded_and_normal():
+def test_brake_has_no_wearable_mileage_bonus():
     normal, unknown = DayFacts(signals=True), DayFacts()
-    assert _overloaded(normal).brake == pytest.approx(0.85)
+    assert _overloaded(normal).brake == pytest.approx(0.70)
     assert _overloaded(unknown).brake == pytest.approx(0.70)
+    # Normal signals no longer relax the brake threshold or depth (Split 1 Option B).
     bad_night = finish_day(_overloaded(normal), 110.0, DayFacts(signals=True, strained=True))
     assert bad_night.brake == pytest.approx(0.70)
-    for _ in range(2):
+    for _ in range(3):
         bad_night = finish_day(bad_night, 110.0, normal)
-        assert bad_night.brake == pytest.approx(0.70)
-    assert finish_day(bad_night, 110.0, normal).brake == pytest.approx(0.85)
+    assert bad_night.brake == pytest.approx(0.70)
 
 
 def test_brake_and_repayment_do_not_add_up():
@@ -144,16 +183,18 @@ def test_brake_and_repayment_do_not_add_up():
     assert left == pytest.approx(min(state.refill * state.brake, state.refill - repaid))
 
 
-def test_brake_onset_softens_with_normal_recovery_signals():
+def test_brake_onset_is_identical_with_or_without_signals_and_scales_growth():
     from backend.recovery import debt_limit
 
     target_debt = 0.90 * debt_limit("NORMAL")
     base = start(45.0, "NORMAL", FLOOR)
     moderate_unknown = replace(base, fatigue=replace(base.fatigue, debt=target_debt), recovered_days=0)
     moderate_recovered = replace(base, fatigue=replace(base.fatigue, debt=target_debt), recovered_days=3)
-    assert moderate_unknown.brake < 1.0
-    assert moderate_recovered.brake == 1.0
+    assert moderate_unknown.brake == moderate_recovered.brake < 1.0
+    # Proportional growth continues smoothly when brake is between 0.70 and 1.0.
+    stepped = finish_day(moderate_unknown, moderate_unknown.refill)
+    assert stepped.refill > moderate_unknown.refill
     heavy_unknown = replace(base, fatigue=replace(base.fatigue, debt=1.60 * debt_limit("NORMAL")), recovered_days=0)
     heavy_recovered = replace(base, fatigue=replace(base.fatigue, debt=1.60 * debt_limit("NORMAL")), recovered_days=3)
     assert heavy_unknown.brake == pytest.approx(0.70)
-    assert heavy_recovered.brake == pytest.approx(0.85)
+    assert heavy_recovered.brake == pytest.approx(0.70)

@@ -7,25 +7,33 @@ race and post-race shares found here, and `add_volumes()` then writes its weekly
 from __future__ import annotations
 
 from datetime import date, timedelta
-from typing import Dict, List, Optional, Sequence
+from typing import List, Optional, Sequence
 
 from .allowance import WEEKLY_GROWTH
 from .config import EngineConfig
-from .macrocycle_optimizer import (
-    optimize_taper_multipliers, seed_busso_state_from_metrics, steady_state_busso_state, step_busso_week,
-)
+from .long_run import post_race_recovery_weeks
 from .models import RaceGoal
 from .periodization import (
     classify_course_profile, compute_weekly_time_budget_km, estimate_current_weekly_km,
     estimate_historical_peak_weekly_km, estimate_tss_per_km, get_primary_upcoming_race,
 )
-from .race_need import race_need
 
 MIN_WEEKS, MAX_WEEKS = 16, 104
-# Share of normal volume in the weeks after an A race.
-POST_RACE_SHARES = (0.42, 0.62)
-POST_ULTRA_SHARES = (0.35, 0.55, 0.72)
 RACE_WEEK_SHARE = 0.50
+# Unified static taper multipliers (oldest -> closest to race week), shared with daily_plan.py (Split 3A).
+TAPER_SHARES = {
+    2: (0.78, 0.63),
+    3: (0.80, 0.68, 0.57),
+}
+# Post-race recovery volume shares keyed by recovery-week count (M-17, unified across A/B races).
+POST_RACE_SHARES_BY_WEEKS = {
+    0: (),
+    1: (0.70,),
+    2: (0.45, 0.68),
+    3: (0.35, 0.55, 0.72),
+}
+POST_RACE_SHARES = POST_RACE_SHARES_BY_WEEKS[2]
+POST_ULTRA_SHARES = POST_RACE_SHARES_BY_WEEKS[3]
 LONG_ULTRA_KM = 65.0
 
 # Phase by weeks to the A race: (weeks beyond the taper, phase, focus, key sessions)
@@ -64,45 +72,7 @@ def _course(race: Optional[RaceGoal]) -> dict:
             "climb_per_km": climb, "descent_per_km": max(loss / distance, climb) if climb else 0.0}
 
 
-class _Volumes:
-    """Rough weekly volumes, used only to shape the taper. The daily plan sets the real ones."""
-
-    def __init__(self, metrics: Sequence[dict], cfg: EngineConfig, budget_km: float, tss_per_km: float):
-        self.metrics = list(metrics)
-        self.km = estimate_current_weekly_km(self.metrics) if self.metrics else 25.0
-        self.growth = WEEKLY_GROWTH[cfg.risk_tolerance]
-        self.budget_km, self.tss_per_km = budget_km, tss_per_km
-        steady = self.km * tss_per_km / 7.0
-        self.state = (seed_busso_state_from_metrics(self.metrics, fallback_daily_tss=steady) if self.metrics
-                      else steady_state_busso_state(steady))
-        self.cfg = cfg
-        self.tapers: Dict[str, dict] = {}
-
-    def taper(self, race: RaceGoal, length: int) -> dict:
-        if race.race_id not in self.tapers:
-            taper_start = _monday(race.race_date) - timedelta(weeks=length)
-            taper_iso = taper_start.isoformat()
-            peak_km, pre_state = self.km, self.state
-            if any(str(m.get("date") or "")[:10] >= taper_iso for m in self.metrics):
-                pre_metrics = [m for m in self.metrics if str(m.get("date") or "")[:10] < taper_iso]
-                if len(pre_metrics) >= 14:
-                    peak_km = estimate_current_weekly_km(pre_metrics)
-                    pre_state = seed_busso_state_from_metrics(
-                        pre_metrics, fallback_daily_tss=peak_km * self.tss_per_km / 7.0,
-                    )
-            self.tapers[race.race_id] = optimize_taper_multipliers(
-                peak_weekly_km=peak_km, tss_per_km=self.tss_per_km, taper_weeks=length,
-                pre_taper_busso=pre_state, risk_tolerance=self.cfg.risk_tolerance,
-            )
-        return self.tapers[race.race_id]
-
-    def step(self, share: Optional[float], race: Optional[RaceGoal]) -> None:
-        if share is None and race is not None:
-            self.km = max(self.km, min(self.km * (1.0 + self.growth), race_need(race).peak_km, self.budget_km))
-        self.state = step_busso_week(self.state, self.km * (share or 1.0) * self.tss_per_km)
-
-
-def _week_rules(monday: date, today: date, races: Sequence[RaceGoal], volumes: _Volumes) -> dict:
+def _week_rules(monday: date, today: date, races: Sequence[RaceGoal]) -> dict:
     """Phase, mode and share of normal volume for one week."""
     a_races = [r for r in races if r.priority.upper() == "A"]
     b_races = [r for r in races if r.priority.upper() == "B"]
@@ -113,12 +83,20 @@ def _week_rules(monday: date, today: date, races: Sequence[RaceGoal], volumes: _
                 "focus": "Freshness for race day.", "key_sessions": "Short easy runs | Race",
                 "plan_rationale": "Race week: half of normal running before the race."}
 
+    # Mid-week A-race already completed earlier this week: keep the race week label instead of
+    # retroactively relabeling it as Post-Race Recovery week 1 (which gave an extra week).
+    if any(r.priority.upper() == "A" and r.race_date < today for r in this_week):
+        return {"phase": "Race Week (A)", "plan_mode": "post_race", "volume_multiplier": RACE_WEEK_SHARE,
+                "focus": "Post-race recovery for the remainder of race week.", "key_sessions": "Rest / easy recovery",
+                "plan_rationale": "Race completed earlier this week; full recovery weeks start Monday."}
+
     for r in sorted(a_races, key=lambda r: r.race_date, reverse=True):
-        shares = POST_ULTRA_SHARES if _is_ultra(r) else POST_RACE_SHARES
+        n_rec = post_race_recovery_weeks(r)
+        if n_rec <= 0:
+            continue
+        shares = POST_RACE_SHARES_BY_WEEKS[n_rec]
         since = _weeks_between(r.race_date, monday)
-        if since == 0 and r.race_date < today:
-            since = 1  # the rest of race week
-        if 0 < since <= len(shares):
+        if 1 <= since <= len(shares):
             share = shares[since - 1]
             return {"phase": "Post-Race Recovery", "plan_mode": "post_race", "volume_multiplier": share,
                     "focus": "Recovery. Easy running only.", "key_sessions": "Easy runs only",
@@ -131,17 +109,22 @@ def _week_rules(monday: date, today: date, races: Sequence[RaceGoal], volumes: _
     else:
         weeks_out, length = _weeks_between(monday, race.race_date), 3 if _is_ultra(race) else 2
         if weeks_out <= length:
-            taper = volumes.taper(race, length)
-            share = float(taper["multipliers"][length - weeks_out])
+            shares = TAPER_SHARES[length]
+            share = shares[length - weeks_out]
+            mult_txt = "/".join(f"{int(round(m * 100))}%" for m in shares)
             return {"phase": "Taper", "plan_mode": "taper", "volume_multiplier": share,
                     "focus": "Less running, a touch of intensity, so you arrive fresh.",
-                    "key_sessions": "Short threshold | Easy + strides", "plan_rationale": str(taper["rationale"])}
+                    "key_sessions": "Short threshold | Easy + strides",
+                    "plan_rationale": f"Static {length}w taper ({mult_txt}): {int(round(share * 100))}% of normal running."}
         phase, focus, sessions = next(
             (row[1:] for row in _BUILD_PHASES if weeks_out <= length + row[0]), _FOUNDATION)
 
-    # B races change the days around them, which the daily plan handles; the week keeps its place in the build.
-    after_b = next((r for r in b_races if float(r.distance_km) >= 40.0 and r.race_date < max(today, monday)
-                    and _weeks_between(r.race_date, monday) in ((0, 1) if r.race_date < today else (1,))), None)
+    # B races keep their place in the build phase; recovery weeks follow distance-based post_race_recovery_weeks().
+    after_b = next(
+        (r for r in b_races if post_race_recovery_weeks(r) > 0 and r.race_date < monday
+         and 1 <= _weeks_between(r.race_date, monday) <= post_race_recovery_weeks(r)),
+        None,
+    )
     if after_b is not None:
         phase, focus, sessions = "Post-B-Race Recovery", f"Recovery from {after_b.name}.", "Easy runs only"
     elif any(r.priority.upper() == "B" for r in this_week):
@@ -157,13 +140,11 @@ def build_season(races: Sequence[RaceGoal], today: date, metrics: Sequence[dict]
     races = sorted((r for r in races if r.race_date >= first - timedelta(weeks=4)), key=lambda r: r.race_date)
     tss_per_km = estimate_tss_per_km(list(metrics))
     budget_km = compute_weekly_time_budget_km(cfg, zones) or 160.0
-    volumes = _Volumes(metrics, cfg, budget_km, tss_per_km)
     weeks: List[dict] = []
     for i in range(max(MIN_WEEKS, min(MAX_WEEKS, int(horizon_weeks)))):
         monday = first + timedelta(weeks=i)
-        rules = _week_rules(monday, today, races, volumes)
+        rules = _week_rules(monday, today, races)
         race = next((r for r in races if r.priority.upper() == "A" and r.race_date >= max(today, monday)), None)
-        volumes.step(rules["volume_multiplier"], race)
         weeks.append({
             "week_num": i + 1, "start_date": monday.isoformat(), **rules,
             "course_profile": _course(race)["profile"],
@@ -194,13 +175,14 @@ def build_season(races: Sequence[RaceGoal], today: date, metrics: Sequence[dict]
     }
 
 
-def add_volumes(season: dict, plan: dict, races: Sequence[RaceGoal]) -> None:
+def add_volumes(season: dict, plan: dict, races: Sequence[RaceGoal], today: Optional[date] = None) -> None:
     """Writes the daily plan's weekly distances into the season, in place."""
     by_week = {w["week_start"]: w for w in plan["forecast"]}
     for week in season["weeks"]:
         found = by_week[week["start_date"]]
         km, monday = found["high_km"], date.fromisoformat(week["start_date"])
-        course = _course(min((r for r in races if r.priority.upper() == "A" and r.race_date >= monday),
+        cutoff = max(today, monday) if today is not None else monday
+        course = _course(min((r for r in races if r.priority.upper() == "A" and r.race_date >= cutoff),
                              key=lambda r: r.race_date, default=None))
         share = _VERT_SHARE.get(week["phase"], 0.45 if week["phase"] == "Taper" else 0.65)
         week.update(

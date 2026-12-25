@@ -41,7 +41,7 @@ def test_r1_r3_a_followed_build_grows_without_doubling(tolerance):
     assert all(b <= 1.12 * a for a, b in zip([50.0] + weeks, weeks))
     _check_long_runs(days)
     longs = longest(days)
-    assert all(b > a for a, b in zip(longs, longs[1:]))
+    assert all(b >= a for a, b in zip(longs, longs[1:])) and longs[-1] > longs[0]
 
 
 def test_marathon_build_reaches_its_need_then_tapers():
@@ -185,3 +185,56 @@ def test_one_night_without_the_watch_pauses_and_second_resets_recovered_days():
     # A second consecutive missed night resets recovered_days to 0.
     reset = finish_day(paused, 10.0, DayFacts(signals=False))
     assert reset.recovered_days == 0 and reset.missed_signal_days == 2
+
+
+def test_s3_two_day_and_very_low_runners_grow_instead_of_detraining():
+    # 2-day/wk runner over 10 weeks must grow/hold instead of detraining.
+    cfg_2d = EngineConfig(day_constraints={
+        "0": OFF, "1": OFF, "2": OFF, "3": OFF, "4": OFF,
+        "5": {"role": "PIN_LONG_RUN", "max_duration_min": 150},
+        "6": {"role": "AUTO", "max_duration_min": 120},
+    })
+    acts_2d = [
+        run(MONDAY - timedelta(days=i), 15.0)
+        for i in range(1, 84) if (MONDAY - timedelta(days=i)).weekday() in (5, 6)
+    ]
+    w_2d = weekly(follow(cfg_2d, [race(42.2, 20)], 10, initial_acts=acts_2d))
+    assert w_2d[-1] >= w_2d[0], w_2d
+
+    # VERY_LOW runner over 10 weeks must grow steadily instead of detraining.
+    w_vl = weekly(follow(EngineConfig(risk_tolerance="VERY_LOW"), [race(42.2, 20)], 10, weekly_km=45.0))
+    assert w_vl[-1] > w_vl[0], w_vl
+
+
+def test_s3_ultra_retains_pre_taper_long_run_after_managed_block():
+    from backend.models import RaceGoal
+
+    ultra = RaceGoal(
+        race_id="u89", name="Ultra", race_date=MONDAY - timedelta(weeks=3, days=1), distance_km=89.0, priority="A"
+    )
+    taper_start = MONDAY - timedelta(weeks=7, days=1)
+    acts_u = history(taper_start, weekly_km=70.0, days=84)
+    for k in range(7 * 7):
+        d = taper_start + timedelta(days=k)
+        if d.weekday() in (0, 2, 4):
+            acts_u.append(run(d, 7.0))
+        elif d == ultra.race_date:
+            acts_u.append(run(d, 89.0, hard=True))
+    p_wk1 = plan(MONDAY, acts_u, [ultra], EngineConfig(), outlook=False)
+    pre_taper_long = 0.27 * 70.0  # history() long run = 18.9 km
+    assert p_wk1["longest_recent_km"] == pytest.approx(0.80 * pre_taper_long, abs=0.2)
+    p_wk2 = plan(
+        MONDAY + timedelta(days=7),
+        acts_u + [run(MONDAY + timedelta(days=i), 8.0) for i in (0, 2, 4)],
+        [ultra], EngineConfig(), outlook=False,
+    )
+    assert p_wk2["longest_recent_km"] == pytest.approx(pre_taper_long, abs=0.2)
+
+
+def test_s3_hard_ramp_is_continuous_with_no_flat_spots():
+    from backend.daily_plan import _week_cost
+
+    # Zero discontinuity at 19.9 -> 20.0 km and 39.9 -> 40.0 km.
+    assert _week_cost(20.0) - _week_cost(19.9) <= 0.005
+    assert _week_cost(40.0) - _week_cost(39.9) <= 0.005
+    assert _week_cost(30.0) > _week_cost(25.0) > _week_cost(20.0) == 1.0

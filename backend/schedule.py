@@ -333,7 +333,7 @@ def assemble_adaptation_bundle(
         season["weeks"][0]["phase"] = season["active_phase"] = phase_override
     plan = build_daily_plan(today, metrics, zones, cfg_snap, races, season["weeks"], previous=previous_plan,
                             ran_today=bool(runs_today), planned_rest_days=planned_rest_days)
-    add_volumes(season, plan, races)
+    add_volumes(season, plan, races, today=today)
     phase = season["active_phase"]
     primary = get_primary_upcoming_race(races, today=today)
     race_km = float(race_km_override or (primary.distance_km if primary else 21.1))
@@ -424,7 +424,7 @@ def assemble_adaptation_bundle(
                         default=0.0,
                     )
                     wk0["long_km"] = round(wk_long, 1) or None
-                add_volumes(season, plan, races)
+                add_volumes(season, plan, races, today=today)
         adaptation.update(week_progress=state["week_progress"], tid_7d=share)
         adaptation["selection_rationale"]["bottleneck_profile"] = limiter
         if adherence.get("coaching_cue"):
