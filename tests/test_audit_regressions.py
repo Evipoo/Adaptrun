@@ -164,8 +164,67 @@ def test_api_token_guard(monkeypatch, tmp_path):
 # 7. Packaging ------------------------------------------------------------------------------------------------
 def test_docker_packaging_files_present():
     root = os.path.dirname(os.path.dirname(__file__))
-    for f in ("Dockerfile", ".env.example", "docker-compose.yml", "requirements.txt"):
+    for f in (
+        "Dockerfile",
+        ".env.example",
+        "docker-compose.yml",
+        ".dockerignore",
+        "requirements.txt",
+        "requirements-dev.txt",
+        ".github/workflows/ci.yml",
+    ):
         assert os.path.isfile(os.path.join(root, f)), f
+
+    def _read(rel):
+        with open(os.path.join(root, rel), "r", encoding="utf-8") as fh:
+            return fh.read()
+
+    # Windows .bat files are 1-line PowerShell shims; no %ERRORLEVEL% or /api/health
+    for bat in ("Install-AdaptRun.bat", "start-windows.bat", "update-windows.bat", "uninstall-windows.bat"):
+        lines = [ln for ln in _read(bat).splitlines() if ln.strip()]
+        assert len(lines) == 1, f"{bat} should be a 1-line shim"
+        assert "powershell -NoProfile -ExecutionPolicy Bypass -File" in lines[0]
+        assert "%ERRORLEVEL%" not in lines[0]
+    assert "/manifest.json" in _read("start-windows.ps1")
+    assert "/api/health" not in _read("start-windows.ps1")
+    assert "python_multipart" in _read("start-windows.ps1")
+    assert "python_multipart" in _read("install-windows.ps1")
+    assert "import fastapi, uvicorn, pydantic, multipart" not in _read("install-windows.ps1")
+
+    # Termux installer & scripts/termux/
+    termux = _read("install-termux.sh")
+    assert "${PREFIX:-unset}" in termux
+    assert "addon_download()" in termux
+    assert "index-v1.json" in termux
+    assert "restore_sqlite_from_path" in termux
+    assert "scripts/termux/" in termux
+    for s in ("run-adaptrun.sh", "stop-adaptrun.sh", "update-adaptrun.sh", "adaptrun-info.sh"):
+        txt = _read(f"scripts/termux/{s}")
+        assert "/proc/$pid/cmdline" in txt
+    assert "kill -9" in _read("scripts/termux/stop-adaptrun.sh")
+    assert 'git reset --hard "$prev"' in _read("scripts/termux/update-adaptrun.sh")
+
+    # Linux updaters & Docker hygiene
+    upd = _read("update.sh")
+    assert "--exclude='adaptrun.db*'" in upd and "--exclude='backups/'" in upd
+    assert "https://github.com/Evipoo/Adaptrun.git" in upd
+    gui = _read("gui-update.sh")
+    assert "--no-markup" in gui and 'PIPESTATUS[0]' in gui and "TMP_DIR" in gui
+    dignore = _read(".dockerignore")
+    for pat in (".venv/", ".git/", "docs/", "research/", ".plans/"):
+        assert pat in dignore
+    compose = _read("docker-compose.yml")
+    assert "TZ=${TZ:-UTC}" in compose
+    assert "command:" not in compose
+
+    # Dependencies & env example
+    req = _read("requirements.txt")
+    req_dev = _read("requirements-dev.txt")
+    assert "pytest" not in req and "fastapi>=0.112.0" in req
+    assert "pytest>=8.0.0" in req_dev and "httpx2>=2.18" in req_dev and "Starlette" in req_dev
+    env_ex = _read(".env.example")
+    for key in ("ADAPTRUN_DB_PATH", "ADAPTRUN_WEBHOOK_URL", "ADAPTRUN_ALLOW_LAN_WEBHOOKS", "ADAPTRUN_DEMO"):
+        assert key in env_ex
 
 
 # 8. v5.6.6 Deep Audit Regression Tests (Phases 1-3) ---------------------------------------------------------
@@ -356,14 +415,23 @@ def test_intervals_rest_delete_zero_zones_csv_zeros_and_strength_keywords(tmp_pa
 
 
 def test_backup_scrubs_replaced_secrets_left_in_free_space(tmp_path):
+    import json
     from backend.database import create_sqlite_backup, get_conn, init_db, load_settings, save_settings
 
     db_p, bak_p = str(tmp_path / "src.db"), str(tmp_path / "bak.db")
     init_db(db_p)
     old_key = "OLD_REPLACED_KEY_" + "x" * 9000     # long enough to leave free pages behind when replaced
     save_settings({"intervals_api_key": old_key, "auto_sync_hour": 7}, db_path=db_p)
-    save_settings({"intervals_api_key": "NEW_KEY_ABC", "notification_webhook_url": "https://hook.example/SECRET_TOPIC"}, db_path=db_p)
+    # Force secure_delete=OFF while replacing so systems compiled with SECURE_DELETE still leave
+    # the old secret bytes in freed pages, exercising VACUUM scrubbing in create_sqlite_backup().
     conn = get_conn(db_p)
+    conn.execute("PRAGMA secure_delete = OFF")
+    conn.execute("UPDATE settings SET value = ? WHERE key = 'intervals_api_key'", (json.dumps("NEW_KEY_ABC"),))
+    conn.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('notification_webhook_url', ?)",
+        (json.dumps("https://hook.example/SECRET_TOPIC"),),
+    )
+    conn.commit()
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     conn.close()
     assert b"OLD_REPLACED_KEY_" in open(db_p, "rb").read(), "precondition: the old key is still in the live file"

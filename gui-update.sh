@@ -2,81 +2,49 @@
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$APP_DIR"
+PORT="${ADAPTRUN_PORT:-8000}"
 
-REPO_URL="${ADAPTRUN_GIT_REPO:-git@github.com:Evipoo/Adaptrun.git}"
-FALLBACK_REPO="${ADAPTRUN_GIT_FALLBACK_REPO:-https://github.com/Evipoo/Adaptrun.git}"
-REMOTE="${ADAPTRUN_GIT_REMOTE:-origin}"
-BRANCH="${ADAPTRUN_GIT_BRANCH:-main}"
-
-for cmd in zenity git docker; do
+for cmd in zenity bash; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "Required command '$cmd' is missing."
+    echo "Required command '$cmd' is missing." >&2
     exit 1
   fi
 done
 
-if [[ ! -d "$APP_DIR/.git" ]] && ! command -v rsync >/dev/null 2>&1; then
-  zenity --error --title="Update Failed" --text="Required command 'rsync' is missing for non-Git directory sync."
+if [[ ! -f "$APP_DIR/update.sh" ]]; then
+  zenity --error --no-markup --title="Update Failed" --text="Missing update.sh in $APP_DIR"
   exit 1
 fi
 
+chmod +x "$APP_DIR/gui-update.sh" "$APP_DIR/update.sh" 2>/dev/null || true
+
 LOG_FILE=$(mktemp)
-SHA_FILE=$(mktemp)
-TMP_DIR=""
-trap 'rm -rf "${LOG_FILE:-}" "${SHA_FILE:-}" "${TMP_DIR:-}"' EXIT
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "${LOG_FILE:-}" "${TMP_DIR:-}"' EXIT
+export TMPDIR="$TMP_DIR"
 
+set +e
 (
-  set -euo pipefail
-  if [[ -d "$APP_DIR/.git" ]]; then
-    echo "# Pulling latest AdaptRun from Git ($REMOTE/$BRANCH)..."
-    {
-      if ! git diff --quiet || ! git diff --cached --quiet; then
-        echo "Local tracked modifications detected in $APP_DIR. Commit or stash changes first."
-        exit 1
-      fi
-      git fetch "$REMOTE" "$BRANCH"
-      if git show-ref --verify --quiet "refs/heads/$BRANCH"; then
-        git checkout "$BRANCH"
-      else
-        git checkout -B "$BRANCH" "$REMOTE/$BRANCH"
-      fi
-      git pull --ff-only "$REMOTE" "$BRANCH"
-      git log -1 --oneline > "$SHA_FILE"
-    } >>"$LOG_FILE" 2>&1
-  else
-    echo "# Cloning latest AdaptRun from Git ($BRANCH)..."
-    {
-      TMP_DIR=$(mktemp -d)
-      if ! git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$TMP_DIR/repo"; then
-        if [[ "$REPO_URL" != "$FALLBACK_REPO" ]]; then
-          echo "Primary clone failed; retrying $FALLBACK_REPO..."
-          git clone --depth 1 --branch "$BRANCH" "$FALLBACK_REPO" "$TMP_DIR/repo"
-        else
-          exit 1
-        fi
-      fi
-      git -C "$TMP_DIR/repo" log -1 --oneline > "$SHA_FILE"
-      rsync -a --delete --exclude='.env' --exclude='data/' --exclude='.git/' --exclude='.venv/' "$TMP_DIR/repo/" "$APP_DIR/"
-      rm -rf "$TMP_DIR"
-    } >>"$LOG_FILE" 2>&1
+  echo "# Running AdaptRun update..."
+  "$APP_DIR/update.sh" "$@" >"$LOG_FILE" 2>&1
+  RC=$?
+  if [[ "$RC" -eq 0 ]]; then
+    echo "# Complete!"
   fi
-
-  chmod +x "$APP_DIR/gui-update.sh" "$APP_DIR/update.sh" "$APP_DIR/install-shortcuts.sh" 2>/dev/null || true
-
-  echo "# Rebuilding and restarting AdaptRun Docker container..."
-  docker compose up --build -d >>"$LOG_FILE" 2>&1
-  echo "# Complete!"
+  exit "$RC"
 ) | zenity --progress --pulsate --auto-close --no-cancel \
   --title="Updating AdaptRun Engine" \
-  --text="Starting Git update ($BRANCH)..."
-
+  --text="Updating AdaptRun Engine..."
 STATUS="${PIPESTATUS[0]}"
+set -e
+
 if [[ "$STATUS" -eq 0 ]]; then
-  COMMIT_INFO=$(cat "$SHA_FILE" 2>/dev/null || echo "$BRANCH")
-  zenity --info --title="AdaptRun Updated" --text="AdaptRun Engine has been updated from Git ($BRANCH) and restarted.\n\nCommit: $COMMIT_INFO\nOpen http://localhost:8000"
+  SUMMARY=$(tail -n 3 "$LOG_FILE" 2>/dev/null || echo "Update completed.")
+  zenity --info --no-markup --title="AdaptRun Updated" \
+    --text="AdaptRun Engine has been updated and restarted.\n\n$SUMMARY\nOpen http://localhost:$PORT"
 else
   ERR_TAIL=$(tail -n 20 "$LOG_FILE" 2>/dev/null || echo "Unknown error")
-  zenity --error --title="Update Failed" --text="Git update encountered an error:\n\n$ERR_TAIL"
+  zenity --error --no-markup --title="Update Failed" \
+    --text="Update encountered an error (exit $STATUS):\n\n$ERR_TAIL"
   exit "$STATUS"
 fi

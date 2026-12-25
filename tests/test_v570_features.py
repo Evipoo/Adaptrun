@@ -158,13 +158,17 @@ def test_v570_webhook_formatting_and_scheme_validation():
         def __enter__(self): return self
         def __exit__(self, *a): return False
 
-    def _fake_urlopen(req, timeout=8):
-        captured["url"] = req.full_url
-        captured["data"] = req.data
-        captured["headers"] = dict(req.header_items())
-        return _FakeResp()
+    class _FakeOpener:
+        def open(self, req, timeout=8):
+            captured["url"] = req.full_url
+            captured["data"] = req.data
+            captured["headers"] = dict(req.header_items())
+            return _FakeResp()
 
-    with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+    fake_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 443))]
+    with patch("socket.getaddrinfo", return_value=fake_addrinfo), patch(
+        "urllib.request.build_opener", return_value=_FakeOpener()
+    ):
         res_discord = send_morning_digest_webhook("https://discord.com/api/webhooks/123/abc", adaptation)
         assert res_discord["status"] == "SENT"
         body_d = json.loads(captured["data"].decode("utf-8"))
@@ -260,7 +264,9 @@ def test_v570_frontend_modular_self_hosted_chartjs_and_wiring():
         assert m and m.group(1) in bound_names, f"Handler {handler} not bound to window in app.js"
 
 
-def test_v570_docker_entrypoint_fixes_legacy_root_data_permissions():
+def test_v570_docker_entrypoint_fixes_legacy_root_data_permissions(tmp_path, monkeypatch, capsys):
+    import importlib.util
+
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ep_path = os.path.join(base_dir, "entrypoint.py")
     df_path = os.path.join(base_dir, "Dockerfile")
@@ -270,8 +276,53 @@ def test_v570_docker_entrypoint_fixes_legacy_root_data_permissions():
     with open(df_path, "r", encoding="utf-8") as f:
         df = f.read()
     assert "os.setuid(uid)" in ep and "os.setgid(gid)" in ep and "os.execvp(" in ep
+    assert "follow_symlinks=False" in ep
+    assert 'DATA_DIR = "/app/data"' in ep
     assert 'ENTRYPOINT ["python", "/app/entrypoint.py"]' in df
     assert "COPY entrypoint.py ./entrypoint.py" in df
+
+    spec = importlib.util.spec_from_file_location("entrypoint_test_mod", ep_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    data_dir = tmp_path / "data"
+    outside = tmp_path / "outside.txt"
+    data_dir.mkdir()
+    outside.write_text("secret", encoding="utf-8")
+    inside = data_dir / "adaptrun.db"
+    inside.write_text("db", encoding="utf-8")
+    owned = data_dir / "already_owned.db"
+    owned.write_text("db", encoding="utf-8")
+    link = data_dir / "escape_link"
+    link.symlink_to(outside)
+
+    chowned = []
+    real_lstat = os.lstat
+
+    def _fake_lstat(p):
+        st = real_lstat(p)
+        if str(p) == str(owned):
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 1000, 1000, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+        if str(p) in (str(data_dir), str(inside)):
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 0, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+        return st
+
+    def _fake_chown(p, uid, gid, follow_symlinks=True):
+        assert follow_symlinks is False
+        if str(p) == str(data_dir):
+            raise PermissionError("simulated chown failure")
+        chowned.append((str(p), uid, gid))
+
+    monkeypatch.setattr(os, "lstat", _fake_lstat)
+    monkeypatch.setattr(os, "chown", _fake_chown)
+    mod._chown_tree(str(data_dir), 1000, 1000)
+
+    chowned_paths = {p for p, _, _ in chowned}
+    assert str(inside) in chowned_paths
+    assert str(owned) not in chowned_paths
+    assert str(link) not in chowned_paths
+    assert str(outside) not in chowned_paths
+    assert "failed to chown" in capsys.readouterr().err
 
 
 def test_v571_daily_running_stretches_adaptive_routines_niggles_and_streak():

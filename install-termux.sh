@@ -97,24 +97,90 @@ addon_installed() {
 }
 
 addon_download() {  # $1 = package id, $2 = GitHub repo name; prints the APK path
-  local pkg="$1" repo="$2" out url code
+  local pkg="$1" repo="$2" out url sums_url code expected_sha actual_sha
   mkdir -p "$ADDON_DIR"
   case "${TERMUX_APK_RELEASE:-F_DROID}" in
     GITHUB)
-      url="$(curl -fsSL -m 30 "https://api.github.com/repos/termux/$repo/releases/latest" \
-        | python -c 'import json,sys; print(next(a["browser_download_url"] for a in json.load(sys.stdin)["assets"] if a["name"].endswith(".apk")))')" || return 1
+      local release_json selected
+      release_json="$(curl -fsSL -m 30 "https://api.github.com/repos/termux/$repo/releases/latest")" || return 1
+      selected="$(printf '%s' "$release_json" | python -c '
+import json, sys
+rel = json.load(sys.stdin)
+if rel.get("draft") or rel.get("prerelease"):
+    sys.exit(1)
+assets = rel.get("assets") or []
+apk = None
+for a in assets:
+    name = (a.get("name") or "").lower()
+    if not name.endswith(".apk"):
+        continue
+    if "release" not in name:
+        continue
+    if "universal" in name or "apt-android-7" in name:
+        apk = a.get("browser_download_url")
+        if "universal" in name:
+            break
+if not apk:
+    sys.exit(1)
+sums = next((a.get("browser_download_url") for a in assets if a.get("name") == "checksums-sha256.txt"), "")
+print(apk)
+print(sums)
+')" || return 1
+      url="$(printf '%s\n' "$selected" | sed -n '1p')"
+      sums_url="$(printf '%s\n' "$selected" | sed -n '2p')"
+      [ -n "$url" ] || return 1
+      [ -n "$sums_url" ] || sums_url="$(dirname "$url")/checksums-sha256.txt"
       out="$ADDON_DIR/$(basename "$url")"
-      curl -fsSL -m 300 -o "$out" "$url" || return 1
-      # Check against the release's published checksums
-      local sums
-      sums="$(curl -fsSL -m 30 "$(dirname "$url")/checksums-sha256.txt")" || return 1
-      grep -F "$(sha256sum "$out" | cut -d' ' -f1)" <<<"$sums" >/dev/null || { err "Checksum mismatch for $(basename "$out")"; rm -f "$out"; return 1; }
+      curl -fsSL -m 300 -o "$out" "$url" || { rm -f "$out"; return 1; }
+      # Verify exact filename + SHA-256 against the release checksum file
+      local sums_txt fname
+      fname="$(basename "$out")"
+      sums_txt="$(curl -fsSL -m 30 "$sums_url")" || { rm -f "$out"; return 1; }
+      expected_sha="$(printf '%s\n' "$sums_txt" | python -c '
+import sys
+target = sys.argv[1]
+for line in sys.stdin:
+    parts = line.strip().split()
+    if len(parts) >= 2:
+        h, name = parts[0].lower(), parts[-1].lstrip("*")
+        if name == target or name.endswith("/" + target):
+            print(h)
+            sys.exit(0)
+sys.exit(1)
+' "$fname")" || { err "No published SHA-256 entry for $fname"; rm -f "$out"; return 1; }
+      actual_sha="$(sha256sum "$out" | cut -d' ' -f1 | tr 'A-F' 'a-f')"
+      if [ -z "$expected_sha" ] || [ "$actual_sha" != "$expected_sha" ]; then
+        err "Checksum mismatch for $fname"
+        rm -f "$out"
+        return 1
+      fi
       ;;
     *)
       code="$(curl -fsSL -m 30 "https://f-droid.org/api/v1/packages/$pkg" \
         | python -c 'import json,sys; print(json.load(sys.stdin)["suggestedVersionCode"])')" || return 1
-      out="$ADDON_DIR/${pkg}_${code}.apk"
-      curl -fsSL -m 300 -o "$out" "https://f-droid.org/repo/${pkg}_${code}.apk" || return 1
+      local apk_name="${pkg}_${code}.apk"
+      expected_sha="$(curl -fsSL -m 60 "https://f-droid.org/repo/index-v1.json" \
+        | python -c '
+import json, sys
+pkg, apk_name = sys.argv[1], sys.argv[2]
+data = json.load(sys.stdin)
+for entry in (data.get("packages") or {}).get(pkg) or []:
+    if entry.get("apkName") == apk_name:
+        h = (entry.get("hash") or "").lower()
+        ht = (entry.get("hashType") or "sha256").lower()
+        if ht == "sha256" and len(h) == 64:
+            print(h)
+            sys.exit(0)
+sys.exit(1)
+' "$pkg" "$apk_name")" || { err "Couldn't verify F-Droid SHA-256 hash for $apk_name"; return 1; }
+      out="$ADDON_DIR/$apk_name"
+      curl -fsSL -m 300 -o "$out" "https://f-droid.org/repo/$apk_name" || { rm -f "$out"; return 1; }
+      actual_sha="$(sha256sum "$out" | cut -d' ' -f1 | tr 'A-F' 'a-f')"
+      if [ "$actual_sha" != "$expected_sha" ]; then
+        err "F-Droid SHA-256 mismatch for $apk_name"
+        rm -f "$out"
+        return 1
+      fi
       ;;
   esac
   printf '%s\n' "$out"
@@ -126,7 +192,7 @@ offer_addon() {  # $1 = package id, $2 = GitHub repo, $3 = app name, $4 = why
     log "$name is already installed."
     return 0
   fi
-  if ! ask_yes_no "Install $name ($why)? [Y/n]" "Y"; then
+  if ! ask_yes_no "Install $name ($why)? [y/N]" "N"; then
     return 1
   fi
   log "Downloading $name..."
@@ -209,20 +275,20 @@ fi
 
 # 1. Verify Termux environment
 if [ -z "${PREFIX:-}" ] || [[ "$PREFIX" != *com.termux* ]]; then
-  warn "PREFIX does not look like Termux ($PREFIX). Continuing anyway."
+  warn "PREFIX does not look like Termux (${PREFIX:-unset}). Continuing anyway."
 fi
 
 # 2. System packages (non-interactive dpkg defaults prevent hangs under curl | bash)
 log "Updating Termux packages and installing python + git + curl..."
 export DEBIAN_FRONTEND=noninteractive
-pkg update -y
-apt-get -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" upgrade
-pkg install -y python git curl
+pkg update -y </dev/null
+apt-get -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" upgrade </dev/null
+pkg install -y python git curl </dev/null
 
 # Enable Termux User Repository for prebuilt binary wheels/packages (e.g., pydantic-core)
-if pkg install -y tur-repo 2>/dev/null; then
-  pkg update -y
-  pkg install -y python-pydantic-core 2>/dev/null || true
+if pkg install -y tur-repo </dev/null 2>/dev/null; then
+  pkg update -y </dev/null
+  pkg install -y python-pydantic-core </dev/null 2>/dev/null || true
 fi
 
 # 3. Link Android shared storage if not linked yet
@@ -298,7 +364,7 @@ install_python_deps() {
 log "Installing Python dependencies (preferring prebuilt packages/wheels)..."
 if ! install_python_deps pin; then
   warn "Prebuilt install failed (pydantic-core needs compiling). Installing Rust toolchain fallback (this can take a while)..."
-  pkg install -y rust binutils clang make pkg-config
+  pkg install -y rust binutils clang make pkg-config </dev/null
   export ANDROID_API_LEVEL
   ANDROID_API_LEVEL="$(getprop ro.build.version.sdk 2>/dev/null || echo 24)"
   if ! install_python_deps; then
@@ -307,34 +373,66 @@ if ! install_python_deps pin; then
   fi
 fi
 
-# 6. Auto-import database from Android Downloads
+describe_file() {
+  "$VENV_PY" - "$1" <<'PY' 2>/dev/null || printf 'unknown size/date'
+import datetime, os, sys
+st = os.stat(sys.argv[1])
+ts = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
+mb = st.st_size / (1024 * 1024)
+print(f"{mb:.2f} MB, modified {ts}")
+PY
+}
+
+# 6. Guarded database import from Android Downloads
 if NEWEST_DB="$(find_newest_db)"; then
-  log "Found database in Downloads: $(basename "$NEWEST_DB")"
   TARGET_DB="$APP_DIR/adaptrun.db"
+  CANDIDATE_DESC="$(describe_file "$NEWEST_DB")"
+  log "Found database in Downloads: $(basename "$NEWEST_DB") ($CANDIDATE_DESC)"
+  SHOULD_IMPORT=0
 
-  # Never swap the database underneath a running server
-  [ -x "$HOME/stop-adaptrun.sh" ] && "$HOME/stop-adaptrun.sh" >/dev/null 2>&1 || true
-
-  if [ -f "$TARGET_DB" ]; then
-    BACKUP_PATH="${TARGET_DB}.pre-import.$(date +%Y%m%d-%H%M%S).bak"
-    cp "$TARGET_DB" "$BACKUP_PATH"
-    log "Backed up existing database to $(basename "$BACKUP_PATH")"
+  if [ ! -f "$TARGET_DB" ]; then
+    SHOULD_IMPORT=1
+  else
+    EXISTING_DESC="$(describe_file "$TARGET_DB")"
+    warn "Existing database found at $TARGET_DB ($EXISTING_DESC)."
+    if [ -r /dev/tty ] && ask_yes_no "Overwrite existing database with $(basename "$NEWEST_DB") ($CANDIDATE_DESC)? [y/N]" "N"; then
+      SHOULD_IMPORT=1
+    else
+      log "Keeping existing database untouched."
+    fi
   fi
 
-  # Remove stale SQLite WAL/SHM sidecars so they cannot corrupt the imported DB
-  rm -f "${TARGET_DB}-wal" "${TARGET_DB}-shm"
-  cp "$NEWEST_DB" "$TARGET_DB"
-  log "Imported $(basename "$NEWEST_DB") -> $TARGET_DB"
+  if [ "$SHOULD_IMPORT" -eq 1 ]; then
+    # Never swap the database underneath a running server
+    [ -x "$HOME/stop-adaptrun.sh" ] && "$HOME/stop-adaptrun.sh" >/dev/null 2>&1 || true
 
-  if ask_yes_no "Delete $(basename "$NEWEST_DB") from your Downloads folder? [y/N]" "N"; then
-    rm -f "$NEWEST_DB"
-    log "Deleted copy from Downloads."
+    BACKUP_DIR="$APP_DIR/backups"
+    mkdir -p "$BACKUP_DIR"
+    if (cd "$APP_DIR" && "$VENV_PY" - "$NEWEST_DB" "$BACKUP_DIR" "$TARGET_DB" <<'PY'
+import sys
+from backend.database import restore_sqlite_from_path
+src, bdir, dst = sys.argv[1], sys.argv[2], sys.argv[3]
+restore_sqlite_from_path(src, bdir, db_path=dst, source_label="termux-downloads-import")
+PY
+    ); then
+      log "Validated and imported $(basename "$NEWEST_DB") -> $TARGET_DB"
+      IMPORTED_RENAMED="${NEWEST_DB}.imported-$(date +%Y%m%d-%H%M%S)"
+      if mv "$NEWEST_DB" "$IMPORTED_RENAMED"; then
+        log "Renamed imported file to $(basename "$IMPORTED_RENAMED") so it will not re-import."
+      fi
+      if ask_yes_no "Delete $(basename "${IMPORTED_RENAMED:-$NEWEST_DB}") from your Downloads folder? [y/N]" "N"; then
+        rm -f "${IMPORTED_RENAMED:-$NEWEST_DB}"
+        log "Deleted copy from Downloads."
+      fi
+    else
+      warn "Candidate database failed validation; leaving existing database untouched."
+    fi
   fi
 else
   log "No adaptrun-backup-*.db or adaptrun.db found in Downloads. Skipping DB import."
 fi
 
-# 7. Server-mode settings (listen address + access token) and start-on-boot
+# 7. Server-mode settings (preserving unknown keys in $SERVER_ENV) and start-on-boot
 if [ "$SERVER_MODE" = "1" ]; then
   TOKEN=""
   if [ -f "$SERVER_ENV" ]; then
@@ -347,14 +445,44 @@ if [ "$SERVER_MODE" = "1" ]; then
     log "Keeping your existing access token."
   fi
   umask 077
-  cat > "$SERVER_ENV" <<EOF
-# AdaptRun home-server settings (read by ~/run-adaptrun.sh). Keep this file private.
-# 0.0.0.0 = reachable from other devices on your Wi-Fi / Tailscale network.
-ADAPTRUN_HOST=0.0.0.0
-ADAPTRUN_PORT=$PORT
-# Every device asks for this once. Change it here and restart to revoke old devices.
-ADAPTRUN_AUTH_TOKEN=$TOKEN
-EOF
+  ENV_TMP="$(mktemp "${SERVER_ENV}.tmp.XXXXXX")"
+  "$VENV_PY" - "$SERVER_ENV" "$ENV_TMP" "$PORT" "$TOKEN" <<'PY'
+import os, sys
+src, dst, port, token = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+updates = {
+    "ADAPTRUN_HOST": "0.0.0.0",
+    "ADAPTRUN_PORT": port,
+    "ADAPTRUN_AUTH_TOKEN": token,
+}
+seen = set()
+lines = []
+if os.path.exists(src):
+    with open(src, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.rstrip("\n")
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and "=" in line:
+                key = line.split("=", 1)[0].strip()
+                if key in updates:
+                    lines.append(f"{key}={updates[key]}")
+                    seen.add(key)
+                    continue
+            lines.append(line)
+else:
+    lines.extend([
+        "# AdaptRun home-server settings (read by ~/run-adaptrun.sh). Keep this file private.",
+        "# 0.0.0.0 = reachable from other devices on your Wi-Fi / Tailscale network.",
+    ])
+for key, val in updates.items():
+    if key not in seen:
+        if key == "ADAPTRUN_AUTH_TOKEN":
+            lines.append("# Every device asks for this once. Change it here and restart to revoke old devices.")
+        lines.append(f"{key}={val}")
+with open(dst, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(lines) + "\n")
+PY
+  chmod 600 "$ENV_TMP"
+  mv "$ENV_TMP" "$SERVER_ENV"
   chmod 600 "$SERVER_ENV"
   umask 022
 
@@ -368,347 +496,46 @@ EOF
   chmod +x "$BOOT_DIR/start-adaptrun"
   log "Start-on-boot script written to $BOOT_DIR/start-adaptrun (needs the Termux:Boot app)."
 else
+  if [ -x "$HOME/stop-adaptrun.sh" ]; then
+    "$HOME/stop-adaptrun.sh" >/dev/null 2>&1 || true
+  fi
   if [ -f "$SERVER_ENV" ] || [ -f "$BOOT_DIR/start-adaptrun" ]; then
     log "Switching off home-server mode (removing access token and start-on-boot script)."
     rm -f "$SERVER_ENV" "$BOOT_DIR/start-adaptrun"
   fi
 fi
 
-# 8. Create launcher scripts (fixed paths go in a small header; bodies are literal)
-log "Creating launcher scripts in $HOME..."
+# 8. Install thin non-symlink launcher stubs in $HOME delegating to scripts/termux/
+log "Creating launcher stubs in $HOME..."
+chmod +x "$APP_DIR"/scripts/termux/*.sh
 
-write_header() {
-  printf '#!/usr/bin/env bash\nset -euo pipefail\n\n'
-  printf 'APP_DIR=%q\n' "$APP_DIR"
-  printf 'DEFAULT_PORT=%q\n' "$PORT"
-  printf 'PID_FILE=%q\n' "$PID_FILE"
-  printf 'LOG_FILE=%q\n' "$LOG_FILE"
-  printf 'SERVER_ENV=%q\n' "$SERVER_ENV"
-  printf 'SELF=%q\n' "$HOME/run-adaptrun.sh"
-  cat <<'EOF'
-
-HOST="127.0.0.1"
-PORT="$DEFAULT_PORT"
-if [ -f "$SERVER_ENV" ]; then
-  set -a
-  # shellcheck disable=SC1090
-  . "$SERVER_ENV"
-  set +a
-  HOST="${ADAPTRUN_HOST:-$HOST}"
-  PORT="${ADAPTRUN_PORT:-$PORT}"
-fi
-LOCAL_URL="http://127.0.0.1:$PORT"
-
-is_running() { [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; }
-is_healthy() { curl -fsS -m 10 -o /dev/null "$LOCAL_URL/manifest.json" 2>/dev/null; }
-EOF
+write_home_stub() {
+  local name="$1"
+  local stub_path="$HOME/$name"
+  rm -f "$stub_path"
+  {
+    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+    printf 'export APP_DIR=%q\n' "$APP_DIR"
+    printf 'export DEFAULT_PORT=%q\n' "$PORT"
+    printf 'export PID_FILE=%q\n' "$PID_FILE"
+    printf 'export LOG_FILE=%q\n' "$LOG_FILE"
+    printf 'export SERVER_ENV=%q\n' "$SERVER_ENV"
+    printf 'exec "$APP_DIR/scripts/termux/%s" "$@"\n' "$name"
+  } >"$stub_path"
+  chmod +x "$stub_path"
 }
 
-{
-  write_header
-  cat <<'EOF'
+write_home_stub "run-adaptrun.sh"
+write_home_stub "stop-adaptrun.sh"
+write_home_stub "update-adaptrun.sh"
+write_home_stub "adaptrun-info.sh"
 
-UVICORN="$APP_DIR/.venv/bin/uvicorn"
-MODE="start"
-OPEN_BROWSER=1
-for arg in "$@"; do
-  case "$arg" in
-    --fg) MODE="fg" ;;
-    --no-open) OPEN_BROWSER=0 ;;
-    --supervise) MODE="supervise" ;;
-  esac
-done
-
-if [ "$HOST" != "127.0.0.1" ] && [ -z "${ADAPTRUN_AUTH_TOKEN:-}" ]; then
-  echo "Refusing to listen on $HOST without ADAPTRUN_AUTH_TOKEN. Set it in $SERVER_ENV." >&2
-  exit 1
-fi
-
-open_browser() {
-  if [ "$OPEN_BROWSER" -eq 1 ] && command -v termux-open-url >/dev/null 2>&1; then
-    termux-open-url "$LOCAL_URL" || true
-  fi
-}
-
-say() { printf '[%s] supervisor: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG_FILE"; }
-
-# Keep the log under ~5 MB. Copy-then-truncate works while uvicorn holds it open in append mode.
-trim_log() {
-  if [ -f "$LOG_FILE" ] && [ "$(wc -c <"$LOG_FILE")" -gt 5242880 ]; then
-    cp -f "$LOG_FILE" "$LOG_FILE.1" && : >"$LOG_FILE"
-  fi
-}
-
-# Restart uvicorn if it exits, or if it stops answering for ~90 seconds.
-supervise() {
-  local child=0 fails started delay tick
-  stop_child() {
-    if [ "$child" -gt 0 ] && kill -0 "$child" 2>/dev/null; then
-      kill "$child" 2>/dev/null || true
-      for _ in 1 2 3 4 5 6 7 8 9 10; do
-        kill -0 "$child" 2>/dev/null || break
-        sleep 1
-      done
-      kill -9 "$child" 2>/dev/null || true
-    fi
-  }
-  trap 'say "stopping"; stop_child; exit 0' TERM INT HUP
-  cd "$APP_DIR"
-  while true; do
-    trim_log
-    say "starting AdaptRun on $HOST:$PORT"
-    "$UVICORN" backend.main:app --host "$HOST" --port "$PORT" --workers 1 --no-access-log >>"$LOG_FILE" 2>&1 &
-    child=$!
-    started=$(date +%s)
-    fails=0
-    tick=0
-    while kill -0 "$child" 2>/dev/null; do
-      # Notice a crash within ~5s; probe responsiveness every ~30s.
-      sleep 5 &
-      wait $! || true
-      tick=$((tick + 1))
-      [ $((tick % 6)) -eq 0 ] || continue
-      trim_log
-      if [ $(( $(date +%s) - started )) -gt 60 ]; then
-        if is_healthy; then fails=0; else fails=$((fails + 1)); fi
-        if [ "$fails" -ge 3 ]; then
-          say "not responding for 3 checks; restarting"
-          stop_child
-          break
-        fi
-      fi
-    done
-    wait "$child" 2>/dev/null || true
-    # Crashing straight away usually means a config/code problem: back off instead of spinning.
-    if [ $(( $(date +%s) - started )) -lt 60 ]; then delay=60; else delay=5; fi
-    say "AdaptRun stopped; restarting in ${delay}s"
-    sleep "$delay" &
-    wait $! || true
-  done
-}
-
-case "$MODE" in
-  fg)
-    cd "$APP_DIR"
-    exec "$UVICORN" backend.main:app --host "$HOST" --port "$PORT" --workers 1
-    ;;
-  supervise)
-    supervise
-    ;;
-esac
-
-if is_running; then
-  echo "AdaptRun is already running at $LOCAL_URL"
-  open_browser
-  exit 0
-fi
-
-command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
-mkdir -p "$(dirname "$LOG_FILE")"
-nohup "$SELF" --supervise >/dev/null 2>&1 &
-echo $! >"$PID_FILE"
-
-echo "Starting AdaptRun (this can take up to a minute on older devices)..."
-for _ in $(seq 1 60); do
-  if is_healthy; then
-    echo "AdaptRun is running at $LOCAL_URL"
-    [ "$HOST" != "127.0.0.1" ] && echo "Run ~/adaptrun-info.sh to see the address and token for your other devices."
-    open_browser
-    exit 0
-  fi
-  if ! is_running; then break; fi
-  sleep 1
-done
-
-if is_running; then
-  echo "AdaptRun is still starting. Check again in a minute with ~/adaptrun-info.sh"
-  exit 0
-fi
-echo "AdaptRun failed to start. Last log lines:"
-tail -n 20 "$LOG_FILE" 2>/dev/null || true
-rm -f "$PID_FILE"
-exit 1
-EOF
-} >"$HOME/run-adaptrun.sh"
-
-{
-  write_header
-  cat <<'EOF'
-
-stopped=0
-if [ -f "$PID_FILE" ]; then
-  PID="$(cat "$PID_FILE")"
-  if kill -0 "$PID" 2>/dev/null; then
-    kill "$PID" 2>/dev/null || true
-    for _ in $(seq 1 15); do
-      kill -0 "$PID" 2>/dev/null || break
-      sleep 1
-    done
-    stopped=1
-  fi
-  rm -f "$PID_FILE"
-fi
-
-# Clean up anything left behind (e.g. from an older launcher)
-# (matched on this install's port, so other uvicorn apps on the device are left alone)
-pkill -f "run-adaptrun.sh --supervise" 2>/dev/null && stopped=1 || true
-pkill -f "uvicorn backend.main:app .*--port $PORT( |$)" 2>/dev/null && stopped=1 || true
-
-command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock || true
-
-if [ "$stopped" -eq 1 ]; then
-  echo "AdaptRun stopped."
-else
-  echo "AdaptRun was not running."
-fi
-EOF
-} >"$HOME/stop-adaptrun.sh"
-
-{
-  write_header
-  cat <<'EOF'
-
-was_running=0
-if is_running; then was_running=1; fi
-
-# A home server should come back up after an update, even if the update fails part-way
-# (a failed `git pull --ff-only` leaves the old, working code in place).
-restart_if_needed() {
-  if [ "$was_running" -eq 1 ] || [ -f "$SERVER_ENV" ]; then
-    "$HOME/run-adaptrun.sh" --no-open || true
-  fi
-}
-trap restart_if_needed EXIT
-
-"$HOME/stop-adaptrun.sh" || true
-
-cd "$APP_DIR"
-git fetch --all --prune
-git pull --ff-only
-
-# Termux-safe deps only (see requirements-termux.txt); hold the prebuilt
-# pydantic-core so an update never triggers a Rust build.
-pip_args=(install --prefer-binary)
-core_version="$("$APP_DIR/.venv/bin/python" -c 'import pydantic_core; print(pydantic_core.__version__)' 2>/dev/null || true)"
-if [ -n "$core_version" ]; then
-  printf 'pydantic-core==%s\n' "$core_version" >"$APP_DIR/.venv/termux-constraints.txt"
-  pip_args+=(-c "$APP_DIR/.venv/termux-constraints.txt")
-fi
-if [ -f "$APP_DIR/requirements-termux.txt" ]; then
-  "$APP_DIR/.venv/bin/pip" "${pip_args[@]}" -r "$APP_DIR/requirements-termux.txt"
-fi
-
-"$APP_DIR/.venv/bin/python" -c "import backend.main"
-echo "AdaptRun updated cleanly."
-EOF
-} >"$HOME/update-adaptrun.sh"
-
-{
-  write_header
-  cat <<'EOF'
-
-# Best-effort list of this device's IPv4 addresses (Wi-Fi and Tailscale).
-list_ips() {
-  "$APP_DIR/.venv/bin/python" - <<'PY' 2>/dev/null || true
-import fcntl, socket, struct
-seen = []
-try:
-    names = [n for _, n in socket.if_nameindex()]
-except OSError:
-    names = []
-for name in names:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        packed = fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", name.encode()[:15]))  # SIOCGIFADDR
-        ip = socket.inet_ntoa(packed[20:24])
-        if not ip.startswith("127.") and ip not in seen:
-            seen.append(ip)
-    except OSError:
-        pass
-    finally:
-        s.close()
-# Fallback: the address used for the default route (normally Wi-Fi).
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-try:
-    s.connect(("192.0.2.1", 80))
-    ip = s.getsockname()[0]
-    if ip not in seen:
-        seen.append(ip)
-except OSError:
-    pass
-finally:
-    s.close()
-print("\n".join(seen))
-PY
-}
-
-is_tailscale() {
-  local a b
-  IFS=. read -r a b _ <<<"$1"
-  [ "$a" = "100" ] && [ "$b" -ge 64 ] && [ "$b" -le 127 ]
-}
-
-echo
-echo "=============================================="
-echo " AdaptRun"
-echo "=============================================="
-if is_running && is_healthy; then
-  echo " Status:   RUNNING"
-elif is_running; then
-  echo " Status:   STARTING (or not responding yet)"
-else
-  echo " Status:   STOPPED  (start it with ~/run-adaptrun.sh)"
-fi
-echo " On this device:  $LOCAL_URL"
-
-if [ "$HOST" = "127.0.0.1" ]; then
-  echo
-  echo " Personal mode: only this device can open AdaptRun."
-  echo " To serve your phone/desktop too, re-run the installer with --server."
-  echo
-  exit 0
-fi
-
-wifi_url=""
-ts_url=""
-while read -r ip; do
-  [ -z "$ip" ] && continue
-  if is_tailscale "$ip"; then
-    ts_url="http://$ip:$PORT"
-  elif [ -z "$wifi_url" ]; then
-    wifi_url="http://$ip:$PORT"
-  fi
-done <<<"$(list_ips)"
-
-echo
-echo " Open one of these on your phone or desktop:"
-if [ -n "$wifi_url" ]; then
-  echo "   At home (same Wi-Fi):   $wifi_url"
-else
-  echo "   At home (same Wi-Fi):   http://<this device's Wi-Fi IP>:$PORT"
-fi
-if [ -n "$ts_url" ]; then
-  echo "   Anywhere (Tailscale):   $ts_url"
-else
-  echo "   Anywhere (Tailscale):   http://<this device's 100.x address>:$PORT"
-  echo "                           (shown in the Tailscale app on this device)"
-fi
-echo
-echo " Access token (type it when asked, once per device):"
-echo "   ${ADAPTRUN_AUTH_TOKEN:-<missing: re-run the installer with --server>}"
-echo
-echo " Log file: $LOG_FILE"
-echo "=============================================="
-echo
-EOF
-} >"$HOME/adaptrun-info.sh"
-
-chmod +x "$HOME/run-adaptrun.sh" "$HOME/stop-adaptrun.sh" "$HOME/update-adaptrun.sh" "$HOME/adaptrun-info.sh"
-
-# 9. Create Termux:Widget home-screen shortcuts
+# 9. Create Termux:Widget home-screen shortcuts (thin non-symlink stubs)
 log "Creating Termux:Widget shortcuts in $SHORTCUTS_DIR..."
 mkdir -p "$SHORTCUTS_DIR"
 chmod 700 "$SHORTCUTS_DIR"
+
+rm -f "$SHORTCUTS_DIR/AdaptRun" "$SHORTCUTS_DIR/Stop-AdaptRun" "$SHORTCUTS_DIR/Update-AdaptRun" "$SHORTCUTS_DIR/AdaptRun-Info"
 
 cat > "$SHORTCUTS_DIR/AdaptRun" <<'EOF'
 #!/usr/bin/env bash
@@ -736,6 +563,7 @@ chmod +x "$SHORTCUTS_DIR/AdaptRun" "$SHORTCUTS_DIR/Stop-AdaptRun" "$SHORTCUTS_DI
 
 if command -v termux-fix-shebang >/dev/null 2>&1; then
   fix_targets=(
+    "$APP_DIR"/scripts/termux/*.sh
     "$HOME/run-adaptrun.sh"
     "$HOME/stop-adaptrun.sh"
     "$HOME/update-adaptrun.sh"

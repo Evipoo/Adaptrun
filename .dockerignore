@@ -1,6 +1,11 @@
 .env
+.venv/
+.git/
 data/
 backups/
+docs/
+research/
+.plans/
 tests/
 __pycache__/
 *.pyc

@@ -7,8 +7,71 @@ param(
 $ErrorActionPreference = "Stop"
 $SourceDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $AppName = "AdaptRun Engine"
-$AppVersion = "5.10.0"
 $DefaultDir = Join-Path $env:LOCALAPPDATA "AdaptRun Engine"
+
+function Get-AdaptRunVersion([string]$Root) {
+    $mainPy = Join-Path $Root "backend\main.py"
+    if (Test-Path -LiteralPath $mainPy) {
+        $content = Get-Content -LiteralPath $mainPy -Raw -ErrorAction SilentlyContinue
+        if ($content -and $content -match 'version\s*=\s*"([^"]+)"') {
+            return $Matches[1]
+        }
+    }
+    return "5.13.0"
+}
+
+function Invoke-NativeQuiet([string]$FilePath, [string[]]$Arguments) {
+    # PowerShell 5.1 turns native stderr redirected with 2>&1 into terminating errors under Stop.
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & $FilePath @Arguments 2>&1
+        return [pscustomobject]@{
+            ExitCode = $LASTEXITCODE
+            Output   = ($out | ForEach-Object { [string]$_ })
+        }
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+}
+
+function Sync-Tree {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [switch]$Prune
+    )
+    $preserveNames = @(".env", "data", ".venv", "__pycache__", ".git", "backups")
+    $srcItems = Get-ChildItem -LiteralPath $Source -Force
+    $srcNames = @{}
+
+    foreach ($item in $srcItems) {
+        $srcNames[$item.Name] = $true
+        if ($preserveNames -contains $item.Name) { continue }
+        if ($item.Name -like "adaptrun.db*") { continue }
+        $dest = Join-Path $Destination $item.Name
+        if ($item.PSIsContainer) {
+            if (Test-Path -LiteralPath $dest) {
+                Remove-Item -LiteralPath $dest -Recurse -Force
+            }
+            Copy-Item -LiteralPath $item.FullName -Destination $dest -Recurse -Force
+        } else {
+            Copy-Item -LiteralPath $item.FullName -Destination $dest -Force
+        }
+    }
+
+    if ($Prune) {
+        Get-ChildItem -LiteralPath $Destination -Force | ForEach-Object {
+            if ($preserveNames -contains $_.Name) { return }
+            if ($_.Name -like "adaptrun.db*") { return }
+            if (-not $srcNames.ContainsKey($_.Name)) {
+                Remove-Item -LiteralPath $_.FullName -Recurse -Force
+            }
+        }
+    }
+}
+
+$AppVersion = Get-AdaptRunVersion $SourceDir
 
 function Write-Banner {
     Write-Host "==========================================================" -ForegroundColor Green
@@ -17,32 +80,26 @@ function Write-Banner {
     Write-Host ""
 }
 
-function Find-Python310Plus {
+function Find-Python311Plus {
     if (Get-Command py -ErrorAction SilentlyContinue) {
-        try {
-            & py -3 -c "import sys; assert sys.version_info >= (3, 10)" 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) {
-                $exe = (& py -3 -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1).Trim()
-                if ($exe -and (Test-Path -LiteralPath $exe)) { return $exe }
-            }
-        } catch {}
+        $r = Invoke-NativeQuiet "py" @("-3", "-c", "import sys; assert sys.version_info >= (3, 11); print(sys.executable)")
+        if ($r.ExitCode -eq 0 -and $r.Output.Count -gt 0) {
+            $exe = ($r.Output | Select-Object -Last 1).Trim()
+            if ($exe -and (Test-Path -LiteralPath $exe)) { return $exe }
+        }
     }
     if (Get-Command python -ErrorAction SilentlyContinue) {
-        try {
-            & python -c "import sys; assert sys.version_info >= (3, 10)" 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) {
-                $exe = (& python -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1).Trim()
-                if ($exe -and (Test-Path -LiteralPath $exe)) { return $exe }
-            }
-        } catch {}
+        $r = Invoke-NativeQuiet "python" @("-c", "import sys; assert sys.version_info >= (3, 11); print(sys.executable)")
+        if ($r.ExitCode -eq 0 -and $r.Output.Count -gt 0) {
+            $exe = ($r.Output | Select-Object -Last 1).Trim()
+            if ($exe -and (Test-Path -LiteralPath $exe)) { return $exe }
+        }
     }
     $localPyPattern = Join-Path $env:LOCALAPPDATA "Programs\Python\Python3*\python.exe"
     $hits = Get-ChildItem -Path $localPyPattern -ErrorAction SilentlyContinue | Sort-Object FullName -Descending
     foreach ($hit in $hits) {
-        try {
-            & $hit.FullName -c "import sys; assert sys.version_info >= (3, 10)" 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) { return $hit.FullName }
-        } catch {}
+        $r = Invoke-NativeQuiet $hit.FullName @("-c", "import sys; assert sys.version_info >= (3, 11)")
+        if ($r.ExitCode -eq 0) { return $hit.FullName }
     }
     return $null
 }
@@ -53,21 +110,27 @@ function Normalize-FullPath([string]$p) {
 
 Write-Banner
 
-# 1. Check / install Python 3.10+
-$PyExe = Find-Python310Plus
+# 1. Check / install Python 3.11+ (required for Starlette 1.10+)
+$PyExe = Find-Python311Plus
 if (-not $PyExe) {
-    Write-Host "[!] Python 3.10 or newer was not detected." -ForegroundColor Yellow
+    Write-Host "[!] Python 3.11 or newer was not detected (required for Starlette 1.10+)." -ForegroundColor Yellow
     if (Get-Command winget -ErrorAction SilentlyContinue) {
         $doInstallPy = if ($Silent) { "Y" } else { Read-Host "Install Python 3.12 automatically via winget (no admin required)? [Y/n]" }
         if ([string]::IsNullOrWhiteSpace($doInstallPy) -or $doInstallPy -match "^[yY]") {
             Write-Host "Installing Python 3.12 via winget..."
-            & winget install -e --id Python.Python.3.12 --scope user --accept-package-agreements --accept-source-agreements
-            $PyExe = Find-Python310Plus
+            $prevEAP = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & winget install -e --id Python.Python.3.12 --scope user --accept-package-agreements --accept-source-agreements
+            } finally {
+                $ErrorActionPreference = $prevEAP
+            }
+            $PyExe = Find-Python311Plus
         }
     }
     if (-not $PyExe) {
         Write-Host ""
-        Write-Host "[ERROR] Python 3.10+ is required." -ForegroundColor Red
+        Write-Host "[ERROR] Python 3.11+ is required (Starlette 1.10+)." -ForegroundColor Red
         Write-Host "Download Python 3.12 from: https://www.python.org/downloads/windows/"
         Write-Host "During setup, check 'Add python.exe to PATH', then run Install-AdaptRun.bat again."
         exit 1
@@ -81,7 +144,7 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
         $InstallDir = $DefaultDir
     } else {
         Write-Host ""
-        Write-Host "Choose an installation folder (existing .env, data\, and .venv\ are preserved)."
+        Write-Host "Choose an installation folder (existing .env, data\, backups\, and .venv\ are preserved)."
         $userInput = Read-Host "Install directory [$DefaultDir]"
         $InstallDir = if ([string]::IsNullOrWhiteSpace($userInput)) { $DefaultDir } else { $userInput }
     }
@@ -96,45 +159,42 @@ New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $InstallDir "data") -Force | Out-Null
 
 if ($InstallNorm -ine $SourceNorm) {
-    $skipNames = @(".env", "data", ".venv", "__pycache__", ".git")
-    Get-ChildItem -LiteralPath $SourceDir -Force | ForEach-Object {
-        if ($skipNames -contains $_.Name) { return }
-        if ($_.Name -like "adaptrun.db*") { return }
-        $dest = Join-Path $InstallDir $_.Name
-        if ($_.PSIsContainer) {
-            if (Test-Path -LiteralPath $dest) {
-                Remove-Item -LiteralPath $dest -Recurse -Force
-            }
-            Copy-Item -LiteralPath $_.FullName -Destination $dest -Recurse -Force
-        } else {
-            Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
-        }
-    }
+    Sync-Tree -Source $SourceDir -Destination $InstallDir
 }
 
 # 4. Create isolated .venv and install Python dependencies
 $VenvPython = Join-Path $InstallDir ".venv\Scripts\python.exe"
 if (-not (Test-Path -LiteralPath $VenvPython)) {
     Write-Host "[3/6] Creating isolated Python virtual environment (.venv)..."
-    & $PyExe -m venv (Join-Path $InstallDir ".venv")
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $VenvPython)) {
-        throw "Failed to create virtual environment at $InstallDir\.venv"
+    $venvRes = Invoke-NativeQuiet $PyExe @("-m", "venv", (Join-Path $InstallDir ".venv"))
+    if ($venvRes.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $VenvPython)) {
+        $details = ($venvRes.Output -join "`n")
+        throw "Failed to create virtual environment at $InstallDir\.venv`n$details"
     }
 } else {
     Write-Host "[3/6] Reusing existing virtual environment (.venv)..."
 }
 
 Write-Host "[4/6] Installing / updating AdaptRun dependencies..."
-& $VenvPython -m pip install --upgrade pip >$null 2>&1
-& $VenvPython -m pip install -r (Join-Path $InstallDir "requirements.txt")
-if ($LASTEXITCODE -ne 0) {
-    throw "Dependency installation failed. Check internet connectivity and retry."
+$ReqPath = Join-Path $InstallDir "requirements.txt"
+$null = Invoke-NativeQuiet $VenvPython @("-m", "pip", "install", "--upgrade", "pip")
+$prevEAP = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    & $VenvPython -m pip install -r $ReqPath
+    $pipExit = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEAP
 }
-& $VenvPython -c "import fastapi, uvicorn, pydantic, multipart" 2>$null
-if ($LASTEXITCODE -ne 0) {
-    throw "Installed environment failed core import verification (fastapi/uvicorn/pydantic/multipart)."
+if ($pipExit -ne 0) {
+    throw "Dependency installation failed (exit code $pipExit). Check internet connectivity and retry."
 }
-Set-Content -LiteralPath (Join-Path $InstallDir ".venv\.deps_v5100") -Value "ok" -Encoding ASCII
+$impCheck = Invoke-NativeQuiet $VenvPython @("-c", "import fastapi, uvicorn, pydantic, python_multipart")
+if ($impCheck.ExitCode -ne 0) {
+    throw "Installed environment failed core import verification (fastapi/uvicorn/pydantic/python_multipart)."
+}
+$ReqHash = (Get-FileHash -LiteralPath $ReqPath -Algorithm SHA256).Hash.ToLowerInvariant()
+Set-Content -LiteralPath (Join-Path $InstallDir ".venv\.deps_sha256") -Value $ReqHash -Encoding ASCII
 
 # 5. Create Desktop & Start Menu shortcuts + Register Add/Remove Programs
 Write-Host "[5/6] Creating shortcuts and registering AdaptRun Engine..."

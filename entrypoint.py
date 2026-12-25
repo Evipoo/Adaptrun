@@ -1,44 +1,77 @@
-"""Container entrypoint: ensures bind-mounted data dir is writable by non-root `adaptrun`, then drops root privileges."""
+"""Container entrypoint: safely ensures /app/data is writable by non-root user, then drops root privileges."""
 import os
 import pwd
+import stat
 import sys
+
+DATA_DIR = "/app/data"
+
+
+def _log(msg: str) -> None:
+    print(f"entrypoint: {msg}", file=sys.stderr)
+
+
+def _chown_if_needed(path: str, uid: int, gid: int) -> None:
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        _log(f"warning: failed to stat {path}: {exc}")
+        return
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if st.st_uid == uid and st.st_gid == gid:
+        return
+    try:
+        os.chown(path, uid, gid, follow_symlinks=False)
+    except OSError as exc:
+        _log(f"warning: failed to chown {path}: {exc}")
 
 
 def _chown_tree(path: str, uid: int, gid: int) -> None:
-    if not path or not os.path.exists(path):
+    if not path:
         return
     try:
-        os.chown(path, uid, gid)
+        st = os.lstat(path)
     except OSError:
-        pass
-    if os.path.isdir(path):
-        for root, dirs, files in os.walk(path):
+        return
+    if stat.S_ISLNK(st.st_mode):
+        _log(f"warning: skipping symlink root {path}")
+        return
+    _chown_if_needed(path, uid, gid)
+    if stat.S_ISDIR(st.st_mode):
+        for root, dirs, files in os.walk(path, followlinks=False):
             for name in dirs:
-                try:
-                    os.chown(os.path.join(root, name), uid, gid)
-                except OSError:
-                    pass
+                _chown_if_needed(os.path.join(root, name), uid, gid)
             for name in files:
-                try:
-                    os.chown(os.path.join(root, name), uid, gid)
-                except OSError:
-                    pass
+                _chown_if_needed(os.path.join(root, name), uid, gid)
+
+
+def _parse_id(env_name: str, default: int) -> int:
+    raw = os.getenv(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        if val < 0:
+            raise ValueError("negative")
+        return val
+    except ValueError:
+        _log(f"warning: invalid {env_name}={raw!r}; using default {default}")
+        return default
 
 
 def main() -> None:
     cmd = sys.argv[1:] or ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
     if os.geteuid() == 0:
         pw = pwd.getpwnam("adaptrun")
-        uid, gid = pw.pw_uid, pw.pw_gid
-        db_path = os.getenv("ADAPTRUN_DB_PATH", "/app/data/adaptrun.db")
-        dirs_to_fix = {"/app/data"}
-        db_dir = os.path.dirname(os.path.abspath(db_path))
-        if db_dir and db_dir not in ("/", "/app"):
-            dirs_to_fix.add(db_dir)
-        for d in dirs_to_fix:
-            os.makedirs(d, exist_ok=True)
-            _chown_tree(d, uid, gid)
-        os.initgroups(pw.pw_name, gid)
+        uid = _parse_id("PUID", pw.pw_uid)
+        gid = _parse_id("PGID", pw.pw_gid)
+        os.makedirs(DATA_DIR, exist_ok=True)
+        _chown_tree(DATA_DIR, uid, gid)
+        if uid == pw.pw_uid:
+            os.initgroups(pw.pw_name, gid)
+        else:
+            os.setgroups([])
         os.setgid(gid)
         os.setuid(uid)
         os.environ["HOME"] = pw.pw_dir

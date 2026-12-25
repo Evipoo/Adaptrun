@@ -1,4 +1,5 @@
 param(
+    [Parameter(Position = 0)][string]$Target = "",
     [string]$Branch = "main",
     [string]$RepoUrl = "",
     [string]$ZipFile = ""
@@ -6,7 +7,103 @@ param(
 
 $ErrorActionPreference = "Stop"
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+if (-not [string]::IsNullOrWhiteSpace($Target)) {
+    if ($Target -match '\.zip$') {
+        if (-not $ZipFile) { $ZipFile = $Target }
+    } elseif ($Branch -eq "main") {
+        $Branch = $Target
+    }
+}
+
+# Resolve relative ZIP path before changing directory
+if (-not [string]::IsNullOrWhiteSpace($ZipFile)) {
+    $ZipFile = [System.IO.Path]::GetFullPath($ZipFile)
+}
+
 Set-Location $AppDir
+
+function Get-AdaptRunVersion([string]$Root) {
+    $mainPy = Join-Path $Root "backend\main.py"
+    if (Test-Path -LiteralPath $mainPy) {
+        $content = Get-Content -LiteralPath $mainPy -Raw -ErrorAction SilentlyContinue
+        if ($content -and $content -match 'version\s*=\s*"([^"]+)"') {
+            return $Matches[1]
+        }
+    }
+    return "5.13.0"
+}
+
+function Invoke-NativeQuiet([string]$FilePath, [string[]]$Arguments) {
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & $FilePath @Arguments 2>&1
+        return [pscustomobject]@{
+            ExitCode = $LASTEXITCODE
+            Output   = ($out | ForEach-Object { [string]$_ })
+        }
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+}
+
+function Stop-AdaptRunProcesses([string]$InstallDir) {
+    # Trailing backslash prevents matching sibling folders like "AdaptRun Engine 2"
+    $normDir = ([System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\') + '\').ToLowerInvariant()
+    $selfPid = $PID
+    Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.ProcessId -eq $selfPid) { return }
+        $cmd = ([string]$_.CommandLine).ToLowerInvariant()
+        $exe = ([string]$_.ExecutablePath).ToLowerInvariant()
+        if ($exe.StartsWith($normDir) -or $cmd.Contains($normDir)) {
+            Write-Host "Stopping running AdaptRun process (PID $($_.ProcessId))..."
+            try {
+                Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop
+            } catch {
+                Write-Host "[WARN] Could not stop PID $($_.ProcessId): $($_.Exception.Message)" -ForegroundColor Yellow
+            }
+        }
+    }
+    Start-Sleep -Milliseconds 500
+}
+
+function Sync-Tree {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [switch]$Prune
+    )
+    $preserveNames = @(".env", "data", ".venv", "__pycache__", ".git", "backups")
+    $srcItems = Get-ChildItem -LiteralPath $Source -Force
+    $srcNames = @{}
+
+    foreach ($item in $srcItems) {
+        $srcNames[$item.Name] = $true
+        if ($preserveNames -contains $item.Name) { continue }
+        if ($item.Name -like "adaptrun.db*") { continue }
+        $dest = Join-Path $Destination $item.Name
+        if ($item.PSIsContainer) {
+            if (Test-Path -LiteralPath $dest) {
+                Remove-Item -LiteralPath $dest -Recurse -Force
+            }
+            Copy-Item -LiteralPath $item.FullName -Destination $dest -Recurse -Force
+        } else {
+            Copy-Item -LiteralPath $item.FullName -Destination $dest -Force
+        }
+    }
+
+    if ($Prune) {
+        Get-ChildItem -LiteralPath $Destination -Force | ForEach-Object {
+            if ($preserveNames -contains $_.Name) { return }
+            if ($_.Name -like "adaptrun.db*") { return }
+            if (-not $srcNames.ContainsKey($_.Name)) {
+                Write-Host "Pruning removed item: $($_.Name)"
+                Remove-Item -LiteralPath $_.FullName -Recurse -Force
+            }
+        }
+    }
+}
 
 $PrimaryRepo = if (-not [string]::IsNullOrWhiteSpace($RepoUrl)) {
     $RepoUrl
@@ -17,60 +114,67 @@ $PrimaryRepo = if (-not [string]::IsNullOrWhiteSpace($RepoUrl)) {
 }
 $FallbackRepo = "git@github.com:Evipoo/Adaptrun.git"
 
+$AppVersion = Get-AdaptRunVersion $AppDir
+$Host.UI.RawUI.WindowTitle = "AdaptRun Engine v$AppVersion - Updater"
+
 $GitCmd = Get-Command git -ErrorAction SilentlyContinue
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("adaptrun-update-" + [System.Guid]::NewGuid().ToString("N"))
 
 try {
+    Stop-AdaptRunProcesses -InstallDir $AppDir
+
     if (-not $ZipFile -and $GitCmd) {
         if (Test-Path -LiteralPath (Join-Path $AppDir ".git")) {
             Write-Host "[1/3] Pulling latest AdaptRun changes from Git (origin/$Branch)..."
-            & git diff --quiet
-            $dirtyWork = ($LASTEXITCODE -ne 0)
-            & git diff --cached --quiet
-            $dirtyIndex = ($LASTEXITCODE -ne 0)
-            if ($dirtyWork -or $dirtyIndex) {
-                throw "Local tracked modifications detected in $AppDir. Commit or stash changes before updating."
+            $prevEAP = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & git diff --quiet
+                $dirtyWork = ($LASTEXITCODE -ne 0)
+                & git diff --cached --quiet
+                $dirtyIndex = ($LASTEXITCODE -ne 0)
+                if ($dirtyWork -or $dirtyIndex) {
+                    throw "Local tracked modifications detected in $AppDir. Commit or stash changes before updating."
+                }
+                & git fetch origin $Branch
+                if ($LASTEXITCODE -ne 0) { throw "git fetch origin $Branch failed." }
+                & git show-ref --verify --quiet "refs/heads/$Branch"
+                if ($LASTEXITCODE -eq 0) {
+                    & git checkout $Branch
+                } else {
+                    & git checkout -B $Branch "origin/$Branch"
+                }
+                if ($LASTEXITCODE -ne 0) { throw "git checkout $Branch failed." }
+                & git pull --ff-only origin $Branch
+                if ($LASTEXITCODE -ne 0) { throw "git pull --ff-only origin $Branch failed." }
+                $rev = (& git rev-parse --short HEAD 2>$null | Select-Object -First 1)
+            } finally {
+                $ErrorActionPreference = $prevEAP
             }
-            & git fetch origin $Branch
-            if ($LASTEXITCODE -ne 0) { throw "git fetch origin $Branch failed." }
-            & git show-ref --verify --quiet "refs/heads/$Branch"
-            if ($LASTEXITCODE -eq 0) {
-                & git checkout $Branch
-            } else {
-                & git checkout -B $Branch "origin/$Branch"
-            }
-            if ($LASTEXITCODE -ne 0) { throw "git checkout $Branch failed." }
-            & git pull --ff-only origin $Branch
-            if ($LASTEXITCODE -ne 0) { throw "git pull --ff-only origin $Branch failed." }
-            $rev = (& git rev-parse --short HEAD 2>$null | Select-Object -First 1)
             Write-Host "[2/3] Repository synced to commit $rev."
         } else {
-            Write-Host "[1/3] Cloning latest Git revision ($Branch) from $PrimaryRepo (preserving .env, data\, and .venv\)..."
+            Write-Host "[1/3] Cloning latest Git revision ($Branch) from $PrimaryRepo (preserving .env, data\, backups\, and .venv\)..."
             New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
             $CloneDir = Join-Path $TmpDir "repo"
-            & git clone --depth 1 --branch $Branch $PrimaryRepo $CloneDir
-            if ($LASTEXITCODE -ne 0 -and $PrimaryRepo -ne $FallbackRepo) {
-                Write-Host "Primary clone failed; retrying $FallbackRepo..." -ForegroundColor Yellow
-                if (Test-Path -LiteralPath $CloneDir) { Remove-Item -LiteralPath $CloneDir -Recurse -Force }
-                & git clone --depth 1 --branch $Branch $FallbackRepo $CloneDir
+            $prevEAP = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & git clone --depth 1 --branch $Branch $PrimaryRepo $CloneDir
+                if ($LASTEXITCODE -ne 0 -and $PrimaryRepo -ne $FallbackRepo) {
+                    Write-Host "Primary clone failed; retrying $FallbackRepo..." -ForegroundColor Yellow
+                    if (Test-Path -LiteralPath $CloneDir) { Remove-Item -LiteralPath $CloneDir -Recurse -Force }
+                    & git clone --depth 1 --branch $Branch $FallbackRepo $CloneDir
+                }
+                $cloneExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEAP
             }
-            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $CloneDir "backend"))) {
+            if ($cloneExit -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $CloneDir "backend"))) {
                 throw "Git clone failed from $PrimaryRepo."
             }
 
             Write-Host "[2/3] Syncing application files..."
-            $excludeNames = @(".env", "data", ".venv", "__pycache__", ".git")
-            Get-ChildItem -LiteralPath $CloneDir -Force | ForEach-Object {
-                if ($excludeNames -contains $_.Name) { return }
-                if ($_.Name -like "adaptrun.db*") { return }
-                $dest = Join-Path $AppDir $_.Name
-                if ($_.PSIsContainer) {
-                    if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
-                    Copy-Item -LiteralPath $_.FullName -Destination $dest -Recurse -Force
-                } else {
-                    Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
-                }
-            }
+            Sync-Tree -Source $CloneDir -Destination $AppDir -Prune
         }
     } else {
         if (-not $ZipFile) {
@@ -93,7 +197,7 @@ try {
         }
 
         New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
-        Write-Host "[1/3] Extracting $(Split-Path -Leaf $ZipFile) (preserving .env, data\, and .venv\)..."
+        Write-Host "[1/3] Extracting $(Split-Path -Leaf $ZipFile) (preserving .env, data\, backups\, and .venv\)..."
         Expand-Archive -LiteralPath $ZipFile -DestinationPath $TmpDir -Force
 
         $SrcDir = Join-Path $TmpDir "adaptrun-engine"
@@ -106,26 +210,30 @@ try {
         }
 
         Write-Host "[2/3] Syncing application files..."
-        $excludeNames = @(".env", "data", ".venv", "__pycache__", ".git")
-        Get-ChildItem -LiteralPath $SrcDir -Force | ForEach-Object {
-            if ($excludeNames -contains $_.Name) { return }
-            if ($_.Name -like "adaptrun.db*") { return }
-            $dest = Join-Path $AppDir $_.Name
-            if ($_.PSIsContainer) {
-                if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
-                Copy-Item -LiteralPath $_.FullName -Destination $dest -Recurse -Force
-            } else {
-                Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
-            }
-        }
+        Sync-Tree -Source $SrcDir -Destination $AppDir -Prune
     }
 
-    if (Test-Path -LiteralPath (Join-Path $AppDir ".venv\Scripts\python.exe")) {
+    $VenvPython = Join-Path $AppDir ".venv\Scripts\python.exe"
+    if (Test-Path -LiteralPath $VenvPython) {
+        $ReqPath = Join-Path $AppDir "requirements.txt"
         Write-Host "[3/3] Refreshing Python dependencies..."
-        & (Join-Path $AppDir ".venv\Scripts\python.exe") -m pip install -r (Join-Path $AppDir "requirements.txt")
-        if ($LASTEXITCODE -eq 0) {
-            Set-Content -LiteralPath (Join-Path $AppDir ".venv\.deps_v5100") -Value "ok" -Encoding ASCII
+        $prevEAP = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & $VenvPython -m pip install -r $ReqPath
+            $pipExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEAP
         }
+        if ($pipExit -ne 0) {
+            throw "pip install failed with exit code $pipExit."
+        }
+        $impCheck = Invoke-NativeQuiet $VenvPython @("-c", "import fastapi, uvicorn, pydantic, python_multipart")
+        if ($impCheck.ExitCode -ne 0) {
+            throw "Dependency verification failed (fastapi/uvicorn/pydantic/python_multipart)."
+        }
+        $ReqHash = (Get-FileHash -LiteralPath $ReqPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        Set-Content -LiteralPath (Join-Path $AppDir ".venv\.deps_sha256") -Value $ReqHash -Encoding ASCII
     }
 
     Write-Host ""
