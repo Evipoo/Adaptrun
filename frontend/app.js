@@ -47,7 +47,7 @@ import {
   scheduleCalibrationTest, cancelCalibrationTest, dismissCalibrationPrompt,
 } from "./js/hr_zones.js";
 import {
-  renderShoeMileage, updateShoeRole, renderBackupStatus, restoreBackup, importDbBackup,
+  renderShoeMileage, updateShoeRole, restoreBackup, importDbBackup,
   refreshSystemLogs, renderFilteredSystemLogs, saveSystemSettings, testWebhook, testWeeklyDigest, runSyncNow, triggerBackupNow,
   testIntervals, syncIntervals, uploadPatchCsv, uploadActivitiesCsv,
   dismissGap, dismissAllGaps,
@@ -190,7 +190,6 @@ async function refreshDashboard() {
     setIfIdle("sysBodyWeightKg", data.system.body_weight_kg ?? 70);
     setIfIdle("sysMaxWeeklyRunHours", data.system.max_weekly_run_hours ?? "");
     setIfIdle("sysWeeklyDigest", data.system.enable_weekly_digest_webhook, true);
-    renderBackupStatus(data.system.backup_status);
     const keyEl = document.getElementById("sysApiKey");
     if (keyEl) keyEl.placeholder = data.system.intervals_api_key_set ? "•••••••• saved" : "Paste Intervals.icu API Key";
     const credsEl = document.getElementById("syncCredsSummary");

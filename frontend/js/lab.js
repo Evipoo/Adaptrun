@@ -138,7 +138,7 @@ export function renderSandboxAdaptation(ad) {
       <div style="font-size:15px;font-weight:700;color:var(--s-ink);">${escHtml(ad.workout.title)}</div>
       <div style="font-size:13px;color:var(--s-ink-soft);">${escHtml(ad.workout.summary)}</div>
       <div class="mono" style="font-size:11px;color:var(--s-muted);display:flex;flex-wrap:wrap;gap:14px;">
-        <span>RISK: <strong>${riskPct.toFixed(1)}% (${escHtml(band)})</strong></span>
+        <span>OVERLOAD RISK INDEX: <strong>${escHtml(band)} (${Math.round(riskPct)}/100)</strong></span>
         <span>STATUS: <strong>${escHtml(ad.status)}</strong></span>
       </div>
     </div>
@@ -310,7 +310,7 @@ export async function applyRecommendedThresholds() {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify(state.lastRecommendedThresholds),
       });
-      showToast("Recommended thresholds persisted to SQLite and applied.");
+      showToast("Recommended risk tolerance persisted to SQLite and applied.");
       state.onRefreshDashboard();
       state.onRefreshSystemLogs();
     } catch (err) {
@@ -347,17 +347,9 @@ export function initLabListeners() {
       const resEl = document.getElementById("backtestResults");
       resEl.className = "";
       resEl.innerHTML = `<div class="skeleton skeleton-line tall"></div><div class="skeleton skeleton-line"></div>`;
-      const btRhrEl = document.getElementById("btRhrZ");
-      const btHrvZVal = parseFloat(document.getElementById("btHrvZ").value);
-      const btHrvCvVal = parseFloat(document.getElementById("btHrvCv").value);
-      const btRhrVal = btRhrEl ? parseFloat(btRhrEl.value) : NaN;
       const btTolEl = document.getElementById("btRiskTolerance");
       const payload = {
         risk_tolerance: btTolEl ? btTolEl.value : "NORMAL",
-        hrv_z_downgrade: Number.isFinite(btHrvZVal) ? btHrvZVal : -0.75,
-        hrv_cv_alert: Number.isFinite(btHrvCvVal) ? btHrvCvVal : 6.0,
-        rhr_z_alert: Number.isFinite(btRhrVal) ? btRhrVal : 1.0,
-        acwr_caution: parseFloat(document.getElementById("btAcwr").value),
         lead_window_days: parseInt(document.getElementById("btLead").value, 10) || 3,
         train_window_days: parseInt(document.getElementById("btTrainDays").value, 10) || 180,
         test_window_days: parseInt(document.getElementById("btTestDays").value, 10) || 90,
@@ -373,10 +365,6 @@ export function initLabListeners() {
         const sweep = Array.isArray(bt.tolerance_sweep) ? bt.tolerance_sweep : [];
         state.lastRecommendedThresholds = {
           risk_tolerance: r.risk_tolerance || "NORMAL",
-          hrv_z_downgrade: payload.hrv_z_downgrade,
-          hrv_cv_alert: payload.hrv_cv_alert,
-          rhr_z_alert: payload.rhr_z_alert,
-          acwr_caution: payload.acwr_caution,
         };
         const aucStr = (v) => (v != null && Number.isFinite(Number(v))) ? Number(v).toFixed(3) : "—";
         const brierStr = (v) => (v != null && Number.isFinite(Number(v))) ? Number(v).toFixed(4) : "—";

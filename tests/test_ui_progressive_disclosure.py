@@ -18,22 +18,28 @@ EXPECTED_GLOSSARY_KEYS = {
     "tsb",
     "sys_acwr",
     "mech_acwr",
-    "acwr_floor",
-    "hrv_z",
-    "hrv_cv",
-    "rhr_z",
     "pahr",
-    "rtss",
     "ef",
     "cs",
     "d_prime",
     "lt1",
     "lt2",
-    "wbgt",
-    "monotony",
-    "risk_budget",
     "volume_efficiency",
     "allowance",
+}
+
+REMOVED_GLOSSARY_KEYS = {
+    "acwr_floor",
+    "hrv_z",
+    "hrv_cv",
+    "rhr_z",
+    "rtss",
+    "wbgt",
+    "monotony",
+    "d_prime_sizing",
+    "adaptive_taper",
+    "risk_budget",
+    "busso_model",
 }
 
 EXPECTED_COLLAPSED_DRAWER_IDS = [
@@ -100,6 +106,8 @@ def test_glossary_module_and_all_frontend_term_references_valid():
     defined_keys = _extract_glossary_keys(glossary_src)
     missing = EXPECTED_GLOSSARY_KEYS - defined_keys
     assert not missing, f"Missing glossary keys: {sorted(missing)}"
+    leaked = REMOVED_GLOSSARY_KEYS & defined_keys
+    assert not leaked, f"Dead glossary keys must be removed: {sorted(leaked)}"
 
     assert "export function infoTip(" in glossary_src
     assert "export function initInfoTooltips(" in glossary_src
@@ -167,7 +175,7 @@ if pytest is not None:
         pytest.importorskip("playwright.sync_api", reason="Playwright not installed")
         port = _free_port()
         td = tempfile.mkdtemp(prefix="adaptrun-ui-pd-")
-        env = dict(os.environ, ADAPTRUN_DB_PATH=os.path.join(td, "test.db"))
+        env = dict(os.environ, ADAPTRUN_DB_PATH=os.path.join(td, "test.db"), ADAPTRUN_DEMO="1")
         env.pop("ADAPTRUN_AUTH_TOKEN", None)
         proc = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "backend.main:app", "--port", str(port), "--log-level", "warning"],

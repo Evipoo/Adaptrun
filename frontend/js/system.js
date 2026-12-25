@@ -148,7 +148,7 @@ export async function refreshSystemLogs() {
   try {
     const data = await apiFetch("/api/system/logs");
     state.lastSystemLogsLoaded = true;
-    if (data.backup_status) renderBackupStatus(data.backup_status);
+    renderBackupStatus(data.backup_status || null);
     state.lastSysLogs = data.logs || [];
     renderFilteredSystemLogs(state.sysLogFilter || "ALL");
   } catch (err) {

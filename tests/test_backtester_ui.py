@@ -268,8 +268,10 @@ def test_v551_morning_first_ux_wcag_contrast_and_chart_clarity():
     with open(os.path.join(base_dir, "frontend", "sw.js"), "r", encoding="utf-8") as f:
         sw = f.read()
 
-    # 1. Required Milestone 3 DOM IDs, controls & CSS tokens
-    assert 'id="btRhrZ"' in html
+    # 1. Required Milestone 3 DOM IDs, controls & CSS tokens (legacy backtester threshold inputs removed in Option A)
+    for dead_bt_id in ("btHrvZ", "btHrvCv", "btRhrZ", "btAcwr"):
+        assert f'id="{dead_bt_id}"' not in html
+    assert 'id="btRiskTolerance"' in html
     assert 'id="efSvgSection"' in html
     assert 'id="todayInspector"' in html
     assert 'id="overrideActivePill"' in html

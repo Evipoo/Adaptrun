@@ -23,6 +23,24 @@ async function save(url, body) {
 
 const saveSetting = body => save("/api/system/settings", body);
 
+export function formatSustainedStrainNotice(plan) {
+  if (!plan) return null;
+  const day = Array.isArray(plan.days) ? plan.days[0] : null;
+  const reasons = Array.isArray(plan.strain_reasons) ? plan.strain_reasons.filter(Boolean) : [];
+  const isSustained = (day && day.code === "STRAIN_SUSTAINED") || reasons.length > 0;
+  if (!isSustained) return null;
+  const lighter = Number(plan.lighter_days || 0);
+  const baseText = (day && day.code === "STRAIN_SUSTAINED" && day.reason)
+    ? day.reason
+    : (reasons.length ? `Lighter while sustained strain clears. (${reasons.join(", ")})` : "Lighter while sustained strain clears.");
+  return {
+    title: "Sustained strain",
+    text: lighter > 1 ? `${baseText} Lighter for the next ${lighter} days.` : baseText,
+    reasons,
+    lighterDays: lighter,
+  };
+}
+
 function limitText(day) {
   if (day.limit_km == null || day.kind === "RACE") return "";
   return day.limit_km > 0 ? `Most you should run today: ${km(day.limit_km)} km.` : "Your safety limits say rest today.";
@@ -31,6 +49,7 @@ function limitText(day) {
 function renderToday(plan) {
   const { days, allowance: a, lighter_days: lighter } = plan;
   const day = days[0];
+  const strainNotice = formatSustainedStrainNotice(plan);
   const missed = plan.missed_days.slice(-1)[0];
   const ask = missed ? `
     <div class="dp-ask" role="group" aria-label="Missed run">
@@ -46,9 +65,9 @@ function renderToday(plan) {
   el.innerHTML = `
     <h3><span>Your running allowance ${infoTip("allowance")}</span></h3>
     ${ask}
-    <p>${escHtml(day.reason)}${lighter > 1 ? ` Lighter for the next ${lighter} days.` : ""}</p>
+    ${strainNotice ? `<p class="dp-warn" data-strain-sustained><strong>${escHtml(strainNotice.title)}:</strong> ${escHtml(strainNotice.text)}</p>` : `<p>${escHtml(day.reason)}${lighter > 1 ? ` Lighter for the next ${lighter} days.` : ""}</p>`}
     <p>${saved}</p>
-    ${day.kind === "DONE" ? "" : `<p>${limitText(day)} Injury risk after this day: ${Math.round(day.risk_pct)}%, limit ${Math.round(a.risk_ceiling_pct)}%.</p>`}
+    ${day.kind === "DONE" ? "" : `<p>${limitText(day)} Overload Risk Index after this day: ${Math.round(day.risk_pct)}/100 (limit ${Math.round(a.risk_ceiling_pct)}).</p>`}
     <div class="dp-next">${days.slice(1, 5).map(d => `<div><span>${shortDay(d.date)}</span><b>${d.km > 0 ? `${km(d.km)} km` : "–"}</b><span>${SHORT[d.kind]}</span></div>`).join("")}</div>`;
   el.querySelectorAll("[data-dp-reason]").forEach(b => b.addEventListener("click", () =>
     save("/api/daily-plan/missed-day", { day: missed, reason: b.dataset.dpReason })));

@@ -27,35 +27,10 @@ export const GLOSSARY = {
     body: "Compares your last 7 days of running impact (distance and hills) to your prior 3-week baseline.",
     cue: "Good: 0.8–1.3 · Watch out: >1.5 means a sharp spike in lower-body pounding",
   },
-  acwr_floor: {
-    title: "ACWR Floor",
-    body: "A minimum baseline used when returning from time off so small comeback runs don't trigger false overload alerts.",
-    cue: "Active during low-volume comebacks · Turns off automatically as base fitness builds",
-  },
-  hrv_z: {
-    title: "HRV Z-Score",
-    body: "How today's Heart Rate Variability compares to your personal 60-day normal, in standard deviations.",
-    cue: "Good: near 0 or positive · Watch out: below -1.0 suggests stress or incomplete recovery",
-  },
-  hrv_cv: {
-    title: "HRV CV%",
-    body: "How much your daily HRV has bounced around over the last 7 days (coefficient of variation).",
-    cue: "Good: low & steady (<5–6%) · Watch out: big swings often flag accumulating stress or illness",
-  },
-  rhr_z: {
-    title: "RHR Z-Score",
-    body: "How your morning Resting Heart Rate compares to your personal 60-day normal.",
-    cue: "Good: near 0 or negative · Watch out: above +1.0 often flags fatigue, heat stress, or illness",
-  },
   pahr: {
     title: "Cardiac Drift (Pa:Hr)",
     body: "Measures how much your heart rate climbs relative to your pace during a steady aerobic run.",
     cue: "Good: <5% shows strong aerobic durability · Watch out: >5–7% flags fatigue, heat, or running too fast",
-  },
-  rtss: {
-    title: "Running Stress (rTSS)",
-    body: "Running Training Stress Score — a single number combining how long and how hard a run was.",
-    cue: "Typical: ~30–60 for easy runs · ~80–150+ for long runs or hard workouts",
   },
   ef: {
     title: "Aerobic Efficiency (EF)",
@@ -82,35 +57,20 @@ export const GLOSSARY = {
     body: "The sustainable heart-rate ceiling of hard threshold running (top of Zone 4).",
     cue: "Anchors your tempo, threshold, and VO2max heart-rate zones",
   },
-  wbgt: {
-    title: "Heat Stress (WBGT)",
-    body: "Wet-Bulb Globe Temperature — combines air heat, humidity, and sun into one runner heat-stress score.",
-    cue: "Good: <18°C cool · Watch out: >22°C slows pace & raises HR (AdaptRun auto-scales targets)",
-  },
-  monotony: {
-    title: "Monotony / Strain",
-    body: "Measures whether every day's training load looks the same instead of alternating hard and easy days.",
-    cue: "Good: varied hard/easy days keep monotony low · Watch out: flat daily load raises overtraining risk",
-  },
   injury_risk: {
-    title: "7-Day Injury Risk",
-    body: "Estimated probability (0–100%) of overload or overuse injury over the next 7 days, combining single-session spikes (Frandsen 2025), monotony & intensity clustering (Lövdal 2021), and biometrics (HRV, RHR, sleep, Pa:Hr).",
+    title: "Overload Risk Index",
+    body: "Heuristic 0–100 overload index (uncalibrated — not a clinical injury probability), combining single-session spikes, monotony & intensity clustering, and biometrics (HRV, RHR, sleep, Pa:Hr).",
     cue: "Low (green): train as planned · Elevated (amber): downgrade hard/long runs · High (red): rest & recover",
   },
   risk_tolerance: {
     title: "Risk Tolerance",
-    body: "Sets how fast your running can grow, and the daily injury-risk levels for Caution/Rest (Very Low 22%/42% through Very High 40%/70%). Hard safety stops (injury/illness tags, critical HRV, severe sleep loss) always apply.",
+    body: "Sets how fast your running can grow, and the daily Overload Risk Index thresholds for Caution/Rest (Very Low 22/42 through Very High 40/70). Hard safety stops (injury/illness tags, critical HRV, severe sleep loss) always apply.",
     cue: "Lower if injury-prone or returning from break · Normal suits most consistent runners",
   },
   progression_memory: {
     title: "Block Progression Memory",
     body: "Tracks your rolling 28-day quality execution per workout family (Threshold, VO2max, Tempo, Hills). Clean sessions smoothly step up (+12%); faded, cut-short, or high-drift runs consolidate (-10%) instead of jumping at fixed CTL cutoffs.",
     cue: "Coordinated with any opt-in Rep-Split TSS trim so volume is never double-cut",
-  },
-  d_prime_sizing: {
-    title: "Skiba D' (W'bal) Interval Sizing",
-    body: "Uses your empirically fitted Critical Speed (CS) and anaerobic reserve (D') to size VO2max (3–5m) and Hill Repeat (45–75s) durations and recovery jogs around ~50% D' depletion.",
-    cue: "Diesel (low D') runners get shorter reps & slightly longer floats · High D' runners get longer reps",
   },
   bottleneck_profile: {
     title: "v_m vs. E_l Bottleneck Profile",
@@ -122,15 +82,10 @@ export const GLOSSARY = {
     body: "Tracks how recently you logged a hard short (2.5–8m -> v_m / MAS) or sustained (10–35m -> CS / E_l) effort. When stale (>45d) with an established base and GREEN readiness, the plan can schedule one assessment every 28+ days (opt-out in Lab).",
     cue: "Automatically blocked during Taper, Recovery, heatwaves, or within 14d of an A/B race",
   },
-  busso_model: {
-    title: "Busso (2003) Fatigue-Gain Model",
-    body: "Nonlinear variable dose-response model calibrated on 1,021 GoldenCheetah OpenData runners (192,560 runs). Unlike flat-multiplier Banister models, fatigue gain (k₂) rises under sustained heavy training and relaxes during recovery weeks.",
-    cue: "Used for taper depth and race-day projections. It does not set how fast you build",
-  },
   emig_endurance: {
     title: "Emig–Peltonen (2020) Endurance Factor (E_l)",
     body: "Quantifies aerobic durability (E_l = exp(0.1 / γ_l)) from sustained running volume, cardiac drift (Pa:Hr), aerobic base (CTL), and taper freshness. Higher E_l reflects flatter speed decay at longer race durations.",
-    cue: "Critical Speed remains strictly anchored (0% speculative CTL→CS gain); E_l captures endurance readiness",
+    cue: "Critical Speed remains anchored (0% speculative CTL→CS gain); E_l captures endurance readiness alongside static taper projections",
   },
   allowance: {
     title: "Running Allowance",
@@ -139,18 +94,8 @@ export const GLOSSARY = {
   },
   volume_efficiency: {
     title: "Volume per Unit Risk (km / Risk)",
-    body: "How much running each risk level would have allowed for each percent of 7-day injury risk, when tested on your own history.",
-    cue: "Higher means more running for the same risk",
-  },
-  adaptive_taper: {
-    title: "Adaptive Taper",
-    body: "Coordinate-search optimizer sets progressive 2w/3w tapers targeting ≥95% intensity-preserved fitness retention (Mujika & Padilla 2003).",
-    cue: "Running drops, some intensity stays",
-  },
-  risk_budget: {
-    title: "Risk Budget & Headroom",
-    body: "Inverts your selected risk tolerance into a controllable load log-odds budget after subtracting today's HRV, RHR, sleep, soreness, and neuromuscular stress.",
-    cue: "Positive logit headroom allows safe volume progression; ≤0.15 logit signals a tight budget—keep easy runs controlled",
+    body: "How much running each risk level would have allowed per point of Overload Risk Index, when tested on your own history.",
+    cue: "Higher means more running for the same risk index",
   },
 };
 

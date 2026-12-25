@@ -289,18 +289,9 @@ export function renderRaceDayProjection(proj) {
     fitBadge.innerText = `${proj.race_name} • ${proj.weeks_to_race}w out`;
   }
   const xtNote = proj.carried_daily_cross_train_tss > 0 ? ` • Includes ${proj.carried_daily_cross_train_tss} TSS/d avg cross-training` : "";
-  const hasBussoProj = s85.busso_performance_index != null || s100.busso_performance_index != null;
-  const fmtSignedPct = (v) => `${Number(v || 0) >= 0 ? "+" : ""}${Number(v || 0).toFixed(1)}%`;
-  const bussoStripHtml = hasBussoProj ? `
+  const hasEmigProj = s85.emig_endurance_el != null || s100.emig_endurance_el != null;
+  const emigStripHtml = hasEmigProj ? `
     <div class="sw-busso-strip">
-      <div class="busso-proj-item">
-        <div class="kpi-label">Busso Readiness (85%) ${infoTip("busso_model")}</div>
-        <div class="mono"><strong>${fmtSignedPct(s85.busso_readiness_delta_pct)}</strong> <span class="kpi-sub">(p<sub>T</sub> ${Number(s85.busso_performance_index || 0).toFixed(1)}, k₂ ${Number(s85.busso_fatigue_gain_k2 || 1).toFixed(2)}×)</span></div>
-      </div>
-      <div class="busso-proj-item">
-        <div class="kpi-label">Busso Readiness (100%)</div>
-        <div class="mono"><strong>${fmtSignedPct(s100.busso_readiness_delta_pct)}</strong> <span class="kpi-sub">(p<sub>T</sub> ${Number(s100.busso_performance_index || 0).toFixed(1)}, k₂ ${Number(s100.busso_fatigue_gain_k2 || 1).toFixed(2)}×)</span></div>
-      </div>
       <div class="busso-proj-item">
         <div class="kpi-label">Emig–Peltonen E<sub>l</sub> ${infoTip("emig_endurance")}</div>
         <div class="mono"><strong>${s85.emig_endurance_el != null ? Number(s85.emig_endurance_el).toFixed(3) : "-"}</strong> / <strong>${s100.emig_endurance_el != null ? Number(s100.emig_endurance_el).toFixed(3) : "-"}</strong> <span class="kpi-sub">(85%/100%)</span></div>
@@ -316,7 +307,7 @@ export function renderRaceDayProjection(proj) {
       <div><div class="kpi-label">100% Ceiling Peak &rarr; Race CTL</div><div class="mono" style="font-size:20px;font-weight:800;margin:4px 0 2px;">${s100.peak_ctl} &rarr; ${s100.race_day_ctl}</div><div class="kpi-sub">Build ${s100.ctl_build_delta >= 0 ? "+" : ""}${s100.ctl_build_delta} CTL &bull; Race ATL ${infoTip("atl")} ${s100.race_day_atl}</div></div>
       <div><div class="kpi-label">Race-Day Taper Form (100%) ${infoTip("tsb")}</div><div class="mono" style="font-size:20px;font-weight:800;margin:4px 0 2px;">${s100.race_day_tsb >= 0 ? "+" : ""}${s100.race_day_tsb} TSB</div><div class="kpi-sub"><span class="badge ${tsbCls(s100.taper_status)}">${tsbLabel(s100.taper_status)}</span></div></div>
     </div>
-    ${bussoStripHtml}
+    ${emigStripHtml}
   `;
 
   const csPaceFmt = proj.current_cs_pace_fmt || s85.projected_cs_pace_fmt || s100.projected_cs_pace_fmt || "-";

@@ -1,6 +1,7 @@
 import { state, localIsoDate, escHtml, showToast, withBusyButton, updateOverridePill, isTreadmillEnabled, heatBandMeta } from "./state.js";
 import { apiFetch } from "./api.js";
 import { infoTip } from "./glossary.js";
+import { formatSustainedStrainNotice } from "./daily_plan.js";
 
 export function statusMeta(ad) {
   if (ad.status === "COMPLETED_TODAY") return { label: "DONE", pill: "go", cardCls: "status-go", badgeCls: "green", color: "var(--s-done)" };
@@ -255,11 +256,21 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
     ? `${Number(dpToday.km).toFixed(1)} KM CAP`
     : (ad.distance_km ? `${distKm} KM` : "REST CAP");
   const lm = latestMetrics || {};
-  const vitalsTxt = [
-    lm.hrv_z != null ? `HRV Z ${Number(lm.hrv_z).toFixed(1)}` : "",
-    lm.rhr_z != null ? `RHR Z ${Number(lm.rhr_z).toFixed(1)}` : "",
-    lm.sleep_hours != null ? `${lm.sleep_hours}h` : "",
-  ].filter(Boolean).join(" · ") || "NO VITALS";
+  const hrvOk = lm.hrv_status ? lm.hrv_status === "OK" : lm.hrv_z != null;
+  const rhrOk = lm.rhr_status ? lm.rhr_status === "OK" : lm.rhr_z != null;
+  const vitalsParts = [];
+  if (hrvOk && lm.hrv_z != null) vitalsParts.push(`HRV Z ${Number(lm.hrv_z).toFixed(1)}`);
+  if (rhrOk && lm.rhr_z != null) vitalsParts.push(`RHR Z ${Number(lm.rhr_z).toFixed(1)}`);
+  if (lm.sleep_hours != null) vitalsParts.push(`${lm.sleep_hours}h`);
+  const hasReadinessVitals = (hrvOk && lm.hrv_z != null) || (rhrOk && lm.rhr_z != null);
+  const vitalsTxt = hasReadinessVitals
+    ? vitalsParts.join(" · ")
+    : (lm.sleep_hours != null ? `No readiness data · ${lm.sleep_hours}h` : "No readiness data");
+
+  const strainNotice = !isDoneToday ? formatSustainedStrainNotice(dailyPlan) : null;
+  const strainHtml = strainNotice
+    ? `<div class="sw-debrief-strip" data-strain-sustained style="border-left-color:var(--s-warn);margin-top:10px;"><strong>${escHtml(strainNotice.title.toUpperCase())}:</strong> ${escHtml(strainNotice.text)}</div>`
+    : "";
 
   const hasKey = !!(systemInfo && systemInfo.intervals_api_key_set);
   const verdictText = isDoneToday
@@ -296,6 +307,7 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
           <span class="sw-readiness-lbl" style="color:${sm.color};">${escHtml(sm.label)}</span>
         </div>
         <p class="sw-verdict">${escHtml(verdictText)}</p>
+        ${strainHtml}
       </div>
       <div class="sw-right-spec">
         <div class="sw-right-spec-row mono"><span style="color:var(--s-muted);">TARGET</span><strong>${escHtml(raceTxt)}</strong></div>
@@ -446,6 +458,11 @@ export function renderTodayInspector(data) {
     const ad = data.adaptation;
     const ir = ad.injury_risk || {};
     const riskPct = Number(ir.risk_pct ?? 0);
+    const riskBand = String(ir.band || "LOW").toUpperCase();
+    const strainNotice = formatSustainedStrainNotice(data.daily_plan);
+    const strainNoticeHtml = strainNotice
+      ? `<div class="sw-debrief-strip" data-strain-sustained style="border-left-color:var(--s-warn);margin-bottom:10px;"><strong>${escHtml(strainNotice.title)}:</strong> ${escHtml(strainNotice.text)}${strainNotice.reasons.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;">${strainNotice.reasons.map(r => `<span class="badge amber">${escHtml(r)}</span>`).join("")}</div>` : ""}</div>`
+      : "";
     const triggers = Array.isArray(ad.triggers) ? ad.triggers : [];
     const drivers = Array.isArray(ir.drivers) ? ir.drivers.slice(0, 5) : [];
     const debriefHtml = data.last_execution && data.last_execution.rep_debrief
@@ -454,14 +471,15 @@ export function renderTodayInspector(data) {
     whyEl.innerHTML = `
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:22px;">
         <div>
-          <div class="sw-kicker" style="margin-bottom:6px;">Coach Rationale &middot; Risk ${riskPct.toFixed(1)}% ${infoTip("injury_risk")}</div>
+          <div class="sw-kicker" style="margin-bottom:6px;">Coach Rationale &middot; Overload Risk Index: ${Math.round(riskPct)} (${escHtml(riskBand)}) ${infoTip("injury_risk")}</div>
+          ${strainNoticeHtml}
           <p style="margin:0 0 10px;color:var(--s-ink-soft);line-height:1.55;">${escHtml((ad.selection_rationale && ad.selection_rationale.summary) || ad.workout.summary || "")}</p>
           ${debriefHtml}
           ${drivers.map(d => {
             const dp = Number(d.delta_pct || 0);
             const cls = dp >= 10 ? "pos-high" : (dp >= 0 ? "pos" : "");
             const w = Math.min(100, Math.max(8, Math.round(Math.abs(dp) * 3.5)));
-            return `<div class="risk-driver-row"><span>${escHtml(d.label)}</span><span class="risk-driver-bar-wrap"><span class="risk-driver-bar-track"><span class="risk-driver-bar ${cls}" style="display:block;width:${w}%;"></span></span><strong class="mono">${dp >= 0 ? "+" : ""}${dp.toFixed(1)}%</strong></span></div>`;
+            return `<div class="risk-driver-row"><span>${escHtml(d.label)}</span><span class="risk-driver-bar-wrap"><span class="risk-driver-bar-track"><span class="risk-driver-bar ${cls}" style="display:block;width:${w}%;"></span></span><strong class="mono">${dp >= 0 ? "+" : ""}${dp.toFixed(1)}</strong></span></div>`;
           }).join("")}
         </div>
         <div>
