@@ -37,14 +37,10 @@ EXPECTED_GLOSSARY_KEYS = {
 }
 
 EXPECTED_COLLAPSED_DRAWER_IDS = [
-    "todayChartsDrawer",
-    "calWeatherDrawer",
-    "planConstraintsDrawer",
-    "planRaceFitnessDrawer",
-    "planRaceTimesDrawer",
-    "planRacePacingDrawer",
-    "planRaceManagerDrawer",
-    "planWeekInspectorDrawer",
+    "sysShoesDrawer",
+    "sysComplianceDrawer",
+    "sysSanitizerDrawer",
+    "sysLogsDrawer",
 ]
 
 
@@ -65,29 +61,37 @@ def test_section_drawers_exist_and_default_collapsed():
         m = re.search(rf'<details\b[^>]*\bid="{drawer_id}"[^>]*>', html)
         assert m, f"Missing collapsible drawer #{drawer_id} in frontend/index.html"
         tag = m.group(0)
-        assert 'class="section-drawer' in tag, f"Drawer #{drawer_id} missing section-drawer class"
+        assert 'class="sw-drawer' in tag, f"Drawer #{drawer_id} missing sw-drawer class"
         assert not re.search(r"\bopen\b", tag), f"Drawer #{drawer_id} must NOT have 'open' attribute by default"
+
+    # Today inspector panels all start hidden
+    for panel_key in ("why", "syntax", "log", "charts"):
+        m = re.search(rf'<div\b[^>]*data-today-panel="{panel_key}"[^>]*>', html)
+        assert m and re.search(r"\bhidden\b", m.group(0)), f"Today panel {panel_key} must start hidden"
+
+    # Calendar 5-day heat drawer starts closed
+    m_heat = re.search(r'<div\b[^>]*\bid="calHeatDrawer"[^>]*>', html)
+    assert m_heat and "is-closed" in m_heat.group(0), "Calendar heat drawer must start closed"
 
 
 def test_core_visible_sections_not_hidden_in_section_drawers():
     html = _read_fe("index.html")
     stripped = re.sub(
-        r'<details\b[^>]*class="section-drawer[^"]*"[^>]*>.*?</details>',
+        r'<details\b[^>]*class="sw-drawer[^"]*"[^>]*>.*?</details>',
         "",
         html,
         flags=re.S,
     )
     for visible_id in (
         "heroTodayCard",
-        "lastExecutionStrip",
-        "todayWeekProgress",
-        "kpiGrid",
+        "todaySpecMatrix",
         "calendarBoard",
-        "scheduleGrid",
-        "macroChart",
+        "planSeasonSvg",
+        "planRaceHero",
+        "mobilityCardsGrid",
     ):
         assert f'id="{visible_id}"' in stripped, (
-            f"Core section #{visible_id} must remain visible outside collapsed section-drawers"
+            f"Core section #{visible_id} must remain visible outside collapsed sw-drawers"
         )
 
 
@@ -127,8 +131,8 @@ def test_glossary_module_and_all_frontend_term_references_valid():
 
 def test_chart_resize_hook_race_badge_and_sw_precache():
     app_js = _read_fe("app.js")
-    assert 'getElementById("todayChartsDrawer")' in app_js
-    assert 'addEventListener("toggle"' in app_js
+    assert "function setTodayInspector(" in app_js
+    assert 'tabKey === "charts"' in app_js
     assert 'getElementById("planRaceCountBadge")' in app_js
     assert "initInfoTooltips();" in app_js
 
@@ -137,11 +141,12 @@ def test_chart_resize_hook_race_badge_and_sw_precache():
 
 
 def test_phase5_risk_budget_strip_confined_to_collapsed_drawer():
+    html = _read_fe("index.html")
     today_js = _read_fe("js", "today.js")
-    assert "risk-budget-strip" in today_js
-    rb_idx = today_js.index("const riskBreakdownHtml")
-    assert today_js.index("${riskBudgetStripHtml}") > rb_idx
-    assert "whyGatesDrawerHtml" in today_js and "${riskBreakdownHtml}" in today_js
+    assert "risk-driver-row" in today_js
+    m_why = re.search(r'<div\b[^>]*data-today-panel="why"[^>]*hidden[^>]*>.*?id="todayWhyContent"', html, re.S)
+    assert m_why, "#todayWhyContent must live inside default-hidden data-today-panel=\"why\""
+    assert "risk-driver-row" not in today_js[:today_js.index("export function renderTodayInspector(")]
 
 
 # --- Optional Playwright Browser Tests (run when pytest + playwright are available) ---
@@ -199,82 +204,69 @@ if pytest is not None:
             browser = p.chromium.launch()
             page = browser.new_page(viewport={"width": 1280, "height": 900})
             page.goto(_ui_server, wait_until="networkidle")
-            page.wait_for_selector("#kpiGrid .kpi-card")
+            page.wait_for_selector("#todaySpecMatrix .sw-col")
 
-            # Today default state: KPI cards visible, charts drawer collapsed
-            assert page.locator("#kpiGrid .kpi-card").count() == 4
-            assert not page.locator("#todayChartsDrawer").evaluate("el => el.open")
+            # Today default state: 3-col spec matrix visible, inspector panels collapsed
+            assert page.locator("#todaySpecMatrix .sw-col").count() == 3
+            assert not page.locator('[data-today-panel="charts"]').is_visible()
 
-            # Expand charts drawer -> canvases have non-zero width
-            page.locator("#todayChartsDrawer > summary").click()
+            # Expand charts tab -> canvases have non-zero width
+            page.locator('[data-today-tab="charts"]').click()
             page.wait_for_timeout(200)
-            assert page.locator("#todayChartsDrawer").evaluate("el => el.open")
+            assert page.locator('[data-today-panel="charts"]').is_visible()
             assert page.locator("#loadChart").evaluate("el => el.clientWidth > 0")
 
-            # Reload resets drawer to collapsed
+            # Reload resets inspector panel to collapsed
             page.reload(wait_until="networkidle")
-            page.wait_for_selector("#kpiGrid .kpi-card")
-            assert not page.locator("#todayChartsDrawer").evaluate("el => el.open")
+            page.wait_for_selector("#todaySpecMatrix .sw-col")
+            assert not page.locator('[data-today-panel="charts"]').is_visible()
 
-            # Hover/click ACWR tooltip and dismiss with Escape
-            acwr_btn = page.locator('#kpiGrid .info-tip-btn[data-term="sys_acwr"]').first
+            # Click ACWR tooltip and dismiss with Escape
+            acwr_btn = page.locator('#todaySpecMatrix .info-tip-btn[data-term="sys_acwr"]').first
             acwr_btn.click()
             pop = page.locator("#infoPopover")
             assert pop.is_visible()
             page.keyboard.press("Escape")
             assert not pop.is_visible()
 
-            # Plan tab: drawers start collapsed, clicking info button inside summary does not open drawer
+            # Plan tab: strategy active by default, fitness inactive until clicked
             page.locator('.tab-btn[data-tab="plan"]').click()
-            assert not page.locator("#planRaceFitnessDrawer").evaluate("el => el.open")
-            page.locator('#planRaceFitnessDrawer > summary .info-tip-btn').first.click()
-            assert pop.is_visible()
-            assert not page.locator("#planRaceFitnessDrawer").evaluate("el => el.open")
-            page.keyboard.press("Escape")
+            page.wait_for_selector("#planSeasonSvg")
+            assert page.locator('[data-plan-panel="strategy"]').is_visible()
+            assert not page.locator('[data-plan-panel="fitness"]').is_visible()
+            season_dots = page.locator("#planSeasonSvg [data-season-week]")
+            if season_dots.count() > 0:
+                season_dots.first.click()
+                page.wait_for_selector("#planWeekReadout")
+            page.locator('[data-plan-tab="fitness"]').click()
+            assert page.locator("#raceDayFitnessContent").is_visible()
+            emig_tip = page.locator('#raceDayFitnessContent .info-tip-btn[data-term="emig_endurance"]')
+            if emig_tip.count() > 0:
+                emig_tip.first.click()
+                assert pop.is_visible()
+                page.keyboard.press("Escape")
 
             # Mobile 390px viewport: popover stays inside viewport bounds
             page.set_viewport_size({"width": 390, "height": 844})
             page.locator('.tab-btn[data-tab="today"]').click()
-            page.locator('#kpiGrid .info-tip-btn[data-term="sys_acwr"]').first.click()
+            page.locator('#todaySpecMatrix .info-tip-btn[data-term="sys_acwr"]').first.click()
             box = pop.bounding_box()
             assert box is not None
             assert box["x"] >= 0 and (box["x"] + box["width"]) <= 390
             page.keyboard.press("Escape")
 
-            # Phase 1 probabilistic injury-risk assertions
+            # Phase 1 probabilistic injury-risk assertions + collapsed Why panel
             hero_text = page.locator("#heroTodayCard").inner_text()
             assert "Strain Pts" not in hero_text
-            assert "RISK" in hero_text or "LOGGED" in hero_text or "SAFETY" in hero_text
-            why_drawer = page.locator("#heroTodayCard details.hero-drawer").first
-            assert not why_drawer.evaluate("el => el.open")
-            why_drawer.locator("summary.hero-drawer-pill").first.click()
-            assert why_drawer.evaluate("el => el.open")
-            assert why_drawer.locator(".risk-breakdown-box").count() in (0, 1)
-            assert page.locator("#dailyPlanToday .dp-next").is_visible()
-            page.locator('#dailyPlanToday .info-tip-btn[data-term="allowance"]').first.click()
+            assert "GO" in hero_text or "CAUTION" in hero_text or "REST" in hero_text or "DONE" in hero_text
+            assert not page.locator('[data-today-panel="why"]').is_visible()
+            page.locator('[data-today-tab="why"]').click()
+            assert page.locator("#todayWhyContent").is_visible()
+            page.locator('#todaySpecMatrix .info-tip-btn[data-term="allowance"]').first.click()
             assert pop.is_visible()
             page.keyboard.press("Escape")
 
-            # Verify Plan and Calendar tabs render without errors
-            page.locator('.tab-btn[data-tab="plan"]').click()
-            page.wait_for_selector("#scheduleGrid")
-            week_drawer = page.locator("details.section-drawer", has=page.locator("#weekStrip"))
-            if week_drawer.count() > 0:
-                week_drawer.locator("summary").first.click()
-                assert week_drawer.evaluate("el => el.open")
-                week_tiles = week_drawer.locator(".week-tile")
-                if week_tiles.count() > 0:
-                    week_tiles.first.click()
-                    page.wait_for_selector("#weekDetail > *")
-            proj_drawer = page.locator("#planRaceFitnessDrawer")
-            if proj_drawer.count() > 0:
-                proj_drawer.locator("summary").first.click()
-                assert proj_drawer.evaluate("el => el.open")
-                # Strip renders when an upcoming A-race is configured
-                if proj_drawer.locator(".busso-projection-strip").count() > 0:
-                    proj_drawer.locator('.info-tip-btn[data-term="emig_endurance"]').first.click()
-                    assert pop.is_visible()
-                    page.keyboard.press("Escape")
+            # Verify Calendar tab renders without errors
             page.locator('.tab-btn[data-tab="calendar"]').click()
             page.wait_for_selector("#calendarBoard")
 

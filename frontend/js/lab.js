@@ -128,20 +128,23 @@ export function renderSandboxAdaptation(ad) {
   const stepBarHtml = (ad.adapted_type !== "REST" && Array.isArray(ad.workout.steps) && ad.workout.steps.length)
     ? renderWorkoutStepBar(ad.workout.steps)
     : "";
+  const simScore = Math.max(0, Math.min(100, Math.round(100 - riskPct)));
   document.getElementById("simAdaptationCard").innerHTML = `
-    <h3>
-      <span>Simulated Workout: ${escHtml(ad.workout.title)}</span>
-      <span class="badge ${sm.badgeCls}">${sm.label} (${ad.status}) &bull; ${riskPct.toFixed(1)}% Risk (${escHtml(band)})</span>
-    </h3>
-    <p style="margin-top:0;">${escHtml(ad.workout.summary)}</p>
+    <div class="sim-verdict">
+      <div style="display:flex;align-items:baseline;gap:14px;">
+        <span class="mono" style="font-size:64px;font-weight:800;line-height:0.9;color:${sm.color};">${ir.hard_override ? "!" : simScore}</span>
+        <span class="mono" style="font-size:16px;font-weight:700;color:${sm.color};">${escHtml(sm.label)}</span>
+      </div>
+      <div style="font-size:15px;font-weight:700;color:var(--s-ink);">${escHtml(ad.workout.title)}</div>
+      <div style="font-size:13px;color:var(--s-ink-soft);">${escHtml(ad.workout.summary)}</div>
+      <div class="mono" style="font-size:11px;color:var(--s-muted);display:flex;flex-wrap:wrap;gap:14px;">
+        <span>RISK: <strong>${riskPct.toFixed(1)}% (${escHtml(band)})</strong></span>
+        <span>STATUS: <strong>${escHtml(ad.status)}</strong></span>
+      </div>
+    </div>
     ${driversHtml}
     ${stepBarHtml}
-    <ul class="trigger-list">${ad.triggers.map(t => `<li>${escHtml(t)}</li>`).join("")}</ul>
-    <div style="display:flex;justify-content:space-between;align-items:center;">
-      <span class="kpi-label">Simulated Intervals.icu Syntax</span>
-      <button type="button" class="secondary sm" onclick="copySyntax('simIcuSyntaxBox')">Copy Syntax</button>
-    </div>
-    <pre id="simIcuSyntaxBox" class="mono">${escHtml(ad.workout.intervals_icu_syntax)}</pre>
+    ${ad.workout.intervals_icu_syntax ? `<pre id="simIcuSyntaxBox" class="sw-syntax-pre mono" style="margin-top:10px;">${escHtml(ad.workout.intervals_icu_syntax)}</pre><button type="button" class="sw-text-act" onclick="copySyntax('simIcuSyntaxBox')">Copy Syntax &#8599;</button>` : ""}
   `;
 }
 

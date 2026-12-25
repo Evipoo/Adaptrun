@@ -396,44 +396,26 @@ export function renderSwapStatus(dateOverrides) {
 
 export function renderWeatherForecastStrip(days) {
   const el = document.getElementById("weatherForecastStrip");
-  const drawer = document.getElementById("calWeatherDrawer");
-  const badge = document.getElementById("calWeatherSummaryBadge");
   if (!el) return;
   if (!Array.isArray(days) || !days.length) {
-    el.style.display = "none";
-    if (drawer) drawer.style.display = "none";
+    el.innerHTML = `<div class="sw-pad kpi-sub">No 5-day weather forecast available. Enable Open-Meteo in 06 System.</div>`;
     return;
   }
-  el.style.display = "block";
-  if (drawer) drawer.style.display = "";
-  if (badge) {
-    const first = days[0];
-    const hb0 = heatBandMeta(first.level);
-    badge.className = `badge ${hb0.badgeCls}`;
-    badge.textContent = `${first.temp_c}°C · ${hb0.lvl}`;
-  }
   el.innerHTML = `
-    <div class="weather-strip-5d" aria-label="5-day run-hour weather forecast">
-      ${days.map(d => {
+    <div class="sw-wx-grid5" aria-label="5-day run-hour weather forecast">
+      ${days.slice(0, 5).map(d => {
         const hb = heatBandMeta(d.level);
-        const lvl = hb.lvl;
-        const cls = hb.chipCls;
-        const bCls = hb.badgeCls;
-        const penTxt = d.force_hr_fallback ? "HR Fallback" : (d.pace_penalty_pct > 0 ? `+${d.pace_penalty_pct}% pace` : "Cool");
-        const condTags = [];
-        if (d.is_heavy_rain_or_storm) condTags.push(`<span class="badge red" style="font-size:0.64rem;padding:1px 5px;">Storm/Rain</span>`);
-        else if (d.is_rainy) condTags.push(`<span class="badge blue" style="font-size:0.64rem;padding:1px 5px;">Rain ${Math.round(d.precip_prob || 0)}%</span>`);
-        if (d.is_strong_wind) condTags.push(`<span class="badge amber" style="font-size:0.64rem;padding:1px 5px;">Wind ${Math.round(d.wind_kph || 0)}k</span>`);
-        const condRow = condTags.length ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px;">${condTags.join("")}</div>` : "";
+        const penTxt = d.force_hr_fallback ? "HR CAP" : (Number(d.pace_penalty_pct || 0) > 0 ? `+${d.pace_penalty_pct}%` : "COOL");
+        const flag = d.is_heavy_rain_or_storm ? "STORM/RAIN" : (d.is_rainy ? `RAIN ${Math.round(d.precip_prob || 0)}%` : (d.is_strong_wind ? `WIND ${Math.round(d.wind_kph || 0)}K` : ""));
         return `
-          <div class="weather-day-chip ${cls}">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+          <div class="sw-wx-cell">
+            <div class="mono" style="display:flex;justify-content:space-between;gap:4px;margin-bottom:4px;">
               <strong>${escHtml(d.weekday)} ${escHtml(String(d.date || "").slice(5))}</strong>
-              <span class="badge ${bCls}">${escHtml(lvl)}</span>
+              <span style="color:${hb.severe || hb.moderate ? "var(--s-warn)" : "var(--s-muted)"};">${escHtml(hb.lvl)}</span>
             </div>
-            <div class="mono" style="font-size:0.95rem;font-weight:800;margin:3px 0;">${d.temp_c}&deg;C <span class="kpi-sub">/ Dew ${d.dew_point_c}&deg;C</span></div>
-            <div class="kpi-sub">${String(d.hour ?? 6).padStart(2, "0")}:00 &bull; ${penTxt}</div>
-            ${condRow}
+            <div class="mono" style="font-size:14px;font-weight:700;">${d.temp_c}&deg;C <span style="font-size:11px;color:var(--s-muted);font-weight:400;">/ Dew ${d.dew_point_c}&deg;</span></div>
+            <div class="mono" style="color:var(--s-muted);font-size:11px;margin-top:2px;">${String(d.hour ?? 6).padStart(2, "0")}:00 &middot; ${penTxt}</div>
+            ${flag ? `<div class="mono" style="color:var(--s-warn);font-size:11px;margin-top:3px;">${escHtml(flag)}</div>` : ""}
           </div>
         `;
       }).join("")}
@@ -444,93 +426,116 @@ export function renderWeatherForecastStrip(days) {
 function renderBlockWaveSvg(weeks) {
   const waveEl = document.getElementById("calBlockWave");
   if (!waveEl) return;
-  if (!Array.isArray(weeks) || !weeks.length) {
-    waveEl.innerHTML = "";
-    return;
-  }
+  if (!Array.isArray(weeks) || !weeks.length) { waveEl.innerHTML = ""; return; }
 
-  const w = 960;
-  const h = 112;
-  const padL = 40;
-  const padR = 24;
-  const padT = 18;
-  const padB = 26;
+  const w = 580, h = 108;
+  const padL = 36, padR = 32, topY = 24, baseY = 82;
   const plotW = w - padL - padR;
-  const plotH = h - padT - padB;
+  const plotH = baseY - topY;
 
   const vals = weeks.map(wk => {
-    const hiRaw = wk.estimated_total_km ?? wk.estimated_km ?? wk.completed_km ?? 0;
-    const hi = Number(hiRaw);
+    const hi = Number(wk.estimated_total_km ?? wk.estimated_km ?? wk.completed_km ?? 0);
     const lo = wk.low_km != null ? Number(wk.low_km) : hi;
-    const hasRange = wk.low_km != null && hi > lo;
-    const mid = hasRange ? (lo + hi) / 2 : hi;
-    return { mid, lo, hi, hasRange };
+    const isRange = wk.low_km != null && hi > lo;
+    const mid = isRange ? (lo + hi) / 2 : hi;
+    return { mid, lo, hi, isRange };
   });
-  const maxKm = Math.max(20, ...vals.map(v => Math.max(v.mid, v.hi))) * 1.12;
-  const xFor = (i) => weeks.length === 1 ? padL + plotW / 2 : padL + (i / (weeks.length - 1)) * plotW;
-  const yFor = (km) => padT + plotH - (Math.max(0, km) / maxKm) * plotH;
+  const allVals = vals.flatMap(v => v.isRange ? [v.lo, v.hi] : [v.hi]);
+  const minV = Math.max(0, Math.floor((Math.min(...allVals) - 6) / 5) * 5);
+  const maxV = Math.ceil((Math.max(10, ...allVals) + 6) / 5) * 5;
+  const span = maxV - minV || 1;
+  const midV = Math.round((minV + maxV) / 2);
+  const xFor = i => weeks.length === 1 ? padL + plotW / 2 : padL + (i * plotW) / (weeks.length - 1);
+  const yFor = v => baseY - ((v - minV) / span) * plotH;
 
-  const gridYs = [0, 0.5, 1].map(f => {
-    const km = Math.round(maxKm * f);
-    const y = yFor(km);
-    return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${w - padR}" y2="${y.toFixed(1)}" stroke="var(--border-soft)" stroke-width="1"${f === 0 ? "" : ' stroke-dasharray="3 3"'} />`
-      + `<text x="0" y="${(y + 4).toFixed(1)}" font-size="10" font-family="var(--font-mono)" fill="var(--muted)">${km}</text>`;
+  const guides = [maxV, midV, minV].map(val => {
+    const y = yFor(val);
+    return `<line x1="${padL - 6}" y1="${y.toFixed(1)}" x2="${w - padR + 10}" y2="${y.toFixed(1)}" stroke="var(--s-line-soft)" stroke-width="1" />`
+      + `<text x="0" y="${(y + 4).toFixed(1)}" font-size="11" font-family="var(--font-mono)" fill="var(--s-muted)">${val}</text>`;
   }).join("");
 
-  let lineSegs = "";
-  for (let i = 0; i < weeks.length - 1; i += 1) {
-    const wkA = weeks[i];
-    const wkB = weeks[i + 1];
-    const x1 = xFor(i).toFixed(1);
-    const y1 = yFor(vals[i].mid).toFixed(1);
-    const x2 = xFor(i + 1).toFixed(1);
-    const y2 = yFor(vals[i + 1].mid).toFixed(1);
-    const isDashed = (!wkA.is_exact && !wkA.is_past_week) || (!wkB.is_exact && !wkB.is_past_week);
-    lineSegs += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${isDashed ? "var(--muted)" : "var(--text)"}" stroke-width="1.5"${isDashed ? ' stroke-dasharray="4 4"' : ""} />`;
-  }
+  const pts = weeks.map((wk, i) => ({
+    wk,
+    x: xFor(i),
+    y: yFor(vals[i].mid),
+    yLo: yFor(vals[i].lo),
+    yHi: yFor(vals[i].hi),
+    isRange: vals[i].isRange,
+    hasRace: (wk.days || []).some(d => d.races && d.races.length),
+  }));
+  const linePath = pts.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+  const areaPath = `${pts[0].x.toFixed(1)},${baseY} ${linePath} ${pts[pts.length - 1].x.toFixed(1)},${baseY}`;
 
-  const pts = weeks.map((wk, i) => {
-    const v = vals[i];
-    const x = xFor(i);
-    const y = yFor(v.mid);
-    const isExactOrPast = wk.is_past_week || wk.is_exact;
-    const hasRace = (wk.days || []).some(d => d.races && d.races.length);
-    const wkLbl = wk.is_current_week ? "NOW" : (wk.is_past_week ? "LAST" : `W+${wk.week_index}`);
-    const whisker = v.hasRange
-      ? `<line x1="${x.toFixed(1)}" y1="${yFor(v.lo).toFixed(1)}" x2="${x.toFixed(1)}" y2="${yFor(v.hi).toFixed(1)}" stroke="var(--border-strong)" stroke-width="1.5" />`
-      + `<line x1="${(x - 4).toFixed(1)}" y1="${yFor(v.lo).toFixed(1)}" x2="${(x + 4).toFixed(1)}" y2="${yFor(v.lo).toFixed(1)}" stroke="var(--border-strong)" stroke-width="1.5" />`
-      + `<line x1="${(x - 4).toFixed(1)}" y1="${yFor(v.hi).toFixed(1)}" x2="${(x + 4).toFixed(1)}" y2="${yFor(v.hi).toFixed(1)}" stroke="var(--border-strong)" stroke-width="1.5" />`
+  const segs = pts.slice(0, -1).map((p, i) => {
+    const n = pts[i + 1];
+    const dashed = (!p.wk.is_exact && !p.wk.is_past_week) || (!n.wk.is_exact && !n.wk.is_past_week);
+    return `<line x1="${p.x.toFixed(1)}" y1="${p.y.toFixed(1)}" x2="${n.x.toFixed(1)}" y2="${n.y.toFixed(1)}" stroke="var(--s-ink)" stroke-width="1.8" stroke-opacity="${dashed ? "0.65" : "0.92"}"${dashed ? ' stroke-dasharray="4 3"' : ""} />`;
+  }).join("");
+
+  const nodes = pts.map(p => {
+    const wk = p.wk;
+    const stroke = wk.is_current_week ? "var(--s-accent)" : wk.is_past_week ? "var(--s-done)" : "var(--s-ink)";
+    const fill = p.isRange ? "var(--s-bg)" : stroke;
+    const r = wk.is_current_week ? 5.2 : 4.0;
+    const lblY = Math.max(12, (p.isRange ? p.yHi : p.y) - 9);
+    const axisLbl = wk.is_past_week ? "LAST" : wk.is_current_week ? "NOW" : `W+${wk.week_index}`;
+    const whisker = p.isRange
+      ? `<line x1="${p.x.toFixed(1)}" y1="${p.yHi.toFixed(1)}" x2="${p.x.toFixed(1)}" y2="${p.yLo.toFixed(1)}" stroke="var(--s-seg-mid)" stroke-width="1.5" />`
+      + `<line x1="${(p.x - 4).toFixed(1)}" y1="${p.yHi.toFixed(1)}" x2="${(p.x + 4).toFixed(1)}" y2="${p.yHi.toFixed(1)}" stroke="var(--s-seg-mid)" stroke-width="1.5" />`
+      + `<line x1="${(p.x - 4).toFixed(1)}" y1="${p.yLo.toFixed(1)}" x2="${(p.x + 4).toFixed(1)}" y2="${p.yLo.toFixed(1)}" stroke="var(--s-seg-mid)" stroke-width="1.5" />`
       : "";
-    const dot = wk.is_current_week
-      ? `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="8" fill="none" stroke="var(--accent)" stroke-width="1.5" />`
-      + `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4" fill="var(--accent)" />`
-      : (wk.is_past_week
-        ? `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4" fill="var(--green)" />`
-        : (isExactOrPast
-          ? `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4" fill="var(--text)" />`
-          : `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4" fill="var(--bg)" stroke="var(--text)" stroke-width="1.5" />`));
-    const star = hasRace
-      ? `<text x="${x.toFixed(1)}" y="${Math.max(10, y - 12).toFixed(1)}" text-anchor="middle" font-size="11" fill="var(--accent)">★</text>`
-      : "";
-    const valTxt = `${Math.round(v.mid)}`;
-    return `<g class="cal-wave-pt" data-scroll-week="${escHtml(wk.start_date)}" role="button" tabindex="0" aria-label="Jump to week ${escHtml(wk.start_date)} (${escHtml(weekKm(wk))} km)" style="cursor:pointer;">
-      <rect x="${(x - 22).toFixed(1)}" y="0" width="44" height="${h}" fill="transparent" />
-      ${whisker}${dot}${star}
-      <text x="${x.toFixed(1)}" y="${Math.max(11, y - (hasRace ? 22 : 10)).toFixed(1)}" text-anchor="middle" font-size="10" font-family="var(--font-mono)" font-weight="${wk.is_current_week ? "700" : "400"}" fill="${wk.is_current_week ? "var(--accent)" : "var(--text-soft)"}">${escHtml(valTxt)}</text>
-      <text x="${x.toFixed(1)}" y="${(h - 6).toFixed(1)}" text-anchor="middle" font-size="10" font-family="var(--font-mono)" fill="${wk.is_current_week ? "var(--accent)" : "var(--muted)"}">${escHtml(wkLbl)}</text>
+    return `<g class="seg-hit" data-scroll-week="${escHtml(wk.start_date)}" role="button" tabindex="0" aria-label="${escHtml(axisLbl)} ${escHtml(weekKm(wk))} km" style="cursor:pointer;">
+      <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="16" fill="transparent" />
+      ${whisker}
+      ${wk.is_current_week ? `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="9.5" fill="none" stroke="var(--s-accent)" stroke-opacity="0.45" stroke-width="1.5" />` : ""}
+      <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r}" fill="${fill}" stroke="${stroke}" stroke-width="1.8" />
+      <text x="${p.x.toFixed(1)}" y="${lblY.toFixed(1)}" text-anchor="middle" font-size="11" font-family="var(--font-mono)" fill="${wk.is_current_week ? "var(--s-accent)" : "var(--s-ink)"}" font-weight="${wk.is_current_week ? "700" : "400"}">${escHtml(weekKm(wk))}K${p.hasRace ? " ★" : ""}</text>
+      <text x="${p.x.toFixed(1)}" y="${h - 4}" text-anchor="middle" font-size="11" font-family="var(--font-mono)" fill="${wk.is_current_week ? "var(--s-accent)" : "var(--s-muted)"}" font-weight="${wk.is_current_week ? "700" : "400"}">${escHtml(axisLbl)}</text>
     </g>`;
   }).join("");
 
   waveEl.innerHTML = `
-    <div class="cal-wave-head">
-      <span>Block Volume Wave &middot; km / week &middot; Click any node to jump</span>
-      <span>Solid = exact / logged &nbsp;&middot;&nbsp; Dashed / hollow = likely range &nbsp;&middot;&nbsp; <span style="color:var(--accent);">●</span> Current &nbsp;&middot;&nbsp; <span style="color:var(--green);">●</span> Past</span>
+    <div class="mono" style="font-size:11px;color:var(--s-muted);margin-bottom:6px;display:flex;justify-content:space-between;">
+      <span>BLOCK VOLUME WAVE (CLICK WEEK TO JUMP)</span>
+      <span>&#9733; RACE</span>
     </div>
-    <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;overflow:visible;" aria-label="Block volume wave line and dot chart">
-      ${gridYs}
-      ${lineSegs}
-      ${pts}
+    <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;" aria-label="Block weekly mileage line and dot graph">
+      ${guides}
+      <polygon points="${areaPath}" fill="var(--s-ink)" fill-opacity="0.06" />
+      <line x1="${padL - 6}" y1="${baseY}" x2="${w - padR + 10}" y2="${baseY}" stroke="var(--s-line-strong)" stroke-width="1" />
+      ${segs}
+      ${nodes}
     </svg>
+  `;
+}
+
+function inRowDrawerHtml(day) {
+  const hasSteps = !day.is_past && day.workout_type !== "REST" && Array.isArray(day.steps) && day.steps.length;
+  const syntaxId = `calIcuSyntaxBox-${day.date}`;
+  const wtUp = String(day.workout_type || "").toUpperCase();
+  const typeCls = wtUp === "COMPLETED_RUN" ? "type-text-done" : (wtUp === "REST" ? "type-text-rest" : ((wtUp === "THRESHOLD" || wtUp === "VO2MAX" || wtUp === "TEMPO_Z3") ? "type-text-quality" : ((wtUp.includes("LONG") || wtUp.includes("HILL") || wtUp.includes("CLIMB")) ? "type-text-long" : (wtUp === "RACE_EXECUTION" ? "type-text-race" : "type-text-easy"))));
+  return `
+    <div class="lc-inrow-drawer" id="calDayDetail">
+      <div class="lc-inrow-left">
+        <div class="mono" style="font-size:12px;color:var(--s-muted);margin-bottom:8px;">
+          ${escHtml(day.weekday)} ${escHtml(day.date.slice(5))} &middot; <strong class="${typeCls}">${escHtml(dayLabel(day))}</strong> &middot; ${escHtml(String(day.title || "").toUpperCase())}
+        </div>
+        ${hasSteps ? renderWorkoutStepBar(day.steps) : `<p style="margin:0;font-size:13px;color:var(--s-ink-soft);">${escHtml(day.summary || day.note || "")}</p>`}
+      </div>
+      <div class="lc-inrow-right">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <span class="mono" style="font-size:11px;font-weight:700;color:var(--s-muted);">DETAIL &amp; ACTIONS</span>
+          <button type="button" class="sw-text-act" onclick="closeCalendarDayDetail()">Close &times;</button>
+        </div>
+        <p style="margin:0;font-size:13px;color:var(--s-ink-soft);">${escHtml(day.note || day.summary || "")}${day.logged_today_km ? ` &bull; Logged: ${day.logged_today_km} km (${day.logged_today_min}m)` : ""}</p>
+        ${day.rep_debrief ? renderRepDebriefBox(day.rep_debrief, day.date || "", null, { compact: true }) : ""}
+        ${day.intervals_icu_syntax ? `<pre id="${escHtml(syntaxId)}" class="sw-syntax-pre mono">${escHtml(day.intervals_icu_syntax)}</pre>` : ""}
+        <div style="display:flex;flex-wrap:wrap;gap:14px;">
+          ${day.intervals_icu_syntax ? `<button type="button" class="sw-text-act" onclick="copySyntax('${escHtml(syntaxId)}')">Copy Syntax &#8599;</button>` : ""}
+          ${!day.is_past ? `<button type="button" class="sw-text-act" data-fill-swap="${escHtml(day.date)}">Use in Swap &#8644;</button>` : ""}
+        </div>
+      </div>
+    </div>
   `;
 }
 
@@ -538,9 +543,8 @@ export function renderCalendar(cal) {
   state.lastCalendarData = cal;
   state.calDaysByDate = {};
   const calWx = cal && (Array.isArray(cal.weather_forecast_7d) && cal.weather_forecast_7d.length ? cal.weather_forecast_7d : cal.weather_forecast_5d);
-  if (calWx && Array.isArray(calWx)) {
-    renderWeatherForecastStrip(calWx);
-  }
+  if (calWx && Array.isArray(calWx)) renderWeatherForecastStrip(calWx);
+
   const sumEl = document.getElementById("calSummaryGrid");
   const boardEl = document.getElementById("calendarBoard");
   const waveEl = document.getElementById("calBlockWave");
@@ -551,7 +555,7 @@ export function renderCalendar(cal) {
     if (waveEl) waveEl.innerHTML = "";
     const mSum = document.getElementById("calMobileSummary");
     if (mSum) mSum.innerHTML = "";
-    boardEl.innerHTML = `<div class="empty-state"><strong>No calendar data available</strong>Sync activities or wellness data to build your training calendar.</div>`;
+    boardEl.innerHTML = `<div class="sw-pad empty-state"><strong>No calendar data available</strong>Sync activities or wellness data to build your training calendar.</div>`;
     return;
   }
 
@@ -566,101 +570,74 @@ export function renderCalendar(cal) {
 
   const s = cal.summary || {};
   sumEl.innerHTML = `
-    <div class="card" style="margin-bottom:0;"><div class="kpi-label">Projected Mileage (${s.projected_weeks ?? 0}W)</div><div class="kpi-val">${s.total_projected_km ?? 0} km</div><div class="kpi-sub">${escHtml(cal.start_date)} &rarr; ${escHtml(cal.end_date)}</div></div>
-    <div class="card" style="margin-bottom:0;"><div class="kpi-label">Projected Time (${s.projected_weeks ?? 0}W)</div><div class="kpi-val">${escHtml(s.total_projected_time_fmt || "0m")}</div><div class="kpi-sub">${s.total_projected_min ?? 0} total minutes</div></div>
-    <div class="card" style="margin-bottom:0;"><div class="kpi-label">Avg Weekly Mileage</div><div class="kpi-val">${s.avg_weekly_km ?? 0} km/wk</div><div class="kpi-sub">Current + upcoming weeks</div></div>
-    <div class="card" style="margin-bottom:0;"><div class="kpi-label">Avg Weekly Time</div><div class="kpi-val">${escHtml(s.avg_weekly_time_fmt || "0m")}/wk</div><div class="kpi-sub">Estimated running duration</div></div>
+    <div><div class="lb-kpi-lbl">Projected (${s.projected_weeks ?? 0}W)</div><div class="mono" style="font-size:24px;font-weight:800;">${s.total_projected_km ?? 0} km</div></div>
+    <div><div class="lb-kpi-lbl">Total Time</div><div class="mono" style="font-size:24px;font-weight:800;">${escHtml(s.total_projected_time_fmt || "0m")}</div></div>
+    <div><div class="lb-kpi-lbl">Weekly Avg</div><div class="mono" style="font-size:18px;font-weight:700;">${s.avg_weekly_km ?? 0} km/wk</div></div>
+    <div><div class="lb-kpi-lbl">Avg Duration</div><div class="mono" style="font-size:18px;font-weight:700;">${escHtml(s.avg_weekly_time_fmt || "0m")}/wk</div></div>
   `;
 
   const maxDayKm = Math.max(12, ...cal.weeks.flatMap(wk => (wk.days || []).map(d => Number(d.estimated_km || 0))));
 
-  const headerHtml = `
-    <div class="cal-header-row">
-      ${DOW_LABELS.map(d => `<div class="cal-header-cell">${d}</div>`).join("")}
-    </div>
-  `;
+  boardEl.innerHTML = cal.weeks.map(wk => {
+    const wkLabel = wk.is_current_week ? "THIS WEEK" : (wk.is_past_week ? "LAST WEEK" : `W+${wk.week_index}`);
+    const selDay = (wk.days || []).find(d => d.date === state.selectedCalDate);
 
-  const rowsHtml = cal.weeks.map(wk => {
-    const wkCls = wk.is_current_week ? "current-week" : (wk.is_past_week ? "past-week" : "");
-    const wkTag = wk.is_current_week
-      ? `<span class="badge blue">THIS WEEK</span>`
-      : (wk.is_past_week ? `<span class="badge green">LAST WEEK</span>` : `<span class="badge purple">W+${wk.week_index}</span>`);
-    const targetLine = wk.is_past_week ? "Logged totals" : (wk.is_exact ? "Planned day by day" : "Likely range");
-    const vertLine = wk.target_vert_m ? ` &bull; +${wk.target_vert_m}m` : "";
-    const doneLine = (wk.is_current_week && wk.completed_km > 0)
-      ? `<span style="color:var(--green);font-weight:700;">DONE ${wk.completed_km} KM</span>`
-      : "";
-
-    const sheetHead = `
-      <div class="cal-week-sheet-head ${wkCls}">
-        <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;">
-          ${wkTag}
-          <strong style="color:var(--text);">${escHtml(wk.start_date.slice(5))} &ndash; ${escHtml(wk.end_date.slice(5))}</strong>
-          <span style="color:var(--text-soft);">${escHtml(wk.phase)}</span>
+    const headHtml = `
+      <div class="lc-week-head${wk.is_current_week ? " is-current" : ""}">
+        <div style="display:flex;flex-wrap:wrap;align-items:baseline;gap:10px;">
+          <strong style="color:${wk.is_current_week ? "var(--s-accent)" : (wk.is_past_week ? "var(--s-done)" : "var(--s-ink)")};">${wkLabel}</strong>
+          <span>${escHtml(wk.start_date.slice(5))} &ndash; ${escHtml(wk.end_date.slice(5))}</span>
+          <span style="color:var(--s-ink-soft);">${escHtml(String(wk.phase || "").toUpperCase())}</span>
         </div>
-        <div style="display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;color:var(--muted);">
-          <span><strong style="color:var(--text);">${weekKm(wk)} km</strong> ${wk.is_past_week ? "actual" : "est."}</span>
-          <span><strong style="color:var(--text);">${escHtml(wk.estimated_time_fmt)}</strong></span>
-          <span>${wk.run_days_count} run${wk.run_days_count === 1 ? "" : "s"} &bull; ~${wk.estimated_total_tss} TSS</span>
-          <span>${targetLine}${vertLine}</span>
-          ${doneLine}
+        <div style="display:flex;flex-wrap:wrap;align-items:baseline;gap:12px;color:var(--s-muted);">
+          <strong style="color:var(--s-ink);">${escHtml(weekKm(wk))} KM${wk.is_current_week && wk.completed_km > 0 ? ` (${wk.completed_km}K DONE)` : ""}</strong>
+          <span>${escHtml(wk.estimated_time_fmt)}</span>
+          <span>${wk.run_days_count} RUN${wk.run_days_count === 1 ? "" : "S"}</span>
+          <span>~${wk.estimated_total_tss} TSS</span>
+          ${wk.target_vert_m ? `<span>+${wk.target_vert_m}M</span>` : ""}
         </div>
       </div>
     `;
 
-    const dayCards = (wk.days || []).map(d => {
-      const clsParts = ["cal-day-card"];
-      if (d.is_today) clsParts.push("today");
-      if (d.is_past) clsParts.push("past");
+    const dayCells = (wk.days || []).map(d => {
       const wtUp = String(d.workout_type || "").toUpperCase();
-      if (wtUp === "REST") clsParts.push("rest");
-      else if (wtUp === "RACE_EXECUTION" || (d.races && d.races.length)) clsParts.push("race");
-      else if (wtUp === "LONG_RUN" || wtUp === "RACE_PACE_LONG" || wtUp === "B2B_FATIGUE_RUN" || wtUp === "MEDIUM_LONG_RUN") clsParts.push("type-long");
-      else if (wtUp === "THRESHOLD" || wtUp === "VO2MAX" || wtUp === "TEMPO_Z3" || wtUp === "ASSESSMENT_6M_MAS" || wtUp === "ASSESSMENT_3K_CS") clsParts.push("type-quality");
-      else if (wtUp === "HILL_REPS" || wtUp === "SUSTAINED_CLIMB" || wtUp === "DOWNHILL_CONDITIONING") clsParts.push("type-hills");
-      else clsParts.push("type-easy");
-      if (state.selectedCalDate === d.date) clsParts.push("selected");
+      const cls = ["cal-day-card", "sw-day-cell"];
+      if (d.is_today) cls.push("today");
+      if (d.is_past) cls.push("past");
+      if (wtUp === "COMPLETED_RUN") cls.push("done");
+      else if (wtUp === "REST") cls.push("rest");
+      else if (wtUp === "RACE_EXECUTION" || (d.races && d.races.length)) cls.push("race");
+      else if (wtUp === "LONG_RUN" || wtUp === "RACE_PACE_LONG" || wtUp === "B2B_FATIGUE_RUN" || wtUp === "MEDIUM_LONG_RUN") cls.push("type-long");
+      else if (wtUp === "THRESHOLD" || wtUp === "VO2MAX" || wtUp === "TEMPO_Z3" || wtUp === "ASSESSMENT_6M_MAS" || wtUp === "ASSESSMENT_3K_CS") cls.push("type-quality");
+      else if (wtUp === "HILL_REPS" || wtUp === "SUSTAINED_CLIMB" || wtUp === "DOWNHILL_CONDITIONING") cls.push("type-hills");
+      else cls.push("type-easy");
+      if (state.selectedCalDate === d.date) cls.push("selected");
 
-      const bCls = calBadgeClass(d.workout_type);
       const kmVal = Number(d.estimated_km || 0);
       const barPct = kmVal > 0 ? Math.min(100, Math.max(8, Math.round((kmVal / maxDayKm) * 100))) : 0;
-      const kmBarHtml = d.is_exact ? `<div class="cal-day-kmbar"><div style="width:${barPct}%;"></div></div>` : "";
-      const metricsHtml = !d.is_exact
-        ? ""
-        : d.workout_type === "REST"
-        ? `<div class="cal-day-metrics"><span class="time-chip">Rest &bull; 0 km</span></div>`
-        : `<div class="cal-day-metrics"><span>${d.estimated_km} km</span><span class="time-chip">&bull; ${escHtml(d.duration_fmt)}</span></div>`;
-      const raceChip = (d.races && d.races.length)
-        ? `<div style="margin-top:2px;"><span class="badge purple">${escHtml(d.races[0].priority)}-Race: ${escHtml(d.races[0].name)}</span></div>`
-        : "";
-      const swapChip = d.is_date_override
-        ? `<span class="badge amber">SWAPPED</span>`
-        : "";
-      const doneTag = d.workout_type === "COMPLETED_RUN" ? "DONE" : dayLabel(d);
-
+      const tag = wtUp === "COMPLETED_RUN" ? "DONE" : dayLabel(d);
+      const tCls = wtUp === "COMPLETED_RUN" ? "type-text-done" : (wtUp === "REST" ? "type-text-rest" : ((cls.includes("type-quality")) ? "type-text-quality" : (cls.includes("type-long") || cls.includes("type-hills") ? "type-text-long" : (cls.includes("race") ? "type-text-race" : "type-text-easy"))));
+      const metricLine = !d.is_exact ? "RANGE" : (wtUp === "REST" ? "0K" : `${d.estimated_km}K &middot; ${escHtml(d.duration_fmt)}`);
       return `
-        <div class="${clsParts.join(" ")}" data-cal-date="${escHtml(d.date)}">
+        <div class="${cls.join(" ")}" data-cal-date="${escHtml(d.date)}">
           <div>
             <div class="cal-day-top">
-              <strong><span class="cal-dow-mobile">${escHtml(d.weekday)}</span>${escHtml(d.date.slice(5))}</strong>
-              <span class="badge ${bCls}">${d.is_today ? "TODAY • " : ""}${escHtml(doneTag)}</span>
+              <span style="color:var(--s-muted);">${escHtml(String(d.weekday || "").toUpperCase().slice(0, 3))} ${escHtml(d.date.slice(5))}</span>
+              <span class="${tCls}" style="font-weight:700;">${d.is_today ? "TODAY" : escHtml(tag)}</span>
             </div>
-            <div class="cal-day-title" style="margin-top:5px;">${escHtml(plainTitle(d))} ${swapChip}</div>
-            ${raceChip}
+            <div class="cal-day-title" style="margin-top:5px;">${escHtml(plainTitle(d))}${d.is_date_override ? ` <span style="color:var(--s-accent);font-size:10px;">SWP</span>` : ""}</div>
+            ${d.races && d.races.length ? `<div class="mono" style="font-size:10px;color:var(--s-accent);margin-top:2px;">${escHtml(d.races[0].priority)}-RACE</div>` : ""}
           </div>
           <div>
-            ${metricsHtml}
-            <div class="cal-day-sub" style="margin-top:3px;">${escHtml(d.summary)}</div>
-            ${kmBarHtml}
+            <div class="cal-day-metrics">${metricLine}</div>
+            ${d.is_exact ? `<div class="cal-day-kmbar"><div style="width:${barPct}%;"></div></div>` : ""}
           </div>
         </div>
       `;
     }).join("");
 
-    return `<section class="cal-week-sheet" id="calWeek-${escHtml(wk.start_date)}">${sheetHead}<div class="cal-7col-grid">${dayCards}</div></section>`;
+    return `<section class="lc-week-sheet" id="calWeek-${escHtml(wk.start_date)}">${headHtml}<div class="lc-7col">${dayCells}</div>${selDay ? inRowDrawerHtml(selDay) : ""}</section>`;
   }).join("");
-
-  boardEl.innerHTML = headerHtml + rowsHtml;
 }
 
 export function calendarDayDetailHtml(day, { inline = false } = {}) {
@@ -711,26 +688,16 @@ export function calendarDayDetailHtml(day, { inline = false } = {}) {
 export function inspectCalendarDay(dateIso) {
   const day = state.calDaysByDate[dateIso];
   if (!day) return;
+  state.selectedCalDate = state.selectedCalDate === dateIso ? null : dateIso;
+  if (state.lastCalendarData) renderCalendar(state.lastCalendarData);
   if (isCalendarMobile()) {
-    // Accordion: one open at a time, tap again to collapse.
-    state.selectedCalDate = state.selectedCalDate === dateIso ? null : dateIso;
-    if (state.lastCalendarData) renderCalendar(state.lastCalendarData);
     const btn = document.querySelector(`#calendarBoard [data-cal-date="${CSS.escape(dateIso)}"]`);
     if (btn) btn.focus({ preventScroll: true });
-    return;
   }
-  const el = document.getElementById("calDayDetail");
-  if (!el) return;
-  state.selectedCalDate = dateIso;
-  if (state.lastCalendarData) renderCalendar(state.lastCalendarData);
-  el.style.display = "block";
-  el.innerHTML = calendarDayDetailHtml(day);
 }
 
 export function closeCalendarDayDetail() {
   state.selectedCalDate = null;
-  const el = document.getElementById("calDayDetail");
-  if (el) el.style.display = "none";
   if (state.lastCalendarData) renderCalendar(state.lastCalendarData);
 }
 

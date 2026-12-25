@@ -420,7 +420,7 @@ def test_v580_frontend_ui_wiring_and_sw_version():
     assert "adaptrun-v5." in sw
     for dom_id in (
         "raceWeekCountdownCard",
-        "weeklyReviewCard",
+        "todaySpecMatrix",
         "weatherForecastStrip",
         "durabilityLogTable",
         "nigglePatternsContent",
@@ -430,8 +430,8 @@ def test_v580_frontend_ui_wiring_and_sw_version():
         assert f'id="{dom_id}"' in html, f"Missing v5.8.0 DOM id {dom_id}"
     assert 'data-mobmode="strength"' in html
 
-    for cls in (".xtrain-box", ".countdown-card", ".weather-strip-5d", ".weekly-review-grid", ".split-band-box", ".niggle-pattern-item", ".hero-split-layout", ".hero-heat-aside", ".hero-drawer-pill", ".race-bib-card", ".sw-seg-svg", ".kpi-bar-track"):
-        assert cls in css, f"Missing v5.8.0 CSS class {cls}"
+    for cls in (".sw-row1", ".sw-row2", ".sw-seg-svg", ".countdown-card", ".lc-week-sheet", ".lc-inrow-drawer", ".la-hero", ".lb-shell", ".lc-spec-grid", ".niggle-pattern-item"):
+        assert cls in css, f"Missing Swiss Broadsheet CSS class {cls}"
 
     # Verify self-hosted woff2 fonts exist and are precached in SW
     for font_name in ("BarlowCondensed-700.woff2", "BarlowCondensed-800.woff2", "SpaceGrotesk-500.woff2", "SpaceGrotesk-700.woff2", "JetBrainsMono-500.woff2", "JetBrainsMono-700.woff2"):

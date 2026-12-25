@@ -88,7 +88,7 @@ export function renderLabHrZonesSection(z, modality, stateVector, latestMetrics,
           ).join("")}</div>`
         : "";
       propEl.innerHTML = `
-        <div class="zone-proposal-card">
+        <div class="proposal-bar">
           <div class="zone-proposal-head">
             <div>
               <strong>Empirical Zone Update Proposed</strong>
@@ -132,10 +132,12 @@ export function renderLabHrZonesSection(z, modality, stateVector, latestMetrics,
   const zonesTableEl = document.getElementById("zonesTable");
   if (zonesTableEl) {
     zonesTableEl.innerHTML = `
-      <tr><th>Zone</th><th>Name</th><th>HR Target (${escHtml(modelName)})</th><th>CS Pace</th><th>Active Target (${escHtml(modality)})</th></tr>
-      ${(z.zones || []).map(row => {
+      <tr><th>Zone</th><th>Name</th><th>BPM</th><th>CS Pace</th><th>Active</th><th>Intensity</th></tr>
+      ${(z.zones || []).map((row, idx) => {
         const active = modality === "HR_ONLY" ? "HR" : modality === "PACE_ONLY" ? "PACE" : row.hybrid_metric;
-        return `<tr><td><strong>${escHtml(row.zone)}</strong></td><td>${escHtml(row.name)}</td><td class="mono">${escHtml(row.hr_min)}-${escHtml(row.hr_max)} bpm</td><td class="mono">${escHtml(row.pace_fast)} - ${escHtml(row.pace_slow)}</td><td><span class="badge ${active === "HR" ? "green" : "amber"}">${escHtml(active)}</span></td></tr>`;
+        const barCol = idx === 3 ? "var(--s-accent)" : (idx === 2 ? "var(--s-long)" : (idx === 1 ? "var(--s-done)" : (idx >= 4 ? "var(--s-ink)" : "var(--s-muted)")));
+        const barPct = [26, 48, 68, 84, 100][idx] ?? 50;
+        return `<tr><td class="mono" style="color:${barCol};font-weight:800;">${escHtml(row.zone)}</td><td>${escHtml(row.name)}</td><td class="mono">${escHtml(row.hr_min)}&ndash;${escHtml(row.hr_max)}</td><td class="mono">${escHtml(row.pace_fast)}&ndash;${escHtml(row.pace_slow)}</td><td><span class="badge ${active === "HR" ? "green" : "amber"}">${escHtml(active)}</span></td><td style="width:120px;"><div style="height:5px;width:${barPct}%;background:${barCol};"></div></td></tr>`;
       }).join("")}
     `;
   }

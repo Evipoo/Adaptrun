@@ -449,10 +449,10 @@ export function renderEfTrend(efTrend, rawSeries) {
       const pct = Number(efTrend.delta_pct || 0);
       const cls = efTrend.trend === "IMPROVING" ? "green" : (efTrend.trend === "DECLINING" ? "red" : "blue");
       badgeEl.className = `badge ${cls}`;
-      badgeEl.innerText = `${efTrend.trend} (${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%)`;
+      badgeEl.innerText = `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}% ${efTrend.trend}`;
     } else {
       badgeEl.className = "badge blue";
-      badgeEl.innerText = "Insufficient Data";
+      badgeEl.innerText = "Awaiting runs";
     }
   }
   if (sumEl && efTrend) {
@@ -462,66 +462,73 @@ export function renderEfTrend(efTrend, rawSeries) {
       sumEl.innerText = efTrend.summary || "Need steady Zone-2 runs across the 90-day window.";
     }
   }
-  const efPts = (rawSeries || []).filter(d => d.efficiency_factor != null && Number(d.efficiency_factor) > 0);
-  if (!efPts.length) {
-    setChartVisibility("efChart", "efChartEmpty", false, "<strong>No Zone-2 Efficiency Factor samples yet</strong>Sync steady Zone-2 running data to chart aerobic efficiency over time.");
+
+  const host = document.getElementById("efSvgSection");
+  if (!host) return;
+  const pts = (rawSeries || [])
+    .filter(d => d.efficiency_factor != null && Number(d.efficiency_factor) > 0)
+    .slice(-24);
+  if (!pts.length) {
+    host.innerHTML = `<div class="empty-state"><strong>No Zone-2 Efficiency Factor samples yet</strong>Sync steady Zone-2 running data to chart aerobic efficiency over time.</div>`;
     return;
   }
-  setChartVisibility("efChart", "efChartEmpty", true);
-  const efCanvas = document.getElementById("efChart");
-  if (!efCanvas) return;
-  const efCtx = efCanvas.getContext("2d");
-  if (state.efChart) state.efChart.destroy();
-  const efGrad = makeVerticalGradient(efCtx, "rgba(141, 181, 168, 0.28)", "rgba(141, 181, 168, 0.02)");
-  const efDatasets = [{
-    label: "Aerobic Efficiency Factor (EF)",
-    data: efPts.map(d => d.efficiency_factor),
-    borderColor: "#8db5a8",
-    backgroundColor: efGrad,
-    fill: true,
-    borderWidth: 2.2,
-    tension: 0.25,
-    pointRadius: 2.5,
-    pointHoverRadius: 5,
-  }];
-  const hasHeatDiff = efPts.some(d => d.heat_adj_efficiency_factor != null && Math.abs(Number(d.heat_adj_efficiency_factor) - Number(d.efficiency_factor)) >= 0.005);
-  if (hasHeatDiff) {
-    efDatasets.push({
-      label: "Heat-Adjusted EF",
-      data: efPts.map(d => d.heat_adj_efficiency_factor ?? d.efficiency_factor),
-      borderColor: "#d99b4e",
-      backgroundColor: "transparent",
-      fill: false,
-      borderWidth: 1.8,
-      borderDash: [5, 4],
-      tension: 0.25,
-      pointRadius: 2,
-      pointHoverRadius: 4,
-    });
-  }
-  state.efChart = new Chart(efCtx, {
-    type: "line",
-    data: {
-      labels: efPts.map(d => d.date.slice(5)),
-      datasets: efDatasets,
-    },
-    options: {
-      responsive: true,
-      maintainAspectRatio: false,
-      interaction: { mode: "index", intersect: false },
-      plugins: {
-        legend: { position: "top", align: "start", labels: { color: CHART_INK, usePointStyle: true, boxWidth: 8, font: { size: 11, weight: "600" } } },
-        tooltip: {
-          ...SHARED_TOOLTIP,
-          callbacks: {
-            title: (items) => (items && items.length && efPts[items[0].dataIndex]) ? efPts[items[0].dataIndex].date : "",
-          },
-        },
-      },
-      scales: {
-        x: { grid: { display: false }, ticks: { color: CHART_MUTED, maxTicksLimit: 8, font: { size: 11 } } },
-        y: { grid: { color: CHART_GRID }, ticks: { color: CHART_MUTED, font: { family: CHART_FONT_MONO, size: 11 } }, title: { display: true, text: "Efficiency Factor", color: CHART_MUTED, font: { size: 11, weight: "600" } } },
-      },
-    },
-  });
+
+  const w = 680, h = 168;
+  const padL = 44, padR = 16, topY = 26, baseY = 138;
+  const plotW = w - padL - padR;
+  const plotH = baseY - topY;
+  const vals = pts.map(p => Number(p.efficiency_factor));
+  const minV = Math.floor((Math.min(...vals) - 0.03) * 100) / 100;
+  const maxV = Math.ceil((Math.max(...vals) + 0.03) * 100) / 100;
+  const span = Math.max(0.05, maxV - minV);
+  const yFor = v => baseY - ((v - minV) / span) * plotH;
+  const xFor = i => pts.length === 1 ? padL + plotW / 2 : padL + (i * plotW) / (pts.length - 1);
+
+  const gMid = Math.round(((minV + maxV) / 2) * 100) / 100;
+  const guides = [minV + span * 0.15, gMid, maxV - span * 0.15].map(v => {
+    const y = yFor(v);
+    return `<line x1="${padL - 6}" y1="${y.toFixed(1)}" x2="${w - padR + 4}" y2="${y.toFixed(1)}" stroke="var(--s-line-soft)" stroke-width="1" />`
+      + `<text x="0" y="${(y + 4).toFixed(1)}" font-size="11" font-family="var(--font-mono)" fill="var(--s-muted)">${v.toFixed(2)}</text>`;
+  }).join("");
+
+  const splitX = xFor((pts.length - 1) / 2);
+  const earlyMed = efTrend && efTrend.early_median_ef ? Number(efTrend.early_median_ef) : null;
+  const recentMed = efTrend && efTrend.recent_median_ef ? Number(efTrend.recent_median_ef) : null;
+  const medLines = (earlyMed ? `<line x1="${padL}" y1="${yFor(earlyMed).toFixed(1)}" x2="${splitX.toFixed(1)}" y2="${yFor(earlyMed).toFixed(1)}" stroke="var(--s-muted)" stroke-width="1.2" stroke-dasharray="3 3" /><text x="${padL + 4}" y="13" font-size="10" font-family="var(--font-mono)" fill="var(--s-muted)">EARLY ${earlyMed.toFixed(3)}</text>` : "")
+    + (recentMed ? `<line x1="${splitX.toFixed(1)}" y1="${yFor(recentMed).toFixed(1)}" x2="${w - padR}" y2="${yFor(recentMed).toFixed(1)}" stroke="var(--s-done)" stroke-width="1.2" stroke-dasharray="3 3" /><text x="${(w - padR)}" y="13" text-anchor="end" font-size="10" font-family="var(--font-mono)" fill="var(--s-done)">RECENT ${recentMed.toFixed(3)}</text>` : "");
+
+  const poly = pts.map((p, i) => `${xFor(i).toFixed(1)},${yFor(Number(p.efficiency_factor)).toFixed(1)}`).join(" ");
+  const area = `${xFor(0).toFixed(1)},${baseY} ${poly} ${xFor(pts.length - 1).toFixed(1)},${baseY}`;
+  const selIdx = pts.length - 1;
+  const dots = pts.map((p, i) => {
+    const cx = xFor(i), cy = yFor(Number(p.efficiency_factor));
+    const isSel = i === selIdx;
+    const showLbl = i === 0 || i === Math.floor((pts.length - 1) / 2) || i === pts.length - 1;
+    const efVal = Number(p.efficiency_factor).toFixed(3);
+    const pahr = p.pa_hr_valid_pct != null ? `${p.pa_hr_valid_pct}%` : "—";
+    const hr = p.avg_hr != null ? `${Math.round(p.avg_hr)} BPM` : "—";
+    return `<g class="ef-hit" data-ef-idx="${i}" data-ef-date="${escHtml(p.date)}" data-ef-val="${efVal}" data-ef-pahr="${escHtml(pahr)}" data-ef-hr="${escHtml(hr)}" role="button" tabindex="0" aria-label="${escHtml(p.date)} EF ${efVal}">
+      <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="12" fill="transparent" />
+      <circle class="ef-ring" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="9" fill="none" stroke="var(--s-accent)" stroke-width="1.5" style="opacity:${isSel ? "1" : "0"};" />
+      <circle class="ef-dot" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${isSel ? 4.8 : 3.2}" fill="${isSel ? "var(--s-accent)" : "var(--s-done)"}" />
+      ${showLbl ? `<text x="${cx.toFixed(1)}" y="${h - 6}" text-anchor="middle" font-size="10" font-family="var(--font-mono)" fill="var(--s-muted)">${escHtml(String(p.date).slice(5))}</text>` : ""}
+    </g>`;
+  }).join("");
+
+  const act = pts[selIdx];
+  host.innerHTML = `
+    <svg class="sw-ef-svg" viewBox="0 0 ${w} ${h}" aria-label="90-day Zone-2 Aerobic Efficiency line and dot chart">
+      ${guides}
+      <line x1="${splitX.toFixed(1)}" y1="${topY}" x2="${splitX.toFixed(1)}" y2="${baseY}" stroke="var(--s-line)" stroke-width="1" stroke-dasharray="2 3" />
+      ${medLines}
+      <polygon points="${area}" fill="var(--s-done)" fill-opacity="0.08" />
+      <polyline points="${poly}" fill="none" stroke="var(--s-ink)" stroke-width="1.8" />
+      <line x1="${padL - 6}" y1="${baseY}" x2="${w - padR + 4}" y2="${baseY}" stroke="var(--s-line-strong)" stroke-width="1" />
+      ${dots}
+    </svg>
+    <div class="sw-ef-readout">
+      <span><strong data-ef-out="date">${escHtml(act.date)}</strong></span>
+      <span>EF <strong data-ef-out="val">${Number(act.efficiency_factor).toFixed(3)}</strong> &middot; PA:HR <strong data-ef-out="pahr">${escHtml(act.pa_hr_valid_pct != null ? `${act.pa_hr_valid_pct}%` : "—")}</strong> &middot; HR <strong data-ef-out="hr">${escHtml(act.avg_hr != null ? `${Math.round(act.avg_hr)} BPM` : "—")}</strong></span>
+    </div>
+  `;
 }

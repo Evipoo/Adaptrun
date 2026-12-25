@@ -93,8 +93,23 @@ function renderPlan(plan) {
 }
 
 export function renderDailyPlan(plan) {
-  renderToday(plan);
-  renderPlan(plan);
+  if (!plan || !plan.settings) return;
+  const fixedEl = document.getElementById("dpFixed");
+  const noRaceEl = document.getElementById("dpNoRace");
+  if (fixedEl) {
+    fixedEl.checked = !!plan.settings.plan_keep_two_days_fixed;
+    if (!fixedEl.dataset.dpBound) {
+      fixedEl.dataset.dpBound = "1";
+      fixedEl.addEventListener("change", e => saveSetting({ plan_keep_two_days_fixed: e.target.checked }));
+    }
+  }
+  if (noRaceEl) {
+    noRaceEl.value = plan.settings.no_race_goal || "MAINTAIN";
+    if (!noRaceEl.dataset.dpBound) {
+      noRaceEl.dataset.dpBound = "1";
+      noRaceEl.addEventListener("change", () => saveSetting({ no_race_goal: noRaceEl.value }));
+    }
+  }
 }
 
 // --- Race form -----------------------------------------------------------------------------------------------

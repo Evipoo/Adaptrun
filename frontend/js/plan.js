@@ -21,13 +21,10 @@ export function renderWeeklyConfig(wCfg) {
     ).join("");
     const isUnavail = state.currentDayConstraints[k].role === "UNAVAILABLE";
     return `
-      <div class="dow-box">
-        <strong>${lbl}</strong>
+      <div class="sw-dow-row">
+        <strong class="mono" style="font-size:12px;">${lbl.toUpperCase()}</strong>
         <select data-dow="${idx}" onchange="onDowRoleChange(${idx}, this.value)">${optsHtml}</select>
-        <label class="kpi-sub" style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-          <span>Max min</span>
-          <input type="number" id="dowMaxMin_${idx}" min="0" max="240" step="5" value="${isUnavail ? 0 : state.currentDayConstraints[k].max_duration_min}" ${isUnavail ? "disabled" : ""} style="width:74px;padding:4px 8px;min-height:30px;" onchange="onDowMaxChange(${idx}, this.value)" />
-        </label>
+        <input type="number" id="dowMaxMin_${idx}" min="0" max="240" step="5" value="${isUnavail ? 0 : state.currentDayConstraints[k].max_duration_min}" ${isUnavail ? "disabled" : ""} aria-label="${lbl} max minutes" onchange="onDowMaxChange(${idx}, this.value)" />
       </div>
     `;
   }).join("");
@@ -102,28 +99,127 @@ export function renderSchedule(list) {
   }).join("");
 }
 
+export function renderSeasonSvg(periodization, selectedIdx = 0) {
+  const el = document.getElementById("planSeasonSvg");
+  if (!el) return;
+  const weeks = (periodization && Array.isArray(periodization.weeks)) ? periodization.weeks : [];
+  if (!weeks.length) {
+    el.innerHTML = `<div class="empty-state"><strong>No season projection yet</strong>Add a race goal in 03 Race Goals to build your season curve.</div>`;
+    return;
+  }
+  const selIdx = Math.max(0, Math.min(selectedIdx, weeks.length - 1));
+  const w = 760, h = 186;
+  const padL = 36, padR = 18, phaseY = 2, phaseH = 20, topY = 38, baseY = 152;
+  const plotW = w - padL - padR;
+  const plotH = baseY - topY;
+  const vals = weeks.flatMap(wk => [Number(wk.low_km ?? wk.target_km ?? 0), Number(wk.target_km ?? 0)]);
+  const minV = Math.max(0, Math.floor((Math.min(...vals) - 8) / 10) * 10);
+  const maxV = Math.ceil((Math.max(20, ...vals) + 10) / 10) * 10;
+  const span = Math.max(10, maxV - minV);
+  const yFor = v => baseY - ((v - minV) / span) * plotH;
+  const xFor = i => weeks.length === 1 ? padL + plotW / 2 : padL + (i * plotW) / (weeks.length - 1);
+
+  const phaseRuns = [];
+  weeks.forEach((wk, i) => {
+    const ph = String(wk.phase || "BUILD").toUpperCase();
+    const prev = phaseRuns[phaseRuns.length - 1];
+    if (prev && prev.phase === ph) prev.end = i;
+    else phaseRuns.push({ phase: ph, start: i, end: i });
+  });
+  let lastPhaseLblEnd = -999;
+  const phaseStrip = phaseRuns.map((pr, idx) => {
+    const x1 = xFor(pr.start), x2 = xFor(pr.end);
+    const segW = Math.max(4, x2 - x1);
+    const midX = (x1 + x2) / 2;
+    const isRace = pr.phase.includes("RACE") && !pr.phase.includes("POST");
+    const isPeak = pr.phase.includes("PEAK");
+    const shortPh = pr.phase
+      .replace("GENERAL PREP", "BASE")
+      .replace("POST-RACE RECOVERY", "REC")
+      .replace("POST-RACE", "REC")
+      .replace("RECOVERY", "REC")
+      .replace("SPECIFIC", "SPEC")
+      .replace("TAPER", "TPR")
+      .slice(0, 7);
+    const lblHalfW = shortPh.length * 3.2 + 4;
+    const canLabel = segW >= 26 && (midX - lblHalfW) > lastPhaseLblEnd;
+    if (canLabel) lastPhaseLblEnd = midX + lblHalfW;
+    return `${idx > 0 ? `<line x1="${x1.toFixed(1)}" y1="${phaseY}" x2="${x1.toFixed(1)}" y2="${baseY}" stroke="var(--s-line-soft)" stroke-width="1" />` : ""}`
+      + `<rect x="${x1.toFixed(1)}" y="${phaseY}" width="${segW.toFixed(1)}" height="${phaseH}" fill="${isRace ? "var(--s-accent)" : isPeak ? "var(--s-long)" : "var(--s-line-soft)"}" fill-opacity="${isRace ? "0.28" : isPeak ? "0.20" : "0.55"}" />`
+      + `${canLabel ? `<text x="${midX.toFixed(1)}" y="${phaseY + 14}" text-anchor="middle" font-size="10" font-family="var(--font-mono)" font-weight="${isRace || isPeak ? "700" : "400"}" fill="${isRace ? "var(--s-accent)" : "var(--s-muted)"}">${escHtml(shortPh)}</text>` : ""}`;
+  }).join("");
+
+  const step = span > 60 ? 20 : 10;
+  const gStart = Math.ceil(minV / step) * step;
+  const guides = [];
+  for (let v = gStart; v <= maxV; v += step) {
+    if (v === minV || v === maxV) continue;
+    guides.push(`<line x1="${padL - 6}" y1="${yFor(v).toFixed(1)}" x2="${w - padR + 4}" y2="${yFor(v).toFixed(1)}" stroke="var(--s-line-soft)" stroke-width="1" />`
+      + `<text x="0" y="${(yFor(v) + 4).toFixed(1)}" font-size="10" font-family="var(--font-mono)" fill="var(--s-muted)">${v}</text>`);
+  }
+
+  const pts = weeks.map((wk, i) => {
+    const hi = Number(wk.target_km ?? 0);
+    const lo = wk.low_km != null ? Number(wk.low_km) : hi;
+    return { wk, i, x: xFor(i), lo, hi, mid: wk.low_km != null ? (lo + hi) / 2 : hi };
+  });
+  const bandTop = pts.map(p => `${p.x.toFixed(1)},${yFor(p.hi).toFixed(1)}`).join(" ");
+  const bandBot = [...pts].reverse().map(p => `${p.x.toFixed(1)},${yFor(p.lo).toFixed(1)}`).join(" ");
+  const lineSegs = pts.slice(0, -1).map((p, i) => {
+    const n = pts[i + 1];
+    const dashed = p.wk.low_km != null || n.wk.low_km != null;
+    return `<line x1="${p.x.toFixed(1)}" y1="${yFor(p.mid).toFixed(1)}" x2="${n.x.toFixed(1)}" y2="${yFor(n.mid).toFixed(1)}" stroke="var(--s-ink)" stroke-width="1.8" stroke-opacity="${dashed ? "0.78" : "1"}"${dashed ? ' stroke-dasharray="4 3"' : ""} />`;
+  }).join("");
+
+  const every = Math.max(1, Math.round(weeks.length / 7));
+  const hitHalf = Math.max(6, Math.min(18, (weeks.length > 1 ? plotW / (weeks.length - 1) : 24) / 2));
+  const dots = pts.map(p => {
+    const wk = p.wk;
+    const cy = yFor(p.mid);
+    const isSel = p.i === selIdx;
+    const isNow = p.i === 0;
+    const races = Array.isArray(wk.races) ? wk.races : [];
+    const isRaceA = races.some(r => r.priority === "A");
+    const isRaceBC = !isRaceA && races.length > 0;
+    const stroke = isRaceA || isNow ? "var(--s-accent)" : (wk.plan_mode === "recovery" ? "var(--s-done)" : "var(--s-ink)");
+    const fill = wk.low_km != null && !isRaceA && !isRaceBC ? "var(--s-bg)" : stroke;
+    const r = isRaceA ? 5.5 : (isNow ? 4.8 : (isRaceBC ? 4.2 : 3.0));
+    const showLbl = p.i === 0 || p.i === weeks.length - 1 || p.i % every === 0 || isRaceA;
+    return `<g class="wk-hit" data-season-week="${p.i}" role="button" tabindex="0" aria-label="Week ${wk.week_num} ${escHtml(wk.phase)} ${p.hi} km">
+      <rect x="${(p.x - hitHalf).toFixed(1)}" y="${topY - 6}" width="${(hitHalf * 2).toFixed(1)}" height="${baseY - topY + 6}" fill="transparent" />
+      <circle cx="${p.x.toFixed(1)}" cy="${cy.toFixed(1)}" r="12" fill="transparent" />
+      ${isSel ? `<line x1="${p.x.toFixed(1)}" y1="${topY - 6}" x2="${p.x.toFixed(1)}" y2="${baseY}" stroke="var(--s-accent)" stroke-width="1" stroke-dasharray="2 2" stroke-opacity="0.7" />` : ""}
+      ${isSel ? `<circle cx="${p.x.toFixed(1)}" cy="${cy.toFixed(1)}" r="9" fill="none" stroke="var(--s-accent)" stroke-width="1.5" />` : ""}
+      <circle cx="${p.x.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r}" fill="${fill}" stroke="${stroke}" stroke-width="1.8" />
+      ${isRaceA ? `<text x="${p.x.toFixed(1)}" y="${Math.max(14, cy - 12).toFixed(1)}" text-anchor="middle" font-size="11" font-family="var(--font-mono)" font-weight="700" fill="var(--s-accent)">A&#9733;</text>` : ""}
+      ${isRaceBC ? `<text x="${p.x.toFixed(1)}" y="${Math.max(14, cy - 10).toFixed(1)}" text-anchor="middle" font-size="10" font-family="var(--font-mono)" fill="var(--s-ink)">${escHtml(races[0].priority)}</text>` : ""}
+    </g>${showLbl ? `<text x="${p.x.toFixed(1)}" y="${h - 8}" text-anchor="middle" font-size="10" font-family="var(--font-mono)" fill="${isSel || isNow ? "var(--s-ink)" : "var(--s-muted)"}">W${wk.week_num}</text>` : ""}`;
+  }).join("");
+
+  el.innerHTML = `<svg class="sw-season-svg" viewBox="0 0 ${w} ${h}" aria-label="Season weekly volume line and dot chart">
+    ${phaseStrip}
+    ${guides.join("")}
+    <polygon points="${bandTop} ${bandBot}" fill="var(--s-band)" />
+    <line x1="${padL - 6}" y1="${baseY}" x2="${w - padR + 4}" y2="${baseY}" stroke="var(--s-line-strong)" stroke-width="1" />
+    ${lineSegs}
+    ${dots}
+  </svg>`;
+}
+
 export function inspectWeek(idx) {
   if (!state.lastPeriodization || !state.lastPeriodization.weeks.length) return;
   const w = state.lastPeriodization.weeks[idx];
   if (!w) return;
-  document.querySelectorAll(".week-tile").forEach((el, i) => el.classList.toggle("selected", i === idx));
-  const share = w.volume_multiplier != null ? ` ${Math.round(Number(w.volume_multiplier) * 100)}%` : "";
-  const modeHtml = w.plan_mode === "build" ? "" : `
-    <div class="kpi-sub" style="margin-top:6px;"><span class="badge amber">${escHtml(w.phase)}${share}</span>${w.plan_mode === "taper" ? infoTip("adaptive_taper") : ""} ${escHtml(w.plan_rationale)}</div>`;
-  const longPart = w.long_run_km ? ` | Long run <strong>${w.long_run_km} km</strong>` : "";
+  state.selectedSeasonWeekIdx = idx;
+  renderSeasonSvg(state.lastPeriodization, idx);
   const range = w.low_km != null && w.low_km !== w.target_km ? `${w.low_km}–${w.target_km}` : w.target_km;
   const readoutEl = document.getElementById("planWeekReadout");
   if (readoutEl) {
-    const rTag = w.races && w.races.length ? ` &middot; <strong style="color:var(--accent);">${escHtml(w.races[0].priority)}-RACE: ${escHtml(w.races[0].name)}</strong>` : "";
-    readoutEl.innerHTML = `<strong>WK ${w.week_num} (${escHtml(w.start_date)})</strong> &middot; ${escHtml(w.phase)} &middot; <strong>${range} KM</strong>${w.target_vert_m ? ` &middot; +${w.target_vert_m}M` : ""} &middot; ~${w.target_tss} rTSS${rTag}`;
+    const p = state.lastPeriodization;
+    const cap = p.max_weekly_run_hours && p.weekly_time_budget_km != null ? ` &middot; CAP ${p.max_weekly_run_hours}H (${p.weekly_time_budget_km} KM)` : "";
+    const rTag = w.races && w.races.length ? ` &middot; <strong style="color:var(--s-accent);">${escHtml(w.races[0].priority)}-RACE: ${escHtml(w.races[0].name)}</strong>` : "";
+    readoutEl.innerHTML = `<div><strong>WK ${w.week_num} (${escHtml(w.start_date)})</strong> &middot; <span style="font-weight:700;color:var(--s-ink-soft);">${escHtml(String(w.phase || "").toUpperCase())}</span> &middot; <strong>${range} KM</strong>${w.target_vert_m ? ` &middot; +${w.target_vert_m}M` : ""} &middot; ~${w.target_tss} rTSS${cap}${rTag}</div><div style="color:var(--s-muted);">${escHtml(w.key_sessions || w.focus || "")}</div>`;
   }
-  document.getElementById("weekDetail").innerHTML = `
-    <strong>Week ${w.week_num} (${w.start_date}) — ${escHtml(w.phase)}</strong><br/>
-    <span class="kpi-sub">Likely: <strong>${range} km</strong>${w.target_vert_m ? ` &bull; <strong>+${w.target_vert_m}m vert</strong>` : ""} | ~${w.target_tss} rTSS${infoTip("rtss")}${longPart} | Focus: ${escHtml(w.focus)}</span><br/>
-    <span style="font-size:0.82rem;color:var(--text-soft);">Key Sessions: ${escHtml(w.key_sessions)}</span>
-    ${modeHtml}
-    ${w.races.length ? `<div style="margin-top:6px;">${w.races.map(r => `<span class="badge purple">${escHtml(r.priority)}-Race: ${escHtml(r.name)} (${r.distance_km}km)</span>`).join(" ")}</div>` : ""}
-  `;
 }
 
 export function renderRacePredictions(preds) {
@@ -196,7 +292,7 @@ export function renderRaceDayProjection(proj) {
   const hasBussoProj = s85.busso_performance_index != null || s100.busso_performance_index != null;
   const fmtSignedPct = (v) => `${Number(v || 0) >= 0 ? "+" : ""}${Number(v || 0).toFixed(1)}%`;
   const bussoStripHtml = hasBussoProj ? `
-    <div class="busso-projection-strip">
+    <div class="sw-busso-strip">
       <div class="busso-proj-item">
         <div class="kpi-label">Busso Readiness (85%) ${infoTip("busso_model")}</div>
         <div class="mono"><strong>${fmtSignedPct(s85.busso_readiness_delta_pct)}</strong> <span class="kpi-sub">(p<sub>T</sub> ${Number(s85.busso_performance_index || 0).toFixed(1)}, k₂ ${Number(s85.busso_fatigue_gain_k2 || 1).toFixed(2)}×)</span></div>
@@ -214,11 +310,11 @@ export function renderRaceDayProjection(proj) {
   fitEl.className = "";
   fitEl.innerHTML = `
     <div class="kpi-sub" style="margin-bottom:10px;">Forward Coggan PMC EWMA simulation to <strong>${escHtml(proj.race_date)}</strong> (${proj.days_to_race}d)${xtNote}. Pre-taper Peak CTL &amp; Peak 4-week volume drive race-day time projections.</div>
-    <div class="grid-4" style="margin-bottom:0;">
-      <div class="card" style="margin-bottom:0;"><div class="kpi-label">Current CTL ${infoTip("ctl")} / Form ${infoTip("tsb")}</div><div class="kpi-val">${proj.current_ctl} / ${proj.current_tsb >= 0 ? "+" : ""}${proj.current_tsb}</div><div class="kpi-sub">Today's baseline fitness &amp; TSB</div></div>
-      <div class="card" style="margin-bottom:0;"><div class="kpi-label">85% Realistic Peak &rarr; Race CTL</div><div class="kpi-val">${s85.peak_ctl} &rarr; ${s85.race_day_ctl}</div><div class="kpi-sub">Build ${s85.ctl_build_delta >= 0 ? "+" : ""}${s85.ctl_build_delta} CTL &bull; Race TSB ${s85.race_day_tsb >= 0 ? "+" : ""}${s85.race_day_tsb}</div></div>
-      <div class="card" style="margin-bottom:0;"><div class="kpi-label">100% Ceiling Peak &rarr; Race CTL</div><div class="kpi-val">${s100.peak_ctl} &rarr; ${s100.race_day_ctl}</div><div class="kpi-sub">Build ${s100.ctl_build_delta >= 0 ? "+" : ""}${s100.ctl_build_delta} CTL &bull; Race ATL ${infoTip("atl")} ${s100.race_day_atl}</div></div>
-      <div class="card" style="margin-bottom:0;"><div class="kpi-label">Race-Day Taper Form (100%) ${infoTip("tsb")}</div><div class="kpi-val">${s100.race_day_tsb >= 0 ? "+" : ""}${s100.race_day_tsb} TSB</div><div class="kpi-sub"><span class="badge ${tsbCls(s100.taper_status)}">${tsbLabel(s100.taper_status)}</span></div></div>
+    <div class="sw-grid-3" style="margin-bottom:0;gap:14px;">
+      <div><div class="kpi-label">Current CTL ${infoTip("ctl")} / Form ${infoTip("tsb")}</div><div class="mono" style="font-size:20px;font-weight:800;margin:4px 0 2px;">${proj.current_ctl} / ${proj.current_tsb >= 0 ? "+" : ""}${proj.current_tsb}</div><div class="kpi-sub">Today's baseline fitness &amp; TSB</div></div>
+      <div><div class="kpi-label">85% Realistic Peak &rarr; Race CTL</div><div class="mono" style="font-size:20px;font-weight:800;margin:4px 0 2px;">${s85.peak_ctl} &rarr; ${s85.race_day_ctl}</div><div class="kpi-sub">Build ${s85.ctl_build_delta >= 0 ? "+" : ""}${s85.ctl_build_delta} CTL &bull; Race TSB ${s85.race_day_tsb >= 0 ? "+" : ""}${s85.race_day_tsb}</div></div>
+      <div><div class="kpi-label">100% Ceiling Peak &rarr; Race CTL</div><div class="mono" style="font-size:20px;font-weight:800;margin:4px 0 2px;">${s100.peak_ctl} &rarr; ${s100.race_day_ctl}</div><div class="kpi-sub">Build ${s100.ctl_build_delta >= 0 ? "+" : ""}${s100.ctl_build_delta} CTL &bull; Race ATL ${infoTip("atl")} ${s100.race_day_atl}</div></div>
+      <div><div class="kpi-label">Race-Day Taper Form (100%) ${infoTip("tsb")}</div><div class="mono" style="font-size:20px;font-weight:800;margin:4px 0 2px;">${s100.race_day_tsb >= 0 ? "+" : ""}${s100.race_day_tsb} TSB</div><div class="kpi-sub"><span class="badge ${tsbCls(s100.taper_status)}">${tsbLabel(s100.taper_status)}</span></div></div>
     </div>
     ${bussoStripHtml}
   `;
@@ -267,7 +363,7 @@ export function renderRacePacingPlan(plan, splitBand = null) {
     : "";
   const fp = plan.fueling_plan || null;
   const fuelingHtml = fp ? `
-    <div class="fueling-box">
+    <div style="border-top:1px solid var(--s-line);padding-top:14px;margin-top:14px;">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
         <strong>Race-Day Fueling &amp; Hydration Plan (${fp.est_duration_hr}h est.)</strong>
         <span class="badge ${fp.heat_adjusted ? "amber" : "green"}">${fp.heat_adjusted ? `Heat-Adjusted (${fp.weather_temp_c}°C)` : "Standard Climate"}</span>
@@ -289,7 +385,7 @@ export function renderRacePacingPlan(plan, splitBand = null) {
     : `<div class="kpi-sub" style="margin:4px 0 8px;">Using course-profile splits (${escHtml(plan.course_profile)}). Upload the race <code>.gpx</code> file for true elevation-adjusted km-by-km GAP splits.</div>`;
 
   const splitBandHtml = splits.length ? `
-    <div class="split-band-box">
+    <div style="border-top:1px solid var(--s-line);padding-top:14px;margin-top:14px;">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
         <strong>Race Pace &amp; Fueling Split Band <span class="badge ${hasGpx ? "green" : "blue"}">${hasGpx ? "GPX GAP Splits" : "Course-Profile Splits"}</span></strong>
         <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
@@ -327,11 +423,11 @@ export function renderRacePacingPlan(plan, splitBand = null) {
       <div><strong>${escHtml(plan.race_name)}</strong> (${escHtml(plan.race_date)})${elevPart} &mdash; <span class="kpi-sub">${escHtml(plan.strategy_label)}</span></div>
       <span class="badge green">${escHtml(mc.category || "Target")}: ${escHtml(mc.projected_band || plan.predicted_time)}</span>
     </div>
-    <div class="grid-4" style="margin-bottom:12px;">
-      <div class="card" style="margin-bottom:0;"><div class="kpi-label">Projected Finish</div><div class="kpi-val mono">${escHtml(plan.predicted_time)}</div><div class="kpi-sub mono">Avg ${escHtml(plan.avg_pace_fmt)}</div></div>
-      <div class="card" style="margin-bottom:0;"><div class="kpi-label">First Half Target</div><div class="kpi-val mono">${escHtml(plan.first_half.target_pace_fmt)}</div><div class="kpi-sub">HR Ceiling &le; ${plan.first_half.hr_ceiling_bpm} bpm</div></div>
-      <div class="card" style="margin-bottom:0;"><div class="kpi-label">Second Half Target</div><div class="kpi-val mono">${escHtml(plan.second_half.target_pace_fmt)}</div><div class="kpi-sub">HR Ceiling &le; ${plan.second_half.hr_ceiling_bpm} bpm</div></div>
-      <div class="card" style="margin-bottom:0;"><div class="kpi-label">${escHtml(mc.category || "Medal / Seeding")}</div><div class="kpi-val" style="font-size:1.15rem;">${escHtml(mc.projected_band || "-")}</div><div class="kpi-sub">${nextBandPart}${seedingPart}</div></div>
+    <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;border-top:1px solid var(--s-line);border-bottom:1px solid var(--s-line);padding:14px 0;margin-bottom:14px;">
+      <div><div class="kpi-label">Projected Finish</div><div class="mono" style="font-size:22px;font-weight:800;margin:4px 0 2px;">${escHtml(plan.predicted_time)}</div><div class="kpi-sub mono">Avg ${escHtml(plan.avg_pace_fmt)}</div></div>
+      <div><div class="kpi-label">First Half Target</div><div class="mono" style="font-size:22px;font-weight:800;margin:4px 0 2px;">${escHtml(plan.first_half.target_pace_fmt)}</div><div class="kpi-sub">HR Ceiling &le; ${plan.first_half.hr_ceiling_bpm} bpm</div></div>
+      <div><div class="kpi-label">Second Half Target</div><div class="mono" style="font-size:22px;font-weight:800;margin:4px 0 2px;">${escHtml(plan.second_half.target_pace_fmt)}</div><div class="kpi-sub">HR Ceiling &le; ${plan.second_half.hr_ceiling_bpm} bpm</div></div>
+      <div><div class="kpi-label">${escHtml(mc.category || "Medal / Seeding")}</div><div class="mono" style="font-size:16px;font-weight:700;margin:6px 0 2px;">${escHtml(mc.projected_band || "-")}</div><div class="kpi-sub">${nextBandPart}${seedingPart}</div></div>
     </div>
     <ul class="trigger-list" style="margin-bottom:0;">${(plan.execution_cues || []).map(c => `<li>${escHtml(c)}</li>`).join("")}</ul>
     ${haWarnHtml}

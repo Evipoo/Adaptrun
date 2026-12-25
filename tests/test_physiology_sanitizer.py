@@ -505,7 +505,7 @@ def test_v45_rolling_deque_strength_baseline_and_ui_xss_helpers():
         html = f.read()
     assert "function escHtml(" in js
     assert "function debouncedRunSimulation(" in js
-    assert 'id="todayWeekProgress"' in html and 'id="dynamicBaselinesBox"' in html
+    assert 'id="todaySpecMatrix"' in html and 'id="dynamicBaselinesBox"' in html
     tab_buttons = re.findall(r'class="tab-btn[^"]*"\s+data-tab="([^"]+)"', html)
     assert tab_buttons == ["today", "calendar", "plan", "mobility", "lab", "system"]
 
@@ -611,7 +611,7 @@ def test_v511_gap_dismissal_no_data_and_updater_chmod():
             if fn.endswith(".js"):
                 js_parts2.append(open(os.path.join(js_dir2, fn), "r", encoding="utf-8").read())
     fe_js = "\n".join(js_parts2)
-    assert 'value="NO_DATA"' in fe_html
+    assert 'NO_DATA' in fe_js
     assert "function dismissGap(" in fe_js and "function dismissAllGaps(" in fe_js
 
 

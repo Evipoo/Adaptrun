@@ -266,13 +266,22 @@ def test_block_week_tap_drills_in(page_at):
 # ---------------------------------------------------------------- Header & desktop
 
 def test_header_chips_visible_without_horizontal_scroll(page_at):
-    pg = page_at(MOBILE)
-    pg.wait_for_function("!document.getElementById('phaseBadge').textContent.includes('Loading')")
-    for chip in ("#phaseBadge", "#gapBadge", "#schedBadge"):
+    pg = page_at(MOBILE, service_workers="block")
+
+    def inject_gap(route):
+        resp = route.fetch()
+        body = resp.json()
+        body["gaps"] = [{"date": "2026-01-01", "reason": "test gap"}]
+        route.fulfill(response=resp, json=body)
+
+    pg.route(lambda url: "/api/dashboard" in url, inject_gap)
+    pg.reload()
+    pg.wait_for_function("!document.getElementById('phaseBadge').textContent.includes('LOADING')")
+    for chip in ("#phaseBadge", "#gapBadge"):
         box = pg.locator(chip).bounding_box()
         assert box is not None and box["x"] >= 0 and box["x"] + box["width"] <= MOBILE["width"], (chip, box)
-    status = pg.evaluate("(() => { const el = document.querySelector('.topbar-status'); return [el.scrollWidth, el.clientWidth]; })()")
-    assert status[0] <= status[1]
+    topbar = pg.evaluate("(() => { const el = document.querySelector('.sw-topbar'); return [el.scrollWidth, el.clientWidth]; })()")
+    assert topbar[0] <= topbar[1]
     assert pg.evaluate("document.documentElement.scrollWidth") <= MOBILE["width"]
     pg.click("#gapBadge")
     assert pg.locator("#system").is_visible()
@@ -282,8 +291,10 @@ def test_desktop_keeps_grid_and_projection_cards(page_at):
     pg = page_at(DESKTOP)
     pg.click('.tab-btn[data-tab="calendar"]')
     pg.wait_for_selector("#calendarBoard .cal-day-card")
-    assert pg.locator("#calendarBoard .cal-header-row").is_visible()
-    assert pg.locator("#calSummaryGrid > .card").count() == 4
+    assert pg.locator("#calendarBoard .lc-week-sheet .lc-7col").first.is_visible()
+    assert pg.locator("#calSummaryGrid > div").count() == 4
+    assert not pg.locator("#swapDateA").is_visible()
+    pg.click('[data-toggle-cal-drawer="swap"]')
     assert pg.locator("#swapDateA").is_visible()
     assert not pg.locator("[data-calmode='rolling']").is_visible()
     assert pg.locator("#calendarBoard .cal-row").count() == 0
@@ -301,5 +312,5 @@ def test_resize_across_breakpoint_switches_without_reload(page_at):
 
     pg.set_viewport_size(DESKTOP)
     pg.wait_for_selector("#calendarBoard .cal-day-card")
-    assert pg.locator("#calSummaryGrid > .card").count() == 4
+    assert pg.locator("#calSummaryGrid > div").count() == 4
     assert pg.evaluate("window.__noReload === true")

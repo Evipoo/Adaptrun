@@ -243,39 +243,37 @@ function renderTimerCard() {
   const voiceSupported = typeof window !== "undefined" && ("speechSynthesis" in window);
 
   el.innerHTML = `
-    <div class="mobility-timer-layout">
-      <div class="mobility-timer-clock-col" aria-label="Guided countdown timer">
-        <div class="mobility-clock">${fmtClock(timer.remainingSec)}</div>
-        <div class="breathing-cue">${timer.paused ? "PAUSED" : (timer.inTransition ? escHtml(timer.transitionLabel.toUpperCase()) : "INHALE &middot; EXHALE")}</div>
-      </div>
-      <div style="flex:1 1 320px;min-width:0;">
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:5px;">
-          <span class="badge green">Step ${timer.segIdx + 1} / ${timer.segments.length}</span>
-          <span class="badge purple">${escHtml(seg.side)}</span>
-          <span class="badge blue">${escHtml(seg.stretch.target_area)}</span>
-          ${timer.inTransition ? `<span class="badge amber">${escHtml(timer.transitionLabel)}</span>` : ""}
-          ${disp.isAlt ? `<span class="badge amber">Alternative Active</span>` : ""}
+    <div style="display:flex;flex-direction:column;gap:14px;">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;">
+        <div>
+          <div class="sw-kicker">${String(timer.segIdx + 1).padStart(2, "0")} / ${String(timer.segments.length).padStart(2, "0")} &middot; ${escHtml(seg.stretch.target_area)} &middot; ${escHtml(seg.side)}${timer.inTransition ? ` &middot; ${escHtml(timer.transitionLabel)}` : ""}</div>
+          <h2 style="font-size:${timer.fullscreen ? "32px" : "22px"};font-weight:800;text-transform:uppercase;letter-spacing:-0.015em;margin:3px 0 0;">${escHtml(disp.name)}</h2>
         </div>
-        <h3 style="margin:2px 0 6px;font-size:1.35rem;letter-spacing:-0.02em;">${escHtml(disp.name)}</h3>
-        <div class="mobility-progress-track"><div class="mobility-progress-fill" style="width:${pct.toFixed(1)}%;"></div></div>
-        <p class="stretch-cue" style="margin-bottom:12px;">${escHtml(disp.cue)}</p>
-        <div class="mobility-actions">
-          <button type="button" class="hero-cta" onclick="toggleMobilityTimerPause()">${timer.paused ? "Resume" : "Pause"}</button>
-          <button type="button" class="secondary sm" onclick="stepMobilityTimer(-1)">Prev</button>
-          <button type="button" class="secondary sm" onclick="stepMobilityTimer(1)">${timer.inTransition ? "Skip Wait" : "Next"}</button>
-          ${seg.stretch.alternative ? `<button type="button" class="secondary sm" onclick="toggleStretchAlt('${escHtml(seg.stretch.id)}')">${disp.isAlt ? "Use Primary" : "Swap Alt"}</button>` : ""}
-          <button type="button" class="secondary sm" onclick="toggleMobilityFullscreen()">${timer.fullscreen ? "Exit Fullscreen" : "Focus Fullscreen"}</button>
+        ${seg.stretch.alternative ? `<button type="button" class="sw-text-act" onclick="toggleStretchAlt('${escHtml(seg.stretch.id)}')">${disp.isAlt ? "Use Primary &harr;" : "Use Alt &harr;"}</button>` : ""}
+      </div>
+      <div class="stage-pose-split">
+        <div style="min-width:${timer.fullscreen ? "220px" : "180px"};">
+          <div class="mobility-clock">${fmtClock(timer.remainingSec)}</div>
+          <div class="timer-track"><div class="timer-fill" style="width:${pct.toFixed(1)}%;"></div></div>
+        </div>
+        <div style="border-left:1px solid var(--s-line);padding-left:20px;display:flex;flex-direction:column;gap:6px;">
+          <div style="font-size:${timer.fullscreen ? "17px" : "14px"};color:var(--s-ink);line-height:1.5;">${escHtml(disp.cue)}</div>
+          <div class="mono" style="font-size:11px;color:var(--s-muted);">${timer.paused ? "PAUSED" : "HOLD & BREATHE"} &middot; UP NEXT: ${nextSeg ? `${escHtml(nextDisp.name)} (${escHtml(nextSeg.side)}, ${nextSeg.totalSec}s)` : "Routine Complete"}</div>
+        </div>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding-top:10px;border-top:1px solid var(--s-line);">
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          <button type="button" class="sw-cta" onclick="toggleMobilityTimerPause()">${timer.paused ? "Resume" : "Pause"}</button>
+          <button type="button" class="sw-btn-line" onclick="stepMobilityTimer(-1)">&larr; Prev</button>
+          <button type="button" class="sw-btn-line" onclick="stepMobilityTimer(1)">${timer.inTransition ? "Skip Wait" : "Next &rarr;"}</button>
+          <button type="button" class="sw-btn-line" onclick="toggleMobilityFullscreen()">${timer.fullscreen ? "Exit Focus" : "Focus Fullscreen"}</button>
           <button type="button" class="danger sm" onclick="stopMobilityTimer()">Stop</button>
         </div>
-        <div class="mobility-timer-upnext">
-          <span><strong>Up Next:</strong> ${nextSeg ? `${escHtml(nextDisp.name)} (${escHtml(nextSeg.side)}, ${nextSeg.totalSec}s)` : "Routine Complete"}</span>
-        </div>
-        <div class="mobility-timer-prefs">
-          <button type="button" class="secondary sm" onclick="toggleMobilitySound()">Chime: ${timer.soundEnabled ? "ON" : "OFF"}</button>
-          ${voiceSupported ? `<button type="button" class="secondary sm" onclick="toggleMobilityVoice()">Voice: ${timer.voiceEnabled ? "ON" : "OFF"}</button>` : ""}
-          <button type="button" class="secondary sm" onclick="cycleMobilityTransition()">Transition: ${timer.transitionSec}s</button>
-          <button type="button" class="secondary sm" onclick="cycleMobilityHoldScale()">Hold: ${timer.holdScale}×</button>
-          <span class="mobility-kbd-hint">Keys: Space pause · ←/→ step · F fullscreen · Esc exit</span>
+        <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
+          <button type="button" class="sw-text-act" onclick="toggleMobilitySound()">Chime ${timer.soundEnabled ? "ON" : "OFF"}</button>
+          ${voiceSupported ? `<button type="button" class="sw-text-act" onclick="toggleMobilityVoice()">Voice ${timer.voiceEnabled ? "ON" : "OFF"}</button>` : ""}
+          <button type="button" class="sw-text-act" onclick="cycleMobilityTransition()">Wait ${timer.transitionSec}s</button>
+          <button type="button" class="sw-text-act" onclick="cycleMobilityHoldScale()">Hold ${timer.holdScale}&times;</button>
         </div>
       </div>
     </div>
@@ -492,18 +490,12 @@ function renderStreakStripHtml(streak) {
   const cells = [];
   for (let offset = -13; offset <= 0; offset += 1) {
     const iso = localIsoDate(offset);
-    const dayNum = iso.slice(8, 10);
     const done = recentSet.has(iso);
     const isToday = offset === 0;
-    const cls = ["streak-day-cell", done ? "done" : "", isToday ? "today" : ""].filter(Boolean).join(" ");
-    cells.push(`<span class="${cls}" title="${iso}${done ? " — completed" : ""}">${done ? "✓" : dayNum}</span>`);
+    const cls = ["streak-sq", "streak-day-cell", done ? "done" : "", isToday ? "today" : ""].filter(Boolean).join(" ");
+    cells.push(`<div class="${cls}" title="${iso}${done ? " — completed" : ""}"></div>`);
   }
-  return `
-    <div class="mobility-streak-strip" aria-label="14-day mobility completion history">
-      <span class="kpi-sub" style="margin-right:4px;">14d:</span>
-      ${cells.join("")}
-    </div>
-  `;
+  return `<div class="streak-strip" aria-label="14-day mobility completion history">${cells.join("")}</div>`;
 }
 
 function recomputePlanTotals(plan) {
@@ -604,13 +596,13 @@ function renderLibraryPicker() {
         <button type="button" class="secondary sm" onclick="closeMobilityLibraryPicker()">Close</button>
       </div>
     </div>
-    <div class="mobility-library-grid">
+    <div class="picker-grid">
       ${filtered.map(it => {
         const inPlan = activeIds.has(it.id);
         const isAlt = !!(it.alternative && activeAltStretchIds.has(it.id));
         const name = isAlt ? it.alternative.name : it.name;
         return `
-          <div class="mobility-lib-item">
+          <div class="picker-item">
             <div style="font-weight:700;color:var(--cream);font-size:0.86rem;line-height:1.25;">${escHtml(name)}</div>
             <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
               <span class="badge green">${escHtml(it.target_area)}</span>
@@ -650,23 +642,28 @@ export function renderMobility(plan) {
   const streak = plan.streak || {};
   const doneToday = !!streak.completed_today;
   const sumEl = document.getElementById("mobilityHeaderSummary");
+  const topDoneBtn = document.getElementById("mobilityCompleteTopBtn");
+  if (topDoneBtn) {
+    topDoneBtn.textContent = doneToday ? "Routine Done ✓" : "Mark Complete";
+    topDoneBtn.classList.toggle("active", doneToday);
+    topDoneBtn.onclick = () => toggleMobilityCompletedToday();
+  }
   if (sumEl) {
     sumEl.innerHTML = `
-      <div style="flex:1 1 380px;">
-        <div style="font-size:1.05rem;font-weight:800;color:var(--cream);margin-bottom:4px;">${escHtml(plan.focus_title || "Daily Running Stretches")}</div>
-        <div class="kpi-sub" style="margin-bottom:6px;">${escHtml(plan.rationale || "")}</div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-          <span class="badge blue">Context: ${escHtml(plan.workout_context || "DAILY")}</span>
-          <span class="badge purple">Streak: ${streak.streak_days ?? 0}d</span>
-          <span class="badge green">Last 7d: ${streak.completed_last_7d ?? 0}/7</span>
-          <span class="kpi-sub">${escHtml(plan.safety_note || "")}</span>
-        </div>
-        ${renderStreakStripHtml(streak)}
+      <div>
+        <div class="sw-kicker">TAILORED TO: <span id="mobilityFocusBadge">${escHtml(plan.focus_badge || "DAILY")} &middot; ~${plan.estimated_total_min ?? plan.target_minutes}M</span></div>
+        <div style="font-size:20px;font-weight:800;text-transform:uppercase;margin:2px 0;">${escHtml(plan.focus_title || "Daily Running Stretches")}</div>
+        <div style="font-size:13px;color:var(--s-muted);">${escHtml(plan.rationale || "")}</div>
       </div>
-      <div class="mobility-actions">
-        <button type="button" class="hero-cta" onclick="startMobilityTimer(0)">Start Guided Session (~${plan.estimated_total_min ?? 8}m)</button>
-        <button type="button" class="secondary" onclick="openMobilityLibraryPicker(null)">+ Add Stretch</button>
-        <button type="button" class="${doneToday ? "secondary active" : "secondary"}" onclick="toggleMobilityCompletedToday()">${doneToday ? "✓ Completed Today" : "Mark Today Complete"}</button>
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:18px;">
+        <div style="width:170px;">
+          <div style="display:flex;justify-content:space-between;font-size:11px;" class="mono">
+            <span style="color:var(--s-muted);">14-DAY STREAK</span>
+            <strong style="color:${doneToday ? "var(--s-done)" : "var(--s-ink)"};">${streak.completed_last_14d ?? streak.completed_last_7d ?? 0}/14</strong>
+          </div>
+          ${renderStreakStripHtml(streak)}
+        </div>
+        <button type="button" class="sw-cta" onclick="startMobilityTimer(0)">Start Guided Session &#9654;</button>
       </div>
     `;
   }
@@ -712,32 +709,22 @@ export function renderMobility(plan) {
       </details>
     ` : "";
     return `
-      <div class="${cls}" data-stretch-idx="${idx}" data-stretch-id="${escHtml(st.id)}">
-        <div>
-          <div class="stretch-card-head">
-            <label class="stretch-check-label">
-              <input type="checkbox" data-stretch-check="${escHtml(st.id)}" ${isChecked ? "checked" : ""} onchange="toggleStretchCheck('${escHtml(st.id)}')" />
-              <span>${idx + 1}. ${escHtml(disp.name)}</span>
-            </label>
-            <span class="badge blue mono" style="white-space:nowrap;">${escHtml(formatStretchDurationLabel(st))} &middot; ${st.bilateral ? "L/R" : "HOLD"}</span>
-          </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;margin:7px 0 8px;">
-            <span class="badge green">${escHtml(st.target_area)}</span>
-            ${disp.isAlt ? `<span class="badge purple">Alternative</span>` : ""}
-            ${st.priority ? `<span class="badge amber">Niggle Priority</span>` : ""}
-          </div>
-          <p class="stretch-cue">${escHtml(disp.cue)}</p>
+      <div class="lc-spec-card ${cls}" data-stretch-idx="${idx}" data-stretch-id="${escHtml(st.id)}">
+        <div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline;">
+          <span class="mono" style="font-size:11px;color:var(--s-muted);">${String(idx + 1).padStart(2, "0")} &middot; ${escHtml(String(st.target_area || "").toUpperCase())}${disp.isAlt ? " &middot; ALT" : ""}${st.priority ? " &middot; PRIORITY" : ""}</span>
+          <span class="mono" style="font-size:11px;font-weight:700;color:var(--s-ink);white-space:nowrap;">${escHtml(formatStretchDurationLabel(st))} &middot; ${st.bilateral ? "L/R" : "HOLD"}</span>
         </div>
-        <div>
-          <div class="stretch-why"><strong>Why today:</strong> ${escHtml(st.why)}</div>
-          ${altHtml}
-          <div class="stretch-card-footer-actions">
-            <div style="display:flex;gap:6px;">
-              <button type="button" class="secondary sm" onclick="openMobilityLibraryPicker(${idx})">Swap</button>
-              <button type="button" class="secondary sm" onclick="removeStretchFromSession(${idx})" aria-label="Remove ${escHtml(disp.name)} from session">Remove</button>
-            </div>
-            <button type="button" class="secondary sm" onclick="startMobilityTimer(${idx})">Start Here</button>
-          </div>
+        <label class="stretch-check-label">
+          <input type="checkbox" data-stretch-check="${escHtml(st.id)}" ${isChecked ? "checked" : ""} onchange="toggleStretchCheck('${escHtml(st.id)}')" />
+          <span>${escHtml(disp.name)}</span>
+        </label>
+        <div style="font-size:13px;color:var(--s-ink-soft);line-height:1.48;">${escHtml(disp.cue)}</div>
+        <div style="font-size:12px;color:var(--s-muted);">Why: ${escHtml(st.why)}</div>
+        ${altHtml}
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:14px;padding-top:6px;margin-top:auto;">
+          <button type="button" class="sw-text-act" onclick="startMobilityTimer(${idx})">Time This &#9654;</button>
+          <button type="button" class="sw-text-act" onclick="openMobilityLibraryPicker(${idx})">Swap</button>
+          <button type="button" class="sw-text-act" onclick="removeStretchFromSession(${idx})" aria-label="Remove ${escHtml(disp.name)} from session">Remove</button>
         </div>
       </div>
     `;
@@ -874,20 +861,20 @@ export function renderStrengthPrehab(plan) {
 
   const doneToday = !!plan.completed_today;
   const sumEl = document.getElementById("mobilityHeaderSummary");
+  const topDoneBtn = document.getElementById("mobilityCompleteTopBtn");
+  if (topDoneBtn) {
+    topDoneBtn.textContent = doneToday ? "Strength Done ✓" : "Mark Complete";
+    topDoneBtn.classList.toggle("active", doneToday);
+    topDoneBtn.onclick = () => toggleStrengthCompletedToday();
+  }
   if (sumEl) {
     sumEl.innerHTML = `
-      <div style="flex:1 1 380px;">
-        <div style="font-size:1.05rem;font-weight:800;color:var(--cream);margin-bottom:4px;">${escHtml(plan.phase_label)} (~${plan.estimated_minutes}m)</div>
-        <div class="kpi-sub" style="margin-bottom:6px;">${escHtml(plan.timing_note)}</div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-          <span class="badge blue">Phase: ${escHtml(plan.macrocycle_phase || "Build")}</span>
-          <span class="badge purple">Recommended Days: ${escHtml((plan.recommended_days || []).join(", ") || "Paused")}</span>
-          <span class="badge ${plan.lift_safe_today ? "green" : "amber"}">${plan.lift_safe_today ? "Safe to Lift Today" : "Keep Legs Fresh Today"}</span>
-        </div>
+      <div>
+        <div class="sw-kicker">TAILORED TO: <span id="mobilityFocusBadge">STRENGTH &middot; ${plan.completed_this_week ?? 0}/${plan.target_sessions_per_week ?? 2} THIS WK</span></div>
+        <div style="font-size:20px;font-weight:800;text-transform:uppercase;margin:2px 0;">${escHtml(plan.phase_label)} (~${plan.estimated_minutes}m)</div>
+        <div style="font-size:13px;color:var(--s-muted);">${escHtml(plan.timing_note)}</div>
       </div>
-      <div class="mobility-actions">
-        <button type="button" class="${doneToday ? "secondary active" : "hero-cta"}" onclick="toggleStrengthCompletedToday()">${doneToday ? "✓ Logged Strength Today" : "Mark Strength Done Today"}</button>
-      </div>
+      <button type="button" class="sw-cta" onclick="toggleStrengthCompletedToday()">${doneToday ? "Logged Strength ✓" : "Mark Strength Done"}</button>
     `;
   }
 
@@ -906,19 +893,15 @@ export function renderStrengthPrehab(plan) {
       );
     }
     return `
-      <div class="stretch-card ${allSetsDone ? "checked" : ""}" data-strength-id="${escHtml(ex.id)}">
-        <div>
-          <div class="stretch-card-head">
-            <strong style="color:var(--cream);font-size:0.96rem;">${idx + 1}. ${escHtml(ex.name)}</strong>
-            <span class="badge purple mono" style="white-space:nowrap;">${escHtml(ex.prescription)} &middot; STRENGTH</span>
-          </div>
-          <div style="margin:7px 0 6px;"><span class="badge green">${escHtml(ex.target_area)}</span></div>
-          <div class="strength-sets-row" role="group" aria-label="Set tracker for ${escHtml(ex.name)}">
-            ${pills.join("")}
-          </div>
-          <p class="stretch-cue">${escHtml(ex.cue)}</p>
+      <div class="lc-spec-card stretch-card ${allSetsDone ? "checked" : ""}" data-strength-id="${escHtml(ex.id)}">
+        <div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline;">
+          <span class="mono" style="font-size:11px;color:var(--s-muted);">${String(idx + 1).padStart(2, "0")} &middot; ${escHtml(String(ex.target_area || "").toUpperCase())}</span>
+          <span class="mono" style="font-size:11px;font-weight:700;color:var(--s-ink);">${escHtml(ex.prescription)}</span>
         </div>
-        <div class="stretch-why"><strong>Runner benefit:</strong> ${escHtml(ex.benefit)}</div>
+        <div style="font-size:16px;font-weight:700;color:var(--s-ink);">${escHtml(ex.name)}</div>
+        <div style="font-size:13px;color:var(--s-ink-soft);line-height:1.48;">${escHtml(ex.cue)}</div>
+        <div class="set-row" role="group" aria-label="Set tracker for ${escHtml(ex.name)}">${pills.join("")}</div>
+        <div style="font-size:12px;color:var(--s-muted);margin-top:auto;">Why: ${escHtml(ex.benefit)}</div>
       </div>
     `;
   }).join("");

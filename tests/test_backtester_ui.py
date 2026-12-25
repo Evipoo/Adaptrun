@@ -270,18 +270,18 @@ def test_v551_morning_first_ux_wcag_contrast_and_chart_clarity():
 
     # 1. Required Milestone 3 DOM IDs, controls & CSS tokens
     assert 'id="btRhrZ"' in html
-    assert 'id="efChart"' in html
-    assert 'class="session-options"' in html
+    assert 'id="efSvgSection"' in html
+    assert 'id="todayInspector"' in html
     assert 'id="overrideActivePill"' in html
     assert 'id="modalitySelect"' in html and 'id="plannedSelect"' in html
     assert 'id="icuId"' not in html and 'id="icuKey"' not in html
     assert 'data-viewport="90"' in html
-    assert 'id="macroPhaseLegend"' in html
+    assert 'id="planSeasonSvg"' in html
     assert 'height="110"' not in html and 'height="80"' not in html
 
     # 2. CSS WCAG AA tokens & chart heights
     assert "--text-soft:" in css
-    assert ".session-options" in css
+    assert ".sw-row1" in css
     assert "tabular-nums" in css
     assert "#151c17" in css
 
@@ -291,11 +291,11 @@ def test_v551_morning_first_ux_wcag_contrast_and_chart_clarity():
     assert "function restoreRtrGate(" in js
     assert "maintainAspectRatio: false" in js
     assert 'Pa:Hr: ${l.pa_hr_valid_pct ?? "Gated"}%' not in js
-    assert 'Pa:Hr${infoTip("pahr")}: ${pahrDisplay}' in js
+    assert 'Pa:Hr ${infoTip("pahr")}' in js
     assert "window.confirm(" in js
     assert "has_only_seed_data" in js
     assert "rhr_z_alert" in js
-    assert "loss_acwr" in js and "vert_7d_m" in js and "loss_7d_m" in js
+    assert "loss_acwr" in js and "sys_acwr" in js and "mech_acwr" in js and "vol_7d_km" in js
     assert "adaptrun-v5." in sw
 
     # 4. Sandbox isolation: runSimulation() must not overwrite global Plan & Races schedule
@@ -318,8 +318,8 @@ def test_v560_race_pacing_qualifier_backup_and_shoe_ui_wiring():
     with open(os.path.join(base_dir, "frontend", "sw.js"), "r", encoding="utf-8") as f:
         sw = f.read()
 
-    # Race Pacing card, Qualifier checkbox, Shoe settings + table, Rolling backup controls, SW v5.x
-    assert 'id="racePacingCard"' in html and 'id="racePacingContent"' in html
+    # Race Pacing content, Qualifier checkbox, Shoe settings + table, Rolling backup controls, SW v5.x
+    assert 'id="racePacingContent"' in html
     assert 'id="raceIsQualifier"' in html
     assert 'id="sysShoeAlerts"' in html and 'id="sysShoeAlertKm"' in html
     assert 'id="shoeMileageTable"' in html
@@ -348,8 +348,8 @@ def test_v562_race_day_fitness_and_times_ui_wiring():
     with open(os.path.join(base_dir, "frontend", "sw.js"), "r", encoding="utf-8") as f:
         sw = f.read()
 
-    assert 'id="raceDayFitnessCard"' in html and 'id="raceDayFitnessContent"' in html
-    assert 'id="raceDayTimesCard"' in html and 'id="raceDayTimesTable"' in html
+    assert 'id="raceDayFitnessContent"' in html
+    assert 'id="raceDayTimesTable"' in html
     assert "function renderRaceDayProjection(" in js
     assert "race_day_projection" in js and "realistic_85" in js and "ceiling_100" in js
     assert "adaptrun-v5." in sw
@@ -376,7 +376,6 @@ def test_v564_completed_today_ui_wiring():
         sw = f.read()
 
     assert 'ad.status === "COMPLETED_TODAY"' in js
-    assert "View Morning Prescription" in js
     assert 'd.workout_type === "COMPLETED_RUN"' in js
     assert "adaptrun-v5." in sw
 

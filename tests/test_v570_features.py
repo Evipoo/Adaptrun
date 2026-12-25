@@ -247,9 +247,9 @@ def test_v570_frontend_modular_self_hosted_chartjs_and_wiring():
         assert f"/static/js/{mod}" in sw
 
     # New v5.7.0 UI elements & CSS
-    for dom_id in ("indoorTreadmillToggle", "onboardingBanner", "lastExecutionStrip", "rpeDrawer", "stateTagDrawer", "swapDateA", "swapDateB", "sysWebhookUrl", "backupSnapshotsTable"):
+    for dom_id in ("indoorTreadmillToggle", "onboardingBanner", "todaySpecMatrix", "rpeDrawer", "stateTagDrawer", "swapDateA", "swapDateB", "sysWebhookUrl", "backupSnapshotsTable"):
         assert f'id="{dom_id}"' in html, f"Missing DOM id {dom_id}"
-    assert ".step-bar" in css and ".fueling-grid" in css and ".toast-stack" in css and "env(safe-area-inset-bottom" in css
+    assert ".sw-seg-svg" in css and ".fueling-grid" in css and ".toast-stack" in css and "env(safe-area-inset-bottom" in css
 
     # Verify every inline onclick/onchange handler in index.html is bound on window in app.js
     m_win = re.search(r"Object\.assign\(window,\s*\{(.*?)\}\);", app_js, re.S)
@@ -330,5 +330,5 @@ def test_v571_mobility_tab_ui_wiring():
         sw = f.read()
     assert 'data-tab="mobility"' in html
     assert 'id="mobility"' in html and 'id="mobilityTimerCard"' in html and 'id="mobilityCardsGrid"' in html
-    assert ".mobility-grid" in css and ".mobility-clock" in css
+    assert ".lc-spec-grid" in css and ".mobility-clock" in css
     assert "/static/js/mobility.js" in sw and "adaptrun-v5." in sw

@@ -141,7 +141,7 @@ def test_v590_version_and_frontend_wiring():
     lab_js = open(os.path.join(fe, "js", "lab.js"), encoding="utf-8").read()
     assert "adaptrun-v5." in sw
     assert "v5." in html
-    assert "Heat-Adjusted EF" in charts_js
+    assert "sw-ef-svg" in charts_js
     assert "heat_adj_ef" in lab_js
 
 

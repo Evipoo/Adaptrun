@@ -136,9 +136,11 @@ def test_frontend_exposes_weekly_time_ceiling_setting_and_plan_indicator():
     sys_js = (root / "frontend" / "js" / "system.js").read_text(encoding="utf-8")
     app_js = (root / "frontend" / "app.js").read_text(encoding="utf-8")
 
+    plan_js = (root / "frontend" / "js" / "plan.js").read_text(encoding="utf-8")
+
     assert 'id="sysMaxWeeklyRunHours"' in html
-    assert "Leave blank to disable" in html
+    assert "Unset (use daily caps only)" in html
     assert "max_weekly_run_hours" in sys_js
     assert "clear_max_weekly_run_hours" in sys_js
     assert "sysMaxWeeklyRunHours" in app_js
-    assert "weekly_time_budget_km" in app_js
+    assert "weekly_time_budget_km" in plan_js

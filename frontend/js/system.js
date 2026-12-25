@@ -9,7 +9,7 @@ export function renderShoeMileage(shoes) {
     return;
   }
   tbl.innerHTML = `
-    <tr><th>Shoe / Gear</th><th>Rotation Role</th><th>Distance</th><th>Midsole Wear</th><th>Runs</th><th>Last Used</th></tr>
+    <tr><th>Shoe / Gear</th><th>Role</th><th>Logged</th><th>Wear</th><th>Status</th><th>Runs</th></tr>
     ${shoes.map(s => {
       const stBadge = s.needs_replacement
         ? `<span class="badge amber">Check / Retire (${s.pct_used}%)</span>`
@@ -18,7 +18,7 @@ export function renderShoeMileage(shoes) {
       const opts = SHOE_ROLE_OPTIONS.map(([val, lbl]) =>
         `<option value="${val}" ${val === curRole ? "selected" : ""}>${lbl}</option>`
       ).join("");
-      return `<tr><td><strong>${escHtml(s.name)}</strong></td><td><select class="sm" data-shoe-role-id="${escHtml(s.gear_id)}" style="min-height:30px;padding:3px 8px;font-size:0.78rem;">${opts}</select></td><td class="mono">${s.total_km} km</td><td>${stBadge}</td><td>${s.run_count}</td><td class="kpi-sub">${escHtml(s.last_used)}</td></tr>`;
+      const wearPct = Math.min(100, Math.round(Number(s.pct_used || 0))); return `<tr><td><strong>${escHtml(s.name)}</strong></td><td><select data-shoe-role-id="${escHtml(s.gear_id)}" style="min-width:110px;padding:4px 8px;">${opts}</select></td><td class="mono">${s.total_km}/${s.alert_km}K</td><td style="width:110px;"><div style="height:5px;background:var(--s-line-soft);width:100%;"><div style="height:5px;width:${wearPct}%;background:${s.needs_replacement ? "var(--s-accent)" : "var(--s-done)"};"></div></div></td><td>${stBadge}</td><td class="mono">${s.run_count}</td></tr>`;
     }).join("")}
   `;
 }
@@ -149,14 +149,8 @@ export async function refreshSystemLogs() {
     const data = await apiFetch("/api/system/logs");
     state.lastSystemLogsLoaded = true;
     if (data.backup_status) renderBackupStatus(data.backup_status);
-    const rows = data.logs || [];
-    document.getElementById("sysLogsTable").innerHTML = `
-      <tr><th>Timestamp</th><th>Level</th><th>Source</th><th>Message</th></tr>
-      ${rows.length ? rows.map(r => {
-        const bCls = r.level === "ERROR" ? "red" : (r.level === "WARN" ? "amber" : "green");
-        return `<tr><td style="white-space:nowrap;" class="mono">${escHtml(r.timestamp)}</td><td><span class="badge ${bCls}">${escHtml(r.level)}</span></td><td>${escHtml(r.source)}</td><td>${escHtml(r.message)}</td></tr>`;
-      }).join("") : '<tr><td colspan="4"><div class="empty-state"><strong>No system events logged yet</strong></div></td></tr>'}
-    `;
+    state.lastSysLogs = data.logs || [];
+    renderFilteredSystemLogs(state.sysLogFilter || "ALL");
   } catch (err) {
     document.getElementById("sysLogsTable").innerHTML = `<tr><td colspan="4"><div class="empty-state"><strong>Failed to load logs</strong>${escHtml(err.message)}</div></td></tr>`;
   }
@@ -447,4 +441,20 @@ export async function dismissAllGaps() {
       showToast(`Failed to dismiss gaps: ${err.message}`, true);
     }
   });
+}
+
+
+export function renderFilteredSystemLogs(level = "ALL") {
+  state.sysLogFilter = level;
+  const tbl = document.getElementById("sysLogsTable");
+  if (!tbl) return;
+  const all = Array.isArray(state.lastSysLogs) ? state.lastSysLogs : [];
+  const rows = level === "ALL" ? all : all.filter(r => String(r.level || "").toUpperCase() === level);
+  tbl.innerHTML = `
+    <tr><th>Time</th><th>Level</th><th>Source</th><th>Event</th></tr>
+    ${rows.length ? rows.map(r => {
+      const bCls = r.level === "ERROR" ? "red" : (r.level === "WARN" ? "amber" : "green");
+      return `<tr><td style="white-space:nowrap;" class="mono">${escHtml(r.timestamp)}</td><td><span class="badge ${bCls}">${escHtml(r.level)}</span></td><td class="mono">${escHtml(r.source)}</td><td>${escHtml(r.message)}</td></tr>`;
+    }).join("") : '<tr><td colspan="4"><div class="empty-state"><strong>No matching system events</strong></div></td></tr>'}
+  `;
 }

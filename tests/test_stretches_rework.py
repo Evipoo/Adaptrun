@@ -217,10 +217,10 @@ def test_browser_stretches_rework_end_to_end(_stretches_server):
 
         # 4. Inline Add Stretch library picker adds a drill (diagram-free)
         count_before = page.locator("#mobilityCardsGrid .stretch-card").count()
-        page.locator('#mobilityHeaderSummary button:has-text("+ Add Stretch")').click()
-        page.wait_for_selector("#mobilityLibraryDrawer .mobility-lib-item button")
+        page.locator('#mobility button:has-text("+ Add Stretch")').click()
+        page.wait_for_selector("#mobilityLibraryDrawer .picker-item button")
         assert page.locator("#mobilityLibraryDrawer .stretch-diagram-svg").count() == 0
-        page.locator("#mobilityLibraryDrawer .mobility-lib-item button").first.click()
+        page.locator("#mobilityLibraryDrawer .picker-item button").first.click()
         assert page.locator("#mobilityCardsGrid .stretch-card").count() == count_before + 1
 
         # 5. Guided session (diagram-free floor timer): inline -> fullscreen -> Escape -> step to Right Side

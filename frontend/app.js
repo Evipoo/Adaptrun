@@ -2,14 +2,16 @@
 import {
   state, FOCUS_SYNC_COOLDOWN_MS, localIsoDate, escHtml, showToast,
   updateActivePreset, updateOverridePill, suggestExpectedRpe,
-  renderWeekProgressBar, setChartVisibility, isTreadmillEnabled,
+  setChartVisibility, isTreadmillEnabled,
 } from "./js/state.js";
 import { apiFetch, copySyntax, downloadDbBackup } from "./js/api.js";
-import { infoTip, initInfoTooltips } from "./js/glossary.js";
-import { renderLoadAndBioCharts, renderMacroChart, renderEfTrend } from "./js/charts.js";
+import { initInfoTooltips } from "./js/glossary.js";
+import { renderLoadAndBioCharts, renderEfTrend } from "./js/charts.js";
 import {
-  renderHeroToday, renderOnboardingBanner, renderLastExecutionStrip, renderRaceWeekCountdown, renderWeeklyReview, openRpeForDate,
-  pushTodayToIntervals, recordTodayRx, moveTodayToTomorrow, enableTreadmillQuick, applyQualityTssModifier, clearQualityTssModifier,
+  renderHeroToday, renderTodaySpecMatrix, renderTodayInspector,
+  renderOnboardingBanner, renderRaceWeekCountdown, openRpeForDate,
+  pushTodayToIntervals, recordTodayRx, moveTodayToTomorrow, enableTreadmillQuick,
+  applyQualityTssModifier, clearQualityTssModifier,
   logRpeFeedback, saveStateTag, clearRtrGateEarly, restoreRtrGate,
 } from "./js/today.js";
 import {
@@ -19,7 +21,7 @@ import {
 } from "./js/calendar.js";
 import {
   renderWeeklyConfig, onDowRoleChange, onDowMaxChange, saveWeeklySchedule,
-  renderSchedule, inspectWeek, renderRacePredictions, renderRaceDayProjection,
+  renderSeasonSvg, inspectWeek, renderRacePredictions, renderRaceDayProjection,
   renderRacePacingPlan, uploadRaceGpx, clearRaceGpx, printRacePaceBand,
   editRace, cancelEditRace, addRace, deleteRace,
 } from "./js/plan.js";
@@ -46,19 +48,17 @@ import {
 } from "./js/hr_zones.js";
 import {
   renderShoeMileage, updateShoeRole, renderBackupStatus, restoreBackup, importDbBackup,
-  refreshSystemLogs, saveSystemSettings, testWebhook, testWeeklyDigest, runSyncNow, triggerBackupNow,
+  refreshSystemLogs, renderFilteredSystemLogs, saveSystemSettings, testWebhook, testWeeklyDigest, runSyncNow, triggerBackupNow,
   testIntervals, syncIntervals, uploadPatchCsv, uploadActivitiesCsv,
   dismissGap, dismissAllGaps,
 } from "./js/system.js";
 
-// Register PWA Service Worker
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
   });
 }
 
-// Initialize date defaults
 const todayIso = localIsoDate(0);
 const rpeDateEl = document.getElementById("rpeDate");
 if (rpeDateEl) rpeDateEl.value = todayIso;
@@ -97,29 +97,49 @@ function setHorizon(w) {
   refreshDashboard();
 }
 
+function setTodayInspector(tabKey) {
+  const btns = document.querySelectorAll("[data-today-tab]");
+  const panels = document.querySelectorAll("[data-today-panel]");
+  const collapseBtn = document.querySelector("[data-today-collapse]");
+  const open = tabKey !== null;
+  btns.forEach(b => b.classList.toggle("active", open && b.getAttribute("data-today-tab") === tabKey));
+  panels.forEach(p => { p.hidden = !open || p.getAttribute("data-today-panel") !== tabKey; });
+  if (collapseBtn) {
+    collapseBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    collapseBtn.innerHTML = open ? "Collapse &#9652;" : "Expand &#9662;";
+  }
+  if (tabKey === "charts") {
+    requestAnimationFrame(() => {
+      const loadCanvas = document.getElementById("loadChart");
+      const bioCanvas = document.getElementById("bioChart");
+      if ((!state.loadChart || !state.bioChart || (loadCanvas && loadCanvas.clientWidth === 0) || (bioCanvas && bioCanvas.clientWidth === 0)) && state.lastDashboardData) {
+        renderLoadAndBioCharts(state.lastDashboardData);
+      } else {
+        if (state.loadChart) state.loadChart.resize();
+        if (state.bioChart) state.bioChart.resize();
+      }
+    });
+  }
+}
+
 let dashReqSeq = 0;
 
 async function refreshDashboard() {
   const reqId = ++dashReqSeq;
-  const modality = document.getElementById("modalitySelect").value;
-  const planned = document.getElementById("plannedSelect").value;
+  const modalityEl = document.getElementById("modalitySelect");
+  const plannedEl = document.getElementById("plannedSelect");
+  const modality = modalityEl ? modalityEl.value : "HYBRID";
+  const planned = plannedEl ? plannedEl.value : "AUTO";
   const tm = isTreadmillEnabled() ? "true" : "false";
   let data;
   try {
     data = await apiFetch(`/api/dashboard?planned_type=${planned}&modality=${modality}&days=${state.currentDays}&horizon_weeks=${state.currentHorizon}&indoor_treadmill=${tm}`);
   } catch (err) {
     if (reqId !== dashReqSeq) return;
-    const errTarget = document.getElementById("heroTodayBody") || document.getElementById("heroTodayCard");
-    if (errTarget) errTarget.innerHTML = `
-      <div class="empty-state"><strong>Unable to load Today's Plan</strong>${escHtml(err.message)}. Check Sync, Data &amp; System or sync your data.</div>
-    `;
-    const kpiEl = document.getElementById("kpiGrid");
-    if (kpiEl) kpiEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><strong>Metrics unavailable</strong>${escHtml(err.message)}</div>`;
-    const schedEl = document.getElementById("scheduleGrid");
-    if (schedEl) schedEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><strong>14-day schedule unavailable</strong>Waiting for backend data.</div>`;
+    const heroEl = document.getElementById("heroTodayCard");
+    if (heroEl) heroEl.innerHTML = `<div class="sw-hero-left"><div class="empty-state"><strong>Unable to load Today&apos;s Plan</strong>${escHtml(err.message)}. Check 06 System to sync your data.</div></div>`;
     setChartVisibility("loadChart", "loadChartEmpty", false, "<strong>Chart unavailable</strong>Waiting for backend data.");
     setChartVisibility("bioChart", "bioChartEmpty", false, "<strong>Chart unavailable</strong>Waiting for backend data.");
-    setChartVisibility("macroChart", "macroChartEmpty", false, "<strong>Chart unavailable</strong>Waiting for backend data.");
     return;
   }
   if (reqId !== dashReqSeq) return;
@@ -128,11 +148,16 @@ async function refreshDashboard() {
   const l = data.latest;
   state.latestActual = l;
   state.lastPeriodization = data.periodization;
+  state.lastDashboardData = data;
 
-  document.getElementById("phaseBadge").innerText = `Phase: ${data.periodization.active_phase}`;
+  const phaseEl = document.getElementById("phaseBadge");
+  if (phaseEl) phaseEl.innerText = String((data.periodization && data.periodization.active_phase) || "BUILD").toUpperCase();
   const gapBadge = document.getElementById("gapBadge");
-  gapBadge.innerText = data.gaps.length ? `⚠ ${data.gaps.length} Gaps` : "✓ Clean";
-  gapBadge.className = `badge ${data.gaps.length ? "amber" : "green"}`;
+  if (gapBadge) {
+    const gc = Array.isArray(data.gaps) ? data.gaps.length : 0;
+    gapBadge.style.display = gc > 0 ? "" : "none";
+    gapBadge.innerText = `${gc} GAP${gc === 1 ? "" : "S"}`;
+  }
 
   if (data.system) {
     state.hasIntervalsApiKey = !!data.system.intervals_api_key_set;
@@ -142,12 +167,11 @@ async function refreshDashboard() {
       if (isCheck) el.checked = !!val;
       else el.value = val;
     };
-    if (!state.modalityHydrated && data.system.training_modality) {
-      const modEl = document.getElementById("modalitySelect");
+    if (!state.modalityHydrated && data.system.training_modality && modalityEl) {
       const persistedMod = data.system.training_modality;
       state.modalityHydrated = true;
-      if (modEl && modEl.value !== persistedMod) {
-        modEl.value = persistedMod;
+      if (modalityEl.value !== persistedMod) {
+        modalityEl.value = persistedMod;
         return refreshDashboard();
       }
     }
@@ -167,44 +191,15 @@ async function refreshDashboard() {
     setIfIdle("sysMaxWeeklyRunHours", data.system.max_weekly_run_hours ?? "");
     setIfIdle("sysWeeklyDigest", data.system.enable_weekly_digest_webhook, true);
     renderBackupStatus(data.system.backup_status);
-    document.getElementById("sysApiKey").placeholder = data.system.intervals_api_key_set
-      ? "Saved in SQLite (leave blank to keep)"
-      : "Enter Intervals.icu API Key";
-    const whEl = document.getElementById("sysWebhookUrl");
-    if (whEl) {
-      whEl.placeholder = data.system.notification_webhook_set
-        ? "Saved in SQLite (leave blank to keep)"
-        : "https://ntfy.sh/your-topic (optional)";
+    const keyEl = document.getElementById("sysApiKey");
+    if (keyEl) keyEl.placeholder = data.system.intervals_api_key_set ? "•••••••• saved" : "Paste Intervals.icu API Key";
+    const credsEl = document.getElementById("syncCredsSummary");
+    if (credsEl) {
+      const ath = data.system.intervals_athlete_id ? escHtml(data.system.intervals_athlete_id) : "UNSET";
+      const last = data.scheduler && data.scheduler.last_run_at ? escHtml(String(data.scheduler.last_run_at).slice(0, 16)) : "NEVER";
+      const gapTxt = (data.gaps && data.gaps.length) ? `<span style="color:var(--s-warn);">${data.gaps.length} GAPS</span>` : `<span style="color:var(--s-done);">0 GAPS</span>`;
+      credsEl.innerHTML = `CONNECTED: <strong>${ath}</strong> &middot; LAST SYNC: <strong>${last}</strong> &middot; ${gapTxt}`;
     }
-    const credSum = document.getElementById("syncCredsSummary");
-    if (credSum) {
-      const aidDisp = data.system.intervals_athlete_id || "0 (auto)";
-      credSum.innerHTML = data.system.intervals_api_key_set
-        ? `Connected Athlete: <strong>${escHtml(aidDisp)}</strong> &bull; API Key saved in Settings`
-        : `Connected Athlete: <strong>Not configured</strong> &mdash; save your Athlete ID &amp; API Key in Settings below.`;
-    }
-    const repEl = document.getElementById("icuReplaceSeed");
-    if (repEl) repEl.checked = !!data.system.has_only_seed_data;
-  }
-
-  const sc = data.scheduler;
-  document.getElementById("schedBadge").innerText = sc.running ? `Sync ${String(sc.auto_sync_hour).padStart(2, "0")}:00` : "Sync Off";
-
-  const strainEl = document.getElementById("deloadBanner");
-  const strained = data.adaptive_deload && data.adaptive_deload.recommended;
-  strainEl.style.display = strained ? "block" : "none";
-  strainEl.innerHTML = strained
-    ? `<strong>Sustained strain:</strong> ${escHtml(data.adaptive_deload.reasons.join(" • "))}. The plan gives you less running until this settles.`
-    : "";
-
-  if (data.thresholds) {
-    const btTolEl = document.getElementById("btRiskTolerance");
-    if (btTolEl) btTolEl.value = data.thresholds.risk_tolerance || (data.calibration && data.calibration.risk_tolerance) || "NORMAL";
-    document.getElementById("btHrvZ").value = data.thresholds.hrv_z_downgrade;
-    document.getElementById("btHrvCv").value = data.thresholds.hrv_cv_alert;
-    const btRhrEl = document.getElementById("btRhrZ");
-    if (btRhrEl) btRhrEl.value = data.thresholds.rhr_z_alert ?? 1.5;
-    document.getElementById("btAcwr").value = data.thresholds.acwr_caution;
   }
 
   syncSliders(l.hrv_z, l.hrv_cv, l.rhr_z, l.sleep_hours ?? 7.5, l.sys_acwr, l.mech_acwr, l.pa_hr_valid_pct ?? 2.5, l.recent_spike_ratio ?? 1.0, l.foster_monotony_7d ?? 1.2);
@@ -223,78 +218,28 @@ async function refreshDashboard() {
     ? "race"
     : ((adToday.status === "COMPLETED_TODAY" || adToday.severity === 0) ? "go" : (adToday.severity === 1 ? "caution" : "rest"));
 
-  const pahrDisplay = l.pa_hr_valid_pct != null ? `${l.pa_hr_valid_pct}%` : "Gated";
-  const vert7 = Math.round(l.vert_7d_m || 0);
-  const loss7 = Math.round(l.loss_7d_m || 0);
-  const acwrCaut = Number((data.thresholds && data.thresholds.acwr_caution) ?? 1.35);
-  const acwrDang = Number((data.thresholds && data.thresholds.acwr_danger) ?? 1.50);
-  const sysVal = Number(l.sys_acwr ?? 1.0);
-  const mechVal = Number(l.mech_acwr ?? 1.0);
-  const tsbVal = Number(l.tsb ?? 0);
-  const hrvZVal = Number(l.hrv_z ?? 0);
-  const sleepVal = l.sleep_hours != null ? Number(l.sleep_hours) : null;
-
-  const tsbTone = tsbVal >= -15 ? "kpi-ok" : (tsbVal >= -28 ? "kpi-warn" : "kpi-bad");
-  const sysTone = sysVal >= acwrDang ? "kpi-bad" : (sysVal >= acwrCaut ? "kpi-warn" : "kpi-ok");
-  const mechTone = mechVal >= acwrDang ? "kpi-bad" : (mechVal >= acwrCaut ? "kpi-warn" : "kpi-ok");
-  const bioTone = (hrvZVal <= -1.8 || (sleepVal != null && sleepVal < 5.5)) ? "kpi-bad" : ((hrvZVal <= -1.1 || (sleepVal != null && sleepVal < 6.5)) ? "kpi-warn" : "kpi-ok");
-
-  const renderKpiBar = (val, min, max, tone) => {
-    const pct = Math.max(3, Math.min(100, Math.round(((val - min) / Math.max(0.001, max - min)) * 100)));
-    return `<div class="kpi-bar-track ${tone}" aria-hidden="true"><div class="kpi-bar-fill" style="width:${pct}%;"></div></div>`;
-  };
-
-  document.getElementById("kpiGrid").innerHTML = `
-    <div class="card kpi-card ${tsbTone}" style="--card-i:0;">
-      <div class="kpi-label">Fitness / Fatigue / Form ${infoTip("ctl", "Explain Fitness (CTL)")}</div>
-      <div class="kpi-val">${l.ctl} <span class="kpi-sep">/</span> ${l.atl} <span class="kpi-sep">/</span> ${l.tsb}</div>
-      ${renderKpiBar(tsbVal, -35, 25, tsbTone)}
-      <div class="kpi-sub">CTL ${infoTip("ctl")} / ATL ${infoTip("atl")} / TSB ${infoTip("tsb")} (Run + Ride + Strength)</div>
-    </div>
-    <div class="card kpi-card ${sysTone}" style="--card-i:1;">
-      <div class="kpi-label">Cardio Load Ratio (ACWR) ${infoTip("sys_acwr")}</div>
-      <div class="kpi-val">${l.sys_acwr}</div>
-      ${renderKpiBar(sysVal, 0.4, 1.8, sysTone)}
-      <div class="kpi-sub">Floor${infoTip("acwr_floor")}: ${l.sys_floor_active ? "ACTIVE" : "OFF"} &bull; 7d CTL Ramp: ${l.ctl_ramp_7d}</div>
-    </div>
-    <div class="card kpi-card ${mechTone}" style="--card-i:2;">
-      <div class="kpi-label">Leg Impact Ratio ${infoTip("mech_acwr")}</div>
-      <div class="kpi-val">${l.mech_acwr}</div>
-      ${renderKpiBar(mechVal, 0.4, 1.8, mechTone)}
-      <div class="kpi-sub">7d: ${l.vol_7d_km} km &bull; +${vert7}m / -${loss7}m &bull; Loss: ${l.loss_acwr ?? "-"}</div>
-    </div>
-    <div class="card kpi-card ${bioTone}" style="--card-i:3;">
-      <div class="kpi-label">HRV Z ${infoTip("hrv_z")} / CV% ${infoTip("hrv_cv")} / Sleep</div>
-      <div class="kpi-val">${l.hrv_z} <span class="kpi-sep">/</span> ${l.hrv_cv}%</div>
-      ${renderKpiBar(sleepVal != null ? sleepVal : 7.0, 4.0, 9.5, bioTone)}
-      <div class="kpi-sub">RHR Z${infoTip("rhr_z")}: ${l.rhr_z} &bull; Sleep: ${l.sleep_hours ?? "-"}h &bull; Pa:Hr${infoTip("pahr")}: ${pahrDisplay}</div>
-    </div>
-  `;
-
-  renderOnboardingBanner(data.system, data.races, data.weekly_config && data.weekly_config.day_constraints);
+  renderOnboardingBanner(data.system, data.races);
   renderRaceWeekCountdown(data.race_week_countdown);
   renderCalibrationPromptBanner(data.calibration_prompt);
-  renderHeroToday(data.adaptation, data.scheduler, data.system, data.shoe_mileage, data.recommended_shoe, data.weather, data.heat_acclimation, data.active_quality_tss_modifier);
-  renderLastExecutionStrip(data.last_execution, data.active_quality_tss_modifier);
-  renderWeeklyReview(data.weekly_review);
+  renderHeroToday(data.adaptation, data.scheduler, data.system, data.shoe_mileage, data.recommended_shoe, data.weather, data.heat_acclimation, data.active_quality_tss_modifier, l, data.races, data.daily_plan);
+  renderTodaySpecMatrix(data);
+  renderTodayInspector(data);
   renderWeatherForecastStrip((data.weather && Array.isArray(data.weather.forecast_5d)) ? data.weather.forecast_5d : []);
   updateActivePreset("data-viewport", state.currentDays);
   updateActivePreset("data-horizon", state.currentHorizon);
-  const wpHtml = renderWeekProgressBar(data.week_progress || (data.state_vector && data.state_vector.week_progress));
-  const tWp = document.getElementById("todayWeekProgress"); if (tWp) tWp.innerHTML = wpHtml;
-  const pWp = document.getElementById("planWeekProgress"); if (pWp) pWp.innerHTML = wpHtml;
+
   const ptEl = document.getElementById("planThrottleBanner");
   if (ptEl) {
     if (data.adherence && data.adherence.coaching_cue) {
       ptEl.style.display = "block";
-      ptEl.innerHTML = `<strong>⚠ ${escHtml(data.adherence.coaching_cue)}</strong>`;
+      ptEl.innerHTML = `<strong>&#9888; ${escHtml(data.adherence.coaching_cue)}</strong>`;
     } else {
       ptEl.style.display = "none";
     }
   }
+
   renderSandboxAdaptation(data.adaptation);
   renderWeeklyConfig(data.weekly_config);
-  renderSchedule(data.schedule_14d);
   renderRacePredictions(data.race_predictions);
   renderRaceDayProjection(data.race_day_projection);
   renderRacePacingPlan(data.race_pacing_plan, data.race_split_band);
@@ -302,6 +247,7 @@ async function refreshDashboard() {
   renderDurabilityLog(data.durability_log);
   renderNigglePatterns(data.niggle_patterns);
   renderPhase3Diagnostics(data.bottleneck_profile, data.assessment_readiness, data.progression_memory, data.zones);
+
   if (data.strength_prehab) {
     state.lastStrengthData = data.strength_prehab;
     if (state.mobilityMode === "strength") renderStrengthPrehab(data.strength_prehab);
@@ -314,39 +260,30 @@ async function refreshDashboard() {
     }
   }
 
-  state.lastDashboardData = data;
-  renderLoadAndBioCharts(data);
+  // Only render Chart.js canvases if the Today charts pane is currently visible
+  const chartsPane = document.querySelector('[data-today-panel="charts"]');
+  if (chartsPane && !chartsPane.hidden) {
+    renderLoadAndBioCharts(data);
+  }
   renderEfTrend(data.ef_trend, data.series || []);
 
   const pWeeks = (data.periodization && data.periodization.weeks) ? data.periodization.weeks : [];
-  const mmEl = document.getElementById("macroMetaLine");
-  if (mmEl && data.periodization) {
-    const p = data.periodization;
-    const cap = p.max_weekly_run_hours ? ` &bull; Your limit: <strong>${p.max_weekly_run_hours}h/wk (${p.weekly_time_budget_km} km)</strong>` : "";
-    mmEl.innerHTML = `Now <strong>${p.current_weekly_km ?? "-"} km/wk</strong>${p.historical_peak_km ? ` (best 4 weeks in a year: ${p.historical_peak_km})` : ""} &bull; Likely peak <strong>${p.peak_projected_km} km/wk</strong>${p.peak_projected_vert_m ? ` with <strong>+${p.peak_projected_vert_m}m</strong>` : ""} &bull; Grows up to <strong>${p.weekly_growth_pct}% a week</strong> &bull; <strong>${p.tss_per_km} rTSS/km</strong>${infoTip("rtss")}${cap}`;
-  }
-  renderMacroChart(data, inspectWeek);
+  renderSeasonSvg(data.periodization, state.selectedSeasonWeekIdx ?? 0);
   if (pWeeks.length) {
-    document.getElementById("weekStrip").innerHTML = pWeeks.map((w, i) => `
-      <div class="week-tile" onclick="inspectWeek(${i})">
-        <strong>W${w.week_num}</strong> <span class="kpi-sub">${w.start_date.slice(5)}</span><br/>
-        <div style="color:var(--text-soft);font-weight:600;">${escHtml(w.phase)}</div>
-        <div>${w.target_km} km</div>
-      </div>
-    `).join("");
-    inspectWeek(0);
+    const idx = Math.min(state.selectedSeasonWeekIdx ?? 0, pWeeks.length - 1);
+    inspectWeek(idx);
   }
 
   state.lastRaces = data.races || [];
   const raceCountBadge = document.getElementById("planRaceCountBadge");
-  if (raceCountBadge) {
-    const n = state.lastRaces.length;
-    raceCountBadge.textContent = n === 0 ? "0 races — add a goal" : `${n} race${n === 1 ? "" : "s"}`;
+  if (raceCountBadge) raceCountBadge.textContent = String(state.lastRaces.length);
+  const racesTbl = document.getElementById("racesTable");
+  if (racesTbl) {
+    racesTbl.innerHTML = state.lastRaces.length ? `
+      <tr><th>Pri</th><th>Race</th><th>Date</th><th>Dist / Vert</th><th>Peak</th><th>Terrain</th><th></th></tr>
+      ${state.lastRaces.map(r => `<tr><td class="mono" style="color:${r.priority === "A" ? "var(--s-accent)" : "var(--s-ink)"};font-weight:800;">${escHtml(r.priority)}${r.is_qualifier ? "&middot;Q" : ""}</td><td>${escHtml(r.name)}</td><td class="mono">${escHtml(r.race_date)}</td><td class="mono">${r.distance_km}K${r.elevation_gain_m ? ` &middot; +${Math.round(r.elevation_gain_m)}m` : ""}</td><td class="mono">${r.target_peak_km ? `${r.target_peak_km}K` : "Auto"}</td><td class="mono">${escHtml(r.terrain || "ROAD")}</td><td style="white-space:nowrap;display:flex;gap:10px;"><button type="button" class="sw-text-act" data-edit-race="${escHtml(r.race_id)}">Edit</button><button type="button" class="sw-text-act" style="color:var(--s-accent);" data-del-race="${escHtml(r.race_id)}">Remove</button></td></tr>`).join("")}
+    ` : `<tr><td colspan="7"><div class="empty-state"><strong>No race goals added</strong>Click + Add Race above to build your season.</div></td></tr>`;
   }
-  document.getElementById("racesTable").innerHTML = state.lastRaces.length ? `
-    <tr><th>Priority</th><th>Race</th><th>Date</th><th>Dist / Vert</th><th>Peak km/wk</th><th>Terrain</th><th></th></tr>
-    ${state.lastRaces.map(r => `<tr><td><span class="badge ${r.priority === "A" ? "purple" : "blue"}">${escHtml(r.priority)}</span>${r.is_qualifier ? ' <span class="badge amber">Qualifier</span>' : ""}</td><td>${escHtml(r.name)}</td><td class="mono">${escHtml(r.race_date)}</td><td>${r.distance_km} km${(r.elevation_gain_m || r.elevation_loss_m) ? ` (+${Math.round(r.elevation_gain_m || 0)}m / -${Math.round(r.elevation_loss_m ?? r.elevation_gain_m ?? 0)}m)` : ""}</td><td>${r.target_peak_km ? `${r.target_peak_km} km` : "Auto"}</td><td><span class="badge ${(r.terrain || "ROAD") === "TRAIL" ? "amber" : "blue"}">${escHtml(r.terrain || "ROAD")}</span></td><td style="white-space:nowrap;display:flex;gap:6px;"><button type="button" class="secondary sm" data-edit-race="${escHtml(r.race_id)}">Edit</button><button type="button" class="danger sm" data-del-race="${escHtml(r.race_id)}">Delete</button></td></tr>`).join("")}
-  ` : `<tr><td colspan="7"><div class="empty-state"><strong>No race goals added</strong>Add an A, B, or C race above to build your macrocycle.</div></td></tr>`;
 
   const c = data.calibration;
   document.getElementById("calTau1").value = c.tau1_fitness; document.getElementById("calTau1Val").innerText = `${c.tau1_fitness}d`;
@@ -362,6 +299,7 @@ async function refreshDashboard() {
   renderRiskTolerance(c.risk_tolerance);
   const calAutoAssEl = document.getElementById("calAutoAssessments");
   if (calAutoAssEl) calAutoAssEl.checked = c.auto_schedule_assessments !== false;
+
   state.lastCalibrationSuggestions = data.calibration_suggestions || null;
   const csBox = document.getElementById("calSuggestionsBox");
   if (csBox) {
@@ -369,21 +307,11 @@ async function refreshDashboard() {
     if (cs && cs.available) {
       csBox.style.display = "block";
       const parts = [];
-      if (cs.sys_floor_deviates || cs.mech_floor_deviates) {
-        parts.push(`Floors ${cs.suggested_metabolic_chronic_floor}/${cs.suggested_mechanical_chronic_floor}`);
-      }
+      if (cs.sys_floor_deviates || cs.mech_floor_deviates) parts.push(`Floors ${cs.suggested_metabolic_chronic_floor}/${cs.suggested_mechanical_chronic_floor}`);
       const applyBtnHtml = cs.has_suggestions
-        ? `<button type="button" class="secondary sm" onclick="applySuggestedFloors()">Apply N=1 Suggestions (${parts.join(" &bull; ")})</button>`
-        : `<span class="badge green">Calibrated to your N=1 history</span>`;
-      csBox.innerHTML = `
-        <strong>N=1 Personal Calibration (${cs.healthy_days_analyzed} injury-free days)</strong>
-        <div class="kpi-sub" style="margin-top:3px;">Based on your last 90 injury-free days (median CTL ${cs.median_90d_ctl ?? "-"}, median impact ${cs.median_90d_mech_load ?? "-"}).</div>
-        <ul style="margin:6px 0 8px;padding-left:18px;">${(cs.notes || []).map(n => `<li>${escHtml(n)}</li>`).join("")}</ul>
-        ${applyBtnHtml}
-      `;
-    } else if (cs && cs.notes && cs.notes.length) {
-      csBox.style.display = "block";
-      csBox.innerHTML = `<span class="kpi-sub">${escHtml(cs.notes[0])}</span>`;
+        ? `<button type="button" class="sw-btn-line" onclick="applySuggestedFloors()">Apply N=1 Suggestions (${parts.join(" &bull; ")})</button>`
+        : `<span class="badge green">Calibrated to N=1 history</span>`;
+      csBox.innerHTML = `<strong>N=1 Calibration (${cs.healthy_days_analyzed} injury-free days)</strong><div class="kpi-sub" style="margin:3px 0 6px;">Median CTL ${cs.median_90d_ctl ?? "-"} &middot; Impact ${cs.median_90d_mech_load ?? "-"}</div>${applyBtnHtml}`;
     } else {
       csBox.style.display = "none";
     }
@@ -401,45 +329,38 @@ async function refreshDashboard() {
     const efLatest = efRaw != null ? Number(efRaw).toFixed(3) : "—";
     const riskTol = String(c.risk_tolerance || "NORMAL").toUpperCase();
     railBaseEl.innerHTML = `
-      <div class="kpi-label">Live Baselines</div>
-      <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">LT1 / LT2</span><strong>${lt1 ?? "—"} / ${lt2 ?? "—"}</strong></div>
-      <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">EF 90D</span><strong>${escHtml(efLatest)}</strong></div>
-      <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">RISK</span><strong>${escHtml(riskTol)}</strong></div>
+      <div class="sw-kicker" style="margin-bottom:4px;">Live Baselines</div>
+      <div style="display:flex;justify-content:space-between;"><span style="color:var(--s-muted);">LT1 / LT2</span><strong>${lt1 ?? "—"} / ${lt2 ?? "—"}</strong></div>
+      <div style="display:flex;justify-content:space-between;"><span style="color:var(--s-muted);">EF 90D</span><strong style="color:var(--s-done);">${escHtml(efLatest)}</strong></div>
+      <div style="display:flex;justify-content:space-between;"><span style="color:var(--s-muted);">RISK</span><strong>${escHtml(riskTol)}</strong></div>
     `;
   }
 
-  document.getElementById("gapsContainer").innerHTML = data.gaps.length
-    ? `
-      <div class="gaps-summary-bar">
-        <div><span class="badge amber">${data.gaps.length} Gap${data.gaps.length === 1 ? "" : "s"}</span> <span class="kpi-sub">Untagged missing biometric/activity windows</span></div>
-        <button type="button" class="secondary sm" onclick="dismissAllGaps()">Dismiss All as Unavailable</button>
-      </div>
-      <details>
-        <summary style="cursor:pointer;font-size:0.8rem;color:var(--accent);font-weight:600;">Inspect &amp; dismiss individual gaps (${data.gaps.length})</summary>
-        <div class="gaps-scroll-list">
-          ${data.gaps.map(g => `
-            <div class="gap-row-item">
-              <div><span class="badge amber">${escHtml(g.type)}</span> <strong>${escHtml(g.start_date)} &rarr; ${escHtml(g.end_date)}</strong> (${g.days}d)</div>
-              <button type="button" class="secondary sm" data-gap-start="${escHtml(g.start_date)}" data-gap-end="${escHtml(g.end_date)}" data-gap-type="${escHtml(g.type)}">Ignore (No Data)</button>
-            </div>
-          `).join("")}
-        </div>
-      </details>
-    `
-    : `<span class="badge green">CLEAN</span> No untagged biometric or activity gaps detected.`;
+  const gapsEl = document.getElementById("gapsContainer");
+  if (gapsEl) {
+    gapsEl.innerHTML = data.gaps.length
+      ? `<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;"><span class="badge amber">${data.gaps.length} GAP${data.gaps.length === 1 ? "" : "S"} DETECTED</span><button type="button" class="sw-text-act" onclick="dismissAllGaps()">Dismiss All</button></div>`
+      : `<div class="mono" style="font-size:12px;color:var(--s-done);">NO WELLNESS OR ACTIVITY GAPS DETECTED</div>`;
+  }
 
   const comp = data.compliance || { audit: [] };
   const compBadge = document.getElementById("compSummaryBadge");
-  if (compBadge) compBadge.innerText = comp.avg_score_14d !== null && comp.avg_score_14d !== undefined ? `14d Avg: ${comp.avg_score_14d}% • ${comp.auto_failed_count} Auto-Fails` : "No Prescriptions Recorded Yet";
-  document.getElementById("complianceTable").innerHTML = comp.audit.length ? `
-    <tr><th>Date</th><th>Score</th><th>Status</th><th>Auto-Fail</th><th>Compliance Reasons</th></tr>
-    ${comp.audit.map(cRow => `<tr><td class="mono">${cRow.date}</td><td><strong>${cRow.compliance_score}%</strong></td><td><span class="badge ${cRow.auto_failed_workout ? "red" : (cRow.compliance_score >= 80 ? "green" : "amber")}">${cRow.status}</span></td><td>${cRow.auto_failed_workout ? "YES" : "NO"}</td><td class="kpi-sub">${escHtml((cRow.reasons || []).join(" "))}</td></tr>`).join("")}
-  ` : `<tr><td colspan="5"><div class="empty-state"><strong>No scored prescriptions yet</strong>Push today's workout to Intervals.icu or click "Lock Prescription" on the Today tab to start automated compliance tracking.</div></td></tr>`;
+  if (compBadge) compBadge.innerText = comp.avg_score_14d != null ? `(${comp.avg_score_14d}%)` : "";
+  const compTbl = document.getElementById("complianceTable");
+  if (compTbl) {
+    compTbl.innerHTML = comp.audit.length ? `
+      <tr><th>Date</th><th>Score</th><th>Status</th><th>Auto-Fail</th><th>Reasons</th></tr>
+      ${comp.audit.map(cRow => `<tr><td class="mono">${cRow.date}</td><td class="mono"><strong>${cRow.compliance_score}%</strong></td><td><span class="badge ${cRow.auto_failed_workout ? "red" : (cRow.compliance_score >= 80 ? "green" : "amber")}">${cRow.status}</span></td><td class="mono">${cRow.auto_failed_workout ? "YES" : "NO"}</td><td class="kpi-sub">${escHtml((cRow.reasons || []).join(" "))}</td></tr>`).join("")}
+    ` : `<tr><td colspan="5"><div class="empty-state"><strong>No scored prescriptions yet</strong></div></td></tr>`;
+  }
 
-  document.getElementById("sanitizerTable").innerHTML = data.sanitizer_audit.length ? `
-    <tr><th>Date</th><th>Sport</th><th>Activity</th><th>Raw &rarr; Sanitized TSS</th><th>Mech Load</th><th>Sanitizer Notes</th></tr>
-    ${data.sanitizer_audit.map(a => `<tr><td class="mono">${escHtml(a.activity_date)}</td><td>${escHtml(a.sport_type)}</td><td>${escHtml(a.name)}</td><td>${a.raw_tss ?? "-"} &rarr; <strong>${a.sanitized_tss}</strong></td><td>${a.mechanical_load}</td><td class="kpi-sub">${escHtml((a.sanitizer_notes || []).join(" "))}</td></tr>`).join("")}
-  ` : `<tr><td colspan="6"><div class="empty-state"><strong>No sanitizer flags</strong>All recent activities passed HR cadence-lock, GPS speed, and Pa:Hr checks cleanly.</div></td></tr>`;
+  const sanTbl = document.getElementById("sanitizerTable");
+  if (sanTbl) {
+    sanTbl.innerHTML = data.sanitizer_audit.length ? `
+      <tr><th>Date</th><th>Sport</th><th>Activity</th><th>Raw &rarr; Sanitized TSS</th><th>Mech</th><th>Notes</th></tr>
+      ${data.sanitizer_audit.map(a => `<tr><td class="mono">${escHtml(a.activity_date)}</td><td>${escHtml(a.sport_type)}</td><td>${escHtml(a.name)}</td><td class="mono">${a.raw_tss ?? "-"} &rarr; <strong>${a.sanitized_tss}</strong></td><td class="mono">${a.mechanical_load}</td><td class="kpi-sub">${escHtml((a.sanitizer_notes || []).join(" "))}</td></tr>`).join("")}
+    ` : `<tr><td colspan="6"><div class="empty-state"><strong>No sanitizer flags</strong></div></td></tr>`;
+  }
 }
 
 async function triggerFocusSync() {
@@ -454,58 +375,49 @@ async function triggerFocusSync() {
       await refreshDashboard();
       if (state.lastCalendarData) refreshCalendar();
       if (state.lastSystemLogsLoaded) refreshSystemLogs();
-      const note = res.new_activities > 0
-        ? `Synced ${res.new_activities} new activity from Intervals.icu.`
-        : "Synced latest activity & wellness updates from Intervals.icu.";
-      showToast(note);
+      showToast(res.new_activities > 0 ? `Synced ${res.new_activities} new activity.` : "Synced latest updates from Intervals.icu.");
     }
   } catch (_) {
-    // Silent fail on background focus sync
+    // silent fail
   } finally {
     state.focusSyncInFlight = false;
   }
 }
 
-// Register shared callbacks for sub-modules
 state.onRefreshDashboard = async () => {
   await refreshDashboard();
   const calPanel = document.getElementById("calendar");
-  if (calPanel && calPanel.classList.contains("active")) {
-    refreshCalendar();
-  } else {
-    state.lastCalendarData = null;
-  }
+  if (calPanel && calPanel.classList.contains("active")) refreshCalendar();
+  else state.lastCalendarData = null;
 };
 state.onRefreshCalendar = refreshCalendar;
 state.onRefreshSystemLogs = refreshSystemLogs;
 
-// Bind global handlers for HTML inline attributes
 Object.assign(window, {
   switchTab,
   setViewport,
   setHorizon,
-  setCalendarWeeks,
-  setCalendarMobileMode,
-  toggleSwapForm,
-  refreshCalendar,
-  inspectCalendarDay,
-  closeCalendarDayDetail,
-  swapScheduleDays,
-  clearDateOverrides,
   copySyntax,
   downloadDbBackup,
-  switchTab,
+  openRpeForDate,
   pushTodayToIntervals,
   recordTodayRx,
   moveTodayToTomorrow,
   enableTreadmillQuick,
   applyQualityTssModifier,
   clearQualityTssModifier,
-  openRpeForDate,
   logRpeFeedback,
   saveStateTag,
   clearRtrGateEarly,
   restoreRtrGate,
+  setCalendarWeeks,
+  setCalendarMobileMode,
+  toggleSwapForm,
+  inspectCalendarDay,
+  closeCalendarDayDetail,
+  refreshCalendar,
+  swapScheduleDays,
+  clearDateOverrides,
   onDowRoleChange,
   onDowMaxChange,
   saveWeeklySchedule,
@@ -572,7 +484,7 @@ Object.assign(window, {
   dismissAllGaps,
 });
 
-// Wire navigation and delegated clicks/keys
+// Wire navigation & delegated clicks/keys
 document.querySelectorAll(".tab-btn").forEach(btn => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
 
 function selectSegmentStep(segEl) {
@@ -585,10 +497,10 @@ function selectSegmentStep(segEl) {
     const cap = g.querySelector(".seg-cap");
     const mark = g.querySelector(".seg-active-mark");
     const lbl = g.querySelector("text");
-    if (fill) fill.setAttribute("fill-opacity", isAct ? "0.38" : "0.16");
+    if (fill) fill.setAttribute("fill-opacity", isAct ? "0.34" : "0.14");
     if (cap) cap.setAttribute("stroke-width", isAct ? "3" : "2");
     if (mark) mark.style.opacity = isAct ? "1" : "0";
-    if (lbl) lbl.setAttribute("fill", isAct ? "var(--text)" : "var(--muted)");
+    if (lbl) lbl.setAttribute("fill", isAct ? "var(--s-ink)" : "var(--s-muted)");
   });
   const setOut = (k, v) => {
     const el = wrap.querySelector(`[data-seg-out="${k}"]`);
@@ -598,152 +510,214 @@ function selectSegmentStep(segEl) {
   setOut("dur", segEl.getAttribute("data-dur"));
   setOut("target", segEl.getAttribute("data-target"));
   setOut("zone", segEl.getAttribute("data-zone"));
+  setOut("cue", segEl.getAttribute("data-cue"));
 }
 
 document.addEventListener("keydown", (ev) => {
   if (ev.key !== "Enter" && ev.key !== " ") return;
   const segEl = ev.target.closest && ev.target.closest(".sw-seg-svg [data-step-idx]");
-  if (segEl) {
-    ev.preventDefault();
-    selectSegmentStep(segEl);
-    return;
-  }
+  if (segEl) { ev.preventDefault(); selectSegmentStep(segEl); return; }
   const wkNode = ev.target.closest && ev.target.closest("[data-scroll-week]");
   if (wkNode) {
     ev.preventDefault();
     const target = document.getElementById(`calWeek-${wkNode.getAttribute("data-scroll-week")}`);
     if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
   }
+  const sDot = ev.target.closest && ev.target.closest("[data-season-week]");
+  if (sDot) { ev.preventDefault(); inspectWeek(Number(sDot.getAttribute("data-season-week"))); }
 });
 
 document.addEventListener("click", (ev) => {
   const segEl = ev.target.closest(".sw-seg-svg [data-step-idx]");
-  if (segEl) {
-    selectSegmentStep(segEl);
+  if (segEl) { selectSegmentStep(segEl); return; }
+
+  const wxBtn = ev.target.closest("[data-wx-slot]");
+  if (wxBtn) {
+    const col = wxBtn.closest(".sw-col");
+    if (!col) return;
+    col.querySelectorAll("[data-wx-slot]").forEach(b => {
+      const isAct = b === wxBtn;
+      const bar = b.querySelector(".sw-bar-col");
+      const lbl = b.querySelector("span");
+      if (bar) { bar.style.background = isAct ? "var(--s-accent)" : "var(--s-ink)"; bar.style.opacity = isAct ? "1" : "0.72"; }
+      if (lbl) { lbl.style.color = isAct ? "var(--s-ink)" : "var(--s-muted)"; lbl.style.fontWeight = isAct ? "700" : "400"; }
+    });
+    const setWx = (k, v) => { const el = col.querySelector(`[data-wx-out="${k}"]`); if (el && v != null) el.textContent = v; };
+    setWx("time", wxBtn.getAttribute("data-wx-time"));
+    setWx("temp", wxBtn.getAttribute("data-wx-temp"));
+    setWx("wbgt", wxBtn.getAttribute("data-wx-wbgt"));
+    setWx("dew", wxBtn.getAttribute("data-wx-dew"));
+    setWx("tax", wxBtn.getAttribute("data-wx-tax"));
+    setWx("note", wxBtn.getAttribute("data-wx-note"));
     return;
   }
-  if (ev.target.closest('[data-action="quick-sync"]')) {
-    runSyncNow();
+
+  const todayTab = ev.target.closest("[data-today-tab]");
+  if (todayTab) {
+    const key = todayTab.getAttribute("data-today-tab");
+    const isAct = todayTab.classList.contains("active");
+    setTodayInspector(isAct ? null : key);
     return;
   }
+  if (ev.target.closest("[data-today-collapse]")) {
+    const anyActive = document.querySelector("[data-today-tab].active");
+    setTodayInspector(anyActive ? null : "why");
+    return;
+  }
+
+  const rpePick = ev.target.closest("[data-rpe-pick]");
+  if (rpePick) {
+    const val = rpePick.getAttribute("data-rpe-pick");
+    const hid = document.getElementById("rpeActual");
+    if (hid) hid.value = val;
+    document.querySelectorAll("[data-rpe-pick]").forEach(b => b.classList.toggle("active", b === rpePick));
+    return;
+  }
+  const tagPick = ev.target.closest("[data-tag-pick]");
+  if (tagPick) {
+    const val = tagPick.getAttribute("data-tag-pick");
+    const hid = document.getElementById("tagValue");
+    if (hid) hid.value = val;
+    document.querySelectorAll("[data-tag-pick]").forEach(b => b.classList.toggle("active", b === tagPick));
+    return;
+  }
+
+  if (ev.target.closest('[data-action="quick-sync"]')) { runSyncNow(); return; }
+
+  const calDrawerBtn = ev.target.closest("[data-toggle-cal-drawer]");
+  if (calDrawerBtn) {
+    const which = calDrawerBtn.getAttribute("data-toggle-cal-drawer");
+    const targetId = which === "swap" ? "calSwapBar" : "calHeatDrawer";
+    const target = document.getElementById(targetId);
+    if (target) {
+      const opening = target.classList.contains("is-closed");
+      document.getElementById("calSwapBar")?.classList.add("is-closed");
+      document.getElementById("calHeatDrawer")?.classList.add("is-closed");
+      document.querySelectorAll("[data-toggle-cal-drawer]").forEach(b => b.classList.remove("active"));
+      if (opening) {
+        target.classList.remove("is-closed");
+        calDrawerBtn.classList.add("active");
+      }
+    }
+    return;
+  }
+
   const scrollWk = ev.target.closest("[data-scroll-week]");
   if (scrollWk) {
     const target = document.getElementById(`calWeek-${scrollWk.getAttribute("data-scroll-week")}`);
     if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
     return;
   }
-  const planTab = ev.target.closest("[data-plan-drawer]");
+
+  const seasonDot = ev.target.closest("[data-season-week]");
+  if (seasonDot) { inspectWeek(Number(seasonDot.getAttribute("data-season-week"))); return; }
+
+  const planTab = ev.target.closest("[data-plan-tab]");
   if (planTab) {
-    const drawerId = planTab.getAttribute("data-plan-drawer");
-    document.querySelectorAll(".plan-ws-tab").forEach(b => b.classList.toggle("active", b === planTab));
-    document.querySelectorAll("#plan details.section-drawer").forEach(d => {
-      if (d.id === drawerId) {
-        d.open = true;
-        d.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      } else {
-        d.open = false;
-      }
-    });
+    const key = planTab.getAttribute("data-plan-tab");
+    document.querySelectorAll("[data-plan-tab]").forEach(b => b.classList.toggle("active", b === planTab));
+    document.querySelectorAll(".plan-pane[data-plan-panel]").forEach(p => p.classList.toggle("active", p.getAttribute("data-plan-panel") === key));
     return;
   }
+
+  if (ev.target.closest('[data-action="toggle-race-form"]')) {
+    const fw = document.getElementById("planRaceFormWrap");
+    if (fw) fw.style.display = fw.style.display === "none" ? "block" : "none";
+    return;
+  }
+
   const labBtn = ev.target.closest("[data-lab-pane]");
   if (labBtn) {
     const pane = labBtn.getAttribute("data-lab-pane");
     document.querySelectorAll(".lab-rail-btn").forEach(b => b.classList.toggle("active", b === labBtn));
-    document.querySelectorAll(".lab-pane[data-lab-panel]").forEach(p => {
-      p.classList.toggle("active", p.getAttribute("data-lab-panel") === pane);
+    document.querySelectorAll(".lab-pane[data-lab-panel]").forEach(p => p.classList.toggle("active", p.getAttribute("data-lab-panel") === pane));
+    if (pane === "calibration") refreshPlanPreview();
+    return;
+  }
+
+  const efHit = ev.target.closest("[data-ef-idx]");
+  if (efHit) {
+    const host = efHit.closest("#efSvgSection");
+    if (!host) return;
+    host.querySelectorAll(".ef-hit").forEach(g => {
+      const isSel = g === efHit;
+      const ring = g.querySelector(".ef-ring");
+      const dot = g.querySelector(".ef-dot");
+      if (ring) ring.style.opacity = isSel ? "1" : "0";
+      if (dot) { dot.setAttribute("r", isSel ? "4.8" : "3.2"); dot.setAttribute("fill", isSel ? "var(--s-accent)" : "var(--s-done)"); }
     });
-    if (pane === "efficiency" && state.efChart) {
-      requestAnimationFrame(() => state.efChart.resize());
-    } else if (pane === "calibration") {
-      refreshPlanPreview();
-    }
+    const setEf = (k, v) => { const el = host.querySelector(`[data-ef-out="${k}"]`); if (el && v != null) el.textContent = v; };
+    setEf("date", efHit.getAttribute("data-ef-date"));
+    setEf("val", efHit.getAttribute("data-ef-val"));
+    setEf("pahr", efHit.getAttribute("data-ef-pahr"));
+    setEf("hr", efHit.getAttribute("data-ef-hr"));
     return;
   }
+
+  const logFilterBtn = ev.target.closest("[data-sys-log-filter]");
+  if (logFilterBtn) {
+    const lvl = logFilterBtn.getAttribute("data-sys-log-filter");
+    document.querySelectorAll("[data-sys-log-filter]").forEach(b => b.classList.toggle("active", b === logFilterBtn));
+    renderFilteredSystemLogs(lvl);
+    return;
+  }
+
   const calCard = ev.target.closest("[data-cal-date]");
-  if (calCard) {
-    inspectCalendarDay(calCard.getAttribute("data-cal-date"));
-    return;
-  }
-  if (ev.target.closest("[data-cal-week-back]")) {
-    closeCalendarWeek();
-    return;
-  }
+  if (calCard) { inspectCalendarDay(calCard.getAttribute("data-cal-date")); return; }
+  if (ev.target.closest("[data-cal-week-back]")) { closeCalendarWeek(); return; }
   const calWeek = ev.target.closest("[data-cal-week]");
-  if (calWeek) {
-    openCalendarWeek(calWeek.getAttribute("data-cal-week"));
-    return;
-  }
+  if (calWeek) { openCalendarWeek(calWeek.getAttribute("data-cal-week")); return; }
   const fillSwap = ev.target.closest("[data-fill-swap]");
   if (fillSwap) {
     const dStr = fillSwap.getAttribute("data-fill-swap");
     if (isCalendarMobile()) toggleSwapForm(true);
+    else {
+      document.getElementById("calSwapBar")?.classList.remove("is-closed");
+      document.querySelector('[data-toggle-cal-drawer="swap"]')?.classList.add("active");
+    }
     const aEl = document.getElementById("swapDateA");
     if (aEl) { aEl.value = dStr; aEl.focus(); }
-    showToast(`Swap Date A set to ${dStr}. Choose Swap With (B) and click Swap Days.`);
+    showToast(`Swap Day A set to ${dStr}. Choose B and click Swap Days.`);
     return;
   }
   const editBtn = ev.target.closest("[data-edit-race]");
-  if (editBtn) {
-    editRace(editBtn.getAttribute("data-edit-race"));
-    return;
-  }
+  if (editBtn) { editRace(editBtn.getAttribute("data-edit-race")); return; }
   const delBtn = ev.target.closest("[data-del-race]");
-  if (delBtn) {
-    deleteRace(delBtn.getAttribute("data-del-race"));
-    return;
-  }
+  if (delBtn) { deleteRace(delBtn.getAttribute("data-del-race")); return; }
   const gapBtn = ev.target.closest("[data-gap-start]");
   if (gapBtn) {
-    dismissGap(
-      gapBtn.getAttribute("data-gap-start"),
-      gapBtn.getAttribute("data-gap-end"),
-      gapBtn.getAttribute("data-gap-type"),
-    );
+    dismissGap(gapBtn.getAttribute("data-gap-start"), gapBtn.getAttribute("data-gap-end"), gapBtn.getAttribute("data-gap-type"));
     return;
   }
   const restoreBtn = ev.target.closest("[data-restore-backup]");
-  if (restoreBtn) {
-    restoreBackup(restoreBtn.getAttribute("data-restore-backup"));
-    return;
-  }
+  if (restoreBtn) { restoreBackup(restoreBtn.getAttribute("data-restore-backup")); return; }
   const gpxUp = ev.target.closest("[data-upload-gpx]");
-  if (gpxUp) {
-    uploadRaceGpx(gpxUp.getAttribute("data-upload-gpx"));
-    return;
-  }
+  if (gpxUp) { uploadRaceGpx(gpxUp.getAttribute("data-upload-gpx")); return; }
   const swapAltBtn = ev.target.closest("[data-swap-stretch-alt]");
   if (swapAltBtn) {
-    ev.preventDefault();
-    ev.stopPropagation();
+    ev.preventDefault(); ev.stopPropagation();
     toggleStretchAlt(swapAltBtn.getAttribute("data-swap-stretch-alt"));
     return;
   }
   const gpxClr = ev.target.closest("[data-clear-gpx]");
-  if (gpxClr) {
-    clearRaceGpx(gpxClr.getAttribute("data-clear-gpx"));
-  }
+  if (gpxClr) { clearRaceGpx(gpxClr.getAttribute("data-clear-gpx")); }
 });
 
 document.addEventListener("change", (ev) => {
   const shoeSel = ev.target.closest("[data-shoe-role-id]");
-  if (shoeSel) {
-    updateShoeRole(shoeSel.getAttribute("data-shoe-role-id"), shoeSel.value);
-  }
+  if (shoeSel) updateShoeRole(shoeSel.getAttribute("data-shoe-role-id"), shoeSel.value);
 });
 
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") triggerFocusSync();
-});
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") triggerFocusSync(); });
 window.addEventListener("focus", () => triggerFocusSync());
 
-document.getElementById("modalitySelect").addEventListener("change", async (ev) => {
-  const newMod = ev.target.value;
+document.getElementById("modalitySelect")?.addEventListener("change", async (ev) => {
   try {
     await apiFetch("/api/system/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ training_modality: newMod }),
+      body: JSON.stringify({ training_modality: ev.target.value }),
     });
   } catch (err) {
     showToast(`Failed to save modality preference: ${err.message}`, true);
@@ -751,37 +725,16 @@ document.getElementById("modalitySelect").addEventListener("change", async (ev) 
   refreshDashboard();
   if (state.lastCalendarData) refreshCalendar();
 });
-document.getElementById("plannedSelect").addEventListener("change", () => {
+document.getElementById("plannedSelect")?.addEventListener("change", () => {
   updateOverridePill();
   refreshDashboard();
   if (state.lastCalendarData) refreshCalendar();
 });
-const tmToggle = document.getElementById("indoorTreadmillToggle");
-if (tmToggle) {
-  tmToggle.addEventListener("change", () => {
-    updateOverridePill();
-    refreshDashboard();
-    if (state.lastCalendarData) refreshCalendar();
-  });
-}
-
-const todayChartsDrawer = document.getElementById("todayChartsDrawer");
-if (todayChartsDrawer) {
-  todayChartsDrawer.addEventListener("toggle", () => {
-    if (!todayChartsDrawer.open) return;
-    requestAnimationFrame(() => {
-      const loadCanvas = document.getElementById("loadChart");
-      const bioCanvas = document.getElementById("bioChart");
-      const needsRerender = (!state.loadChart || !state.bioChart || (loadCanvas && loadCanvas.clientWidth === 0) || (bioCanvas && bioCanvas.clientWidth === 0));
-      if (needsRerender && state.lastDashboardData) {
-        renderLoadAndBioCharts(state.lastDashboardData);
-      } else {
-        if (state.loadChart) state.loadChart.resize();
-        if (state.bioChart) state.bioChart.resize();
-      }
-    });
-  });
-}
+document.getElementById("indoorTreadmillToggle")?.addEventListener("change", () => {
+  updateOverridePill();
+  refreshDashboard();
+  if (state.lastCalendarData) refreshCalendar();
+});
 
 initLabListeners();
 initRaceNeed();
