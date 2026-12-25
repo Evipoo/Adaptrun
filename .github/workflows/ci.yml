@@ -30,4 +30,4 @@ jobs:
         run: python -W error::PendingDeprecationWarning -c "import python_multipart"
 
       - name: Run non-browser test suite
-        run: pytest -q -m "not browser" --tb=short
+        run: python -m pytest -q -m "not browser" --tb=short
