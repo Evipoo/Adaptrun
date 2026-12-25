@@ -11,6 +11,11 @@ from .models import (
     RaceGoal,
     VALID_RUN_SPORTS,
     STRICT_EASY_NAME_TOKENS,
+    HIGH_INTENSITY_ZONE_KEYS,
+    SUBJECTIVE_SCALE_1_4,
+    FEEL_SCALE_1_5,
+    format_pace,
+    is_indoor_activity,
     name_has,
     strip_phase_tag,
 )
@@ -22,10 +27,29 @@ from .config import (
 )
 from .post_race import LONG_RACE_KM, LongRace, gate_active, gate_days, metric_fields
 from .injury_risk import evaluate_injury_risk
+from .sanitizer import PA_HR_HEAT_CONFOUND_WBGT_C, activity_ambient_wbgt_c
+from .selector import classify_run_zones
 from .weather import compute_heat_adjustment, compute_wbgt_shade_c
 
 MEDICAL_BREAK_TAGS = {"INJURY", "ILLNESS"}
-HEAVY_STRENGTH_NM_THRESHOLD = 30.0  # Lower-body strength NM load threshold (~35m moderate or 25m hard)
+VERT_RAMP_FLOOR_M = 350.0
+VERT_RAMP_MULT = 1.45
+LOSS_RAMP_FLOOR_M = 350.0
+LOSS_RAMP_MULT = 1.35
+
+
+def is_vert_ramp_exceeded(metrics_row: dict, floor_m: float = VERT_RAMP_FLOOR_M, mult: float = VERT_RAMP_MULT) -> bool:
+    """Transparent 7d vs prior-21d weekly average ascent ramp cap with 350m absolute floor."""
+    vert_7d = float(metrics_row.get("vert_7d_m") or 0.0)
+    prior_wk = float(metrics_row.get("prior_wk_vert_m") or 0.0)
+    return vert_7d > max(floor_m, mult * prior_wk)
+
+
+def is_loss_ramp_exceeded(metrics_row: dict, floor_m: float = LOSS_RAMP_FLOOR_M, mult: float = LOSS_RAMP_MULT) -> bool:
+    """Transparent 7d vs prior-21d weekly average descent ramp cap with 350m absolute floor."""
+    loss_7d = float(metrics_row.get("loss_7d_m") or 0.0)
+    prior_wk = float(metrics_row.get("prior_wk_loss_m") or 0.0)
+    return loss_7d > max(floor_m, mult * prior_wk)
 def is_break_disruption(row: dict) -> bool:
     """True when a metrics row belongs to an injury, illness, return-to-run or post-race period."""
     return (
@@ -112,31 +136,7 @@ def _heat_adjust_ef(ef_val: float, temp_c: Optional[float] = None, dew_point_c: 
     return round(float(ef_val) * (1.0 + pen_pct / 100.0), 3)
 
 
-def compute_dynamic_strength_nm_threshold(
-    prior_lower_nm_loads: List[float],
-    fallback: float = HEAVY_STRENGTH_NM_THRESHOLD,
-    multiplier: float = 0.85,
-) -> float:
-    """
-    Heuristic athlete-relative 90-day heavy lower-body strength threshold:
-    `multiplier * median(prior 90d lower-body strength NM loads)` (default 0.85x),
-    clamped to [18.0, 75.0].
-    Falls back to `fallback` (default 30.0) when fewer than 3 lower-body strength
-    sessions exist in the 90-day window. Unvalidated musculoskeletal heuristic.
-    """
-    valid = [float(x) for x in prior_lower_nm_loads if x is not None and float(x) > 0.0]
-    if len(valid) < 3:
-        return round(float(fallback), 1)
-    mult = 0.85 if multiplier is None else float(multiplier)
-    return round(max(18.0, min(75.0, mult * statistics.median(valid))), 1)
-
-def _fmt_pace(sec: float) -> str:
-    m = int(sec // 60)
-    s = int(round(sec % 60))
-    if s == 60:
-        m += 1
-        s = 0
-    return f"{m}:{s:02d}/km"
+_fmt_pace = format_pace
 
 def evaluate_workout_compliance(
     prescription: PrescriptionRecord,
@@ -501,7 +501,6 @@ def compute_daily_metrics(
     hrv_history: List[Optional[float]] = []
     ln_hrv_history: List[Optional[float]] = []
     rhr_history: List[Optional[float]] = []
-    strength_90d_deque: deque = deque()  # O(N) rolling (activity_date, nm_load) window
 
     current_break_days = 0
     current_break_type: Optional[str] = None
@@ -643,20 +642,18 @@ def compute_daily_metrics(
 
         prev_day_acts = acts_by_day.get(d - timedelta(days=1), [])
         prev_strength_nm = sum(a.neuromuscular_load for a in prev_day_acts if a.is_lower_body_strength)
-        # O(N) rolling 90-day athlete-relative heavy strength baseline (strictly causal: prior 90 days up to d-1)
-        cutoff_str = d - timedelta(days=90)
-        while strength_90d_deque and strength_90d_deque[0][0] < cutoff_str:
-            strength_90d_deque.popleft()
-        dyn_str_thresh = compute_dynamic_strength_nm_threshold(
-            [nm for _, nm in strength_90d_deque],
-            fallback=float(getattr(cfg, "strength_nm_fallback_threshold", HEAVY_STRENGTH_NM_THRESHOLD)),
-            multiplier=float(getattr(cfg, "strength_nm_threshold_multiplier", 0.85)),
-        )
         prev_day_iso = (d - timedelta(days=1)).isoformat()
-        heavy_strength_yesterday = (prev_strength_nm >= dyn_str_thresh) or (prev_day_iso in strength_done_dates)
-        for a in day_acts:
-            if a.is_lower_body_strength and a.neuromuscular_load > 0:
-                strength_90d_deque.append((d, float(a.neuromuscular_load)))
+        heavy_strength_yesterday = (
+            any(
+                a.is_lower_body_strength
+                and (
+                    float(a.duration_min or 0.0) >= 25.0
+                    or (a.rpe is not None and float(a.rpe) >= 6.0)
+                )
+                for a in prev_day_acts
+            )
+            or (prev_day_iso in strength_done_dates)
+        )
 
         # Coggan PMC convention: TSB (pre-workout freshness) is computed BEFORE applying today's load
         tsb = ctl - atl
@@ -685,9 +682,9 @@ def compute_daily_metrics(
         sys_acwr = round(atl / eff_chronic_sys, 2)
         sys_floor_active = ctl < cfg.metabolic_chronic_floor
 
-        # 2. Uncoupled Mechanical ACWR (acute 7d vs prior 21d excluding current 7d) WITH HEURISTIC CHRONIC FLOOR
+        # 2. Uncoupled Mechanical ACWR (acute 7d sum / 7.0 vs prior 21d excluding current 7d) for display/charts
         acute_slice = mech_history[max(0, idx - 6): idx + 1]
-        mech_acute_7d = sum(acute_slice) / len(acute_slice)
+        mech_acute_7d = sum(acute_slice) / 7.0
 
         prior_end = max(0, idx - 6)
         prior_start = max(0, idx - 27)
@@ -698,17 +695,19 @@ def compute_daily_metrics(
         mech_acwr = round(mech_acute_7d / eff_chronic_mech, 2)
         mech_floor_active = mech_chronic_uncoupled < cfg.mechanical_chronic_floor
 
-        # Heuristic musculoskeletal vertical/eccentric chronic floors (m/day)
+        # Vertical/eccentric 7d totals & prior-21d weekly averages (plus display-only ACWR ratios)
         vert_floor = float(getattr(cfg, "vert_chronic_floor_m_day", 35.7))
         vert_7d_m = round(sum(vert_history[max(0, idx - 6): idx + 1]), 1)
         loss_7d_m = round(sum(loss_history[max(0, idx - 6): idx + 1]), 1)
-        vert_acute_daily = vert_7d_m / len(acute_slice)
+        vert_acute_daily = vert_7d_m / 7.0
         vert_chronic_slice = vert_history[prior_start:prior_end]
         vert_chronic_daily = (sum(vert_chronic_slice) / len(vert_chronic_slice)) if vert_chronic_slice else 0.0
+        prior_wk_vert_m = round(vert_chronic_daily * 7.0, 1)
         vert_acwr = round(vert_acute_daily / max(vert_chronic_daily, vert_floor), 2)
-        loss_acute_daily = loss_7d_m / len(acute_slice)
+        loss_acute_daily = loss_7d_m / 7.0
         loss_chronic_slice = loss_history[prior_start:prior_end]
         loss_chronic_daily = (sum(loss_chronic_slice) / len(loss_chronic_slice)) if loss_chronic_slice else 0.0
+        prior_wk_loss_m = round(loss_chronic_daily * 7.0, 1)
         loss_acwr = round(loss_acute_daily / max(loss_chronic_daily, vert_floor), 2)
 
         # 3. Absolute Ramp Caps (2-week rolling volume ramp + low-volume floor + Frandsen 2025 single-session spike guard)
@@ -749,20 +748,21 @@ def compute_daily_metrics(
         allowed_14d = max(vol_ref_14d * (1.0 + ramp_2w_pct), vol_ref_14d + 2.0 * cfg.min_volume_ramp_km)
         vol_ramp_exceeded = (idx >= 14) and (vol_this_7d > low_vol_floor) and (vol_this_14d > allowed_14d)
 
-        # Single-session long-run spike guard (Frandsen et al. 2025)
+        # Single-session long-run spike guard (Frandsen et al. 2025): ratio > 1+spike_pct AND delta >= 2.0 km
         prior_30d_max_run_km = max(max_run_km_history[max(0, idx - 30): idx], default=0.0)
         spike_pct = float(getattr(cfg, "single_session_spike_pct", 0.15))
-        spike_min_km = float(getattr(cfg, "single_session_spike_min_km", 10.0))
+        spike_delta_km = today_max_run_km - prior_30d_max_run_km
+        raw_spike_ratio = (today_max_run_km / prior_30d_max_run_km) if prior_30d_max_run_km > 0.0 else 0.0
         long_run_spike_exceeded = (
             (prior_30d_max_run_km > 0.0)
-            and (today_max_run_km > spike_min_km)
-            and (today_max_run_km > prior_30d_max_run_km * (1.0 + spike_pct))
+            and (raw_spike_ratio > (1.0 + spike_pct))
+            and (spike_delta_km >= 2.0)
         )
         long_run_spike_recent = long_run_spike_exceeded or (idx > 0 and bool(rows[-1].get("long_run_spike_exceeded", False)))
 
-        # Continuous Phase 1 probabilistic injury-risk features
-        if prior_30d_max_run_km > 0.0 and today_max_run_km > spike_min_km:
-            single_session_spike_ratio = round(today_max_run_km / prior_30d_max_run_km, 3)
+        # Continuous Overload Risk Index features
+        if prior_30d_max_run_km > 0.0 and spike_delta_km >= 2.0:
+            single_session_spike_ratio = round(raw_spike_ratio, 3)
         elif today_max_run_km > 0.0:
             single_session_spike_ratio = 1.0
         else:
@@ -771,13 +771,17 @@ def compute_daily_metrics(
         prev_spike_ratio = single_session_spike_ratio
 
         systemic_tss_history.append(systemic_tss)
-        loads_7d = systemic_tss_history[max(0, idx - 6): idx + 1]
-        if sum(1 for x in loads_7d if x > 0.0) >= 3:
+        loads_7d_raw = systemic_tss_history[max(0, idx - 6): idx + 1]
+        if idx >= 6 and sum(1 for x in loads_7d_raw if x > 0.0) >= 3:
+            loads_7d = loads_7d_raw
+            mean_7d_tss = statistics.mean(loads_7d)
+            sd_floor = max(10.0, 0.15 * mean_7d_tss)
             foster_monotony_7d = round(
-                min(10.0, statistics.mean(loads_7d) / max(statistics.stdev(loads_7d), 1.0)),
+                min(10.0, mean_7d_tss / max(statistics.stdev(loads_7d), sd_floor)),
                 2,
             )
         else:
+            loads_7d = [0.0] * (7 - len(loads_7d_raw)) + loads_7d_raw
             foster_monotony_7d = 0.0
         foster_strain_7d = round(sum(loads_7d) * foster_monotony_7d, 1)
 
@@ -788,13 +792,9 @@ def compute_daily_metrics(
                 continue
             if a.is_interval_or_race:
                 has_interval_run = True
-            tiz = a.time_in_zones_min or {}
-            tot_z = sum(float(v or 0.0) for v in tiz.values())
-            if tot_z > 0.0:
-                hi_min = float(tiz.get("Z3") or 0.0) + float(tiz.get("Z4") or 0.0) + float(tiz.get("Z5") or 0.0)
-                hi_frac = max(0.0, min(1.0, hi_min / tot_z))
-            else:
-                hi_frac = 1.0 if a.is_interval_or_race else 0.0
+            low_m, mod_m, high_m = classify_run_zones(a, zones_info=None)
+            tot_m = low_m + mod_m + high_m
+            hi_frac = max(0.0, min(1.0, high_m / tot_m)) if tot_m > 0.0 else 0.0
             hi_km_today += float(a.distance_km or 0.0) * hi_frac
         hi_km_history.append(hi_km_today)
         high_intensity_km_7d = round(sum(hi_km_history[max(0, idx - 6): idx + 1]), 2)
@@ -811,41 +811,58 @@ def compute_daily_metrics(
             or today_max_run_km >= max(16.0, 0.28 * max(vol_this_7d, 20.0))
         )
         consecutive_hard_days = (consecutive_hard_days + 1) if is_hard_day_today else 0
+        prior_14d_slice = run_km_history[idx - 27: idx - 13] if idx >= 27 else run_km_history[0: max(0, idx - 13)]
+        prior_14d_active_days = sum(1 for x in prior_14d_slice if x > 0.0)
         vol_ramp_2w_ratio = (
             round(vol_this_14d / max(vol_ref_14d, 1.0), 3)
-            if (idx >= 14 and vol_this_7d > low_vol_floor)
+            if (idx >= 27 and vol_this_7d > low_vol_floor and vol_prev_14d >= low_vol_floor and prior_14d_active_days >= 6)
             else 1.0
         )
 
-        _subj_scale = {1: 0.0, 2: 0.15, 3: 0.50, 4: 1.0}
         _sleep_flagged = w.sleep_hours is not None and float(w.sleep_hours) < float(cfg.sleep_downgrade_hours)
         _subj_vals: List[float] = []
-        for _sv in (w.soreness, w.fatigue, w.feel, w.mood):
-            if _sv is not None and int(_sv) in _subj_scale:
-                _subj_vals.append(_subj_scale[int(_sv)])
-        if w.sleep_quality is not None and not _sleep_flagged and int(w.sleep_quality) in _subj_scale:
-            _subj_vals.append(_subj_scale[int(w.sleep_quality)])
+        for _sv in (w.soreness, w.fatigue, w.mood):
+            if _sv is not None and int(_sv) in SUBJECTIVE_SCALE_1_4:
+                _subj_vals.append(SUBJECTIVE_SCALE_1_4[int(_sv)])
+        if w.feel is not None and int(w.feel) in FEEL_SCALE_1_5:
+            _subj_vals.append(FEEL_SCALE_1_5[int(w.feel)])
+        if w.sleep_quality is not None and not _sleep_flagged and int(w.sleep_quality) in SUBJECTIVE_SCALE_1_4:
+            _subj_vals.append(SUBJECTIVE_SCALE_1_4[int(w.sleep_quality)])
         subjective_distress_score = round(max(_subj_vals), 3) if _subj_vals else 0.0
 
-        # 4. Log-transformed HRV (ln(RMSSD)) CV% & 60d daily-SD Z-score, plus RHR 60d daily-SD Z-score
+        # 4. Log-transformed HRV (ln(RMSSD)) CV% & uncoupled 60d daily-SD Z-score ([idx-66:idx-6])
         hrv_7 = [x for x in hrv_history[max(0, idx - 6): idx + 1] if x is not None]
         mean7_hrv = statistics.mean(hrv_7) if len(hrv_7) >= 3 else None
 
-        ln_hrv_60 = [x for x in ln_hrv_history[max(0, idx - 59): idx + 1] if x is not None]
         ln_hrv_7 = [x for x in ln_hrv_history[max(0, idx - 6): idx + 1] if x is not None]
+        ln_hrv_base_end = max(0, idx - 6)
+        ln_hrv_base_start = max(0, idx - 66)
+        ln_hrv_60 = [x for x in ln_hrv_history[ln_hrv_base_start:ln_hrv_base_end] if x is not None]
         hrv_z = 0.0
         hrv_cv = 0.0
-        if len(ln_hrv_7) >= 3 and len(ln_hrv_60) >= 14:
+        if len(ln_hrv_7) < 3:
+            hrv_status = "INSUFFICIENT_7D"
+        elif len(ln_hrv_60) < 14:
+            hrv_status = "INSUFFICIENT_BASELINE"
+        else:
+            hrv_status = "OK"
             mean7_ln = statistics.mean(ln_hrv_7)
             hrv_cv = round((statistics.stdev(ln_hrv_7) / mean7_ln) * 100.0, 2) if mean7_ln > 0 else 0.0
             baseline_mean_ln = statistics.mean(ln_hrv_60)
             baseline_sd_ln = max(statistics.stdev(ln_hrv_60), 0.05)  # 60d daily SD (Plews et al. 2013; Buchheit 2014)
             hrv_z = round((mean7_ln - baseline_mean_ln) / baseline_sd_ln, 2)
 
-        rhr_60 = [x for x in rhr_history[max(0, idx - 59): idx + 1] if x is not None]
         rhr_7 = [x for x in rhr_history[max(0, idx - 6): idx + 1] if x is not None]
+        rhr_base_end = max(0, idx - 6)
+        rhr_base_start = max(0, idx - 66)
+        rhr_60 = [x for x in rhr_history[rhr_base_start:rhr_base_end] if x is not None]
         rhr_z = 0.0
-        if len(rhr_7) >= 3 and len(rhr_60) >= 14:
+        if len(rhr_7) < 3:
+            rhr_status = "INSUFFICIENT_7D"
+        elif len(rhr_60) < 14:
+            rhr_status = "INSUFFICIENT_BASELINE"
+        else:
+            rhr_status = "OK"
             mean7_rhr = statistics.mean(rhr_7)
             base_rhr_mean = statistics.mean(rhr_60)
             base_rhr_sd = max(statistics.stdev(rhr_60), 1.0)
@@ -947,18 +964,21 @@ def compute_daily_metrics(
         injury_event = any(a.injury_flag for a in day_acts) or (tag_upper == "INJURY")
 
         # Internal/External Cardiac Cost Drift (hr_load / pace_load >= cc_ratio_thresh * 60d median on >=10 baseline runs).
-        # Note: Heart-rate-based internal/external load drift is confounded by Heat Stress (thermal cardiac drift);
-        # heat-gated Pa:Hr runs (`pa_hr_heat_confounded`) are excluded from both today's ratio and the baseline.
+        # Directly gated on outdoor ambient (solar-aware) WBGT >= 22.3°C for BOTH today and baseline,
+        # covering short (<45m) and streamless runs as well as heat-confounded Pa:Hr runs.
         cc_ratio_thresh = float(getattr(cfg, "cardiac_cost_drift_ratio", 1.22))
         cutoff_cc = d - timedelta(days=60)
         while cardiac_cost_60d_deque and cardiac_cost_60d_deque[0][0] < cutoff_cc:
             cardiac_cost_60d_deque.popleft()
         today_cc_ratios = []
         for a in day_acts:
+            act_wbgt = activity_ambient_wbgt_c(a)
+            heat_conf = (act_wbgt is not None and act_wbgt >= PA_HR_HEAT_CONFOUND_WBGT_C)
             if (
                 a.sport_type in VALID_RUN_SPORTS
                 and not a.cadence_lock_flagged
                 and not a.pa_hr_heat_confounded
+                and not heat_conf
                 and a.hr_load is not None
                 and a.pace_load is not None
                 and float(a.hr_load) > 5.0
@@ -966,10 +986,14 @@ def compute_daily_metrics(
             ):
                 today_cc_ratios.append(float(a.hr_load) / float(a.pace_load))
         cardiac_cost_elevated = False
+        cardiac_cost_ratio = None
         if today_cc_ratios and pa_hr_today is None and len(cardiac_cost_60d_deque) >= 10:
             base_cc_med = statistics.median(val for _, val in cardiac_cost_60d_deque)
-            if base_cc_med > 0 and max(today_cc_ratios) >= cc_ratio_thresh * base_cc_med:
-                cardiac_cost_elevated = True
+            if base_cc_med > 0:
+                rel_ratio = max(today_cc_ratios) / base_cc_med
+                cardiac_cost_ratio = round(rel_ratio, 3)
+                if rel_ratio >= cc_ratio_thresh:
+                    cardiac_cost_elevated = True
         for r_val in today_cc_ratios:
             cardiac_cost_60d_deque.append((d, r_val))
 
@@ -977,6 +1001,7 @@ def compute_daily_metrics(
             "date": d.isoformat(),
             "state_tag": tag_upper,
             "cardiac_cost_elevated": cardiac_cost_elevated,
+            "cardiac_cost_ratio": cardiac_cost_ratio,
             "systemic_tss": round(systemic_tss, 1),
             "run_tss": round(run_tss, 1),
             "cross_train_tss": round(cross_train_tss, 1),
@@ -984,13 +1009,14 @@ def compute_daily_metrics(
             "strength_neuromuscular_load": round(strength_nm_load, 1),
             "heavy_strength_yesterday": heavy_strength_yesterday,
             "prev_strength_nm_load": round(prev_strength_nm, 1),
-            "strength_nm_threshold": dyn_str_thresh,
             "run_km": round(run_km, 2),
             "run_duration_min": round(run_duration_min, 1),
             "elevation_gain_m": round(elev_gain_m, 1),
             "elevation_loss_m": round(elev_loss_m, 1),
             "vert_7d_m": vert_7d_m,
             "loss_7d_m": loss_7d_m,
+            "prior_wk_vert_m": prior_wk_vert_m,
+            "prior_wk_loss_m": prior_wk_loss_m,
             "vert_acwr": vert_acwr,
             "loss_acwr": loss_acwr,
             "efficiency_factor": avg_ef_today,
@@ -1041,7 +1067,13 @@ def compute_daily_metrics(
             "sleep_quality": w.sleep_quality,
             "hrv_z": hrv_z,
             "hrv_cv": hrv_cv,
+            "hrv_status": hrv_status,
+            "hrv_baseline_n": len(ln_hrv_60),
+            "hrv_7d_n": len(ln_hrv_7),
             "rhr_z": rhr_z,
+            "rhr_status": rhr_status,
+            "rhr_baseline_n": len(rhr_60),
+            "rhr_7d_n": len(rhr_7),
             "pa_hr_valid_pct": pa_hr_today,
             "rtr_gate_active": rtr_gate_active,
             "rtr_day": rtr_day,
@@ -1746,11 +1778,8 @@ def compute_adherence_profile(
 
 def compute_calibration_suggestions(daily_metrics: List[dict], cfg: EngineConfig) -> dict:
     """
-    Non-Destructive Empirical N=1 Calibration Guidance (v5.0):
-    Analyzes >= 90 days of injury-free / non-negative-outcome history to estimate:
-    - Athlete-scaled chronic ACWR floors (`0.45 * median_90d_ctl` and `0.45 * median_90d_mech_load`,
-      clamped to `[12.0, 40.0]`), flagging meaningful deviations (>= 4.0 units).
-    Build rate is not suggested: past CTL rises do not identify a safe ramp target.
+    Descriptive 90-day training-scale summary (no arbitrary floor suggestions).
+    Legacy `0.45 * median_90d_ctl` / `0.45 * median_90d_mech_load` floor heuristics were retired.
     """
     healthy = [
         m for m in daily_metrics
@@ -1763,7 +1792,7 @@ def compute_calibration_suggestions(daily_metrics: List[dict], cfg: EngineConfig
             "healthy_days_analyzed": len(healthy),
             "min_days_required": 90,
             "has_suggestions": False,
-            "notes": [f"Need at least 90 injury-free days ({len(healthy)}/90 available) for N=1 calibration guidance."],
+            "notes": [f"Need at least 90 injury-free days ({len(healthy)}/90 available) for 90-day summary."],
         }
 
     recent_90 = healthy[-90:]
@@ -1773,31 +1802,18 @@ def compute_calibration_suggestions(daily_metrics: List[dict], cfg: EngineConfig
         mech_vals = [float(m.get("mechanical_load", 0.0)) for m in recent_90]
     med_mech = statistics.median(mech_vals) if mech_vals else 0.0
 
-    sug_sys_floor = round(max(12.0, min(40.0, 0.45 * med_ctl)), 1)
-    sug_mech_floor = round(max(12.0, min(40.0, 0.45 * med_mech)), 1)
-
-    sys_dev = abs(sug_sys_floor - float(cfg.metabolic_chronic_floor)) >= 4.0
-    mech_dev = abs(sug_mech_floor - float(cfg.mechanical_chronic_floor)) >= 4.0
-
-    notes: List[str] = []
-    if sys_dev:
-        notes.append(f"Systemic chronic floor: suggested {sug_sys_floor} (0.45 × 90d median CTL {med_ctl:.1f}) vs current {cfg.metabolic_chronic_floor}.")
-    if mech_dev:
-        notes.append(f"Mechanical chronic floor: suggested {sug_mech_floor} (0.45 × 90d median mech {med_mech:.1f}) vs current {cfg.mechanical_chronic_floor}.")
-    if not notes:
-        notes.append("Current ACWR floors align closely with your empirical 90-day training scale.")
-
     return {
         "available": True,
         "healthy_days_analyzed": len(healthy),
         "median_90d_ctl": round(med_ctl, 1),
         "median_90d_mech_load": round(med_mech, 1),
-        "suggested_metabolic_chronic_floor": sug_sys_floor,
-        "suggested_mechanical_chronic_floor": sug_mech_floor,
-        "sys_floor_deviates": sys_dev,
-        "mech_floor_deviates": mech_dev,
-        "has_suggestions": bool(sys_dev or mech_dev),
-        "notes": notes,
+        "sys_floor_deviates": False,
+        "mech_floor_deviates": False,
+        "has_suggestions": False,
+        "notes": [
+            f"90-day medians: CTL {med_ctl:.1f}, mechanical load {med_mech:.1f}. "
+            "Automatic ACWR floor suggestions were retired (use explicit risk tolerance and ramp caps)."
+        ],
     }
 
 
@@ -2218,6 +2234,16 @@ def compute_niggle_correlations(
         for area in matched_areas:
             area_buckets.setdefault(area, []).append(ev)
 
+    total_runs = 0
+    total_runs_by_shoe: Dict[str, int] = {}
+    for a in (activities or []):
+        if a.sport_type in VALID_RUN_SPORTS:
+            total_runs += 1
+            s_nm = (a.gear_name or (shoe_by_id.get(a.gear_id or "", {}).get("name")) or "").strip() or None
+            if s_nm:
+                total_runs_by_shoe[s_nm] = total_runs_by_shoe.get(s_nm, 0) + 1
+    distinct_shoes = len(total_runs_by_shoe)
+
     healthy_vols = [
         float(m.get("vol_7d_km", 0.0) or 0.0)
         for m in (daily_metrics or [])[-180:]
@@ -2233,17 +2259,25 @@ def compute_niggle_correlations(
         med_loss = round(statistics.median([e["loss_acwr"] for e in evs]), 2)
         shoes_used = [e["shoe_name"] for e in evs if e["shoe_name"]]
         top_shoe = max(set(shoes_used), key=shoes_used.count) if shoes_used else None
+        top_shoe_lift = None
+        if distinct_shoes >= 2 and cnt >= 3 and total_runs > 0 and top_shoe:
+            p_niggle = cnt / float(total_runs)
+            shoe_ev_cnt = shoes_used.count(top_shoe)
+            shoe_tot = total_runs_by_shoe.get(top_shoe, 0)
+            if shoe_ev_cnt >= 3 and shoe_tot > 0 and p_niggle > 0.0:
+                p_given = shoe_ev_cnt / float(shoe_tot)
+                top_shoe_lift = round(p_given / p_niggle, 2)
         triggers = []
         if baseline_vol_med > 0 and med_vol >= baseline_vol_med * 1.12:
             triggers.append(f"elevated 7d volume (median {med_vol} km vs {baseline_vol_med} km baseline)")
         if med_mech >= 1.25:
-            triggers.append(f"elevated mechanical ACWR (median {med_mech})")
+            triggers.append(f"elevated mechanical load ratio (median {med_mech})")
         if med_loss >= 1.25:
-            triggers.append(f"elevated downhill eccentric load (Loss ACWR {med_loss})")
-        if top_shoe and shoes_used.count(top_shoe) >= max(2, int(cnt * 0.6)):
-            triggers.append(f"repeatedly linked with shoe '{top_shoe}'")
+            triggers.append(f"elevated downhill eccentric load ratio (median {med_loss})")
+        if top_shoe_lift is not None and top_shoe_lift >= 1.5:
+            triggers.append(f"shoe '{top_shoe}' lift {top_shoe_lift:.2f}× (P(niggle|shoe)/P(niggle))")
         insight = (
-            f"Logged {cnt}× (latest {evs[-1]['date']}); correlated with {', '.join(triggers)}."
+            f"Logged {cnt}× (latest {evs[-1]['date']}); co-occurred with {', '.join(triggers)}."
             if triggers else
             f"Logged {cnt}× (latest {evs[-1]['date']}); occurred at normal volume ({med_vol} km/7d, Mech ACWR {med_mech})."
         )
@@ -2255,6 +2289,8 @@ def compute_niggle_correlations(
             "median_mech_acwr": med_mech,
             "median_loss_acwr": med_loss,
             "top_shoe": top_shoe,
+            "top_shoe_lift": top_shoe_lift,
+            "distinct_shoes": distinct_shoes,
             "insight": insight,
         })
 
@@ -2373,26 +2409,13 @@ def compute_weekly_review(
     ), 1)
     km_delta = round(actual_km - prev2_km, 1) if prev2_km > 0 else None
 
-    # Actual 80/20 intensity distribution from time_in_zones_min or HR fallback
+    # Actual 80/20 intensity distribution via shared classify_run_zones helper
     low_m = mod_m = high_m = 0.0
-    z_map = {z["zone"]: z for z in (zones_info or {}).get("zones", [])}
-    z2_hi = float(z_map["Z2"]["hr_max"]) if "Z2" in z_map else 148.0
-    z3_hi = float(z_map["Z3"]["hr_max"]) if "Z3" in z_map else 160.0
     for a in wk_runs:
-        tiz = a.time_in_zones_min or {}
-        tiz_sum = sum(float(v or 0.0) for v in tiz.values())
-        if tiz_sum >= max(5.0, 0.5 * float(a.duration_min)) and not a.cadence_lock_flagged:
-            low_m += float(tiz.get("Z1", 0.0) or 0.0) + float(tiz.get("Z2", 0.0) or 0.0)
-            mod_m += float(tiz.get("Z3", 0.0) or 0.0)
-            high_m += sum(float(tiz.get(k, 0.0) or 0.0) for k in ("Z4", "Z5", "Z5a", "Z5b", "Z5c", "Z6", "Z7"))
-        elif a.is_interval_or_race or (not a.cadence_lock_flagged and a.avg_hr and float(a.avg_hr) > z3_hi):
-            low_m += a.duration_min * 0.55
-            high_m += a.duration_min * 0.45
-        elif not a.cadence_lock_flagged and a.avg_hr and float(a.avg_hr) > z2_hi:
-            low_m += a.duration_min * 0.60
-            mod_m += a.duration_min * 0.40
-        else:
-            low_m += a.duration_min
+        l_m, m_m, h_m = classify_run_zones(a, zones_info)
+        low_m += l_m
+        mod_m += m_m
+        high_m += h_m
     tot_tid = low_m + mod_m + high_m
     if tot_tid > 0:
         low_pct = round((low_m / tot_tid) * 100.0, 1)
@@ -2469,7 +2492,7 @@ def compute_heat_acclimation(
 
     by_day: Dict[date, float] = {}
     for a in (activities or []):
-        if a.sport_type not in VALID_RUN_SPORTS or a.sport_type == "VirtualRun":
+        if a.sport_type not in VALID_RUN_SPORTS or is_indoor_activity(a):
             continue
         if str(a.activity_id or "").startswith("rpe_"):
             continue
@@ -2478,13 +2501,8 @@ def compute_heat_acclimation(
         dur_m = float(a.duration_min or 0.0)
         if dur_m < 30.0:
             continue
-        nm_l = (a.name or "").lower()
-        if any(tok in nm_l for tok in ("treadmill", "indoor", "zwift")):
-            continue
-        if a.temp_c is None or a.dew_point_c is None:
-            continue
-        wbgt_c = compute_wbgt_shade_c(float(a.temp_c), float(a.dew_point_c))
-        if wbgt_c < 21.0:
+        wbgt_c = activity_ambient_wbgt_c(a)
+        if wbgt_c is None or wbgt_c < 21.0:
             continue
         dur_factor = max(0.5, min(1.25, dur_m / 60.0))
         heat_factor = 1.15 if wbgt_c >= 22.3 else 1.0
@@ -2727,7 +2745,7 @@ def get_active_quality_tss_modifier(
         nm_clean = strip_phase_tag(a.name).lower()
         easy_named = name_has(nm_clean, *STRICT_EASY_NAME_TOKENS)
         tiz = a.time_in_zones_min or {}
-        high_m = sum(float(tiz.get(k, 0.0) or 0.0) for k in ("Z4", "Z5", "Z5a", "Z5b", "Z5c", "Z6", "Z7")) if not a.cadence_lock_flagged else 0.0
+        high_m = sum(float(tiz.get(k, 0.0) or 0.0) for k in HIGH_INTENSITY_ZONE_KEYS) if not a.cadence_lock_flagged else 0.0
         mod_m = float(tiz.get("Z3", 0.0) or 0.0) if not a.cadence_lock_flagged else 0.0
         if (
             a.is_interval_or_race

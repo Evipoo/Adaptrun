@@ -3,6 +3,9 @@
 import json
 import math
 from pathlib import Path
+import pytest
+
+from backend.injury_risk import load_injury_risk_priors
 
 PRIORS_PATH = Path(__file__).resolve().parent.parent / "backend" / "priors" / "injury_risk_priors.json"
 
@@ -11,6 +14,7 @@ REQUIRED_FEATURES = {
     "foster_monotony_7d",
     "consecutive_hard_days",
     "vol_ramp_2w_ratio",
+    "chronic_capacity_ratio",
     "subjective_distress_score",
     "hrv_z",
     "hrv_cv",
@@ -19,8 +23,6 @@ REQUIRED_FEATURES = {
     "pa_hr_excess",
     "cardiac_cost_elevated",
     "heavy_strength_yesterday",
-    "mech_acwr_excess",
-    "sys_acwr_excess",
 }
 
 
@@ -74,5 +76,15 @@ def test_priors_features_finite_and_bounded():
         assert spec["domain"] in ("load", "subjective", "biometric", "neuromuscular")
         assert spec["label"]
         assert spec["source"]
-    # Systemic ACWR must remain mild/capped per Lolli 2019 / Impellizzeri 2020 / Frandsen 2025
-    assert float(feats["sys_acwr_excess"]["clip_max"]) <= 0.60
+    # Coupled ACWR excess features were removed from risk scoring (Split 4b)
+    assert "mech_acwr_excess" not in feats
+    assert "sys_acwr_excess" not in feats
+
+
+def test_load_injury_risk_priors_requires_chronic_capacity_ratio(tmp_path):
+    data = json.loads(PRIORS_PATH.read_text(encoding="utf-8"))
+    data["features"].pop("chronic_capacity_ratio", None)
+    bad_path = tmp_path / "missing_chronic_cap.json"
+    bad_path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="chronic_capacity_ratio"):
+        load_injury_risk_priors(bad_path)

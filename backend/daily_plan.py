@@ -26,7 +26,7 @@ from .post_race import LONG_RACE_KM, LongRace, gate_active, gate_days, hard_sess
 from .race_need import RaceNeed, race_need
 from .recovery import SUGGESTED_MULT, daily_run_loads
 from .season import LONG_ULTRA_KM, POST_RACE_SHARES_BY_WEEKS, RACE_WEEK_SHARE, TAPER_SHARES
-from .selector import _has_autonomic_or_medical_strain
+from .selector import has_biometric_or_medical_strain
 
 PLAN_DAYS = 14
 MAX_FORECAST_WEEKS = MAX_WEEKS_OUT + 2
@@ -347,7 +347,7 @@ def read_history(today: date, metrics: Sequence[dict], cfg: EngineConfig, races:
         planned_rest = planned_rest_days is not None and d in planned_rest_days
         recent_slice = [rows[d - timedelta(days=k)] for k in (2, 1, 0) if (d - timedelta(days=k)) in rows]
         facts = DayFacts(
-            strained=not medical and bool(row) and _has_autonomic_or_medical_strain(row, recent_slice, cfg),
+            strained=not medical and bool(row) and has_biometric_or_medical_strain(row, recent_slice, cfg),
             medical=medical,
             signals=d in signal_days,
             race_managed=d in managed_days or bool(row.get("post_race_recovery_active")),
@@ -1241,7 +1241,7 @@ def build_daily_plan(
         long_day=LongRunSettings(cfg=cfg), signals=today in signal_days, strain_reasons=strain_reasons,
     )
     medical = str(row.get("state_tag") or "").upper() in MEDICAL_BREAK_TAGS
-    strained = bool(row) and not medical and _has_autonomic_or_medical_strain(row, metrics[-3:], cfg)
+    strained = bool(row) and not medical and has_biometric_or_medical_strain(row, metrics[-3:], cfg)
     facts = {today: DayFacts(strained=strained, medical=medical, signals=today in signal_days)}
     if deload_status["recommended"]:
         # ADR-0008: assume sustained strain lasts 7 days in total, or 2 more days if it has already lasted longer.

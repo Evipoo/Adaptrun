@@ -12,7 +12,7 @@ from backend.models import ActivityIn, WellnessDay
 from backend.physiology import compute_daily_metrics
 from backend.injury_risk import evaluate_injury_risk
 from backend.sanitizer import sanitize_activity
-from backend.selector import _has_autonomic_or_medical_strain
+from backend.selector import has_biometric_or_medical_strain
 from backend.weather import compute_wbgt_shade_c
 
 BASE = date(2026, 6, 1)
@@ -106,7 +106,7 @@ def test_hot_drift_run_adds_zero_strain_and_no_autonomic_block():
     risk = evaluate_injury_risk(today, metrics, cfg)
     assert not any("Pa:Hr" in d["label"] or "Decoupling" in d["label"] for d in risk["drivers"])
     assert not any("Cardiac Cost" in d["label"] for d in risk["drivers"])
-    assert _has_autonomic_or_medical_strain(today, metrics, cfg) is False
+    assert has_biometric_or_medical_strain(today, metrics, cfg) is False
 
 
 def test_cool_drift_run_still_triggers_hidden_aerobic_fatigue():
@@ -118,7 +118,7 @@ def test_cool_drift_run_still_triggers_hidden_aerobic_fatigue():
     risk = evaluate_injury_risk(today, metrics, cfg)
     assert any(d["key"] == "pa_hr_excess" for d in risk["drivers"])
     assert risk["severity"] >= 1
-    assert _has_autonomic_or_medical_strain(today, metrics, cfg) is True
+    assert has_biometric_or_medical_strain(today, metrics, cfg) is True
 
 
 def test_heat_gated_run_does_not_fall_back_to_cardiac_cost_strain():
@@ -131,7 +131,13 @@ def test_heat_gated_run_does_not_fall_back_to_cardiac_cost_strain():
     assert today["cardiac_cost_elevated"] is False
     risk = evaluate_injury_risk(today, metrics, cfg)
     assert not any(d["key"] == "cardiac_cost_elevated" for d in risk["drivers"])
-    assert _has_autonomic_or_medical_strain(today, metrics, cfg) is False
+    assert has_biometric_or_medical_strain(today, metrics, cfg) is False
+
+    # <45m hot run without Pa:Hr must also be directly gated off by ambient WBGT >= 22.3°C
+    short_hot = _steady_run(activity_id="short_hot", duration_min=35.0, distance_km=6.0,
+                            temp_c=30.0, dew_point_c=20.0, hr_load=80.0, pace_load=50.0)
+    metrics_sh = _metrics_with_final_run(short_hot, cfg, cc_baseline=True)
+    assert metrics_sh[-1]["cardiac_cost_elevated"] is False
 
     # Control: the same ratio on a cool, non-Pa:Hr run does trip the fallback.
     cool = _steady_run(activity_id="cool", duration_min=40.0, distance_km=7.0, temp_c=15.0, dew_point_c=8.0,

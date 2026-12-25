@@ -197,3 +197,74 @@ def test_compute_daily_metrics_populates_continuous_risk_fields():
     spike_eval = evaluate_injury_risk(spike_day, rows[36:39], cfg)
     assert spike_eval["drivers"][0]["key"] == "single_session_spike"
     assert spike_eval["drivers"][0]["delta_pct"] > 5.0
+
+
+def test_s5_acwr_decoupled_uncoupled_hrv_cold_start_and_feel_scale():
+    cfg = EngineConfig()
+    # 1. Coupled ACWRs no longer contribute to risk score; is_calibrated is False
+    base = evaluate_injury_risk(_healthy_metrics(), None, cfg)
+    high_acwr = evaluate_injury_risk(_healthy_metrics(sys_acwr=2.2, mech_acwr=2.4), None, cfg)
+    assert base["is_calibrated"] is False
+    assert high_acwr["is_calibrated"] is False
+    assert high_acwr["risk_pct"] == base["risk_pct"]
+    assert not any(d["key"] in ("sys_acwr_excess", "mech_acwr_excess") for d in high_acwr["drivers"])
+
+    # 2. 53 healthy days + 7 days at -1.5 SD HRV triggers hrv_z <= -1.5 (no acute-window attenuation)
+    import math
+    start = date(2026, 1, 1)
+    # Alternate +0.10 / -0.10 in ln(RMSSD) -> mean=4.0, daily SD ~0.101
+    hi_ln, lo_ln = 4.10, 3.90
+    healthy_vals = [math.exp(hi_ln if i % 2 == 0 else lo_ln) for i in range(53)]
+    import statistics
+    b_mean = statistics.mean(math.log(v) for v in healthy_vals)
+    b_sd = max(statistics.stdev(math.log(v) for v in healthy_vals), 0.05)
+    depressed_val = math.exp(b_mean - 1.5 * b_sd)
+    well = [WellnessDay(day=start + timedelta(days=i), hrv_rmssd=v, rhr=50.0) for i, v in enumerate(healthy_vals)]
+    well += [WellnessDay(day=start + timedelta(days=53 + i), hrv_rmssd=depressed_val, rhr=50.0) for i in range(7)]
+    m_hrv = compute_daily_metrics(well, [], cfg)
+    assert m_hrv[-1]["hrv_status"] == "OK"
+    assert m_hrv[-1]["hrv_baseline_n"] == 53
+    assert m_hrv[-1]["hrv_z"] <= -1.5
+
+    # 3. Day 0 10k run yields mech_acwr <= 1.0; Day 2 3x50 TSS does not trigger 62.3% REST
+    start2 = date(2026, 5, 1)
+    w2 = [WellnessDay(day=start2 + timedelta(days=i), sleep_hours=7.5) for i in range(3)]
+    a2 = [
+        sanitize_activity(ActivityIn(
+            activity_id=f"d{i}", activity_date=start2 + timedelta(days=i),
+            sport_type="Run", name="Easy 10k", duration_min=55.0, distance_km=10.0, raw_tss=50.0,
+        ), cfg)
+        for i in range(3)
+    ]
+    m2 = compute_daily_metrics(w2, a2, cfg)
+    assert m2[0]["mech_acwr"] <= 1.0
+    assert m2[2]["foster_monotony_7d"] == 0.0
+    assert m2[2]["injury_risk_pct"] < 30.0
+    assert m2[2]["injury_risk_band"] != "HIGH"
+
+    # 4. feel=5 maps to subjective_distress == 1.0
+    w_feel5 = [WellnessDay(day=start2, feel=5)]
+    m_feel5 = compute_daily_metrics(w_feel5, [], cfg)
+    assert m_feel5[0]["subjective_distress_score"] == 1.0
+
+    # 5. 2h easy Ride without load does NOT produce 312.5 TSS
+    ride_no_load = sanitize_activity(ActivityIn(
+        activity_id="ride_nl", activity_date=start2, sport_type="Ride", name="Easy Ride",
+        duration_min=120.0, distance_km=60.0, avg_pace_sec_km=120.0, rpe=3.0,
+    ), cfg)
+    assert ride_no_load.sanitized_tss < 120.0
+    assert ride_no_load.mechanical_load == 0.0
+
+    # 6. T3-27: 4 km -> 8 km comeback spike is caught (blind 10 km floor removed)
+    w_cb = [WellnessDay(day=start2 + timedelta(days=i)) for i in range(10)]
+    a_cb = [
+        sanitize_activity(ActivityIn(
+            activity_id="cb0", activity_date=start2, sport_type="Run", duration_min=25.0, distance_km=4.0, raw_tss=20.0
+        ), cfg),
+        sanitize_activity(ActivityIn(
+            activity_id="cb1", activity_date=start2 + timedelta(days=5), sport_type="Run", duration_min=50.0, distance_km=8.0, raw_tss=40.0
+        ), cfg),
+    ]
+    m_cb = compute_daily_metrics(w_cb, a_cb, cfg)
+    assert m_cb[5]["long_run_spike_exceeded"] is True
+    assert abs(m_cb[5]["single_session_spike_ratio"] - 2.0) < 0.01

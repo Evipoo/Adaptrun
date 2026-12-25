@@ -2,8 +2,17 @@ import statistics
 from datetime import date, timedelta
 from typing import List, Optional, Tuple
 from .config import EngineConfig, resolve_day_constraint
-from .models import SanitizedActivity, VALID_RUN_SPORTS, name_has, STRICT_EASY_NAME_TOKENS, strip_phase_tag
-from .injury_risk import risk_tolerance_volume_params
+from .models import (
+    SanitizedActivity,
+    VALID_RUN_SPORTS,
+    HIGH_INTENSITY_ZONE_KEYS,
+    name_has,
+    STRICT_EASY_NAME_TOKENS,
+    strip_phase_tag,
+)
+from .injury_risk import evaluate_injury_risk, risk_tolerance_volume_params
+
+_HIGH_Z5_KEYS = ("Z5", "Z5a", "Z5b", "Z5c", "Z6", "Z7")
 
 # Word-bounded keywords that mark a run as quality work when no time-in-zone data exists.
 QUALITY_NAME_TOKENS = (
@@ -25,11 +34,11 @@ QUALITY_NAME_TOKENS = (
     "downhill eccentric",
 )
 
-def _classify_activity_zones_min(act: SanitizedActivity, zones_info: Optional[dict] = None) -> Tuple[float, float, float]:
+def classify_run_zones(act: SanitizedActivity, zones_info: Optional[dict] = None) -> Tuple[float, float, float]:
     """
-    Returns (low_min [Z1-Z2], mod_min [Z3], high_min [Z4-Z5]) for a running activity.
-    Uses exact Intervals.icu time_in_zones_min when present; otherwise estimates from
-    activity flags, HR, GAP, and name keywords.
+    Returns (low_min [Z1-Z2], mod_min [Z3], high_min [Z4-Z7]) for a running activity.
+    Uses exact Intervals.icu time_in_zones_min when present and unflagged; otherwise estimates
+    from activity flags, HR, GAP, and name keywords (0.35 fallback fraction on streamless intervals).
     """
     if act.sport_type not in VALID_RUN_SPORTS or act.duration_min <= 0:
         return 0.0, 0.0, 0.0
@@ -39,10 +48,7 @@ def _classify_activity_zones_min(act: SanitizedActivity, zones_info: Optional[di
     if tiz and not act.cadence_lock_flagged and tiz_total >= max(5.0, float(act.duration_min) * 0.50):
         low_m = float(tiz.get("Z1", 0.0) or 0.0) + float(tiz.get("Z2", 0.0) or 0.0)
         mod_m = float(tiz.get("Z3", 0.0) or 0.0)
-        high_m = sum(
-            float(tiz.get(zk, 0.0) or 0.0)
-            for zk in ("Z4", "Z5", "Z5a", "Z5b", "Z5c", "Z6", "Z7")
-        )
+        high_m = sum(float(tiz.get(zk, 0.0) or 0.0) for zk in HIGH_INTENSITY_ZONE_KEYS)
         return round(low_m, 2), round(mod_m, 2), round(high_m, 2)
 
     dur = float(act.duration_min)
@@ -72,6 +78,9 @@ def _classify_activity_zones_min(act: SanitizedActivity, zones_info: Optional[di
             return round(dur * 0.55, 2), round(dur * 0.35, 2), round(dur * 0.10, 2)
 
     return round(dur * 0.95, 2), round(dur * 0.05, 2), 0.0
+
+
+_classify_activity_zones_min = classify_run_zones
 
 
 def _is_high_intensity_activity(act: SanitizedActivity, zones_info: Optional[dict] = None) -> bool:
@@ -243,23 +252,36 @@ def compute_athlete_state_vector(
     d_long = days_since(lambda a: _is_long_run_activity(a, min_duration_min=long_run_thresh_min))
     d_thr = days_since(
         lambda a: name_has(a.name, "threshold")
+        or (not a.cadence_lock_flagged and float((a.time_in_zones_min or {}).get("Z4", 0.0) or 0.0) >= 12.0)
         or (
             a.is_interval_or_race
             and not name_has(a.name, "vo2", "vo2max", "vo2 max", "hill", "climb", "climbing", "descent", "downhill", "tempo")
         )
     )
-    d_vo2 = days_since(lambda a: name_has(a.name, "vo2", "vo2max", "vo2 max") or (not a.cadence_lock_flagged and (a.time_in_zones_min or {}).get("Z5", 0.0) >= 6.0))
+    d_vo2 = days_since(
+        lambda a: name_has(a.name, "vo2", "vo2max", "vo2 max")
+        or (
+            not a.cadence_lock_flagged
+            and sum(float((a.time_in_zones_min or {}).get(zk, 0.0) or 0.0) for zk in _HIGH_Z5_KEYS) >= 6.0
+        )
+    )
     d_hills = days_since(lambda a: name_has(a.name, "hill", "climb", "climbing", "descent", "downhill"))
     d_tempo = days_since(
         lambda a: (
-            (not name_has(strip_phase_tag(a.name).lower(), *STRICT_EASY_NAME_TOKENS) and name_has(strip_phase_tag(a.name).lower(), "tempo"))
-            or (not a.cadence_lock_flagged and (a.time_in_zones_min or {}).get("Z3", 0.0) >= 15.0)
+            not _is_long_run_activity(a, min_duration_min=long_run_thresh_min)
+            and (
+                (not name_has(strip_phase_tag(a.name).lower(), *STRICT_EASY_NAME_TOKENS) and name_has(strip_phase_tag(a.name).lower(), "tempo"))
+                or (not a.cadence_lock_flagged and float((a.time_in_zones_min or {}).get("Z3", 0.0) or 0.0) >= 15.0)
+            )
         )
     )
     d_high = min(days_since(lambda a: _is_high_intensity_activity(a, zones_info)), d_tempo)
     d_strides = days_since(lambda a: name_has(a.name, "stride"))
 
     tid_7d = _compute_tid_window(prior_runs, target_day, 7, zones_info)
+
+    tgt_iso = target_day.isoformat()
+    upto_m = [m for m in (daily_metrics or []) if str(m.get("date") or "")[:10] <= tgt_iso]
 
     # Check if the most recent quality session (within last 10 days) failed compliance or had RPE excess >= 2
     last_quality_failed = False
@@ -274,7 +296,7 @@ def compute_athlete_state_vector(
             last_quality_failed = True
         else:
             q_iso = latest_q_date.isoformat()
-            for m in reversed(daily_metrics[-14:]):
+            for m in reversed(upto_m[-14:]):
                 if m.get("date") == q_iso and (m.get("auto_failed_workout") or m.get("negative_outcome")):
                     last_quality_failed = True
                     break
@@ -299,8 +321,6 @@ def compute_athlete_state_vector(
         week_target_vert_m=week_target_vert_m,
         week_target_loss_m=week_target_loss_m,
     )
-    tgt_iso = target_day.isoformat()
-    upto_m = [m for m in (daily_metrics or []) if str(m.get("date") or "")[:10] <= tgt_iso]
     latest_m = upto_m[-1] if upto_m else (daily_metrics[-1] if daily_metrics else {})
     return {
         "target_day": target_day.isoformat(),
@@ -335,35 +355,24 @@ def compute_athlete_state_vector(
     }
 
 
-def _has_autonomic_or_medical_strain(today_metrics: dict, recent_metrics: List[dict], cfg: EngineConfig) -> bool:
-    """
-    Returns True if any autonomic, sleep, subjective distress, Pa:Hr drift, or medical tag
-    trigger is active — distinguishing true systemic/autonomic fatigue from expected
-    post-long-run acute load spikes on Back-to-Back Day 2.
-    """
-    if today_metrics.get("state_tag", "NORMAL") in ("INJURY", "ILLNESS"):
+def has_biometric_or_medical_strain(today_metrics: dict, recent_metrics: List[dict], cfg: EngineConfig) -> bool:
+    """Risk-tolerance-aware biometric, exogenous, or medical strain check via evaluate_injury_risk."""
+    if str(today_metrics.get("state_tag") or "NORMAL").upper() in ("INJURY", "ILLNESS"):
         return True
-    hrv_z = float(today_metrics.get("hrv_z", 0.0))
-    hrv_cv = float(today_metrics.get("hrv_cv", 0.0))
-    rhr_z = float(today_metrics.get("rhr_z", 0.0))
-    if hrv_z <= cfg.hrv_z_downgrade:
-        return True
-    if hrv_cv >= cfg.hrv_cv_alert and hrv_z < 0:
-        return True
-    if rhr_z >= cfg.rhr_z_alert:
-        return True
-    sleep_h = today_metrics.get("sleep_hours")
-    if sleep_h is not None and sleep_h < cfg.sleep_downgrade_hours:
-        return True
-    recent_pahr = [m["pa_hr_valid_pct"] for m in recent_metrics[-3:] if m.get("pa_hr_valid_pct") is not None]
-    if recent_pahr and max(recent_pahr) > cfg.pa_hr_decoupling_alert:
-        return True
-    if not recent_pahr and today_metrics.get("cardiac_cost_elevated"):
-        return True
-    for k in ("soreness", "fatigue", "feel", "mood"):
-        if today_metrics.get(k) is not None and int(today_metrics[k]) >= 4:
-            return True
-    sq_val = today_metrics.get("sleep_quality")
-    if sq_val is not None and int(sq_val) >= 4:
-        return True
-    return False
+    # Neutralize pure running-load terms so expected post-long-run load spikes don't mask as autonomic strain.
+    bio_metrics = dict(today_metrics)
+    bio_metrics.update({
+        "recent_spike_ratio": 1.0,
+        "single_session_spike_ratio": 1.0,
+        "long_run_spike_exceeded": False,
+        "long_run_spike_recent": False,
+        "foster_monotony_7d": 0.0,
+        "high_intensity_share_7d": 0.0,
+        "consecutive_hard_days": 0,
+        "vol_ramp_2w_ratio": 1.0,
+        "vol_ramp_exceeded": False,
+        "chronic_capacity_ratio": 1.0,
+        "heavy_strength_yesterday": False,
+    })
+    ir = evaluate_injury_risk(bio_metrics, recent_metrics, cfg, planned_type="EASY_AEROBIC")
+    return bool(ir["hard_override"] or int(ir["severity"]) >= 1)

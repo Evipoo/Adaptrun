@@ -236,14 +236,15 @@ def test_v21_contiguous_grid_hash_dedup_wal_collinear_cap_and_compliance_fallbac
     assert comp_no_tiz["auto_failed_workout"] is False
     assert comp_no_tiz["compliance_score"] >= 80
 
-    # 4. Collinear load-ramp cap: 4 load flags at once (sys_acwr, mech_acwr, ctl_ramp, vol_ramp) capped at 2 pts -> DOWNGRADED, not REST_OVERRIDE
+    # 4. Coupled ACWRs no longer contribute to risk score; only uncoupled load/volume features remain
     m_collinear = {
         "date": "2026-11-15", "state_tag": "NORMAL", "hrv_z": 0.2, "hrv_cv": 5.0, "rhr_z": 0.0,
         "sys_acwr": 1.40, "mech_acwr": 1.55, "ctl_ramp_7d": 8.0, "ctl_ramp_exceeded": True,
         "vol_ramp_exceeded": True, "pa_hr_valid_pct": 2.0, "sleep_hours": 7.5, "ctl": 60.0
     }
     ad_col = evaluate_daily_adaptation(m_collinear, [m_collinear], "THRESHOLD", zones, cfg)
-    assert ad_col["injury_risk"]["risk_pct"] > 20.0
+    assert ad_col["injury_risk"]["is_calibrated"] is False
+    assert not any(d["key"] in ("sys_acwr_excess", "mech_acwr_excess") for d in ad_col["injury_risk"]["drivers"])
     assert ad_col["severity"] < 2
     assert ad_col["status"] != "REST_OVERRIDE"
 
@@ -262,37 +263,33 @@ def test_v21_contiguous_grid_hash_dedup_wal_collinear_cap_and_compliance_fallbac
 
 
 def test_v43_dynamic_long_run_and_strength_baselines():
-    from backend.physiology import compute_dynamic_strength_nm_threshold, fit_critical_speed_model
+    from backend.physiology import fit_critical_speed_model
     from backend.selector import compute_dynamic_long_run_threshold, compute_athlete_state_vector
 
     cfg = EngineConfig()
     today = date(2026, 11, 22)
 
-    # 1. Dynamic 90-day heavy strength NM threshold (0.85 * median)
-    # Athlete who routinely lifts heavy (median NM = 60.0) -> dynamic threshold = 51.0 (not static 30.0)
-    assert compute_dynamic_strength_nm_threshold([58.0, 60.0, 62.0, 60.0]) == 51.0
-    # Sparse (<3 sessions) -> safe fallback to 30.0
-    assert compute_dynamic_strength_nm_threshold([50.0, 55.0]) == 30.0
-
-    # Verify compute_daily_metrics uses the rolling 90d threshold causally:
-    # 4 prior heavy sessions (~60 NM) raise threshold to ~51 NM, so a light 35 NM lower session does NOT trigger heavy_strength_yesterday
+    # 1. Transparent 24h lower-body strength boolean (duration_min >= 25 or rpe >= 6 or completed date)
     base = date(2026, 10, 1)
-    well = [WellnessDay(day=base + timedelta(days=i), hrv_rmssd=65.0, rhr=48.0, sleep_hours=7.5) for i in range(25)]
-    str_acts = []
-    for offset in (0, 4, 8, 12):
-        # 55m RPE 8 lower body -> nm_load = 55 * 0.75 * (8/6) * 1.25 = 68.8
-        str_acts.append(sanitize_activity(ActivityIn(
-            activity_id=f"heavy_{offset}", activity_date=base + timedelta(days=offset),
-            sport_type="WeightTraining", name="Heavy Lower Body Squats", duration_min=55.0, rpe=8.0, raw_tss=45.0
-        ), cfg))
-    # On day 18: moderate 35m RPE 6 lower body -> nm_load = 35 * 0.75 * 1.0 * 1.25 = 32.8 (> static 30.0, but < dynamic 0.85*68.8 = 58.5)
-    str_acts.append(sanitize_activity(ActivityIn(
-        activity_id="mod_18", activity_date=base + timedelta(days=18),
-        sport_type="WeightTraining", name="Lower Body Mobility & Squats", duration_min=35.0, rpe=6.0, raw_tss=25.0
-    ), cfg))
+    well = [WellnessDay(day=base + timedelta(days=i), hrv_rmssd=65.0, rhr=48.0, sleep_hours=7.5) for i in range(6)]
+    str_acts = [
+        sanitize_activity(ActivityIn(
+            activity_id="dur_25", activity_date=base,
+            sport_type="WeightTraining", name="Lower Body Squats", duration_min=25.0, rpe=4.0, raw_tss=18.0
+        ), cfg),
+        sanitize_activity(ActivityIn(
+            activity_id="short_hard", activity_date=base + timedelta(days=2),
+            sport_type="WeightTraining", name="Heavy Deadlifts", duration_min=15.0, rpe=7.0, raw_tss=15.0
+        ), cfg),
+        sanitize_activity(ActivityIn(
+            activity_id="short_easy", activity_date=base + timedelta(days=4),
+            sport_type="WeightTraining", name="Light Legs", duration_min=15.0, rpe=4.0, raw_tss=8.0
+        ), cfg),
+    ]
     metrics = compute_daily_metrics(well, str_acts, cfg)
-    assert metrics[19]["strength_nm_threshold"] > 50.0
-    assert metrics[19]["heavy_strength_yesterday"] is False
+    assert metrics[1]["heavy_strength_yesterday"] is True
+    assert metrics[3]["heavy_strength_yesterday"] is True
+    assert metrics[5]["heavy_strength_yesterday"] is False
 
     # 2. Dynamic 90-day Long Run duration threshold: max(65m, 1.35 * median_90d_run_duration_min)
     # High-volume runner with median run = 70m -> dynamic long run threshold = 94.5m
@@ -464,21 +461,14 @@ def test_v45_intervals_pace_curve_fits_hyperbolic_cs_without_short_runs():
 
 
 def test_v45_rolling_deque_strength_baseline_and_ui_xss_helpers():
-    # 1. Verify O(N) rolling deque matches causal 90d strength baseline and DB version bumps on writes
+    # 1. Verify logged strength_completed_dates triggers 24h lower-body strength boolean
     from backend.database import get_db_version
-    cfg = EngineConfig()
     base = date(2026, 6, 1)
-    well = [WellnessDay(day=base + timedelta(days=i), hrv_rmssd=65.0, rhr=48.0, sleep_hours=7.5) for i in range(130)]
-    acts = []
-    # 4 heavy sessions in days 0..12 (~68.8 NM), then 100 days later (outside 90d window) threshold resets to fallback 30.0
-    for off in (0, 4, 8, 12):
-        acts.append(sanitize_activity(ActivityIn(
-            activity_id=f"s_{off}", activity_date=base + timedelta(days=off),
-            sport_type="WeightTraining", name="Heavy Lower Body Squats", duration_min=55.0, rpe=8.0, raw_tss=45.0
-        ), cfg))
-    metrics = compute_daily_metrics(well, acts, cfg)
-    assert metrics[20]["strength_nm_threshold"] > 50.0  # Inside 90d window
-    assert metrics[120]["strength_nm_threshold"] == 30.0  # Expired past 90d window -> fallback 30.0
+    cfg = EngineConfig(strength_completed_dates=[base.isoformat()])
+    well = [WellnessDay(day=base + timedelta(days=i), hrv_rmssd=65.0, rhr=48.0, sleep_hours=7.5) for i in range(3)]
+    metrics = compute_daily_metrics(well, [], cfg)
+    assert metrics[1]["heavy_strength_yesterday"] is True
+    assert metrics[2]["heavy_strength_yesterday"] is False
 
     # 2. Verify DB version counter increments on writes
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
@@ -535,15 +525,14 @@ def test_v50_empirical_calibration_suggestions():
     ]
     sug = compute_calibration_suggestions(high_m, cfg)
     assert sug["available"] is True
-    assert sug["has_suggestions"] is True
-    # 0.45 * 72 = 32.4, 0.45 * 68 = 30.6 (both deviate >= 4.0 from 20/18)
-    assert abs(sug["suggested_metabolic_chronic_floor"] - 32.4) < 0.2
-    assert abs(sug["suggested_mechanical_chronic_floor"] - 30.6) < 0.2
-    assert sug["sys_floor_deviates"] is True and sug["mech_floor_deviates"] is True
-    # Build rate is never suggested, and past CTL rises alone do not offer an Apply button
+    assert sug["has_suggestions"] is False
+    assert sug["sys_floor_deviates"] is False
+    assert sug["mech_floor_deviates"] is False
+    assert "suggested_metabolic_chronic_floor" not in sug
+    assert "suggested_mechanical_chronic_floor" not in sug
+    assert sug["median_90d_ctl"] == 72.0
+    assert sug["median_90d_mech_load"] == 68.0
     assert not any("ramp" in key for key in sug)
-    matched = EngineConfig(metabolic_chronic_floor=32.4, mechanical_chronic_floor=30.6)
-    assert compute_calibration_suggestions(high_m, matched)["has_suggestions"] is False
 
 
 def test_v511_gap_dismissal_no_data_and_updater_chmod():

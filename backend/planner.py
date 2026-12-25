@@ -4,7 +4,8 @@ import re
 from typing import List, Optional, Tuple
 from .config import EngineConfig
 from .injury_risk import evaluate_injury_risk
-from .models import PrescriptionRecord
+from .models import PrescriptionRecord, format_pace
+from .physiology import is_loss_ramp_exceeded, is_vert_ramp_exceeded
 from .weather import compute_heat_adjustment
 
 HEAT_DEFERRED_ASSESSMENTS = {"ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS", "CALIBRATION_LTHR_30M"}
@@ -167,13 +168,7 @@ def _round5(val: float, lo: int, hi: int) -> int:
         return hi
     return max(lo, min(hi, int(round(val / 5.0) * 5)))
 
-def _fmt_pace(sec: float) -> str:
-    m = int(sec // 60)
-    s = int(round(sec % 60))
-    if s == 60:
-        m += 1
-        s = 0
-    return f"{m}:{s:02d}/km"
+_fmt_pace = format_pace
 
 def _parse_pace_sec(pace_str: str) -> float:
     clean = pace_str.replace("/km", "").strip()
@@ -572,10 +567,11 @@ def build_cross_train_substitute(
         return None
     hrv_z = float(today_metrics.get("hrv_z", 0.0) or 0.0)
     sleep_h = today_metrics.get("sleep_hours")
-    sys_acwr = float(today_metrics.get("sys_acwr", 1.0) or 1.0)
     mech_acwr = float(today_metrics.get("mech_acwr", 1.0) or 1.0)
-    loss_acwr = float(today_metrics.get("loss_acwr", 1.0) or 1.0)
-    vert_acwr = float(today_metrics.get("vert_acwr", 1.0) or 1.0)
+    vert_7d = float(today_metrics.get("vert_7d_m", 0.0) or 0.0)
+    loss_7d = float(today_metrics.get("loss_7d_m", 0.0) or 0.0)
+    vert_exceeded = is_vert_ramp_exceeded(today_metrics)
+    loss_exceeded = is_loss_ramp_exceeded(today_metrics)
     rtr_active = bool(today_metrics.get("rtr_gate_active", False))
     post_race = bool(today_metrics.get("post_race_recovery_active", False))
 
@@ -584,13 +580,11 @@ def build_cross_train_substitute(
         return None
 
     mech_caut = float(getattr(cfg, "mech_acwr_caution", cfg.acwr_danger))
-    vert_block = float(getattr(cfg, "vert_acwr_block", 1.45))
-    loss_block = float(getattr(cfg, "loss_acwr_block", 1.35))
     is_mech_reason = (
         state_tag == "INJURY"
         or mech_acwr >= mech_caut
-        or loss_acwr >= loss_block
-        or vert_acwr >= vert_block
+        or loss_exceeded
+        or vert_exceeded
         or rtr_active
         or post_race
     )
@@ -617,7 +611,7 @@ def build_cross_train_substitute(
         options = ["Zone-2 Indoor Bike", "Elliptical (zero-impact)", "Aqua-Jogging"]
     else:
         reason = (
-            f"Elevated impact/eccentric load (Mech ACWR {mech_acwr:.2f}, Loss ACWR {loss_acwr:.2f}) — "
+            f"Elevated impact/elevation load (Mech ACWR {mech_acwr:.2f}, Vert 7d {vert_7d:.0f}m, Loss 7d {loss_7d:.0f}m) — "
             "swap running impact for equivalent Zone-2 cardio to protect CTL."
         )
         dur_min = 60 if planned_type in ("LONG_RUN", "RACE_PACE_LONG", "THRESHOLD", "VO2MAX") else 50

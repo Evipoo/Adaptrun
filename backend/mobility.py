@@ -12,6 +12,7 @@ import re
 from datetime import date, timedelta
 from typing import Dict, List, Optional
 from .models import SanitizedActivity
+from .physiology import is_loss_ramp_exceeded, is_vert_ramp_exceeded
 
 # Evidence-backed library of long-distance running stretches & mobility drills.
 # `bilateral=True` means `sec_per_side` is performed on Left then Right (total = 2 * sec_per_side).
@@ -478,8 +479,11 @@ def build_daily_mobility_plan(
     if wtype == "COMPLETED_RUN" and ad.get("locked_prescription"):
         wtype = str(ad["locked_prescription"].get("workout_type") or "EASY_AEROBIC").upper()
     status = str(ad.get("status") or "AS_PLANNED").upper()
-    loss_acwr = float(m.get("loss_acwr") or 1.0)
+    loss_7d = float(m.get("loss_7d_m") or 0.0)
+    prior_wk_loss = float(m.get("prior_wk_loss_m") or 0.0)
+    loss_elevated = is_loss_ramp_exceeded(m)
     vert_7d = float(m.get("vert_7d_m") or 0.0)
+    vert_elevated = is_vert_ramp_exceeded(m)
     heavy_str = bool(m.get("heavy_strength_yesterday", False))
     rtr_active = bool((ad.get("rtr_gate") or {}).get("active") or m.get("rtr_gate_active", False))
     post_race = bool((ad.get("post_race_gate") or {}).get("active") or m.get("post_race_recovery_active", False))
@@ -531,19 +535,19 @@ def build_daily_mobility_plan(
             "figure4_glute", "couch_hip_flexor", "soleus_wall", "hip_90_90",
             "thoracic_open_book", "plantar_toe_stretch", "legs_up_breathing", "hamstring_active_floss",
         ]
-    elif wtype in ("DOWNHILL_CONDITIONING", "B2B_FATIGUE_RUN", "LONG_RUN", "RACE_PACE_LONG", "RACE_EXECUTION") or loss_acwr >= 1.25:
+    elif wtype in ("DOWNHILL_CONDITIONING", "B2B_FATIGUE_RUN", "LONG_RUN", "RACE_PACE_LONG", "RACE_EXECUTION") or loss_elevated:
         focus_title = "Long-Run & Eccentric Quad / Calf Decompression"
         focus_badge = "LONG / ECCENTRIC"
         rationale = (
             f"Tailored for {wtype.replace('_', ' ').title()}"
-            + (f" and elevated downhill load (Loss ACWR {loss_acwr:.2f})" if loss_acwr >= 1.25 else "")
+            + (f" and elevated 7d descent ({loss_7d:.0f}m vs {prior_wk_loss:.0f}m/wk prior avg)" if loss_elevated else "")
             + ": targets quads, hip flexors, outer hips, soleus, and plantar fascia."
         )
         ordered_ids = [
             "quad_couch_elevated", "couch_hip_flexor", "soleus_wall", "figure4_glute",
             "hip_90_90", "hamstring_active_floss", "plantar_toe_stretch", "legs_up_breathing",
         ]
-    elif wtype in ("THRESHOLD", "VO2MAX", "HILL_REPS", "SUSTAINED_CLIMB", "TEMPO_Z3") or vert_7d >= 600.0:
+    elif wtype in ("THRESHOLD", "VO2MAX", "HILL_REPS", "SUSTAINED_CLIMB", "TEMPO_Z3") or vert_elevated or vert_7d >= 600.0:
         focus_title = "Speedwork & Climbing Posterior-Chain Release"
         focus_badge = "QUALITY / HILLS"
         rationale = (
@@ -805,7 +809,7 @@ def build_strength_prehab_plan(
     ad_status = str((adaptation or {}).get("status") or "").upper()
     soreness_val = m.get("soreness")
     high_soreness = soreness_val is not None and int(soreness_val) >= 3
-    high_eccentric_strain = float(m.get("loss_acwr") or 0.0) >= 1.45
+    high_eccentric_strain = is_loss_ramp_exceeded(m)
 
     # Detect recent [niggle] notes from last 14 days to prioritize targeted prehab exercise
     recent_niggle_tokens: List[str] = []

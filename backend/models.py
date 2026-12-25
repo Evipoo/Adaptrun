@@ -6,6 +6,29 @@ from pydantic import BaseModel, Field
 VALID_RUN_SPORTS = {"Run", "TrailRun", "VirtualRun"}
 VALID_STRENGTH_SPORTS = {"WeightTraining", "StrengthTraining", "Crossfit"}
 VALID_STATE_TAGS = {"NORMAL", "SYNC_GAP", "NO_DATA", "INJURY", "ILLNESS", "OFF_SEASON", "TRAVEL"}
+INDOOR_NAME_TOKENS = ("treadmill", "indoor", "zwift")
+HIGH_INTENSITY_ZONE_KEYS = ("Z4", "Z5", "Z5a", "Z5b", "Z5c", "Z6", "Z7")
+SUBJECTIVE_SCALE_1_4 = {1: 0.0, 2: 0.15, 3: 0.50, 4: 1.0}
+FEEL_SCALE_1_5 = {1: 0.0, 2: 0.10, 3: 0.25, 4: 0.65, 5: 1.0}
+
+
+def is_indoor_activity(act) -> bool:
+    """True for indoor/treadmill running sessions (VirtualRun or indoor name token)."""
+    sport = str(getattr(act, "sport_type", "") or "")
+    name = (getattr(act, "name", "") or "").lower()
+    return sport == "VirtualRun" or any(tok in name for tok in INDOOR_NAME_TOKENS)
+
+
+def format_pace(sec: Optional[float]) -> str:
+    """Format seconds-per-km as 'M:SS/km'."""
+    if sec is None or sec <= 0:
+        return "--:--/km"
+    m = int(sec // 60)
+    s = int(round(sec % 60))
+    if s == 60:
+        m += 1
+        s = 0
+    return f"{m}:{s:02d}/km"
 
 _NAME_TOKEN_CACHE: Dict[tuple, "re.Pattern"] = {}
 
@@ -82,6 +105,8 @@ class ActivityIn(BaseModel):
 class SanitizedActivity(ActivityIn):
     cadence_lock_flagged: bool = False
     gps_spike_flagged: bool = False
+    max_speed_spike_flagged: bool = False
+    avg_speed_corrupted_flagged: bool = False
     pa_hr_valid: bool = False
     pa_hr_heat_confounded: bool = False  # Outdoor YELLOW+ WBGT run with Pa:Hr drift > alert (thermal, not fatigue)
     sanitized_tss: float = 0.0
@@ -95,7 +120,7 @@ class WellnessDay(BaseModel):
     hrv_rmssd: Optional[float] = None
     rhr: Optional[float] = None
     sleep_hours: Optional[float] = None
-    feel: Optional[int] = None          # Intervals.icu 1-4 scale (1=best, 4=worst)
+    feel: Optional[int] = Field(default=None, ge=1, le=5)  # Intervals.icu 1-5 scale (1=strong/best, 5=weak/worst)
     soreness: Optional[int] = None      # 1-4 scale (4=severe)
     fatigue: Optional[int] = None       # 1-4 scale (4=severe)
     mood: Optional[int] = None          # 1-4 scale

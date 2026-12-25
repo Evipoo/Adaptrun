@@ -1,21 +1,57 @@
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 from datetime import timedelta
-from .models import ActivityIn, SanitizedActivity, WellnessDay, VALID_RUN_SPORTS, VALID_STRENGTH_SPORTS, name_has
+from .models import (
+    ActivityIn, SanitizedActivity, WellnessDay,
+    VALID_RUN_SPORTS, VALID_STRENGTH_SPORTS, is_indoor_activity, name_has,
+)
 from .config import EngineConfig
-from .weather import compute_wbgt_shade_c, classify_acsm_wbgt_band
+from .weather import compute_wbgt_shade_c, compute_wbgt_pace_penalty_pct, classify_acsm_wbgt_band
 
 PA_HR_HEAT_CONFOUND_WBGT_C = 22.3  # ACSM YELLOW shade-WBGT floor
-INDOOR_NAME_TOKENS = ("treadmill", "indoor", "zwift")
 
 UPPER_ONLY_KEYWORDS = ("upper", "arm", "arms", "chest", "back", "shoulder", "core", "abs", "mobility", "yoga", "stretch")
 LOWER_BODY_KEYWORDS = ("lower", "leg", "legs", "squat", "deadlift", "lunge", "plyo", "calf", "hamstring", "glute", "full body", "heavy", "strength", "kettlebell")
 
 def compute_gap_tss(duration_min: float, gap_sec_km: float, threshold_pace_sec_km: float = 255.0) -> float:
-    """Fallback pace-based rTSS when optical HR is corrupted by cadence lock."""
+    """Fallback pace-based rTSS when running optical HR is corrupted by cadence lock."""
     if duration_min <= 0 or not gap_sec_km or gap_sec_km <= 0:
         return max(0.0, duration_min * 0.75)
     intensity_factor = min(1.25, max(0.50, threshold_pace_sec_km / gap_sec_km))
     return round((duration_min / 60.0) * (intensity_factor ** 2) * 100.0, 1)
+
+
+def _compute_non_run_fallback_tss(act: ActivityIn) -> float:
+    """Conservative sport-specific duration/RPE fallback TSS for non-run activities missing load."""
+    dur = float(act.duration_min or 0.0)
+    if dur <= 0.0:
+        return 0.0
+    sport = str(act.sport_type or "")
+    if sport in VALID_STRENGTH_SPORTS:
+        base_rate_hr = 35.0
+    elif sport in ("Ride", "VirtualRide", "GravelRide", "MountainBikeRide"):
+        base_rate_hr = 45.0
+    elif sport == "Swim":
+        base_rate_hr = 50.0
+    elif sport in ("Walk", "Hike"):
+        base_rate_hr = 25.0
+    else:
+        base_rate_hr = 35.0
+    rpe_mult = 1.0
+    if act.rpe is not None and float(act.rpe) > 0.0:
+        rpe_mult = max(0.5, min(1.5, float(act.rpe) / 5.0))
+    return round((dur / 60.0) * base_rate_hr * rpe_mult, 1)
+
+
+def activity_ambient_wbgt_c(act: ActivityIn) -> Optional[float]:
+    """Return outdoor ambient WBGT (°C), preferring solar-aware wbgt_c when present; None if indoor/missing."""
+    if is_indoor_activity(act):
+        return None
+    raw_wbgt = getattr(act, "wbgt_c", None)
+    if raw_wbgt is not None:
+        return float(raw_wbgt)
+    if act.temp_c is not None and act.dew_point_c is not None:
+        return compute_wbgt_shade_c(float(act.temp_c), float(act.dew_point_c))
+    return None
 
 def is_lower_body_strength_session(act: ActivityIn, assume_generic_lower_body: bool = True) -> bool:
     """
@@ -111,9 +147,10 @@ def sanitize_activity(
     pa_hr_heat_confounded = False
 
     is_run = act.sport_type in VALID_RUN_SPORTS
-    pace = act.gap_sec_km or act.avg_pace_sec_km
+    pace = (act.gap_sec_km or act.avg_pace_sec_km) if is_run else None
+    wbgt_c = activity_ambient_wbgt_c(act) if is_run else None
 
-    # 1. Optical HR Cadence Lock Detector (climb-aware to avoid false positives on steep ascents)
+    # 1. Optical HR Cadence Lock Detector (climb-aware + heat-adjusted + prefers confirmed_max_hr_bpm)
     elev_per_km = (act.elevation_gain_m / act.distance_km) if act.distance_km > 0 else 0.0
     has_distinct_gap = (
         act.gap_sec_km is not None
@@ -123,8 +160,10 @@ def sanitize_activity(
     steep_unadjusted_climb = (elev_per_km >= 25.0) and not has_distinct_gap
 
     if is_run and act.avg_hr and pace:
-        hr_pct = act.avg_hr / float(cfg.max_hr_default)
-        is_easy_pace = pace >= (threshold_pace_sec_km * 1.16)  # Z1-Z2 pace
+        eff_max_hr = float(getattr(cfg, "confirmed_max_hr_bpm", 0) or 0) or float(cfg.max_hr_default)
+        hr_pct = act.avg_hr / eff_max_hr
+        heat_pen_pct = compute_wbgt_pace_penalty_pct(wbgt_c) if wbgt_c is not None else 0.0
+        is_easy_pace = pace >= (threshold_pace_sec_km * 1.16 * (1.0 + heat_pen_pct / 100.0))  # Heat-adjusted Z1-Z2 pace
         cadence_match = (
             act.avg_cadence is not None
             and act.avg_cadence > 155
@@ -161,12 +200,8 @@ def sanitize_activity(
             if (act.sport_type == "Run" and act.gap_sec_km is not None and act.gap_sec_km > 0)
             else cfg.pa_hr_max_elev_gain_per_km
         )
-        # Heat confound: outdoor YELLOW+ shade WBGT drift above the alert threshold reflects acute
+        # Heat confound: outdoor YELLOW+ ambient WBGT drift above the alert threshold reflects acute
         # thermoregulatory cardiac drift, not hidden aerobic fatigue. Stable (<= alert) warm runs stay valid.
-        is_indoor = act.sport_type == "VirtualRun" or any(tok in (act.name or "").lower() for tok in INDOOR_NAME_TOKENS)
-        wbgt_c = None
-        if not is_indoor and act.temp_c is not None and act.dew_point_c is not None:
-            wbgt_c = compute_wbgt_shade_c(float(act.temp_c), float(act.dew_point_c))
         alert = float(cfg.pa_hr_decoupling_alert)
         if wbgt_c is not None and wbgt_c >= PA_HR_HEAT_CONFOUND_WBGT_C and float(act.pa_hr_decoupling) > alert:
             pa_hr_heat_confounded = True
@@ -188,12 +223,12 @@ def sanitize_activity(
                 reasons.append(f"hilly ({elev_per_km_gate:.1f} m/km)")
             if pa_hr_heat_confounded:
                 reasons.append(
-                    f"heat-confounded: {float(act.pa_hr_decoupling):.1f}% drift > {alert:g}% at shade WBGT "
+                    f"heat-confounded: {float(act.pa_hr_decoupling):.1f}% drift > {alert:g}% at ambient WBGT "
                     f"{wbgt_c:.1f}°C {classify_acsm_wbgt_band(wbgt_c)}; excluded from readiness strain"
                 )
             notes.append(f"Pa:Hr gated off ({', '.join(reasons)}).")
 
-    # 4. Sanitized Systemic TSS (with hr_load / power_load telemetry fallback)
+    # 4. Sanitized Systemic TSS (strictly gates compute_gap_tss on running sports)
     if cadence_lock:
         sanitized_tss = compute_gap_tss(act.duration_min, pace or (threshold_pace_sec_km * 1.25), threshold_pace_sec_km)
     elif act.raw_tss is not None and (act.raw_tss > 0 or act.duration_min <= 0):
@@ -204,8 +239,10 @@ def sanitize_activity(
         sanitized_tss = round(act.hr_load, 1)
     elif act.pace_load is not None and act.pace_load > 0:
         sanitized_tss = round(act.pace_load, 1)
-    else:
+    elif is_run:
         sanitized_tss = compute_gap_tss(act.duration_min, pace or (threshold_pace_sec_km * 1.2), threshold_pace_sec_km)
+    else:
+        sanitized_tss = _compute_non_run_fallback_tss(act)
 
     assume_generic_lower = bool(getattr(cfg, "assume_generic_strength_is_lower_body", True))
     if avg_speed_corrupted:
@@ -227,6 +264,8 @@ def sanitize_activity(
         **act.model_dump(),
         cadence_lock_flagged=cadence_lock,
         gps_spike_flagged=gps_spike,
+        max_speed_spike_flagged=max_speed_spike,
+        avg_speed_corrupted_flagged=avg_speed_corrupted,
         pa_hr_valid=pa_hr_valid,
         pa_hr_heat_confounded=pa_hr_heat_confounded,
         sanitized_tss=sanitized_tss,

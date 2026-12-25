@@ -121,9 +121,19 @@ RISK_TOLERANCE_PRESETS = {
 }
 
 
+_RISK_TOLERANCE_ALIASES = {
+    "ULTRA_CONSERVATIVE": "VERY_LOW",
+    "CONSERVATIVE": "LOW",
+    "BALANCED": "NORMAL",
+    "ASSERTIVE": "HIGH",
+    "AGGRESSIVE": "VERY_HIGH",
+}
+
+
 def normalize_risk_tolerance(raw) -> str:
-    """Normalizes 5-level TrainAsONE-style risk tolerance; invalid values fall back to NORMAL."""
-    val = str(raw or "NORMAL").strip().upper()
+    """Normalizes 5-level TrainAsONE-style risk tolerance (incl. legacy aliases); invalid values fall back to NORMAL."""
+    val = str(raw or "NORMAL").strip().upper().replace("-", "_").replace(" ", "_")
+    val = _RISK_TOLERANCE_ALIASES.get(val, val)
     return val if val in VALID_RISK_TOLERANCES else "NORMAL"
 MAX_WEEKLY_RUN_HOURS_MIN = 2.0
 MAX_WEEKLY_RUN_HOURS_MAX = 20.0

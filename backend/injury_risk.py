@@ -12,67 +12,57 @@ from __future__ import annotations
 
 import json
 import math
-import statistics
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional
 
 from .config import EngineConfig, RISK_TOLERANCE_PRESETS, normalize_risk_tolerance
-from .recovery import RECOVERY_DEBT_LIMITS
+from .models import FEEL_SCALE_1_5, SUBJECTIVE_SCALE_1_4
 
 PRIORS_PATH = Path(__file__).resolve().parent / "priors" / "injury_risk_priors.json"
 
-_RISK_TOLERANCE_ALIASES = {
-    "ULTRA_CONSERVATIVE": "VERY_LOW",
-    "CONSERVATIVE": "LOW",
-    "BALANCED": "NORMAL",
-    "ASSERTIVE": "HIGH",
-    "AGGRESSIVE": "VERY_HIGH",
-}
+REQUIRED_PRIOR_FEATURES = frozenset({
+    "high_intensity_share_7d",
+    "foster_monotony_7d",
+    "consecutive_hard_days",
+    "vol_ramp_2w_ratio",
+    "chronic_capacity_ratio",
+    "subjective_distress_score",
+    "hrv_z",
+    "hrv_cv",
+    "rhr_z",
+    "sleep_deficit_h",
+    "pa_hr_excess",
+    "cardiac_cost_elevated",
+    "heavy_strength_yesterday",
+})
 
 RISK_TOLERANCE_VOLUME_PARAMS: Dict[str, dict] = {
     "VERY_LOW": {
         "operating_ceiling_ratio": 0.88,
         "frandsen_max_ratio": 1.08,
-        "lambda_risk": 2.60,
-        "max_weekly_ramp_pct": 0.06,
-        "recovery_debt_limit": RECOVERY_DEBT_LIMITS["VERY_LOW"],
     },
     "LOW": {
         "operating_ceiling_ratio": 0.88,
         "frandsen_max_ratio": 1.10,
-        "lambda_risk": 2.00,
-        "max_weekly_ramp_pct": 0.07,
-        "recovery_debt_limit": RECOVERY_DEBT_LIMITS["LOW"],
     },
     "NORMAL": {
         "operating_ceiling_ratio": 0.88,
         "frandsen_max_ratio": 1.15,
-        "lambda_risk": 1.45,
-        "max_weekly_ramp_pct": 0.08,
-        "recovery_debt_limit": RECOVERY_DEBT_LIMITS["NORMAL"],
     },
     "HIGH": {
         "operating_ceiling_ratio": 0.88,
         "frandsen_max_ratio": 1.18,
-        "lambda_risk": 1.05,
-        "max_weekly_ramp_pct": 0.10,
-        "recovery_debt_limit": RECOVERY_DEBT_LIMITS["HIGH"],
     },
     "VERY_HIGH": {
         "operating_ceiling_ratio": 0.88,
         "frandsen_max_ratio": 1.22,
-        "lambda_risk": 0.75,
-        "max_weekly_ramp_pct": 0.12,
-        "recovery_debt_limit": RECOVERY_DEBT_LIMITS["VERY_HIGH"],
     },
 }
 
 
 def risk_tolerance_volume_params(risk_tolerance: Optional[str]) -> dict:
-    """Return Phase 5 volume-efficiency parameters for a risk_tolerance preset or alias."""
-    raw = str(risk_tolerance or "NORMAL").strip().upper().replace("-", "_").replace(" ", "_")
-    key = normalize_risk_tolerance(_RISK_TOLERANCE_ALIASES.get(raw, raw))
-    return dict(RISK_TOLERANCE_VOLUME_PARAMS[key])
+    """Return volume-efficiency parameters for a risk_tolerance preset or alias."""
+    return dict(RISK_TOLERANCE_VOLUME_PARAMS[normalize_risk_tolerance(risk_tolerance)])
 
 QUALITY_TYPES = frozenset({
     "THRESHOLD",
@@ -89,12 +79,20 @@ _PRIORS_CACHE: Optional[dict] = None
 
 
 def load_injury_risk_priors(path: Optional[Path] = None) -> dict:
-    """Load and cache offline-calibrated injury-risk priors JSON."""
+    """Load, validate, and cache injury-risk priors JSON."""
     global _PRIORS_CACHE
     if path is None and _PRIORS_CACHE is not None:
         return _PRIORS_CACHE
     target = path or PRIORS_PATH
     data = json.loads(target.read_text(encoding="utf-8"))
+    feats = data.get("features")
+    if not isinstance(feats, dict):
+        raise ValueError(f"Invalid injury-risk priors at {target}: 'features' must be a mapping")
+    missing = REQUIRED_PRIOR_FEATURES - set(feats.keys())
+    if missing:
+        raise ValueError(
+            f"Invalid injury-risk priors at {target}: missing required feature(s): {', '.join(sorted(missing))}"
+        )
     if path is None:
         _PRIORS_CACHE = data
     return data
@@ -106,11 +104,6 @@ def _sigmoid(x: float) -> float:
     if x <= -35.0:
         return 1e-15
     return 1.0 / (1.0 + math.exp(-x))
-
-
-def _logit(p: float) -> float:
-    pc = _clamp(float(p), 1e-6, 1.0 - 1e-6)
-    return math.log(pc / (1.0 - pc))
 
 
 def _interp_frandsen_log_odds(spike_ratio: float, knots: list) -> float:
@@ -130,7 +123,7 @@ def _interp_frandsen_log_odds(spike_ratio: float, knots: list) -> float:
 
 
 def _subjective_score_from_metrics(today_metrics: dict, cfg: EngineConfig) -> float:
-    """Normalized 0.0..1.0 subjective wellness distress score (1-4 Intervals.icu scale)."""
+    """Normalized 0.0..1.0 subjective wellness distress score (feel 1-5, other fields 1-4)."""
     raw = today_metrics.get("subjective_distress_score")
     if raw is not None:
         try:
@@ -138,25 +131,32 @@ def _subjective_score_from_metrics(today_metrics: dict, cfg: EngineConfig) -> fl
         except (TypeError, ValueError):
             pass
 
-    scale_map = {1: 0.0, 2: 0.15, 3: 0.50, 4: 1.0}
     sleep_h = today_metrics.get("sleep_hours")
     sleep_flagged = sleep_h is not None and float(sleep_h) < float(cfg.sleep_downgrade_hours)
     scores: List[float] = []
-    for key in ("soreness", "fatigue", "feel", "mood"):
+    for key in ("soreness", "fatigue", "mood"):
         v = today_metrics.get(key)
         if v is not None:
             try:
                 iv = int(v)
-                if iv in scale_map:
-                    scores.append(scale_map[iv])
+                if iv in SUBJECTIVE_SCALE_1_4:
+                    scores.append(SUBJECTIVE_SCALE_1_4[iv])
             except (TypeError, ValueError):
                 pass
+    feel_val = today_metrics.get("feel")
+    if feel_val is not None:
+        try:
+            iv = int(feel_val)
+            if iv in FEEL_SCALE_1_5:
+                scores.append(FEEL_SCALE_1_5[iv])
+        except (TypeError, ValueError):
+            pass
     sq_val = today_metrics.get("sleep_quality")
     if sq_val is not None and not sleep_flagged:
         try:
             iv = int(sq_val)
-            if iv in scale_map:
-                scores.append(scale_map[iv])
+            if iv in SUBJECTIVE_SCALE_1_4:
+                scores.append(SUBJECTIVE_SCALE_1_4[iv])
         except (TypeError, ValueError):
             pass
     return max(scores) if scores else 0.0
@@ -203,10 +203,13 @@ def evaluate_injury_risk(
 
     recent = recent_metrics if recent_metrics else [today_metrics]
     state_tag = str(today_metrics.get("state_tag", "NORMAL") or "NORMAL").upper()
-    hrv_z_raw = today_metrics.get("hrv_z")
-    hrv_z = float(hrv_z_raw) if hrv_z_raw is not None else 0.0
-    hrv_cv = float(today_metrics.get("hrv_cv") or 0.0)
-    rhr_z = float(today_metrics.get("rhr_z") or 0.0)
+    hrv_status = today_metrics.get("hrv_status")
+    hrv_ok = (hrv_status == "OK") if hrv_status is not None else (today_metrics.get("hrv_z") is not None)
+    hrv_z = float(today_metrics.get("hrv_z") or 0.0) if hrv_ok else 0.0
+    hrv_cv = float(today_metrics.get("hrv_cv") or 0.0) if hrv_ok else 0.0
+    rhr_status = today_metrics.get("rhr_status")
+    rhr_ok = (rhr_status == "OK") if rhr_status is not None else (today_metrics.get("rhr_z") is not None)
+    rhr_z = float(today_metrics.get("rhr_z") or 0.0) if rhr_ok else 0.0
     sleep_raw = today_metrics.get("sleep_hours")
     sleep_h = float(sleep_raw) if sleep_raw is not None else None
 
@@ -216,7 +219,7 @@ def evaluate_injury_risk(
     if state_tag in ("INJURY", "ILLNESS"):
         hard_override = True
         hard_reasons.append(f"Explicit state tag active: {state_tag}. Mandatory rest/rehab protocol.")
-    if hrv_z_raw is not None and hrv_z <= float(cfg.hrv_z_rest):
+    if hrv_ok and hrv_z <= float(cfg.hrv_z_rest):
         hard_override = True
         hard_reasons.append(f"Critical HRV Z-score ({hrv_z:.2f} <= {cfg.hrv_z_rest}).")
     if sleep_h is not None and sleep_h <= float(cfg.sleep_rest_hours):
@@ -235,8 +238,7 @@ def evaluate_injury_risk(
 
     # Detect cold-start / sparse biometrics
     limited_biometrics = (
-        today_metrics.get("hrv_rmssd") is None
-        and hrv_z == 0.0
+        (not hrv_ok or (today_metrics.get("hrv_rmssd") is None and hrv_z == 0.0))
         and sleep_h is None
     )
 
@@ -260,8 +262,7 @@ def evaluate_injury_risk(
     if spike_ratio is None:
         prior_max = float(today_metrics.get("prior_30d_max_run_km") or 0.0)
         today_max = float(today_metrics.get("today_max_run_km") or 0.0)
-        spike_min = float(getattr(cfg, "single_session_spike_min_km", 10.0))
-        if prior_max > 0.0 and today_max > spike_min:
+        if prior_max > 0.0 and (today_max - prior_max) >= 2.0:
             spike_ratio = today_max / prior_max
         elif today_metrics.get("long_run_spike_exceeded") or today_metrics.get("long_run_spike_recent"):
             spike_ratio = 1.0 + float(getattr(cfg, "single_session_spike_pct", 0.15)) + 0.05
@@ -327,7 +328,7 @@ def evaluate_injury_risk(
 
     # 2b-ii. Chronic tissue-capacity guardrail (prevents ratio-only Goodhart compounding)
     chronic_cap_raw = today_metrics.get("chronic_capacity_ratio")
-    if chronic_cap_raw is not None and "chronic_capacity_ratio" in feats:
+    if chronic_cap_raw is not None:
         chronic_cap_f = max(0.0, float(chronic_cap_raw))
         spec = feats["chronic_capacity_ratio"]
         _add(
@@ -350,34 +351,8 @@ def evaluate_injury_risk(
             f"Subjective distress {subj_score:.2f}/1.0",
         )
 
-    # 2d. Mechanical & Systemic ACWR (Systemic deliberately mild/capped; never sole RED)
-    mech_acwr = float(today_metrics.get("mech_acwr") or 1.0)
-    mech_caut = float(getattr(cfg, "mech_acwr_caution", cfg.acwr_danger))
-    mech_excess = max(0.0, mech_acwr - max(1.15, mech_caut - 0.15))
-    if mech_excess > 0.0:
-        spec = feats["mech_acwr_excess"]
-        _add(
-            "mech_acwr_excess",
-            spec["label"],
-            spec["domain"],
-            _feature_delta(spec, mech_excess),
-            f"Mech ACWR {mech_acwr:.2f}",
-        )
-
-    sys_acwr = float(today_metrics.get("sys_acwr") or 1.0)
-    sys_excess = max(0.0, sys_acwr - float(cfg.acwr_caution))
-    if sys_excess > 0.0:
-        spec = feats["sys_acwr_excess"]
-        _add(
-            "sys_acwr_excess",
-            spec["label"],
-            spec["domain"],
-            _feature_delta(spec, sys_excess),
-            f"Sys ACWR {sys_acwr:.2f} (caution only)",
-        )
-
-    # 2e. Biometric readiness (gracefully 0 when absent)
-    if hrv_z_raw is not None and hrv_z != 0.0:
+    # 2d. Biometric readiness (keyed on baseline sufficiency status; gracefully 0 when insufficient)
+    if hrv_ok and hrv_z != 0.0:
         spec = feats["hrv_z"]
         center = float(spec["center"])
         if hrv_z < center:
@@ -387,14 +362,14 @@ def evaluate_injury_risk(
             relief = -min(abs(float(spec.get("protective_min", -0.20))), (hrv_z - 0.50) * 0.20)
             _add("hrv_z", spec["label"], spec["domain"], relief, f"HRV Z {hrv_z:+.2f} (fresh)")
 
-    if hrv_cv > 0.0 and hrv_z < 0.0:
+    if hrv_ok and hrv_cv > 0.0 and hrv_z < 0.0:
         spec = feats["hrv_cv"]
         cv_center = max(float(spec["center"]), float(cfg.hrv_cv_alert) - 0.5)
         if hrv_cv > cv_center:
             delta_cv = _clamp(((hrv_cv - cv_center) / float(spec["scale"])) * float(spec["weight"]), 0.0, float(spec["clip_max"]))
             _add("hrv_cv", spec["label"], spec["domain"], delta_cv, f"HRV CV {hrv_cv:.1f}%")
 
-    if rhr_z > 0.0:
+    if rhr_ok and rhr_z > 0.0:
         spec = feats["rhr_z"]
         rhr_center = min(float(spec["center"]), float(cfg.rhr_z_alert))
         if rhr_z > rhr_center:
@@ -433,58 +408,43 @@ def evaluate_injury_risk(
             )
     elif bool(today_metrics.get("cardiac_cost_elevated", False)):
         spec = feats["cardiac_cost_elevated"]
+        cc_thresh = float(getattr(cfg, "cardiac_cost_drift_ratio", 1.22))
+        cc_ratio_raw = today_metrics.get("cardiac_cost_ratio")
+        cc_w = float(spec["weight"])
+        if cc_ratio_raw is not None:
+            cc_ratio_f = float(cc_ratio_raw)
+            cc_delta = _clamp(((cc_ratio_f - cc_thresh) / 0.25) * cc_w, 0.35 * cc_w, cc_w)
+            cc_detail = f"HR/Pace load {cc_ratio_f:.2f}x baseline (thresh {cc_thresh:.2f}x)"
+        else:
+            cc_delta = cc_w
+            cc_detail = f"HR/Pace load >= {cc_thresh:.2f}x baseline"
         _add(
             "cardiac_cost_elevated",
             spec["label"],
             spec["domain"],
-            float(spec["weight"]),
-            f"HR/Pace load >= {float(getattr(cfg, 'cardiac_cost_drift_ratio', 1.22)):.2f}x baseline",
+            cc_delta,
+            cc_detail,
         )
 
-    # 2f. Heavy lower-body strength yesterday (neuromuscular interference before quality sessions)
+    # 2e. Lower-body strength in last 24h (neuromuscular interference before quality sessions)
     if (
         bool(today_metrics.get("heavy_strength_yesterday", False))
         and bool(getattr(cfg, "enable_heavy_strength_guard", True))
         and (planned_type is None or str(planned_type).upper() in QUALITY_TYPES)
     ):
         spec = feats["heavy_strength_yesterday"]
-        prev_nm = float(today_metrics.get("prev_strength_nm_load") or 0.0)
         _add(
             "heavy_strength_yesterday",
             spec["label"],
             spec["domain"],
             float(spec["weight"]),
-            f"NM load {prev_nm:.1f} in last 24h",
+            "Lower-body strength in last 24h",
         )
 
-    # 3. Combine into calibrated probability, inverse-logit load budget & marginal driver % impacts
+    # 3. Combine into uncalibrated Overload Risk Index & marginal driver % impacts
     logit = base_log_odds + sum(c["delta_logit"] for c in contributions)
     prob_7d = _sigmoid(logit)
     risk_pct = round(prob_7d * 100.0, 1)
-
-    vol_params = RISK_TOLERANCE_VOLUME_PARAMS[tol_key]
-    p_op = _clamp((caution_pct * float(vol_params["operating_ceiling_ratio"])) / 100.0, 0.11, 0.90)
-    total_logit_budget = round(max(0.0, _logit(p_op) - base_log_odds), 3)
-    exogenous_logit_spent = round(
-        sum(c["delta_logit"] for c in contributions if c["domain"] != "load"),
-        3,
-    )
-    current_load_logit_spent = round(
-        sum(c["delta_logit"] for c in contributions if c["domain"] == "load"),
-        3,
-    )
-    remaining_load_logit_budget = (
-        0.0
-        if hard_override
-        else round(max(0.0, total_logit_budget - exogenous_logit_spent - current_load_logit_spent), 3)
-    )
-    load_budget = {
-        "operating_ceiling_pct": round(p_op * 100.0, 1),
-        "total_logit_budget": total_logit_budget,
-        "exogenous_logit_spent": exogenous_logit_spent,
-        "current_load_logit_spent": current_load_logit_spent,
-        "remaining_load_logit_budget": remaining_load_logit_budget,
-    }
 
     drivers: List[dict] = []
     for c in contributions:
@@ -524,7 +484,7 @@ def evaluate_injury_risk(
         budget = rest_pct if severity == 2 else caution_pct
         if not hard_override:
             triggers.append(
-                f"7-day injury risk {risk_pct:.1f}% >= {budget:.0f}% {preset['label']} "
+                f"Overload Risk Index {risk_pct:.1f}% >= {budget:.0f}% {preset['label']} "
                 f"{'Rest' if severity == 2 else 'Caution'} threshold."
             )
         for d in top_pos[:4]:
@@ -536,6 +496,7 @@ def evaluate_injury_risk(
     return {
         "risk_pct": risk_pct,
         "prob_7d": round(prob_7d, 4),
+        "is_calibrated": False,
         "band": band,
         "severity": severity,
         "hard_override": hard_override,
@@ -545,136 +506,7 @@ def evaluate_injury_risk(
         "caution_threshold_pct": caution_pct,
         "rest_threshold_pct": rest_pct,
         "limited_biometrics": limited_biometrics,
-        "load_budget": load_budget,
         "drivers": drivers[:6],
         "triggers": triggers,
         "notes": notes[:5],
-    }
-
-
-def compute_load_risk_budget(
-    today_metrics: dict,
-    recent_metrics: Optional[List[dict]],
-    cfg: EngineConfig,
-    *,
-    planned_type: Optional[str] = None,
-) -> dict:
-    """Invert active risk_tolerance operating ceiling into controllable load log-odds budget."""
-    ir = evaluate_injury_risk(today_metrics, recent_metrics, cfg, planned_type=planned_type)
-    return {
-        **ir["load_budget"],
-        "risk_tolerance": ir["risk_tolerance"],
-        "risk_pct": ir["risk_pct"],
-        "caution_threshold_pct": ir["caution_threshold_pct"],
-        "hard_override": ir["hard_override"],
-    }
-
-
-def evaluate_post_action_injury_risk(
-    base_metrics: dict,
-    recent_metrics: Optional[List[dict]],
-    cfg: EngineConfig,
-    *,
-    action_km: float,
-    action_tss: float,
-    action_hi_km: float = 0.0,
-    action_mech: Optional[float] = None,
-    prior_30d_max_km: float = 0.0,
-    tss_hist_7d: Sequence[float] = (),
-    hi_km_hist_7d: Sequence[float] = (),
-    run_km_hist_28d: Sequence[float] = (),
-    mech_hist_21d: Sequence[float] = (),
-    consec_hard_prev: int = 0,
-    planned_type: Optional[str] = None,
-) -> dict:
-    """Evaluate pre- vs. post-action 7-day injury risk and volume efficiency (km / +1% risk)."""
-    km = max(0.0, float(action_km))
-    tss = max(0.0, float(action_tss))
-    hi_km = max(0.0, float(action_hi_km))
-    pre_ir = evaluate_injury_risk(base_metrics, recent_metrics, cfg, planned_type=planned_type)
-
-    post_m = dict(base_metrics)
-    spike_min_km = float(getattr(cfg, "single_session_spike_min_km", 10.0))
-    prior_max = max(0.0, float(prior_30d_max_km or base_metrics.get("prior_30d_max_run_km") or 0.0))
-    if prior_max > 0.0 and km > spike_min_km:
-        cur_spike = round(km / prior_max, 3)
-    elif km > 0.0:
-        cur_spike = 1.0
-    else:
-        cur_spike = 0.0
-    prev_spike = float(base_metrics.get("single_session_spike_ratio") or 0.0)
-    post_m["single_session_spike_ratio"] = cur_spike
-    post_m["recent_spike_ratio"] = round(max(cur_spike, prev_spike), 3)
-
-    if tss_hist_7d:
-        loads_7d = tuple(float(x) for x in tss_hist_7d)[-6:] + (tss,)
-        if sum(1 for x in loads_7d if x > 0.0) >= 3:
-            post_m["foster_monotony_7d"] = round(
-                min(10.0, statistics.mean(loads_7d) / max(statistics.stdev(loads_7d), 1.0)),
-                2,
-            )
-        else:
-            post_m["foster_monotony_7d"] = 0.0
-
-    if run_km_hist_28d:
-        run_28 = tuple(float(x) for x in run_km_hist_28d)[-27:] + (km,)
-        vol_7d = sum(run_28[-7:])
-        if hi_km_hist_7d:
-            hi_7 = tuple(float(x) for x in hi_km_hist_7d)[-6:] + (hi_km,)
-            post_m["high_intensity_share_7d"] = (
-                round(max(0.0, min(1.0, sum(hi_7) / max(vol_7d, 1.0))), 3)
-                if vol_7d >= 5.0
-                else 0.0
-            )
-        low_vol_floor = float(getattr(cfg, "vol_ramp_low_vol_floor_km", 20.0))
-        if len(run_28) >= 28:
-            vol_14d = sum(run_28[-14:])
-            prior_slice = run_28[-28:-14]
-            prior_14d = sum(prior_slice)
-            prior_active_days = sum(1 for x in prior_slice if x > 0.0)
-            if vol_7d > low_vol_floor and prior_14d >= low_vol_floor and prior_active_days >= 6:
-                post_m["vol_ramp_2w_ratio"] = round(vol_14d / max(prior_14d, 1.0), 3)
-            else:
-                post_m["vol_ramp_2w_ratio"] = 1.0
-        peak_wk = float(base_metrics.get("prior_365d_peak_wk_km") or 0.0)
-        if peak_wk > 0.0:
-            post_m["chronic_capacity_ratio"] = round((sum(run_28) / 4.0) / max(25.0, peak_wk), 3)
-    elif hi_km_hist_7d:
-        base_v7 = float(base_metrics.get("vol_7d_km") or 0.0) + km
-        hi_7 = tuple(float(x) for x in hi_km_hist_7d)[-6:] + (hi_km,)
-        if base_v7 >= 5.0:
-            post_m["high_intensity_share_7d"] = round(max(0.0, min(1.0, sum(hi_7) / max(base_v7, 1.0))), 3)
-
-    if mech_hist_21d:
-        eff_mech = float(action_mech) if action_mech is not None else (km * 4.5)
-        mech_seq = tuple(float(x) for x in mech_hist_21d)[-27:] + (eff_mech,)
-        mech_acute = sum(mech_seq[-7:]) / max(1, min(7, len(mech_seq)))
-        prior_m = mech_seq[-28:-7] if len(mech_seq) > 7 else mech_seq
-        mech_floor = float(getattr(cfg, "mechanical_chronic_floor", 18.0))
-        mech_chronic = max(mech_floor, sum(prior_m) / max(1, len(prior_m)))
-        post_m["mech_acwr"] = round(mech_acute / max(mech_chronic, 1.0), 2)
-
-    is_hard = (
-        hi_km >= 2.0
-        or tss >= 75.0
-        or (planned_type is not None and str(planned_type).upper() in QUALITY_TYPES)
-    )
-    post_m["consecutive_hard_days"] = (int(consec_hard_prev) + 1) if is_hard else 0
-
-    post_ir = evaluate_injury_risk(post_m, recent_metrics, cfg, planned_type=planned_type)
-    pre_pct = float(pre_ir["risk_pct"])
-    post_pct = float(post_ir["risk_pct"])
-    delta_pct = round(post_pct - pre_pct, 2)
-    op_pct = float(post_ir["load_budget"]["operating_ceiling_pct"])
-    km_per_risk = round(km / max(0.25, max(0.0, delta_pct)), 2) if km > 0.0 else 0.0
-    within_budget = (post_pct <= op_pct) and (not bool(post_ir["hard_override"]))
-
-    return {
-        "pre_risk_pct": pre_pct,
-        "post_risk_pct": post_pct,
-        "delta_risk_pct": delta_pct,
-        "km_per_risk_pct": km_per_risk,
-        "operating_ceiling_pct": op_pct,
-        "within_budget": within_budget,
-        "post_eval": post_ir,
     }
