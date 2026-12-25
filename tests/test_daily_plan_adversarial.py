@@ -10,10 +10,10 @@ import backend.main as main
 from backend.config import EngineConfig
 from backend.models import RaceGoal, WellnessDay
 from backend.physiology import compute_daily_metrics
+from backend.plan_checks import plan_problems
 from backend.plan_history import previous_plan, remember_plan
 from backend.schedule import assemble_adaptation_bundle
 from backend.sessions import SessionContext, build_workout
-from research.replay_daily_plan import plan_problems
 from tests.daily_plan_helpers import MONDAY, ZONES, bundle, follow, history, plan, race, run, weekly
 from tests.test_plan_api import client  # noqa: F401
 
@@ -52,21 +52,27 @@ def test_fault1_novice_never_doubles_or_spikes_at_very_low(start_wk_km):
     assert days[0]["ran_km"] <= 1.10 * per_run + 0.15, days[0]
 
 
-# --- Fault #2: 28+ day break resets longest_recent_km -----------------------------------------------------
+# --- Fault #2: 28+ day break decays longest_recent_km smoothly (Split 2 Option B) ---------------------------
 
 @pytest.mark.parametrize("gap_days", [28, 35, 45])
-def test_fault2_long_break_resets_longest_recent_km(gap_days):
+def test_fault2_long_break_decays_longest_recent_km_smoothly(gap_days):
     acts = history(MONDAY - timedelta(days=gap_days), weekly_km=65.0, days=84)
     result = plan(MONDAY, acts, [race(42.2, 20)], EngineConfig(), outlook=False)
-    assert result["days"][0]["limit_km"] <= 6.0, result["days"][0]
+    assert result["days"][0]["km"] <= 7.0, result["days"][0]
+    assert result["allowance"]["weekly_km"] >= max(20.0, 0.50 * 65.0)
+    pre_longest = max(a.distance_km for a in acts)
+    assert 0.70 * pre_longest - 0.1 <= result["longest_recent_km"] < pre_longest
     days = follow(EngineConfig(), [race(42.2, 20)], 4, initial_acts=acts)
     runs = {MONDAY + timedelta(days=i): d["ran_km"] for i, d in enumerate(days)}
     for i, d in enumerate(days):
         if d["ran_km"] <= 0:
             continue
         day = MONDAY + timedelta(days=i)
-        prior_max = max((km for p, km in runs.items() if day - timedelta(days=30) <= p < day and km > 0), default=0.0)
-        cap = max(5.0, 1.10 * prior_max) if prior_max == 0 else max(3.0, 1.10 * prior_max)
+        prior_max = max(
+            [result["longest_recent_km"]]
+            + [km for p, km in runs.items() if day - timedelta(days=30) <= p < day and km > 0]
+        )
+        cap = max(3.0, 1.10 * prior_max)
         assert d["ran_km"] <= cap + 0.15, (day, d["ran_km"], prior_max)
 
 
@@ -471,7 +477,8 @@ def test_t5_post_marathon_29d_layoff_triggers_rebuild():
     m_race = RaceGoal(race_id="m1", name="Marathon", race_date=marathon_day, distance_km=42.2, priority="A")
     res = plan(MONDAY, acts, [m_race, race(42.2, 20)], EngineConfig(), outlook=False)
     assert res["allowance"]["days_off"] >= 28, res["allowance"]
-    assert res["days"][0]["limit_km"] <= 6.0, res["days"][0]
+    assert res["days"][0]["km"] <= 7.0, res["days"][0]
+    assert res["allowance"]["weekly_km"] >= max(20.0, 0.50 * 60.0)
 
 
 # --- T6: Race afternoon (ran_today=True) does not leak race distance into longest_recent_km --------------
@@ -607,9 +614,11 @@ def test_t12_api_contracts_preview_races_and_cache(client):  # noqa: F811
         "hrv_z": 0.0, "hrv_cv": 5.5, "rhr_z": 0.0,
         "sys_acwr": 1.0, "mech_acwr": 1.0, "risk_tolerance": "VERY_HIGH",
     }).status_code == 200
-    normal_key = (db.get_db_version(), date.today().isoformat(), "NORMAL")
+    from backend.engine_service import make_cache_key
+
+    normal_key = make_cache_key(main.cfg, date.today())
     with main._STATE_CACHE_LOCK:
-        assert main._STATE_CACHE["key"] != normal_key
+        assert normal_key not in main._STATE_CACHE
 
 
 # --- Build rate & recovery smoothness regressions ---------------------------------------------------------
@@ -651,12 +660,12 @@ def test_long_b_race_does_not_stack_21d_comeback_after_recovery_week():
     recovery_wk = days[5 * 7:6 * 7]
     assert all(d["kind"] in ("EASY", "REST") for d in recovery_wk)
     assert wks[5] < pre_b
-    # Days 1-14 after Fri race (through wk 7 Fri) hold hard sessions; week 7 resumes above pre-B-race volume
-    # without a 5-week comeback freeze and without a spike over week 8.
+    # Days 1-14 after Fri race (through wk 7 Fri) hold hard sessions (unified 2-week A/B recovery, Split 3A);
+    # week 7 resumes cleanly with week 8 returning near pre-B-race volume and week 9 exceeding it.
     week7 = days[6 * 7:7 * 7]
     assert all(d["kind"] != "HARD" for d in week7[:5]), week7[:5]
-    assert wks[6] >= pre_b * 0.95, wks
-    assert wks[7] >= wks[6] * 0.93, wks
+    assert wks[6] >= pre_b * 0.70, wks
+    assert wks[7] >= pre_b * 0.90, wks
     assert wks[8] > pre_b, wks
     assert max(d["risk_pct"] for d in days[6 * 7:]) <= days[6 * 7]["allowance"]["risk_ceiling_pct"] + 0.5
 

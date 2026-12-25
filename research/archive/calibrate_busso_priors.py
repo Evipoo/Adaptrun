@@ -27,11 +27,11 @@ from typing import Dict, List, Sequence, Tuple
 import numpy as np
 from scipy.optimize import minimize
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from research.fetch_goldencheetah import (  # noqa: E402
+from research.archive.fetch_goldencheetah import (  # noqa: E402
     DEFAULT_DATA_DIR,
     RunningActivity,
     load_running_activities,

@@ -340,7 +340,7 @@ def _shrink_to_prior(raw_beta: float, lo: float = 0.05, hi: float = 0.60, fallba
 def train_and_export(csv_path: Path = DEFAULT_CSV, output_path: Path = DEFAULT_OUT, n_folds: int = 5) -> dict:
     if not csv_path.exists():
         raise FileNotFoundError(
-            f"Lövdal CSV not found at {csv_path}. Run `python research/fetch_lovdal.py` first."
+            f"Lövdal CSV not found at {csv_path}. Run `python research/archive/fetch_lovdal.py` first."
         )
 
     X, y, athletes, diag = _load_lovdal_rows(csv_path)
@@ -399,9 +399,13 @@ def train_and_export(csv_path: Path = DEFAULT_CSV, output_path: Path = DEFAULT_O
         return _shrink_to_prior(raw_per_unit, lo=lo, hi=hi, fallback=fallback)
 
     payload = {
-        "version": "1.0.0",
+        "version": "1.1.0",
         "fitted_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "is_calibrated": False,
+        "model_classification": "evidence_informed_heuristic",
         "provenance": {
+            "model_type": "evidence_informed_heuristic",
+            "is_calibrated": False,
             "dataset_doi": "10.34894/UWU9PV",
             "dataset_file": csv_path.name,
             "n_rows": n_rows,
@@ -578,27 +582,16 @@ def train_and_export(csv_path: Path = DEFAULT_CSV, output_path: Path = DEFAULT_O
                 "label": "Heavy Lower-Body Strength (24h)",
                 "source": "doma_2017",
             },
-            "mech_acwr_excess": {
-                "weight": 0.65,
-                "center": 0.0,
-                "scale": 0.25,
+            "chronic_capacity_ratio": {
+                "weight": 0.45,
+                "center": 1.12,
+                "scale": 0.15,
                 "excess_only": True,
                 "clip_min": 0.0,
                 "clip_max": 1.30,
                 "domain": "load",
-                "label": "Mechanical Load Ratio (ACWR)",
-                "source": "adaptrun_heuristic",
-            },
-            "sys_acwr_excess": {
-                "weight": 0.25,
-                "center": 0.0,
-                "scale": 0.30,
-                "excess_only": True,
-                "clip_min": 0.0,
-                "clip_max": 0.60,
-                "domain": "load",
-                "label": "Systemic Load Ratio (ACWR)",
-                "source": "lolli_2019+impellizzeri_2020_caution_only",
+                "label": "Chronic Volume vs 365d Peak",
+                "source": "adaptrun_goodhart_guardrail",
             },
         },
     }

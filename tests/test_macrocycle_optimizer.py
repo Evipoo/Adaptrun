@@ -3,11 +3,25 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import pytest
 
 from backend.periodization import compute_emig_endurance_factor
 from backend.season import POST_RACE_SHARES_BY_WEEKS, RACE_WEEK_SHARE, TAPER_SHARES
+
+
+def test_emig_scalars_and_legacy_busso_file_removed():
+    assert not Path("backend/priors/busso_emig_priors.json").exists()
+    assert not Path("backend/macrocycle_optimizer.py").exists()
+
+    base = compute_emig_endurance_factor(weekly_km=15.0, ctl=45.0)
+    assert 0.04 <= base["gamma_l"] <= 0.16
+    assert math.isclose(base["emig_endurance_el"], math.exp(0.1 / base["gamma_l"]), abs_tol=0.01)
+
+    fresh = compute_emig_endurance_factor(weekly_km=50.0, ctl=55.0, taper_tsb=15.0)
+    fatigued = compute_emig_endurance_factor(weekly_km=50.0, ctl=55.0, taper_tsb=-12.0)
+    assert fresh["emig_endurance_el"] > fatigued["emig_endurance_el"]
 
 
 def test_static_taper_and_race_share_tables():

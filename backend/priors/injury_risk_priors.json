@@ -1,7 +1,20 @@
 {
-  "version": "1.0.0",
+  "version": "1.1.0",
   "fitted_at": "2026-12-21T18:51:31Z",
+  "is_calibrated": false,
+  "model_classification": "evidence_informed_heuristic",
   "provenance": {
+    "model_type": "evidence_informed_heuristic",
+    "is_calibrated": false,
+    "heuristic_summary": "Evidence-informed heuristic Overload Risk Index — NOT a calibrated injury probability. Raw Lövdal et al. (2021) logistic weights were manually rescaled, clamped to positive lower/upper bounds, or sign-overridden; remaining features are literature/guardrail heuristics. Coupled ACWR terms were removed in Split 4b.",
+    "clamped_or_overridden_features": {
+      "high_intensity_share_7d": "Rescaled from raw beta (0.3071) with ad-hoc 2.2x multiplier into [0.50, 0.80] bounds (0.5656).",
+      "foster_monotony_7d": "Rescaled from raw beta (0.1461) with ad-hoc 3.5x multiplier into [0.32, 0.55] bounds (0.3443).",
+      "consecutive_hard_days": "Sign override & lower-bound clamp: raw beta was -0.1229 (negative due to confounding/survivor bias); overridden to positive floor 0.30.",
+      "vol_ramp_2w_ratio": "Lower-bound clamp (0.40) and feature mismatch: archived fit used within-week vol_ramp_ratio_7d (mean t-3..t-1 / t-7..t-4), whereas runtime evaluates 2-week vol_ramp_2w_ratio.",
+      "subjective_distress_score": "Sign override & lower-bound clamp: raw beta was -0.0364; overridden to positive floor 0.65.",
+      "chronic_capacity_ratio": "Hand-set Goodhart guardrail (weight 0.45), not fitted on injury data."
+    },
     "dataset_doi": "10.34894/UWU9PV",
     "dataset_file": "day_approach_maskedID_timeseries.csv",
     "n_rows": 42766,

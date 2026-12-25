@@ -32,8 +32,16 @@ def test_priors_json_schema_and_provenance():
 
     assert data["version"]
     assert data["fitted_at"]
+    assert data["is_calibrated"] is False
+    assert data["model_classification"] == "evidence_informed_heuristic"
 
     prov = data["provenance"]
+    assert prov["is_calibrated"] is False
+    assert prov["model_type"] == "evidence_informed_heuristic"
+    assert "consecutive_hard_days" in prov["clamped_or_overridden_features"]
+    assert "subjective_distress_score" in prov["clamped_or_overridden_features"]
+    assert "vol_ramp_2w_ratio" in prov["clamped_or_overridden_features"]
+    assert "vol_ramp_ratio_7d" in prov["clamped_or_overridden_features"]["vol_ramp_2w_ratio"]
     assert prov["dataset_doi"] == "10.34894/UWU9PV"
     assert prov["n_rows"] > 40000
     assert prov["n_athletes"] >= 70

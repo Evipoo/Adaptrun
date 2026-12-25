@@ -8,8 +8,8 @@ import backend.database as db
 import backend.main as main
 from backend.config import EngineConfig
 from backend.models import RaceGoal, WellnessDay
+from backend.plan_checks import plan_problems
 from backend.plan_history import missed_days
-from research.replay_daily_plan import plan_problems
 from tests.daily_plan_helpers import MONDAY, history, plan, race, run
 
 
@@ -108,3 +108,34 @@ def test_limit_check_reports_breaches():
     earlier = {"date": (MONDAY - timedelta(days=1)).isoformat(),
                "days": [good["days"][0], {**good["days"][0], "km": 4.0, "minutes": 22}]}
     assert plan_problems(good, metrics, cfg, earlier) == [f"{MONDAY}: fixed day changed without a safety reason"]
+
+    # Truncated horizon-tail week is skipped for weekly share and weekly-hours checks.
+    wed = MONDAY + timedelta(days=2)
+    wed_acts = history(wed)
+    wed_plan = plan(wed, wed_acts, [race(42.2, 16)], cfg, outlook=False)
+    wed_metrics = [{"date": a.activity_date.isoformat(), "run_km": a.distance_km} for a in wed_acts]
+    assert plan_problems(wed_plan, wed_metrics, cfg, None) == []
+
+    # today_max_run_km excluding races, plus 35 km cap.
+    r_day = MONDAY - timedelta(days=2)
+    race_metrics = metrics + [{"date": r_day.isoformat(), "run_km": 42.2, "today_max_run_km": 42.2}]
+    capped_plan = {**good, "days": [dict(d) for d in good["days"]]}
+    capped_plan["days"][5].update(km=36.0)
+    probs = plan_problems(capped_plan, race_metrics, cfg, None, races=[RaceGoal(race_id="r", name="M", race_date=r_day, distance_km=42.2)])
+    assert any("single-run limit" in p for p in probs)
+
+    # 60% weekend-only share rule and 32% no-race share rule.
+    two_day = {**good, "days": [dict(d) for d in good["days"]]}
+    for i in range(7):
+        if i == 5:
+            two_day["days"][i].update(kind="LONG", km=13.0, minutes=70, code="NORMAL")
+        elif i == 6:
+            two_day["days"][i].update(kind="EASY", km=6.0, minutes=33, code="NORMAL")
+        else:
+            two_day["days"][i].update(kind="REST", km=0.0, minutes=0, code="REST_DAY")
+    assert any("60%" in p for p in plan_problems(two_day, metrics, cfg, None))
+
+    no_race_plan = plan(MONDAY, acts, [], cfg, outlook=False)
+    nr_bad = {**no_race_plan, "days": [dict(d) for d in no_race_plan["days"]]}
+    nr_bad["days"][5].update(kind="LONG", km=nr_bad["days"][5]["km"] + 4.0)
+    assert any("32%" in p for p in plan_problems(nr_bad, metrics, cfg, None))
