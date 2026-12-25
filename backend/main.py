@@ -50,7 +50,7 @@ from .physiology import (
     recommend_shoe_for_workout, compute_last_execution_summary,
     compute_niggle_correlations, compute_long_run_durability_log, compute_weekly_review
 )
-from .planner import build_prescription_record
+from .planner import build_prescription_record, validate_planned_type
 from .mobility import build_daily_mobility_plan, compute_mobility_streak, build_strength_prehab_plan, get_mobility_library
 from .gpx_pacing import parse_gpx_course, build_race_split_band
 from .periodization import (
@@ -428,6 +428,12 @@ def _get_live_weather(cfg_snap: Optional[EngineConfig] = None) -> Optional[dict]
     snap = cfg_snap or snapshot_config(cfg)
     return fetch_weather_for_config(snap)
 
+def _validate_planned_type_http(planned_type: Optional[str]) -> str:
+    try:
+        return validate_planned_type(planned_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
 def _build_today_adaptation_bundle(
     planned_type: str = "AUTO",
     modality: str = "HYBRID",
@@ -435,6 +441,7 @@ def _build_today_adaptation_bundle(
     indoor_treadmill: bool = False,
 ) -> dict:
     """Single-source-of-truth builder shared by dashboard, calendar, lock-prescription, and push-today."""
+    planned_type = _validate_planned_type_http(planned_type)
     cfg_snap = snapshot_config(cfg)
     sanitized, wellness, metrics, zones, gaps, deload = _get_engine_state(cfg_snap)
     if not metrics:
@@ -1291,6 +1298,7 @@ def plan_preview(req: PlanPreviewRequest):
 
 @app.post("/api/simulate")
 def simulate_today(req: SimulationRequest):
+    sim_planned_type = _validate_planned_type_http(req.planned_type)
     cfg_snap = snapshot_config(cfg)
     if req.risk_tolerance is not None:
         cfg_snap.risk_tolerance = normalize_risk_tolerance(req.risk_tolerance)
@@ -1338,7 +1346,7 @@ def simulate_today(req: SimulationRequest):
         adherence=adherence,
         cfg_snap=cfg_snap,
         weather_info=sim_weather,
-        planned_type=req.planned_type,
+        planned_type=sim_planned_type,
         modality=req.modality,
         prescriptions=prescriptions,
         indoor_treadmill=req.indoor_treadmill,

@@ -15,7 +15,16 @@ from .config import EngineConfig, resolve_day_constraint
 from .daily_plan import HARD_PACE_MULT, MIN_HARD_MIN, MIN_RUN_KM, MIN_SINGLE_RUN_CAP_KM
 from .long_run import STEP_MULT
 from .models import RaceGoal
-from .planner import build_structured_workout, evaluate_daily_adaptation, normalize_phase, parse_workout_steps
+from .planner import (
+    append_workout_scaling_triggers,
+    build_structured_workout,
+    classify_intermittent_heat_scale,
+    evaluate_daily_adaptation,
+    evaluate_daily_gates,
+    finalize_gate_dict,
+    normalize_phase,
+    parse_workout_steps,
+)
 from .post_race import LONG_RACE_KM as POST_RACE_LONG_KM, LongRace, gate_days, hard_sessions_held
 from .weather import compute_heat_adjustment
 
@@ -103,7 +112,7 @@ def _climbing_choices(ctx: SessionContext, day: date, bucket: str) -> Dict[str, 
 
 def choose_hard_session(ctx: SessionContext, day: date, minutes: int, recency: Dict[str, int]) -> Tuple[str, str]:
     """(workout type, why) for a hard day."""
-    bucket = normalize_phase(ctx.phase(day))[0]
+    bucket = normalize_phase(ctx.phase(day))
     race_near = any(r.priority.upper() in ("A", "B") and 0 <= (r.race_date - day).days <= 14 for r in ctx.races)
     min_test = 33 if ctx.test_due == "ASSESSMENT_6M_MAS" else MIN_TEST_MIN
     if ctx.test_due and minutes >= min_test and bucket not in ("TAPER", "RECOVERY") and not race_near:
@@ -189,7 +198,7 @@ def _calibration_on(ctx: SessionContext, day: date, item: dict) -> Optional[str]
         workout is None or rule["role"] == "UNAVAILABLE" or effective_cap_min < min_valid_min
         or item["kind"] in ("RACE", "DONE", "REST") or item["code"] not in ("NORMAL", "ALLOWANCE", "DAY_LIMIT")
         or _in_post_race_hold(ctx, day) or _in_rtr_gate(ctx, day)
-        or normalize_phase(ctx.phase(day))[0] in ("TAPER", "RECOVERY")
+        or normalize_phase(ctx.phase(day)) in ("TAPER", "RECOVERY")
     ):
         return None
     return workout
@@ -232,11 +241,16 @@ def _trimmed_km(item: dict, workout: dict) -> float:
     return float(item["km"]) * min(1.0, int(workout["duration_min"]) / max(1, int(item["minutes"])))
 
 
-def build_workout(ctx: SessionContext, item: dict, kind: str) -> dict:
+def build_workout(
+    ctx: SessionContext,
+    item: dict,
+    kind: str,
+    heat_override: Optional[Tuple[float, bool]] = None,
+) -> dict:
     """The structured workout for a plan day, at the plan's distance."""
     day, km, minutes = date.fromisoformat(item["date"]), float(item["km"]), int(item["minutes"])
     target = minutes or None
-    heat_pct, by_hr = _heat(ctx, day, kind)
+    heat_pct, by_hr = heat_override if heat_override is not None else _heat(ctx, day, kind)
     phase, race_km, extra = ctx.phase(day), ctx.race_km, {}
     if kind == LONG:
         phase = "Base"  # steady: the plan does not pay for the faster finish the builder adds in later phases
@@ -340,39 +354,62 @@ def today_adaptation(ctx: SessionContext, item: dict, recent: List[dict], chosen
         limit = 360
         race_args = {"race_name": race.name, "race_priority": race.priority,
                      "race_elevation_gain_m": float(race.elevation_gain_m or 0.0)}
-    out = evaluate_daily_adaptation(
-        ctx.metrics[-1], recent, kind, ctx.zones, ctx.cfg,
-        target_race_distance_km=float(race.distance_km) if race_args else ctx.race_km,
-        macrocycle_phase=ctx.phase(day), weather_info=ctx.weather.get(day.isoformat()), modality_override=ctx.modality,
-        max_duration_cap_min=limit, target_race_terrain=ctx.season["target_race_terrain"],
-        course_profile=ctx.season["target_race_course_profile"], indoor_treadmill=ctx.treadmill,
-        heat_acclimation_pct=ctx.acclimation_pct, quality_tss_scale=ctx.hard_scale if kind in HARD_TYPES else 1.0,
-        progression_memory=ctx.progression,
-        max_single_session_km=(
-            round(max(MIN_RUN_KM, ctx.longest_30d_km * STEP_MULT), 2)
-            if ctx.longest_30d_km > 0.0
-            else MIN_SINGLE_RUN_CAP_KM
-        ) if chosen else None,
-        max_run_30d_km=ctx.longest_30d_km if chosen else None, **race_args,
-    )
     reason = "You chose this session yourself." if chosen else item["reason"]
     sized_by_plan = not chosen and kind != RACE and not kind.startswith("CALIBRATION")
     if sized_by_plan:
-        final = out["adapted_type"]
+        gate = evaluate_daily_gates(
+            ctx.metrics[-1], recent, kind, ctx.cfg,
+            target_race_distance_km=ctx.race_km,
+            weather_info=ctx.weather.get(day.isoformat()),
+            modality_override=ctx.modality,
+            max_duration_cap_min=limit,
+            indoor_treadmill=ctx.treadmill,
+            heat_acclimation_pct=ctx.acclimation_pct,
+        )
+        final = gate["adapted_type"]
         gate_row = ctx.metrics[-1] if ctx.metrics else {}
         protected_easy = bool(gate_row.get("post_race_recovery_active") or gate_row.get("rtr_gate_active"))
         if kind == LONG and final == EASY and not protected_easy:
             # The plan already keeps a long run inside the risk limits, so caution does not remove it.
-            final, out["status"] = LONG, "AS_PLANNED"
+            final, gate["status"] = LONG, "AS_PLANNED"
         elif kind.startswith("EASY") and final == EASY:
             final = kind
         if final != kind:
             why = ""
         size = item if final != REST else {**item, "km": 0.0, "minutes": 0}
-        workout = build_workout(ctx, size, final)
+        heat_adj = gate["weather_adjustment"]
+        interval_heat_scale = classify_intermittent_heat_scale(final)
+        effective_heat_penalty = (
+            round(float(heat_adj["pace_penalty_pct"]) * interval_heat_scale, 2)
+            if (not ctx.treadmill and heat_adj is not None)
+            else 0.0
+        )
+        by_hr = bool(heat_adj["force_hr_fallback"]) if (not ctx.treadmill and heat_adj is not None) else False
+        workout = build_workout(ctx, size, final, heat_override=(effective_heat_penalty, by_hr))
+        triggers = list(gate["triggers"])
+        append_workout_scaling_triggers(
+            triggers, final, workout, heat_adj,
+            gate["modality"], effective_heat_penalty, interval_heat_scale, ctx.treadmill,
+        )
         km = _trimmed_km(size, workout) if workout["scaling"].get("quality_tss_applied") else float(size["km"])
-        out.update(adapted_type=final, workout=workout, distance_km=round(km, 1))
+        out = finalize_gate_dict(gate)
+        out.update(adapted_type=final, workout=workout, distance_km=round(km, 1), triggers=triggers)
     else:
+        out = evaluate_daily_adaptation(
+            ctx.metrics[-1], recent, kind, ctx.zones, ctx.cfg,
+            target_race_distance_km=float(race.distance_km) if race_args else ctx.race_km,
+            macrocycle_phase=ctx.phase(day), weather_info=ctx.weather.get(day.isoformat()), modality_override=ctx.modality,
+            max_duration_cap_min=limit, target_race_terrain=ctx.season["target_race_terrain"],
+            course_profile=ctx.season["target_race_course_profile"], indoor_treadmill=ctx.treadmill,
+            heat_acclimation_pct=ctx.acclimation_pct, quality_tss_scale=ctx.hard_scale if kind in HARD_TYPES else 1.0,
+            progression_memory=ctx.progression,
+            max_single_session_km=(
+                round(max(MIN_RUN_KM, ctx.longest_30d_km * STEP_MULT), 2)
+                if ctx.longest_30d_km > 0.0
+                else MIN_SINGLE_RUN_CAP_KM
+            ) if chosen else None,
+            max_run_30d_km=ctx.longest_30d_km if chosen else None, **race_args,
+        )
         out["distance_km"] = _distance(ctx, day, out["adapted_type"], out["workout"])
     out["triggers"] = [t for t in (reason, why) if t] + [
         t for t in out["triggers"] if not t.startswith("All biometric")]

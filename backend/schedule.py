@@ -17,7 +17,7 @@ from .periodization import compute_durability_profile, get_primary_upcoming_race
 from .physiology import (
     compute_aerobic_efficiency_trend, compute_heat_acclimation, compute_rep_split_debrief, get_active_quality_tss_modifier,
 )
-from .planner import normalize_phase
+from .planner import normalize_phase, validate_planned_type
 from .progression import compute_assessment_readiness, compute_bottleneck_profile, compute_progression_memory
 from .season import add_volumes, build_season
 from .selector import compute_athlete_state_vector
@@ -204,7 +204,7 @@ def _build_completed_today_adaptation(
     triggers.append("Tomorrow's workout will adapt automatically from today's completed load and overnight biometrics.")
 
     elev_str = f" • +{total_gain}m / -{total_loss}m" if (total_gain or total_loss) else ""
-    phase_bucket, is_deload = normalize_phase(active_phase)
+    phase_bucket = normalize_phase(active_phase)
     return {
         "date": today.isoformat(),
         "planned_type": today_rx.workout_type if today_rx else "COMPLETED_RUN",
@@ -278,7 +278,6 @@ def _build_completed_today_adaptation(
                 "target_race_distance_km": round(target_dist, 1),
                 "macrocycle_phase": active_phase,
                 "phase_bucket": phase_bucket,
-                "is_deload": is_deload,
             },
         },
         "selection_rationale": {
@@ -325,8 +324,8 @@ def assemble_adaptation_bundle(
     metrics = [m for m in metrics if str(m["date"])[:10] <= today.isoformat()] or metrics
     row = metrics[-1]
     runs_today = logged_runs(sanitized, today)
-    chosen = str(planned_type or "AUTO").strip().upper()
-    chosen = None if chosen in ("", "AUTO") else chosen
+    chosen_norm = validate_planned_type(planned_type)
+    chosen = None if chosen_norm == "AUTO" else chosen_norm
 
     season = build_season(races, today, metrics, cfg_snap, zones, horizon_weeks)
     if phase_override:

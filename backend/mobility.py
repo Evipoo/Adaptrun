@@ -727,7 +727,7 @@ def build_strength_prehab_plan(
     phase_l = (macrocycle_phase or "Build").lower()
     is_taper = "taper" in phase_l
     is_race_wk = "race week" in phase_l
-    is_recovery = "recovery" in phase_l or "deload" in phase_l
+    is_recovery = "recovery" in phase_l
     m = today_metrics or {}
     rtr_or_injured = bool(m.get("rtr_gate_active")) or str(m.get("state_tag", "NORMAL")).upper() in ("INJURY", "ILLNESS")
 
@@ -776,7 +776,7 @@ def build_strength_prehab_plan(
         target_sessions_wk = 1
         chosen_dows = sorted(recommended_dows[:1])
         lift_days = [dow_names[d] for d in chosen_dows]
-        phase_label = "Deload / Recovery Prehab (1×/wk • Low Fatigue)"
+        phase_label = "Recovery Prehab (1×/wk • Low Fatigue)"
         est_min = 15
         chosen_ids = ["soleus_calf_raise", "hip_airplane", "tibialis_raise", "dead_bug", "copenhagen_adductor"]
         use_taper_sets = True

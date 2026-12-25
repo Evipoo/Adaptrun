@@ -2227,7 +2227,7 @@ def evaluate_calibration_test_prompt(
         for r in (races or [])
         if str(getattr(r, "priority", "")).upper() in ("A", "B") and 0 <= (r.race_date - ref_d).days <= 14
     ]
-    blocked_phase = any(tok in phase_str for tok in ("taper", "deload", "recovery", "race week"))
+    blocked_phase = any(tok in phase_str for tok in ("taper", "recovery", "race week"))
     if (
         sev > 0
         or state_tag in ("INJURY", "ILLNESS", "OFF_SEASON", "TRAVEL")

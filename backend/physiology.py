@@ -360,19 +360,31 @@ def evaluate_workout_compliance(
                 score -= 25.0
                 reasons.append(f"Low vert gain ({elev_gain:.0f}m) and low HR engagement for HILL_REPS.")
 
-    # F. Quality session (THRESHOLD / VO2MAX / CALIBRATION_LTHR_30M) execution check
-    elif wtype in ("THRESHOLD", "VO2MAX", "CALIBRATION_LTHR_30M"):
+    # F. Quality & maximal assessment sessions execution check (no "too hard" penalties on test days)
+    elif wtype in ("THRESHOLD", "VO2MAX", "CALIBRATION_LTHR_30M", "ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS"):
+        is_test_day = wtype in ("CALIBRATION_LTHR_30M", "ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS")
         target_z = "Z4" if wtype in ("THRESHOLD", "CALIBRATION_LTHR_30M") else "Z5"
-        expected_q_min = float(prescription.target_quality_min or (25.0 if wtype == "CALIBRATION_LTHR_30M" else (24.0 if wtype == "THRESHOLD" else 15.0)))
+        default_q = (
+            25.0 if wtype == "CALIBRATION_LTHR_30M"
+            else (6.0 if wtype == "ASSESSMENT_6M_MAS"
+                  else (14.0 if wtype == "ASSESSMENT_3K_CS"
+                        else (24.0 if wtype == "THRESHOLD" else 15.0)))
+        )
+        expected_q_min = float(prescription.target_quality_min or default_q)
 
         if tiz_total >= 15.0:
-            achieved_q_min = tiz.get("Z4", 0.0) + tiz.get("Z5", 0.0) if target_z == "Z4" else tiz.get("Z5", 0.0)
+            achieved_q_min = (
+                tiz.get("Z4", 0.0) + tiz.get("Z5", 0.0)
+                if (target_z == "Z4" or wtype in ("ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS"))
+                else tiz.get("Z5", 0.0)
+            )
             q_ratio = achieved_q_min / max(5.0, expected_q_min)
             if q_ratio < 0.50:
-                score -= 40.0
+                score -= 45.0 if is_test_day else 40.0
                 auto_fail = True
                 reasons.append(
-                    f"Missed quality target in {target_z} ({achieved_q_min:.1f}m achieved vs {expected_q_min:.0f}m prescribed)."
+                    f"Missed {'assessment' if is_test_day else 'quality'} target in {target_z} "
+                    f"({achieved_q_min:.1f}m achieved vs {expected_q_min:.0f}m prescribed)."
                 )
             elif q_ratio < 0.75:
                 score -= 18.0
@@ -384,10 +396,15 @@ def evaluate_workout_compliance(
             target_pace = prescription.target_pace_sec_km or (
                 z_map[target_z]["pace_slow_sec"] if target_z in z_map and "pace_slow_sec" in z_map[target_z] else None
             )
-            if pace and target_pace and pace > target_pace * 1.38 and dur_ratio >= 0.85:
-                score -= 20.0
+            pace_slow_lim = 1.35 if wtype in ("ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS") else 1.38
+            if pace and target_pace and pace > target_pace * pace_slow_lim and dur_ratio >= 0.85:
+                if wtype in ("ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS"):
+                    score -= 45.0
+                    auto_fail = True
+                else:
+                    score -= 20.0
                 reasons.append(f"Session pace much slower than {target_z} target ({_fmt_pace(pace)} vs {_fmt_pace(target_pace)}).")
-            if act.avg_hr and not act.cadence_lock_flagged and target_z in z_map:
+            if act.avg_hr and not act.cadence_lock_flagged and "Z3" in z_map:
                 if act.avg_hr < z_map["Z3"]["hr_min"] - 5:
                     score -= 25.0
                     reasons.append(f"Average HR too low for {wtype} ({act.avg_hr:.0f} bpm).")
@@ -573,6 +590,7 @@ def compute_daily_metrics(
     _RX_EXPECTED_RPE_MAP = {
         "EASY_AEROBIC": 4.0,
         "EASY_STRIDES": 4.5,
+        "CALIBRATION_AET_60M": 4.5,
         "MEDIUM_LONG_RUN": 5.0,
         "LONG_RUN": 6.0,
         "B2B_FATIGUE_RUN": 6.0,
@@ -583,7 +601,10 @@ def compute_daily_metrics(
         "THRESHOLD": 7.5,
         "HILL_REPS": 7.5,
         "VO2MAX": 8.5,
+        "CALIBRATION_LTHR_30M": 9.0,
         "RACE_EXECUTION": 9.0,
+        "ASSESSMENT_6M_MAS": 9.5,
+        "ASSESSMENT_3K_CS": 9.5,
     }
 
     for idx, d in enumerate(all_dates):
@@ -2677,14 +2698,24 @@ def compute_rep_split_debrief(
     else:
         fade_pct = round(rep1_to_last, 1)
 
+    z_map = {z["zone"]: z for z in (zones_info or {}).get("zones", [])}
+    tgt_zone = str(getattr(prescription, "target_zone", "") or "").upper()
+    tgt_z_info = z_map.get(tgt_zone) or {}
+    tgt_hr_min = float(tgt_z_info["hr_min"]) if "hr_min" in tgt_z_info else None
+    z_fast = float(tgt_z_info["pace_fast_sec"]) if tgt_z_info.get("pace_fast_sec") else None
+    z_slow = float(tgt_z_info["pace_slow_sec"]) if tgt_z_info.get("pace_slow_sec") else None
+    z_mid = ((z_fast + z_slow) / 2.0) if (z_fast and z_slow) else None
+
     target_pace = float(prescription.target_pace_sec_km) if (prescription and prescription.target_pace_sec_km) else None
-    hot_start_pct = round(((target_pace - rep1) / target_pace) * 100.0, 1) if (target_pace and target_pace > 0) else None
+    # Compare hot-start against the band midpoint (or explicit prescribed pace), not the zone slow edge.
+    if target_pace and z_mid and z_slow and abs(target_pace - z_slow) <= 0.5:
+        hot_start_ref = z_mid
+    else:
+        hot_start_ref = target_pace if (target_pace and target_pace > 0) else z_mid
+    hot_start_pct = round(((hot_start_ref - rep1) / hot_start_ref) * 100.0, 1) if (hot_start_ref and hot_start_ref > 0) else None
 
     hrs = [int(r["avg_hr"]) for r in clean_reps if r.get("avg_hr") is not None]
     avg_work_hr = int(round(sum(hrs) / len(hrs))) if hrs else None
-    z_map = {z["zone"]: z for z in (zones_info or {}).get("zones", [])}
-    tgt_zone = str(getattr(prescription, "target_zone", "") or "").upper()
-    tgt_hr_min = float(z_map[tgt_zone]["hr_min"]) if tgt_zone in z_map else None
 
     suggested_action = None
     suggested_tss_scale = None

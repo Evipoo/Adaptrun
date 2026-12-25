@@ -19,7 +19,7 @@ from backend.physiology import (
     compute_long_run_durability_log,
     compute_weekly_review,
 )
-from backend.planner import build_cross_train_substitute, evaluate_daily_adaptation
+from backend.planner import evaluate_daily_adaptation
 from backend.sanitizer import sanitize_activity
 from backend.scheduler import send_weekly_digest_webhook
 from backend.weather import fetch_open_meteo_weather, compute_heat_adjustment, _WEATHER_CACHE
@@ -108,18 +108,21 @@ def test_v580_strength_prehab_companion_phase_scaling_and_day_timing():
     assert cfg2.enable_weekly_digest_webhook is True
 
 
-def test_v580_cross_train_substitutes_safety_gates():
+def test_v580_cross_train_substitute_removed():
+    import backend.planner as planner_mod
+
+    assert not hasattr(planner_mod, "build_cross_train_substitute")
     cfg = EngineConfig()
     zones = estimate_lthr_and_zones([], [], cfg)
     base_m = {
         "date": "2026-11-26",
-        "state_tag": "NORMAL",
+        "state_tag": "INJURY",
         "hrv_z": 0.1,
         "hrv_cv": 4.0,
         "rhr_z": 0.0,
         "sleep_hours": 7.5,
         "sys_acwr": 1.05,
-        "mech_acwr": 1.05,
+        "mech_acwr": 1.60,
         "loss_acwr": 1.0,
         "vert_acwr": 1.0,
         "ctl": 55.0,
@@ -129,29 +132,8 @@ def test_v580_cross_train_substitutes_safety_gates():
         "rtr_gate_active": False,
         "post_race_recovery_active": False,
     }
-
-    # Normal healthy day -> None
-    assert build_cross_train_substitute(base_m, "EASY_AEROBIC", "AS_PLANNED", zones, cfg) is None
-
-    # INJURY with healthy systemic biometrics -> recommends zero-impact substitute
-    inj_m = dict(base_m, state_tag="INJURY")
-    sub_inj = build_cross_train_substitute(inj_m, "REST", "REST_OVERRIDE", zones, cfg)
-    assert sub_inj is not None and sub_inj["recommended"] is True
-    assert sub_inj["mechanical_impact"] == 0 and sub_inj["duration_min"] == 45
-
-    # High mechanical ACWR -> recommends substitute & wired into evaluate_daily_adaptation
-    mech_m = dict(base_m, mech_acwr=1.60)
-    ad = evaluate_daily_adaptation(mech_m, [mech_m], "LONG_RUN", zones, cfg)
-    assert ad["cross_train_substitute"] is not None
-    assert ad["cross_train_substitute"]["duration_min"] == 60
-
-    # ILLNESS -> MUST return None (never prescribe cardio during illness)
-    ill_m = dict(base_m, state_tag="ILLNESS")
-    assert build_cross_train_substitute(ill_m, "REST", "REST_OVERRIDE", zones, cfg) is None
-
-    # Critical red HRV during injury -> MUST return None
-    red_inj = dict(base_m, state_tag="INJURY", hrv_z=-2.2)
-    assert build_cross_train_substitute(red_inj, "REST", "REST_OVERRIDE", zones, cfg) is None
+    ad = evaluate_daily_adaptation(base_m, [base_m], "LONG_RUN", zones, cfg)
+    assert "cross_train_substitute" not in ad
 
 
 def test_v580_niggle_correlations_durability_log_and_weekly_review():

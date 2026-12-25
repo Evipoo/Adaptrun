@@ -275,13 +275,13 @@ def test_v550_heat_syntax_pace_range_header_notes_and_multiblock_math():
     assert re.search(r"\d+:\d{2}-\d+:\d{2}/km Pace", syn_warm), f"Expected heat-adjusted pace range in syntax: {syn_warm}"
     assert "Z4 Pace" not in syn_warm
 
-    # 2. Multi-block RACE_PACE_LONG duration equals exact step sum in intervals_icu_syntax, and zero `# ` lines remain
-    wo_rpl = build_structured_workout(
-        "RACE_PACE_LONG", zones, "HYBRID", current_ctl=75.0, target_race_distance_km=89.0,
-        macrocycle_phase="Peak / Specific", week_target_km=100.0, max_duration_cap_min=210,
-        target_vert_m=1500.0, target_race_terrain="ROAD", course_profile="UPHILL", enable_fueling_cues=True
+    # 2. Progressive LONG_RUN duration equals exact step sum in intervals_icu_syntax, and zero `# ` lines remain
+    wo_lr = build_structured_workout(
+        "LONG_RUN", zones, "HYBRID", current_ctl=75.0, target_race_distance_km=89.0,
+        macrocycle_phase="Peak / Specific", max_duration_cap_min=210,
+        target_race_terrain="ROAD", course_profile="UPHILL", enable_fueling_cues=True
     )
-    syn = wo_rpl["intervals_icu_syntax"]
+    syn = wo_lr["intervals_icu_syntax"]
     assert not any(line.strip().startswith("#") for line in syn.splitlines()), f"Found # comment line in:\n{syn}"
     first_step_idx = syn.index("- ")
     assert "vert gain" in syn[:first_step_idx] and "Fueling Cue" in syn[:first_step_idx]
@@ -301,12 +301,12 @@ def test_v550_heat_syntax_pace_range_header_notes_and_multiblock_math():
         m_step = re.match(r"^-\s*(\d+)m\b", s)
         if m_step:
             parsed_total += mult * int(m_step.group(1))
-    assert parsed_total == wo_rpl["duration_min"], f"Step sum {parsed_total} != duration_min {wo_rpl['duration_min']}\n{syn}"
+    assert parsed_total == wo_lr["duration_min"], f"Step sum {parsed_total} != duration_min {wo_lr['duration_min']}\n{syn}"
 
     # 3. DOWNHILL_CONDITIONING also has zero `# ` lines and puts Eccentric Focus before first `- ` step
     wo_dh = build_structured_workout(
         "DOWNHILL_CONDITIONING", zones, "HYBRID", current_ctl=65.0, target_race_distance_km=89.0,
-        macrocycle_phase="Peak / Specific", week_target_km=95.0, max_duration_cap_min=90, course_profile="DOWNHILL"
+        macrocycle_phase="Peak / Specific", max_duration_cap_min=90, course_profile="DOWNHILL"
     )
     syn_dh = wo_dh["intervals_icu_syntax"]
     assert not any(line.strip().startswith("#") for line in syn_dh.splitlines())
@@ -346,3 +346,177 @@ def test_v45_subjective_soreness_and_feel_integrate_into_readiness():
     ad_sore = evaluate_daily_adaptation(m_sore, [m_sore], "THRESHOLD", zones, cfg)
     assert ad_sore["status"] == "DOWNGRADED"
     assert ad_sore["injury_risk"]["band"] == "ELEVATED"
+
+
+def test_s7_single_build_auto_pruning_and_planned_type_validation():
+    from datetime import date
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+
+    import backend.main as main_mod
+    import backend.planner as planner_mod
+    import backend.sessions as sessions_mod
+    from backend.progression import compute_d_prime_interval_sizing
+
+    # 1. Removed symbols & clean normalize_phase return
+    assert not hasattr(planner_mod, "build_cross_train_substitute")
+    assert planner_mod.normalize_phase("Build (Deload)") == "BUILD"
+    assert planner_mod.normalize_phase("Recovery") == "RECOVERY"
+    assert "RACE_PACE_LONG" not in planner_mod.VALID_PLANNED_TYPES
+    assert planner_mod.validate_planned_type("EASY") == "EASY_AEROBIC"
+
+    # D'-profile rule table drops Skiba/tau_w/est_reconstitution_pct
+    dp = compute_d_prime_interval_sizing(
+        "VO2MAX", {"cs_model": "HYPERBOLIC_2P", "cs_speed_ms": 3.9, "d_prime_m": 120.0}, "BUILD"
+    )
+    assert dp["applied"] is True and "est_reconstitution_pct" not in dp
+    assert "skiba" not in dp["rationale"].lower()
+
+    # 2. AUTO path in today_adaptation() builds today's workout EXACTLY ONCE
+    cfg = EngineConfig()
+    zones = estimate_lthr_and_zones([], [], cfg)
+    today = date(2026, 8, 5)
+    m_green = {
+        "date": today.isoformat(), "state_tag": "NORMAL", "hrv_z": 0.2, "hrv_cv": 4.0, "rhr_z": 0.0,
+        "sleep_hours": 7.8, "sys_acwr": 1.0, "mech_acwr": 1.0, "ctl": 55.0, "run_ctl": 55.0,
+        "ctl_ramp_7d": 1.0, "ctl_ramp_exceeded": False, "vol_ramp_exceeded": False,
+        "pa_hr_valid_pct": 2.0, "rtr_gate_active": False, "post_race_recovery_active": False,
+    }
+    ctx = sessions_mod.SessionContext(
+        today=today, cfg=cfg, zones=zones, metrics=[m_green], races=[],
+        season={
+            "weeks": [{"start_date": "2026-08-03", "phase": "Build"}],
+            "target_race_course_profile": "FLAT",
+            "target_race_terrain": "ROAD",
+        },
+        race_km=21.1,
+        recency={
+            "days_since_threshold": 10, "days_since_vo2max": 10, "days_since_hills": 10,
+            "days_since_tempo": 10, "days_since_strides": 10, "days_since_long_run": 7,
+            "days_since_high_intensity": 5, "days_since_hard_or_long": 5,
+        },
+        nudges={}, last_hard_failed=False, intensity_high=False, test_due=None,
+        modality="HYBRID", treadmill=False, weather={}, acclimation_pct=0.0,
+        hard_scale=1.0, progression=None, easy_pace=330.0, longest_30d_km=16.0,
+    )
+    item = {
+        "date": today.isoformat(), "kind": "HARD", "km": 10.0, "minutes": 50,
+        "code": "NORMAL", "reason": "Scheduled quality session.", "limit_km": 20.0, "load": 60, "risk_pct": 10.0,
+    }
+    with patch.object(sessions_mod, "build_structured_workout", wraps=planner_mod.build_structured_workout) as spy:
+        out = sessions_mod.today_adaptation(ctx, item, [m_green], chosen=None)
+    assert spy.call_count == 1
+    assert "cross_train_substitute" not in out
+    assert "is_deload" not in out["workout"]["scaling"]
+
+    # 3. Invalid planned_type returns HTTP 400 across all 5 endpoints
+    client = TestClient(main_mod.app)
+    assert client.get("/api/dashboard?planned_type=BOGUS_TYPE").status_code == 400
+    assert client.get("/api/calendar?planned_type=RACE_PACE_LONG").status_code == 400
+    assert client.post("/api/prescriptions/record-today?planned_type=BOGUS_TYPE").status_code == 400
+    assert client.post("/api/intervals/push-today?planned_type=BOGUS_TYPE").status_code == 400
+    sim_body = {
+        "hrv_z": 0.0, "hrv_cv": 5.0, "rhr_z": 0.0, "sys_acwr": 1.0, "mech_acwr": 1.0,
+        "planned_type": "RACE_PACE_LONG",
+    }
+    assert client.post("/api/simulate", json=sim_body).status_code == 400
+
+
+def test_s7_calibration_compliance_work_scale_and_hot_start():
+    from datetime import date
+    from backend.models import ActivityIn, PrescriptionRecord
+    from backend.physiology import compute_rep_split_debrief, evaluate_workout_compliance
+    from backend.planner import build_prescription_record, parse_workout_steps
+    from backend.sanitizer import sanitize_activity
+
+    cfg = EngineConfig()
+    zones = {
+        **estimate_lthr_and_zones([], [], cfg),
+        "cs_model": "HYPERBOLIC_2P",
+        "cs_speed_ms": 4.0,
+        "cs_pace_sec_km": 250.0,
+        "d_prime_m": 200.0,
+    }
+
+    # 1. CALIBRATION_LTHR_30M pushes open maximal step (no Z4 HR cap)
+    wo_lthr = build_structured_workout("CALIBRATION_LTHR_30M", zones, max_duration_cap_min=60)
+    assert "Z4 HR" not in wo_lthr["intervals_icu_syntax"]
+    assert "no HR ceiling" in wo_lthr["intervals_icu_syntax"]
+
+    # 2. ASSESSMENT_3K_CS targets model Z5 pace (CS*t + D' = 3200 -> 750s = 12.5m -> ~3:54/km)
+    wo_3k = build_structured_workout("ASSESSMENT_3K_CS", zones, max_duration_cap_min=60)
+    assert "Z5" in wo_3k["summary"] and "Z4" not in wo_3k["summary"].split("|")[1]
+    rx_3k = build_prescription_record(
+        {"date": "2026-08-05", "adapted_type": "ASSESSMENT_3K_CS", "modality": "HYBRID", "workout": wo_3k},
+        zones,
+    )
+    assert rx_3k.target_zone == "Z5"
+
+    # 3. ASSESSMENT_6M_MAS targets model MAS +-3% / open Z5
+    wo_6m = build_structured_workout("ASSESSMENT_6M_MAS", zones, max_duration_cap_min=60)
+    assert "MAS ±3%" in wo_6m["summary"]
+
+    # 4. All calibration/assessment builders strictly honor <= dur_cap
+    for wt in ("CALIBRATION_LTHR_30M", "CALIBRATION_AET_60M", "ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS"):
+        for cap in (20, 25, 35, 45):
+            wo = build_structured_workout(wt, zones, max_duration_cap_min=cap)
+            assert wo["duration_min"] <= cap, (wt, cap, wo["duration_min"])
+
+    # 5. parse_workout_steps subtracts fixed time steps before resolving km-step duration
+    parsed = parse_workout_steps(wo_3k["intervals_icu_syntax"], int(wo_3k["duration_min"]))
+    assert abs(sum(s["duration_sec"] for s in parsed) / 60.0 - wo_3k["duration_min"]) <= 1.0
+
+    # 6. HILL_REPS targets Z4 HR / uphill effort even in PACE_ONLY
+    wo_hill = build_structured_workout("HILL_REPS", zones, modality="PACE_ONLY", current_ctl=55.0, macrocycle_phase="Build")
+    assert "Z4 HR" in wo_hill["intervals_icu_syntax"]
+    assert "Z4 Pace" not in wo_hill["intervals_icu_syntax"]
+
+    # 7. Walking 42m on ASSESSMENT_3K_CS FAILS compliance (with and without TiZ)
+    d = date(2026, 8, 5)
+    walk_no_tiz = sanitize_activity(
+        ActivityIn(
+            activity_id="w1", activity_date=d, sport_type="Run", name="3.2km CS walk",
+            duration_min=42.0, distance_km=4.2, avg_hr=102, avg_pace_sec_km=600.0,
+        ),
+        cfg,
+    )
+    comp_walk = evaluate_workout_compliance(rx_3k, [walk_no_tiz], zones_info=zones)
+    assert comp_walk["status"] == "FAILED" and comp_walk["auto_failed_workout"] is True
+
+    # Latent KeyError fix when Z3 is absent from z_map
+    zones_no_z3 = {"zones": [z for z in zones["zones"] if z["zone"] != "Z3"]}
+    comp_no_z3 = evaluate_workout_compliance(rx_3k, [walk_no_tiz], zones_info=zones_no_z3)
+    assert comp_no_z3["status"] == "FAILED"
+
+    # 8. 3x10m STEP_UP produces 3x11m (+10%, not +33%)
+    pm_up = {"families": {"THRESHOLD": {"has_history": True, "status": "STEP_UP", "scale": 1.12}}}
+    wo_thr_base = build_structured_workout(
+        "THRESHOLD", zones, current_ctl=55.0, target_race_distance_km=42.2, macrocycle_phase="Build",
+    )
+    wo_thr_up = build_structured_workout(
+        "THRESHOLD", zones, current_ctl=55.0, target_race_distance_km=42.2, macrocycle_phase="Build",
+        progression_memory=pm_up,
+    )
+    assert "3x10m" in wo_thr_base["title"]
+    assert "3x11m" in wo_thr_up["title"]
+
+    # 9. Rep-split hot_start_pct compares against zone midpoint (not slow edge)
+    z4 = next(z for z in zones["zones"] if z["zone"] == "Z4")
+    z4_mid = (float(z4["pace_fast_sec"]) + float(z4["pace_slow_sec"])) / 2.0
+    rx_slow_edge = PrescriptionRecord(
+        day=d, workout_type="THRESHOLD", title="Threshold", target_duration_min=50.0,
+        target_zone="Z4", target_pace_sec_km=float(z4["pace_slow_sec"]),
+    )
+    act_mid = sanitize_activity(
+        ActivityIn(
+            activity_id="t1", activity_date=d, sport_type="Run", name="Threshold 3x10m",
+            duration_min=50.0, distance_km=10.5, is_interval_or_race=True,
+            work_reps=[
+                {"rep": 1, "duration_sec": 600, "gap_sec_km": z4_mid, "avg_hr": 168},
+                {"rep": 2, "duration_sec": 600, "gap_sec_km": z4_mid, "avg_hr": 170},
+            ],
+        ),
+        cfg,
+    )
+    debrief = compute_rep_split_debrief(act_mid, prescription=rx_slow_edge, zones_info=zones)
+    assert debrief is not None and abs(debrief["hot_start_pct"]) <= 0.2

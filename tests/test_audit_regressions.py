@@ -290,7 +290,7 @@ def test_all_archetypes_respect_tight_caps_syntax_sum_and_quality_compliance(zon
         return round(tot / 60.0, 2)
 
     for wt in ("EASY_AEROBIC", "EASY_STRIDES", "TEMPO_Z3", "HILL_REPS", "SUSTAINED_CLIMB",
-               "DOWNHILL_CONDITIONING", "THRESHOLD", "VO2MAX", "LONG_RUN", "RACE_PACE_LONG", "B2B_FATIGUE_RUN"):
+               "DOWNHILL_CONDITIONING", "THRESHOLD", "VO2MAX", "LONG_RUN", "B2B_FATIGUE_RUN"):
         for cap in (25, 30, 35, 40, 45, 60):
             wo = build_structured_workout(
                 wt, zones, current_ctl=70, target_race_distance_km=56.0,

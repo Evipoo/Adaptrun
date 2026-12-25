@@ -120,8 +120,7 @@ def test_bottleneck_profile_endurance_speed_balanced_and_insufficient():
         target_race_distance_km=42.2,
     )
     assert end_lim["bottleneck"] == "ENDURANCE_LIMITED"
-    assert end_lim["nudges"]["MEDIUM_LONG_RUN"] == 8.0
-    assert end_lim["nudges"]["VO2MAX"] == -5.0
+    assert end_lim["nudges"] == {"TEMPO_Z3": 6.0, "VO2MAX": -5.0}
 
     spd_lim = compute_bottleneck_profile(
         {"trend": "IMPROVING", "delta_pct": 3.1},
@@ -130,7 +129,7 @@ def test_bottleneck_profile_endurance_speed_balanced_and_insufficient():
         target_race_distance_km=10.0,
     )
     assert spd_lim["bottleneck"] == "SPEED_LIMITED"
-    assert spd_lim["nudges"]["VO2MAX"] == 8.0
+    assert spd_lim["nudges"] == {"THRESHOLD": 8.0, "VO2MAX": 8.0, "HILL_REPS": 6.0}
 
     bal = compute_bottleneck_profile(
         {"trend": "STABLE", "delta_pct": 0.4},

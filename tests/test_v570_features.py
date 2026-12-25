@@ -33,7 +33,7 @@ def test_v570_workout_step_profile_parser_matches_all_archetypes():
     archetypes = [
         "EASY_AEROBIC", "EASY_STRIDES", "TEMPO_Z3", "HILL_REPS",
         "THRESHOLD", "VO2MAX", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING",
-        "B2B_FATIGUE_RUN", "LONG_RUN", "RACE_PACE_LONG",
+        "B2B_FATIGUE_RUN", "LONG_RUN",
     ]
     for wt in archetypes:
         wo = build_structured_workout(wt, zones, modality="HYBRID", current_ctl=55.0, target_race_distance_km=56.0, macrocycle_phase="Peak")

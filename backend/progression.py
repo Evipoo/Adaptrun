@@ -1,7 +1,7 @@
 """
 Pure-Python Phase 3 Engine:
 - Block Progression Memory (`compute_progression_memory`)
-- Skiba D' (W'bal) Interval Sizing (`compute_d_prime_interval_sizing`)
+- D'-Profile Interval Sizing Rule Table (`compute_d_prime_interval_sizing`)
 - v_m vs. E_l Bottleneck Scoring (`compute_bottleneck_profile`)
 - Automated Assessment Freshness & Gating (`compute_assessment_readiness`)
 
@@ -11,7 +11,6 @@ Zero third-party dependencies — safe for Termux Android home-server deployment
 from __future__ import annotations
 
 from datetime import date, timedelta
-import math
 from typing import Dict, List, Optional
 
 from .config import EngineConfig
@@ -189,8 +188,15 @@ def compute_d_prime_interval_sizing(
     phase_bucket: str = "BUILD",
 ) -> dict:
     """
-    Skiba W'bal / D' interval sizing for VO2MAX and HILL_REPS when CS/D' is empirically fitted
-    (`cs_model == 'HYPERBOLIC_2P'`). Returns `applied=False` neutral fallback when uncalibrated.
+    Heuristic D'-profile rule table for VO2MAX and HILL_REPS interval rep/recovery durations
+    when CS/D' is empirically fitted (`cs_model == 'HYPERBOLIC_2P'`).
+
+    Bands:
+      - Low / Diesel (D' <= 140m): shorter reps, fuller recovery ratio.
+      - Balanced (140m < D' < 230m): standard 4m VO2 / 60s hill template.
+      - High / Anaerobic (D' >= 230m): longer reps outside BASE/TAPER/RECOVERY.
+
+    Returns `applied=False` neutral fallback when uncalibrated.
     """
     wt = str(workout_type or "").upper()
     zi = zones_info or {}
@@ -220,43 +226,17 @@ def compute_d_prime_interval_sizing(
     phase_u = str(phase_bucket or "BUILD").upper()
 
     if wt == "VO2MAX":
-        # Derive VO2max target speed from Z5 midpoint clamped to [1.04*CS, 1.12*CS]
-        z_map = {z["zone"]: z for z in (zi.get("zones") or [])}
-        if "Z5" in z_map and z_map["Z5"].get("pace_fast_sec") and z_map["Z5"].get("pace_slow_sec"):
-            z5_p = (float(z_map["Z5"]["pace_fast_sec"]) + float(z_map["Z5"]["pace_slow_sec"])) / 2.0
-            v_cand = 1000.0 / max(150.0, z5_p)
-            v_work = max(cs_ms * 1.04, min(cs_ms * 1.12, v_cand))
-        else:
-            v_work = cs_ms * 1.07
-        d_rate = max(0.15, v_work - cs_ms)
-        t_work_sec = (0.50 * d_prime_m) / d_rate
-
-        if d_prime_m <= 140.0 or t_work_sec < 210.0:
+        # Rule table: Low (<=140m) -> 3m/3m, Balanced -> 4m/3m, High (>=230m, BUILD/PEAK) -> 5m/3-4m
+        if d_prime_m <= 140.0:
             rep_min = 3
-        elif d_prime_m >= 225.0 and t_work_sec >= 270.0 and phase_u not in ("BASE", "TAPER", "RECOVERY"):
+            rec_min = 3
+        elif d_prime_m >= 230.0 and phase_u not in ("BASE", "TAPER", "RECOVERY"):
             rep_min = 5
-        else:
-            rep_min = 4
-
-        # Skiba reconstitution constant for easy float recovery (~72% CS)
-        v_rec = cs_ms * 0.72
-        d_cp = max(0.3, cs_ms - v_rec)
-        tau_w = 546.0 * math.exp(-0.01 * (d_cp * 100.0)) + 316.0
-        # Target recovering >=75% of depletion (or clamp cleanly to 2-4m)
-        if d_prime_m <= 130.0 and rep_min >= 4:
-            rec_min = 4
-        elif d_prime_m >= 240.0 and rep_min <= 3:
-            rec_min = 2
-        elif rep_min == 3:
-            rec_min = 2 if (d_prime_m >= 180.0 and tau_w <= 600.0) else 3
-        elif rep_min == 5:
             rec_min = 3 if d_prime_m >= 240.0 else 4
         else:
+            rep_min = 4
             rec_min = 3
 
-        rep_sec = rep_min * 60.0
-        est_dep = round(min(95.0, (d_rate * rep_sec / d_prime_m) * 100.0), 1)
-        est_rec_pct = round(min(98.0, (1.0 - math.exp(-(rec_min * 60.0) / max(180.0, tau_w))) * 100.0), 1)
         return {
             "applied": True,
             "workout_type": wt,
@@ -265,13 +245,11 @@ def compute_d_prime_interval_sizing(
             "profile_label": profile_label,
             "rep_min": rep_min,
             "rec_min": rec_min,
-            "est_depletion_pct": est_dep,
-            "est_reconstitution_pct": est_rec_pct,
-            "rationale": f"Skiba W'bal ({profile_label}, D'={d_prime_m:.0f}m): {rep_min}m reps (~{est_dep:.0f}% D') / {rec_min}m jog.",
+            "rationale": f"D'-profile rule ({profile_label}, D'={d_prime_m:.0f}m): {rep_min}m reps / {rec_min}m jog.",
         }
 
-    # HILL_REPS sizing (45s / 60s / 75s)
-    if d_prime_m <= 145.0:
+    # HILL_REPS rule table: Low (<=140m) -> 45s/2m, Balanced -> 60s/2m, High (>=230m, non-taper/recovery) -> 75s/3m
+    if d_prime_m <= 140.0:
         rep_sec_i = 45
         jog_m = 2
     elif d_prime_m >= 230.0 and phase_u not in ("TAPER", "RECOVERY"):
@@ -280,8 +258,6 @@ def compute_d_prime_interval_sizing(
     else:
         rep_sec_i = 60
         jog_m = 2
-    d_rate_h = max(0.35, cs_ms * 0.14)
-    est_dep_h = round(min(95.0, (d_rate_h * rep_sec_i / d_prime_m) * 100.0), 1)
     return {
         "applied": True,
         "workout_type": wt,
@@ -290,8 +266,7 @@ def compute_d_prime_interval_sizing(
         "profile_label": profile_label,
         "rep_sec": rep_sec_i,
         "jog_m": jog_m,
-        "est_depletion_pct": est_dep_h,
-        "rationale": f"Skiba W'bal ({profile_label}, D'={d_prime_m:.0f}m): {rep_sec_i}s hills / {jog_m}m jog down.",
+        "rationale": f"D'-profile rule ({profile_label}, D'={d_prime_m:.0f}m): {rep_sec_i}s hills / {jog_m}m jog down.",
     }
 
 
@@ -341,9 +316,6 @@ def compute_bottleneck_profile(
             "bottleneck": "ENDURANCE_LIMITED",
             "label": "Endurance Limited (E_l)",
             "nudges": {
-                "MEDIUM_LONG_RUN": 8.0,
-                "LONG_RUN": 6.0,
-                "RACE_PACE_LONG": 6.0,
                 "TEMPO_Z3": 6.0,
                 "VO2MAX": -5.0,
             },
@@ -370,7 +342,6 @@ def compute_bottleneck_profile(
                 "THRESHOLD": 8.0,
                 "VO2MAX": 8.0,
                 "HILL_REPS": 6.0,
-                "EASY_STRIDES": 4.0,
             },
             "median_pahr_90d": med_pahr,
             "weekly_km_28d": wk_km,
@@ -470,7 +441,7 @@ def compute_assessment_readiness(
     from .planner import normalize_phase
 
     auto_enabled = bool(getattr(cfg, "auto_schedule_assessments", True))
-    phase_bucket, is_deload = normalize_phase(macrocycle_phase)
+    phase_bucket = normalize_phase(macrocycle_phase)
     ab_races = [r for r in (races or []) if str(getattr(r, "priority", "")).upper() in ("A", "B") and r.race_date >= today]
     days_to_ab = min(((r.race_date - today).days for r in ab_races), default=999)
 
@@ -485,8 +456,8 @@ def compute_assessment_readiness(
         blocked_reason = "Requires GREEN readiness."
     elif rtr_active or post_race_active:
         blocked_reason = "Blocked during Return-to-Run / post-race recovery."
-    elif phase_bucket in ("TAPER", "RECOVERY") or is_deload:
-        blocked_reason = f"Blocked during {phase_bucket if not is_deload else 'DELOAD'} phase."
+    elif phase_bucket in ("TAPER", "RECOVERY"):
+        blocked_reason = f"Blocked during {phase_bucket} phase."
     elif days_to_ab <= 14:
         blocked_reason = f"Within 14d of A/B race ({days_to_ab}d out)."
     elif last_assess_age is not None and last_assess_age < cooldown_days:

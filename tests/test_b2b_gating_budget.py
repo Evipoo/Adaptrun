@@ -29,7 +29,6 @@ def test_b2b_length_and_frandsen_cap():
         current_ctl=70.0,
         target_race_distance_km=89.0,
         macrocycle_phase="Peak / Specific",
-        week_target_km=90.0,
         target_minutes=90,
         max_duration_cap_min=180,
     )
@@ -43,7 +42,6 @@ def test_b2b_length_and_frandsen_cap():
         current_ctl=70.0,
         target_race_distance_km=89.0,
         macrocycle_phase="Peak / Specific",
-        week_target_km=90.0,
         target_minutes=90,
         max_duration_cap_min=180,
         max_single_session_km=14.0,
