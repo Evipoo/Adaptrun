@@ -567,7 +567,7 @@ def build_daily_mobility_plan(
             "hip_90_90", "plantar_toe_stretch", "thoracic_open_book", "ankle_knee_wall",
         ]
 
-    if heavy_str:
+    if heavy_str and focus_norm == "auto":
         rationale += " Heavy lower-body strength yesterday detected — prioritizing quad/adductor/hip decompression."
         for sid in ("quad_couch_elevated", "adductor_rockback"):
             if sid in ordered_ids:
@@ -588,6 +588,8 @@ def build_daily_mobility_plan(
 
     if soreness is not None and int(soreness) >= 3 and "legs_up_breathing" in POST_RUN_LIBRARY:
         if "legs_up_breathing" not in ordered_ids[:6]:
+            if "legs_up_breathing" in ordered_ids:
+                ordered_ids.remove("legs_up_breathing")
             ordered_ids.insert(4, "legs_up_breathing")
 
     # Fit selected count & hold duration cleanly to requested 5 / 8 / 10 minute budget
@@ -811,25 +813,24 @@ def build_strength_prehab_plan(
     high_soreness = soreness_val is not None and int(soreness_val) >= 3
     high_eccentric_strain = is_loss_ramp_exceeded(m)
 
-    # Detect recent [niggle] notes from last 14 days to prioritize targeted prehab exercise
-    recent_niggle_tokens: List[str] = []
-    if activities:
-        cutoff_niggle = ref_day - timedelta(days=14)
-        for act in activities:
-            if getattr(act, "activity_date", None) and act.activity_date >= cutoff_niggle:
-                nm = str(getattr(act, "name", "") or "").lower()
-                if "[" in nm and "]" in nm:
-                    recent_niggle_tokens.append(nm)
-    niggle_blob = " ".join(recent_niggle_tokens)
+    # Detect recent [niggle] notes from last 14 days via the shared bracket/word-boundary parser
+    niggle_hits = _extract_recent_niggles(activities, ref_day, lookback_days=14)
+    _stretch_to_strength = {
+        "soleus_wall": "soleus_calf_raise",
+        "gastroc_wall": "soleus_calf_raise",
+        "quad_couch_elevated": "step_down",
+        "figure4_glute": "step_down",
+        "hamstring_active_floss": "sl_rdl",
+        "couch_hip_flexor": "sl_rdl",
+        "ankle_knee_wall": "tibialis_raise",
+        "plantar_toe_stretch": "tibialis_raise",
+    }
     niggle_priority = None
-    if any(k in niggle_blob for k in ("calf", "achilles", "soleus")):
-        niggle_priority = "soleus_calf_raise"
-    elif any(k in niggle_blob for k in ("knee", "quad", "patella", "itb")):
-        niggle_priority = "step_down"
-    elif any(k in niggle_blob for k in ("hamstring", "glute", "hip")):
-        niggle_priority = "sl_rdl"
-    elif any(k in niggle_blob for k in ("shin", "ankle", "foot", "plantar")):
-        niggle_priority = "tibialis_raise"
+    for nh in niggle_hits:
+        mapped = _stretch_to_strength.get(nh.get("stretch_id"))
+        if mapped:
+            niggle_priority = mapped
+            break
     if niggle_priority and niggle_priority in STRENGTH_EXERCISES:
         chosen_ids = [niggle_priority] + [cid for cid in chosen_ids if cid != niggle_priority]
         chosen_ids = chosen_ids[:6]

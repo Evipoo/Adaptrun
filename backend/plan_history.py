@@ -51,17 +51,32 @@ def planned_rest_days(today: date, db_path: Optional[str] = None) -> Set[date]:
         return out
 
 
-def remember_plan(plan: dict, db_path: Optional[str] = None) -> None:
-    """Stores today's plan. The run planned before today's run was logged is kept for the missed-run question."""
+def remember_plan(plan: dict, db_path: Optional[str] = None) -> bool:
+    """Stores today's plan when changed. Returns True if a SQLite write occurred.
+
+    The run planned before today's run was logged is kept for the missed-run question.
+    """
     with _HISTORY_LOCK:
         day = date.fromisoformat(plan["date"])
-        before = next((s for s in load_daily_plans(day, db_path) if s["day"] == plan["date"]), {})
+        before = next((s for s in load_daily_plans(day, db_path) if s["day"] == plan["date"]), None)
         ran = plan["days"][0]["kind"] == "DONE"
+        prior = before or {}
+        new_plan = {"date": plan["date"], "days": plan["days"]}
+        new_planned_km = prior.get("planned_km") if ran else plan["days"][0]["km"]
+        new_missed = prior.get("missed_reason")
+        if (
+            before is not None
+            and before.get("plan") == new_plan
+            and before.get("planned_km") == new_planned_km
+            and before.get("missed_reason") == new_missed
+        ):
+            return False
         save_daily_plan(day, {
-            "day": plan["date"], "plan": {"date": plan["date"], "days": plan["days"]},
-            "planned_km": before.get("planned_km") if ran else plan["days"][0]["km"],
-            "missed_reason": before.get("missed_reason"),
+            "day": plan["date"], "plan": new_plan,
+            "planned_km": new_planned_km,
+            "missed_reason": new_missed,
         }, db_path)
+        return True
 
 
 def missed_days(today: date, metrics: Sequence[dict], db_path: Optional[str] = None) -> List[str]:

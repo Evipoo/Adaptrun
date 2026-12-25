@@ -1,3 +1,5 @@
+import hashlib
+import json
 import math
 import os
 import threading
@@ -103,6 +105,71 @@ PERSISTED_KEYS = {
     "no_race_goal",
 }
 
+# Subset of settings that affect cached engine state (sanitized activities, wellness, metrics,
+# zones, gaps). UI-only preferences (mobility_prefs, completion dates, shoe roles, notification
+# settings, sync credentials/schedule) are intentionally excluded so editing them never evicts
+# the LRU engine-state cache.
+ENGINE_KEYS = frozenset({
+    "tau1_fitness",
+    "tau2_fatigue",
+    "max_hr_default",
+    "resting_hr_default",
+    "lthr_override_bpm",
+    "lthr_source",
+    "lt1_override_bpm",
+    "lt1_source",
+    "confirmed_lt1_bpm",
+    "confirmed_lt2_bpm",
+    "confirmed_max_hr_bpm",
+    "rejected_max_hr_bpm",
+    "confirmed_zones_updated_at",
+    "dismissed_zone_proposal",
+    "hr_test_anchors",
+    "scheduled_calibration_test",
+    "dismissed_calibration_prompts",
+    "auto_schedule_assessments",
+    "hr_zone_model",
+    "metabolic_chronic_floor",
+    "mechanical_chronic_floor",
+    "hrv_z_downgrade",
+    "hrv_z_rest",
+    "hrv_cv_alert",
+    "rhr_z_alert",
+    "acwr_caution",
+    "acwr_danger",
+    "mech_acwr_caution",
+    "vert_acwr_block",
+    "loss_acwr_block",
+    "vert_chronic_floor_m_day",
+    "cardiac_cost_drift_ratio",
+    "vol_ramp_2w_pct",
+    "vol_ramp_low_vol_floor_km",
+    "single_session_spike_pct",
+    "single_session_spike_min_km",
+    "adaptive_deload_streak_days",
+    "compliance_min_score_pct",
+    "compliance_max_easy_creep_pct",
+    "sleep_downgrade_hours",
+    "sleep_rest_hours",
+    "enable_heavy_strength_guard",
+    "strength_nm_threshold_multiplier",
+    "strength_nm_fallback_threshold",
+    "assume_generic_strength_is_lower_body",
+    "max_heat_dampening_pct",
+    "heat_hr_fallback_wbgt_c",
+    "heat_hr_fallback_threshold_c",
+    "rtr_cleared_date",
+    "next_quality_tss_modifier",
+    "risk_tolerance",
+})
+
+
+def engine_cfg_hash(cfg_snap: "EngineConfig") -> str:
+    """Stable short SHA-256 digest over all engine-state-relevant config fields."""
+    payload = {k: getattr(cfg_snap, k, None) for k in sorted(ENGINE_KEYS)}
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
 VALID_SHOE_ROLES = {"DAILY", "TEMPO", "LONG_RACE", "TRAIL"}
 VALID_HR_ZONE_MODELS = {"EMPIRICAL_LT1_LT2", "FRIEL_LTHR", "KARVONEN_HRR", "PCT_MAX_HR"}
 VALID_HR_TEST_TYPES = {"LAB_LACTATE", "LTHR_30M", "AET_DRIFT_60M"}
@@ -156,12 +223,14 @@ def normalize_mobility_prefs(raw: Optional[dict]) -> dict:
         "rest_sec": DEFAULT_MOBILITY_PREFS["rest_sec"],
     }
     raw_alts = src.get("preferred_alts")
-    if isinstance(raw_alts, list):
+    if isinstance(raw_alts, list) and raw_alts:
+        from .mobility import POST_RUN_LIBRARY, PRE_RUN_DYNAMIC_LIBRARY
+        valid_ids = set(POST_RUN_LIBRARY.keys()) | {d["id"] for d in PRE_RUN_DYNAMIC_LIBRARY}
         seen = set()
         cleaned = []
         for item in raw_alts:
             s = str(item or "").strip()
-            if s and len(s) <= 64 and s not in seen:
+            if s and len(s) <= 64 and s in valid_ids and s not in seen:
                 seen.add(s)
                 cleaned.append(s)
         out["preferred_alts"] = cleaned[:64]
@@ -172,20 +241,25 @@ def normalize_mobility_prefs(raw: Optional[dict]) -> dict:
     if "voice_enabled" in src and src["voice_enabled"] is not None:
         v = src["voice_enabled"]
         out["voice_enabled"] = v if isinstance(v, bool) else str(v).strip().lower() in ("true", "1", "yes")
-    if "transition_sec" in src and src["transition_sec"] is not None:
+    if "transition_sec" in src and src["transition_sec"] is not None and not isinstance(src["transition_sec"], bool):
         try:
-            out["transition_sec"] = max(0, min(15, int(round(float(src["transition_sec"])))))
+            tv = float(src["transition_sec"])
+            if math.isfinite(tv):
+                out["transition_sec"] = max(0, min(15, int(round(tv))))
         except (ValueError, TypeError):
             pass
-    if "hold_scale" in src and src["hold_scale"] is not None:
+    if "hold_scale" in src and src["hold_scale"] is not None and not isinstance(src["hold_scale"], bool):
         try:
             hs = float(src["hold_scale"])
-            out["hold_scale"] = round(max(0.75, min(1.5, hs)), 2)
+            if math.isfinite(hs):
+                out["hold_scale"] = round(max(0.75, min(1.5, hs)), 2)
         except (ValueError, TypeError):
             pass
-    if "rest_sec" in src and src["rest_sec"] is not None:
+    if "rest_sec" in src and src["rest_sec"] is not None and not isinstance(src["rest_sec"], bool):
         try:
-            out["rest_sec"] = max(15, min(120, int(round(float(src["rest_sec"])))))
+            rv = float(src["rest_sec"])
+            if math.isfinite(rv):
+                out["rest_sec"] = max(15, min(120, int(round(rv))))
         except (ValueError, TypeError):
             pass
     return out

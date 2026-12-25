@@ -304,3 +304,77 @@ def test_s9_security_bounds_demo_seed_and_pruning():
                 os.environ.pop("ADAPTRUN_ALLOW_LAN_WEBHOOKS", None)
             else:
                 os.environ["ADAPTRUN_ALLOW_LAN_WEBHOOKS"] = orig_lan
+
+
+def test_s10_cache_isolation_plan_writes_uploads_and_future_dates():
+    import io
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+    import backend.database as DB
+    import backend.engine_service as ES
+    import backend.main as M
+    import backend.plan_history as PH
+    from backend.models import WellnessDay
+
+    orig_db_path = DB.DB_PATH
+    orig_prefs = dict(M.cfg.mobility_prefs or {})
+    with tempfile.TemporaryDirectory() as tmpdir:
+        test_db = os.path.join(tmpdir, "s10.db")
+        DB.DB_PATH = test_db
+        try:
+            with TestClient(M.app) as client:
+                today = date.today()
+                DB.save_wellness([
+                    WellnessDay(day=today - timedelta(days=i), hrv_rmssd=62.0, rhr=49.0, sleep_hours=7.5)
+                    for i in range(15)
+                ], db_path=test_db)
+
+                # 1. Warm dashboard & engine cache; second steady-state GET performs zero daily_plans writes
+                r1 = client.get("/api/dashboard")
+                assert r1.status_code == 200
+                assert "backup_status" not in r1.json()["system"]
+                assert "backup_status" in client.get("/api/system/logs").json()
+
+                write_calls = []
+                with patch.object(PH, "save_daily_plan", lambda *a, **kw: write_calls.append(a)):
+                    r2 = client.get("/api/dashboard")
+                    assert r2.status_code == 200
+                    assert client.get("/api/mobility?mode=post_run&minutes=8").status_code == 200
+                    assert client.get("/api/calendar?weeks=2").status_code == 200
+                    assert client.get("/api/strength").status_code == 200
+                assert write_calls == [], f"Unexpected daily_plans writes: {write_calls}"
+
+                # 2. Toggling mobility_prefs does not bump engine version or evict _STATE_CACHE
+                eng_v_before = DB.get_engine_version()
+                with ES._STATE_CACHE_LOCK:
+                    keys_before = set(ES._STATE_CACHE.keys())
+                r_prefs = client.post("/api/mobility/prefs", json={"hold_scale": 1.25})
+                assert r_prefs.status_code == 200
+                assert DB.get_engine_version() == eng_v_before
+                with ES._STATE_CACHE_LOCK:
+                    assert keys_before.issubset(set(ES._STATE_CACHE.keys()))
+
+                # 3. GET /api/mobility applies hold_scale to estimated_total_sec/min without mutating stretches
+                r_mob_base = client.get("/api/mobility?mode=post_run&minutes=8")
+                assert r_mob_base.status_code == 200
+                mob_j = r_mob_base.json()
+                unscaled_sum = sum(st["total_sec"] for st in mob_j["stretches"])
+                assert mob_j["estimated_total_sec"] > unscaled_sum
+
+                # 4. Future completion dates rejected with 400
+                tomorrow = (today + timedelta(days=1)).isoformat()
+                assert client.post("/api/mobility/complete", json={"day": tomorrow, "completed": True}).status_code == 400
+                assert client.post("/api/strength/complete", json={"day": tomorrow, "completed": True}).status_code == 400
+
+                # 5. Oversized CSV upload rejected with 413 via capped reader
+                big_csv = io.BytesIO(b"date,hrv_rmssd\n" + b"a" * (M.MAX_CSV_UPLOAD_BYTES + 64))
+                r_big = client.post("/api/patch-csv", files={"file": ("big.csv", big_csv, "text/csv")})
+                assert r_big.status_code == 413
+
+                # 6. Shared race validation rejects invalid distance
+                assert client.post("/api/races", json={"name": "Bad", "race_date": tomorrow, "distance_km": 0}).status_code == 400
+        finally:
+            DB.DB_PATH = orig_db_path
+            with M.CFG_LOCK:
+                M.cfg.mobility_prefs = orig_prefs
+            ES.invalidate_state_cache()

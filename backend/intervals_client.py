@@ -951,7 +951,7 @@ class IntervalsClient:
         hdrs = {
             "Authorization": f"Basic {token}",
             "Accept": "application/json",
-            "User-Agent": "AdaptRun/5.9.2",
+            "User-Agent": "AdaptRun/5.13.0",
         }
         if has_body:
             hdrs["Content-Type"] = "application/json"

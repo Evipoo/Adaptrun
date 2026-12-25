@@ -129,6 +129,65 @@ def test_sw_precaches_stretch_diagrams():
     assert "/static/js/stretch_diagrams.js" in sw
 
 
+def test_s10_mobility_dedup_niggles_focus_and_prefs_bounds():
+    from datetime import date
+    from backend.mobility import build_strength_prehab_plan
+    from backend.models import SanitizedActivity
+
+    today = date(2026, 11, 25)
+    # 1. 10m recovery routine with soreness >= 3 has zero duplicate IDs
+    rec_plan = build_daily_mobility_plan(
+        adaptation={"adapted_type": "REST", "status": "REST_OVERRIDE"},
+        today_metrics={"soreness": 3},
+        mode="post_run",
+        target_minutes=10,
+        today=today,
+    )
+    ids = [st["id"] for st in rec_plan["stretches"]]
+    assert len(ids) == len(set(ids)), f"Duplicate stretch IDs: {ids}"
+    assert ids.count("legs_up_breathing") == 1
+
+    # 2. [AdaptRun] Sunshine Tempo must NOT falsely match 'shin' -> tibialis_raise
+    sunshine = SanitizedActivity(
+        activity_id="sun1",
+        activity_date=today,
+        sport_type="Run",
+        name="[AdaptRun] Sunshine Tempo",
+        duration_min=45.0,
+        distance_km=9.0,
+        avg_pace_sec_km=300.0,
+        gap_sec_km=300.0,
+        raw_tss=55.0,
+        gap_tss=55.0,
+        mech_load=55.0,
+    )
+    str_plan = build_strength_prehab_plan(activities=[sunshine], today=today)
+    assert str_plan["exercises"][0]["id"] != "tibialis_raise"
+
+    # 3. Explicit focus_area chip is respected even when heavy_strength_yesterday=True
+    calves_plan = build_daily_mobility_plan(
+        adaptation={"adapted_type": "EASY_AEROBIC"},
+        today_metrics={"heavy_strength_yesterday": True},
+        mode="post_run",
+        target_minutes=8,
+        today=today,
+        focus_area="calves",
+    )
+    assert [s["id"] for s in calves_plan["stretches"][:3]] == FOCUS_AREA_PRESETS["calves"]["ordered_ids"][:3]
+
+    # 4. normalize_mobility_prefs rejects non-finite numbers, booleans, and unknown drill IDs
+    cleaned = normalize_mobility_prefs({
+        "preferred_alts": ["soleus_wall", "not_a_real_drill", "dyn_ankle_rocks"],
+        "transition_sec": float("nan"),
+        "hold_scale": float("inf"),
+        "rest_sec": True,
+    })
+    assert cleaned["preferred_alts"] == ["soleus_wall", "dyn_ankle_rocks"]
+    assert cleaned["transition_sec"] == DEFAULT_MOBILITY_PREFS["transition_sec"]
+    assert cleaned["hold_scale"] == DEFAULT_MOBILITY_PREFS["hold_scale"]
+    assert cleaned["rest_sec"] == DEFAULT_MOBILITY_PREFS["rest_sec"]
+
+
 def _free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))

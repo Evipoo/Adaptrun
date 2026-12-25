@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import re
+from .config import ENGINE_KEYS
 from .models import ActivityIn, WellnessDay, RaceGoal, PrescriptionRecord, VALID_RUN_SPORTS
 
 logger = logging.getLogger("adaptrun.database")
@@ -29,16 +30,29 @@ def resolve_db_path(db_path: Optional[str] = None) -> str:
 
 _DB_VERSION_LOCK = threading.RLock()
 _DB_VERSION = 0
+_ENGINE_VERSION = 0
 
 def get_db_version() -> int:
     with _DB_VERSION_LOCK:
         return _DB_VERSION
 
-def _bump_db_version() -> int:
-    global _DB_VERSION
+def get_engine_version() -> int:
+    with _DB_VERSION_LOCK:
+        return _ENGINE_VERSION
+
+def _bump_db_version(engine_relevant: bool = True) -> int:
+    global _DB_VERSION, _ENGINE_VERSION
     with _DB_VERSION_LOCK:
         _DB_VERSION += 1
+        if engine_relevant:
+            _ENGINE_VERSION += 1
         return _DB_VERSION
+
+def _bump_engine_version() -> int:
+    global _ENGINE_VERSION
+    with _DB_VERSION_LOCK:
+        _ENGINE_VERSION += 1
+        return _ENGINE_VERSION
 
 def get_conn(db_path: Optional[str] = None) -> sqlite3.Connection:
     db_path = resolve_db_path(db_path)
@@ -726,12 +740,40 @@ def delete_race_course(race_id: str, db_path: Optional[str] = None) -> None:
     _bump_db_version()
 
 def save_settings(settings_dict: dict, db_path: Optional[str] = None) -> None:
-    """Persists all settings keys atomically inside one BEGIN IMMEDIATE write transaction."""
+    """Persists all settings keys atomically inside one BEGIN IMMEDIATE write transaction.
+
+    Diffs existing values for `ENGINE_KEYS` so UI-only preference updates never bump
+    `_ENGINE_VERSION` or evict the engine-state LRU cache.
+    """
     db_path = resolve_db_path(db_path)
+    engine_keys_in_write = [str(k) for k in settings_dict.keys() if str(k) in ENGINE_KEYS]
+    engine_changed = False
     conn = get_conn(db_path)
     try:
         conn.execute("BEGIN IMMEDIATE")
         cur = conn.cursor()
+        if engine_keys_in_write:
+            placeholders = ",".join("?" for _ in engine_keys_in_write)
+            existing = {
+                str(r["key"]): r["value"]
+                for r in cur.execute(
+                    f"SELECT key, value FROM settings WHERE key IN ({placeholders})",
+                    engine_keys_in_write,
+                ).fetchall()
+            }
+            for k in engine_keys_in_write:
+                new_canon = json.dumps(settings_dict[k], sort_keys=True)
+                old_raw = existing.get(k)
+                if old_raw is None:
+                    engine_changed = True
+                    break
+                try:
+                    old_canon = json.dumps(json.loads(old_raw), sort_keys=True)
+                except Exception:
+                    old_canon = str(old_raw)
+                if old_canon != new_canon:
+                    engine_changed = True
+                    break
         for k, v in settings_dict.items():
             cur.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
@@ -743,7 +785,55 @@ def save_settings(settings_dict: dict, db_path: Optional[str] = None) -> None:
         raise
     finally:
         conn.close()
-    _bump_db_version()
+    _bump_db_version(engine_relevant=engine_changed)
+
+
+def save_setting_key(key: str, value, db_path: Optional[str] = None) -> None:
+    """Persists a single settings key atomically, bumping `_ENGINE_VERSION` only if it is an engine key that changed."""
+    sk = str(key)
+    new_canon = json.dumps(value, sort_keys=True)
+    is_engine = sk in ENGINE_KEYS
+    engine_changed = False
+    conn = get_conn(resolve_db_path(db_path))
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.cursor()
+        if is_engine:
+            row = cur.execute("SELECT value FROM settings WHERE key = ?", (sk,)).fetchone()
+            if row is None:
+                engine_changed = True
+            else:
+                try:
+                    old_canon = json.dumps(json.loads(row["value"]), sort_keys=True)
+                except Exception:
+                    old_canon = str(row["value"])
+                engine_changed = (old_canon != new_canon)
+        cur.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+            (sk, new_canon),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    _bump_db_version(engine_relevant=engine_changed)
+
+
+def load_setting_key(key: str, default=None, db_path: Optional[str] = None):
+    """Loads a single JSON-decoded setting value, or `default` if absent."""
+    conn = get_conn(resolve_db_path(db_path))
+    try:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (str(key),)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return default
+    try:
+        return json.loads(row["value"])
+    except Exception:
+        return row["value"]
 
 def load_settings(db_path: Optional[str] = None) -> dict:
     db_path = resolve_db_path(db_path)

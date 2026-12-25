@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 from .config import (
@@ -33,22 +34,24 @@ from .database import (
     init_db, load_activities, load_wellness, load_races, load_prescriptions,
     save_wellness, save_activities, save_races, save_synced_races, prune_missing_icu_races, save_prescriptions, get_race, delete_race,
     save_race_course, load_race_course, delete_race_course,
-    save_settings, load_settings, log_post_run_feedback, set_state_tag_atomic,
+    save_settings, save_setting_key, load_settings, log_post_run_feedback, set_state_tag_atomic,
     seed_realistic_dataset, replace_all_training_data,
-    save_pace_curve_points, load_pace_curve_points, save_hr_curve_points, load_hr_curve_points,
-    load_activity_streams, STREAM_RETENTION_DAYS, STREAM_BACKFILL_WINDOW_DAYS, get_db_version, _bump_db_version,
+    save_pace_curve_points, save_hr_curve_points, STREAM_BACKFILL_WINDOW_DAYS,
     create_sqlite_backup, create_rolling_backup, restore_sqlite_backup, restore_sqlite_from_path, has_only_seed_data
 )
-from .sanitizer import sanitize_activity, detect_data_gaps
+from .engine_service import (
+    _STATE_CACHE,
+    _STATE_CACHE_LOCK,
+    build_today_bundle,
+    get_engine_state,
+    invalidate_state_cache,
+)
 from .hr_zones import (
-    enrich_activities_with_stream_pahr, apply_local_stream_time_in_zones, presanitize_activity_streams,
     evaluate_calibration_test_prompt,
     should_clear_scheduled_calibration_test,
 )
 from .physiology import (
-    MEDICAL_BREAK_TAGS, compute_daily_metrics, estimate_lthr_and_zones,
-    compute_adaptive_deload_status, estimate_threshold_pace_prefit,
-    compute_adherence_profile, compute_calibration_suggestions,
+    MEDICAL_BREAK_TAGS, compute_adherence_profile, compute_calibration_suggestions,
     compute_aerobic_efficiency_trend, compute_shoe_mileage,
     recommend_shoe_for_workout, compute_last_execution_summary,
     compute_niggle_correlations, compute_long_run_durability_log, compute_weekly_review
@@ -61,9 +64,9 @@ from .periodization import (
     predict_race_times, compute_durability_profile
 )
 from .daily_plan import build_daily_plan
-from .plan_history import missed_days, planned_rest_days, previous_plan, remember_plan, save_missed_reason
+from .plan_history import missed_days, planned_rest_days, previous_plan, save_missed_reason
 from .schedule import assemble_adaptation_bundle, build_training_calendar, logged_runs, workouts_to_push
-from .season import MAX_WEEKS, build_season
+from .season import build_season
 from .race_need import goal_table, normalize_ambition, race_need
 from .backtester import run_backtest
 from .intervals_client import (
@@ -74,7 +77,7 @@ from .weather import fetch_weather_for_config, maybe_backfill_activities_weather
 from .scheduler import (
     start_background_scheduler, stop_background_scheduler, get_scheduler_status, update_scheduler_hour,
     run_morning_sync_and_push, run_focus_delta_sync, add_system_log, fetch_hr_curves_logged, get_system_logs, get_backup_status,
-    send_morning_digest_webhook, send_weekly_digest_webhook, _SYNC_PUSH_LOCK
+    send_morning_digest_webhook, send_weekly_digest_webhook, filter_activities_needing_weather, _SYNC_PUSH_LOCK
 )
 
 cfg = EngineConfig()
@@ -426,65 +429,44 @@ class CalibrationTestScheduleRequest(BaseModel):
     scheduled_date: date
 
 
+MAX_CSV_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_GPX_UPLOAD_BYTES = 15 * 1024 * 1024
+MAX_DB_UPLOAD_BYTES = 200 * 1024 * 1024
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+
+async def _read_upload_bytes_capped(file: UploadFile, max_bytes: int, label: str) -> bytes:
+    """Reads an UploadFile in fixed chunks, enforcing `max_bytes` and always closing the upload."""
+    chunks = []
+    total = 0
+    try:
+        while True:
+            chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                mb = max_bytes // (1024 * 1024)
+                raise HTTPException(status_code=413, detail=f"{label} exceeds {mb} MB limit.")
+            chunks.append(chunk)
+    finally:
+        await file.close()
+    return b"".join(chunks)
+
+
 def _invalidate_state_cache() -> None:
-    with _STATE_CACHE_LOCK:
-        _STATE_CACHE["key"] = None
-        _STATE_CACHE["value"] = None
+    invalidate_state_cache()
 
-
-
-_STATE_CACHE_LOCK = threading.RLock()
-_STATE_CACHE = {"key": None, "value": None}
 
 def _get_engine_state(cfg_snap: Optional[EngineConfig] = None):
-    today = date.today()
     snap = cfg_snap or snapshot_config(cfg)
-    cache_key = (get_db_version(), today.isoformat(), normalize_risk_tolerance(snap.risk_tolerance))
-    with _STATE_CACHE_LOCK:
-        if _STATE_CACHE["key"] == cache_key and _STATE_CACHE["value"] is not None:
-            return _STATE_CACHE["value"]
+    return get_engine_state(snap, db_path=database.resolve_db_path())
 
-    raw_acts = load_activities()
-    wellness = load_wellness()
-    prescriptions = load_prescriptions()
-    races = load_races()
-    pace_curves = load_pace_curve_points()
-    db_path = database.resolve_db_path()
-    hr_curves = load_hr_curve_points(db_path=db_path)
-    act_streams = load_activity_streams(cutoff_date=today - timedelta(days=STREAM_RETENTION_DAYS), db_path=db_path)
-    # Pre-fit CS pace from raw activities (no stream dependency), then sanitize each cached stream
-    # exactly once with CS/GAP-aware cadence-lock scrubbing and reuse it for Pa:Hr, zones, and TIZ.
-    prefit_pace = estimate_threshold_pace_prefit(raw_acts, snap, pace_curve_points=pace_curves)
-    act_streams = presanitize_activity_streams(act_streams, threshold_pace_sec_km=prefit_pace)
-    enriched_acts = enrich_activities_with_stream_pahr(raw_acts, act_streams)
-    sanitized = [sanitize_activity(a, snap, threshold_pace_sec_km=prefit_pace) for a in enriched_acts]
-    zones = estimate_lthr_and_zones(
-        sanitized,
-        wellness,
-        snap,
-        pace_curve_points=pace_curves,
-        hr_curve_points=hr_curves,
-        activity_streams=act_streams,
-        prescriptions=prescriptions,
-        reference_date=today,
-    )
-    apply_local_stream_time_in_zones(sanitized, act_streams, zones)
-    metrics = compute_daily_metrics(wellness, sanitized, snap, prescriptions=prescriptions, zones_info=zones, extend_to_today=True, races=races, today_ref=today)
-    if not metrics:
-        # Cold start on an empty DB: synthesize a single in-memory baseline row for today so
-        # /api/dashboard and /api/calendar render cleanly instead of returning HTTP 404.
-        metrics = compute_daily_metrics([WellnessDay(day=today, state_tag="NORMAL")], sanitized, snap, prescriptions=prescriptions, zones_info=zones, extend_to_today=True, races=races, today_ref=today)
-    gaps = detect_data_gaps(wellness, sanitized)
-    deload = compute_adaptive_deload_status(metrics, snap)
-    state_tuple = (sanitized, wellness, metrics, zones, gaps, deload)
-    with _STATE_CACHE_LOCK:
-        _STATE_CACHE["key"] = cache_key
-        _STATE_CACHE["value"] = state_tuple
-    return state_tuple
 
 def _get_live_weather(cfg_snap: Optional[EngineConfig] = None) -> Optional[dict]:
     snap = cfg_snap or snapshot_config(cfg)
     return fetch_weather_for_config(snap)
+
 
 def _validate_planned_type_http(planned_type: Optional[str]) -> str:
     try:
@@ -492,51 +474,30 @@ def _validate_planned_type_http(planned_type: Optional[str]) -> str:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+
 def _build_today_adaptation_bundle(
     planned_type: str = "AUTO",
     modality: str = "HYBRID",
     horizon_weeks: int = 52,
     indoor_treadmill: bool = False,
+    persist_plan: bool = False,
 ) -> dict:
     """Single-source-of-truth builder shared by dashboard, calendar, lock-prescription, and push-today."""
     planned_type = _validate_planned_type_http(planned_type)
     cfg_snap = snapshot_config(cfg)
-    sanitized, wellness, metrics, zones, gaps, deload = _get_engine_state(cfg_snap)
-    if not metrics:
-        raise HTTPException(status_code=404, detail="No wellness or activity data loaded yet.")
-    today = date.today()
-    today_iso = today.isoformat()
-    metrics_upto_today = [m for m in metrics if m["date"] <= today_iso] or metrics
-    races = load_races()
-    prescriptions = load_prescriptions()
-    adherence = compute_adherence_profile(
-        metrics_upto_today, sanitized, prescriptions, zones, ref_date=today,
-        min_compliance_pct=cfg_snap.compliance_min_score_pct,
-        max_easy_creep_pct=cfg_snap.compliance_max_easy_creep_pct,
-    )
-    weather_info = _get_live_weather(cfg_snap)
-    primary_a = next((r for r in races if r.race_date >= today and r.priority.upper() == "A"), None)
-    if primary_a is not None:  # the race-day projection needs every week up to the race
-        horizon_weeks = max(horizon_weeks, min(MAX_WEEKS, (primary_a.race_date - today).days // 7 + 3))
-    assembled = assemble_adaptation_bundle(
-        today=today,
-        sanitized=sanitized,
-        metrics=metrics_upto_today,
-        zones=zones,
-        races=races,
-        adherence=adherence,
+    bundle = build_today_bundle(
         cfg_snap=cfg_snap,
-        weather_info=weather_info,
         planned_type=planned_type,
         modality=modality,
         horizon_weeks=horizon_weeks,
-        prescriptions=prescriptions,
         indoor_treadmill=indoor_treadmill,
-        previous_plan=previous_plan(today),
-        planned_rest_days=planned_rest_days(today),
+        db_path=database.resolve_db_path(),
+        persist_plan=persist_plan,
+        allow_cold_start_row=True,
     )
-    remember_plan(assembled["daily_plan"])
-    return {**assembled, "wellness": wellness, "gaps": gaps, "deload": deload, "adherence": adherence}
+    if bundle.get("empty"):
+        raise HTTPException(status_code=404, detail="No wellness or activity data loaded yet.")
+    return bundle
 
 @app.get("/api/dashboard")
 def get_dashboard(
@@ -551,11 +512,12 @@ def get_dashboard(
         modality=modality,
         horizon_weeks=horizon_weeks,
         indoor_treadmill=indoor_treadmill,
+        persist_plan=True,
     )
     cfg_snap = b["cfg"]
     today = b["today"]
     sanitized, metrics, zones = b["sanitized"], b["metrics"], b["zones"]
-    gaps, deload, races, adherence = b["gaps"], b["deload"], b["races"], b["adherence"]
+    gaps, races, adherence = b["gaps"], b["races"], b["adherence"]
     periodization, active_phase = b["periodization"], b["active_phase"]
     weather_info, state_vec, adaptation = b["weather_info"], b["state_vec"], b["adaptation"]
     heat_acc = b.get("heat_acclimation")
@@ -762,7 +724,6 @@ def get_dashboard(
             "total_activities_count": len(sanitized),
             "rtr_cleared_date": cfg_snap.rtr_cleared_date,
             "has_only_seed_data": has_only_seed_data(),
-            "backup_status": get_backup_status(database.resolve_db_path()),
         },
         "sanitizer_audit": list(reversed(flagged_acts)),
     }
@@ -782,6 +743,7 @@ def get_daily_mobility(
         horizon_weeks=52,
         indoor_treadmill=indoor_treadmill,
     )
+    prefs = normalize_mobility_prefs(b["cfg"].mobility_prefs)
     plan = build_daily_mobility_plan(
         adaptation=b["adaptation"],
         today_metrics=b["metrics"][-1],
@@ -792,7 +754,16 @@ def get_daily_mobility(
         today=b["today"],
         focus_area=focus_area,
     )
-    plan["prefs"] = normalize_mobility_prefs(b["cfg"].mobility_prefs)
+    hold_scale = float(prefs.get("hold_scale", 1.0) or 1.0)
+    if abs(hold_scale - 1.0) > 1e-6:
+        total_sec = sum(
+            max(15, int(round((float(st.get("sec_per_side") or st.get("total_sec") or 30) * hold_scale) / 5.0) * 5))
+            * (2 if st.get("bilateral") else 1)
+            for st in plan.get("stretches", [])
+        )
+        plan["estimated_total_sec"] = total_sec
+        plan["estimated_total_min"] = round(total_sec / 60.0, 1)
+    plan["prefs"] = prefs
     return plan
 
 @app.get("/api/mobility/library")
@@ -802,8 +773,7 @@ def get_mobility_library_endpoint(mode: str = "post_run"):
 
 @app.get("/api/mobility/prefs")
 def get_mobility_prefs():
-    with CFG_LOCK:
-        prefs = normalize_mobility_prefs(cfg.mobility_prefs)
+    prefs = normalize_mobility_prefs(snapshot_config(cfg).mobility_prefs)
     return {"prefs": prefs}
 
 @app.post("/api/mobility/prefs")
@@ -813,14 +783,17 @@ def update_mobility_prefs(req: MobilityPrefsRequest):
         merged = normalize_mobility_prefs(cfg.mobility_prefs)
         merged.update(updates)
         cfg.mobility_prefs = normalize_mobility_prefs(merged)
-        save_settings(cfg.export_persisted())
         prefs_snap = normalize_mobility_prefs(cfg.mobility_prefs)
+        save_setting_key("mobility_prefs", prefs_snap)
     return {"status": "UPDATED", "prefs": prefs_snap}
 
 @app.post("/api/mobility/complete")
 def mark_mobility_complete(req: Optional[MobilityCompleteRequest] = None):
     payload = req or MobilityCompleteRequest()
-    target_day = payload.day or date.today()
+    today = date.today()
+    target_day = payload.day or today
+    if target_day > today:
+        raise HTTPException(status_code=400, detail="Completion date cannot be in the future.")
     iso = target_day.isoformat()
     with CFG_LOCK:
         cur = {str(d)[:10] for d in (cfg.mobility_completed_dates or []) if len(str(d)) >= 10}
@@ -829,15 +802,16 @@ def mark_mobility_complete(req: Optional[MobilityCompleteRequest] = None):
         else:
             cur.discard(iso)
         cfg.mobility_completed_dates = sorted(cur)[-90:]
-        save_settings(cfg.export_persisted())
         dates_snap = list(cfg.mobility_completed_dates)
-    streak = compute_mobility_streak(dates_snap, today=date.today())
+        save_setting_key("mobility_completed_dates", dates_snap)
+    streak = compute_mobility_streak(dates_snap, today=today)
     add_system_log("INFO", "mobility", f"{'Completed' if payload.completed else 'Unmarked'} daily running mobility routine for {iso} (streak: {streak['streak_days']}d).")
     return {"status": "UPDATED", "day": iso, "completed": payload.completed, "streak": streak}
 
 @app.get("/api/strength")
 def get_strength_prehab():
-    b = _build_today_adaptation_bundle(planned_type="AUTO", modality=cfg.training_modality, horizon_weeks=52)
+    cfg_snap = snapshot_config(cfg)
+    b = _build_today_adaptation_bundle(planned_type="AUTO", modality=cfg_snap.training_modality, horizon_weeks=52)
     plan = build_strength_prehab_plan(
         macrocycle_phase=b["active_phase"],
         day_constraints=b["cfg"].day_constraints,
@@ -855,7 +829,10 @@ def get_strength_prehab():
 @app.post("/api/strength/complete")
 def mark_strength_complete(req: Optional[MobilityCompleteRequest] = None):
     payload = req or MobilityCompleteRequest()
-    target_day = payload.day or date.today()
+    today = date.today()
+    target_day = payload.day or today
+    if target_day > today:
+        raise HTTPException(status_code=400, detail="Completion date cannot be in the future.")
     iso = target_day.isoformat()
     with CFG_LOCK:
         cur = {str(d)[:10] for d in (cfg.strength_completed_dates or []) if len(str(d)) >= 10}
@@ -864,7 +841,8 @@ def mark_strength_complete(req: Optional[MobilityCompleteRequest] = None):
         else:
             cur.discard(iso)
         cfg.strength_completed_dates = sorted(cur)[-90:]
-        save_settings(cfg.export_persisted())
+        dates_snap = list(cfg.strength_completed_dates)
+        save_setting_key("strength_completed_dates", dates_snap)
     add_system_log("INFO", "strength", f"{'Completed' if payload.completed else 'Unmarked'} runner strength/prehab session for {iso}.")
     return {"status": "UPDATED", "day": iso, "completed": payload.completed, "strength_prehab": get_strength_prehab()}
 
@@ -897,10 +875,11 @@ def update_weekly_schedule(req: WeeklyScheduleRequest):
             legacy_cap = max(25, min(150, int(req.max_weekday_run_min)))
             cfg.day_constraints = migrate_weekly_schedule_to_constraints(req.weekly_schedule, legacy_cap)
         save_settings(cfg.export_persisted())
+        dc_out = {k: dict(v) for k, v in (cfg.day_constraints or {}).items()}
     add_system_log("INFO", "schedule", "Updated v4.0 flexible day constraints & per-day duration caps.")
     return {
         "status": "PERSISTED",
-        "day_constraints": cfg.day_constraints,
+        "day_constraints": dc_out,
     }
 
 @app.post("/api/schedule/swap-days")
@@ -954,8 +933,8 @@ def set_shoe_role(req: ShoeRoleRequest):
         roles = dict(cfg.shoe_roles or {})
         roles[gid] = role
         cfg.shoe_roles = roles
-        save_settings(cfg.export_persisted())
         out_roles = dict(cfg.shoe_roles)
+        save_setting_key("shoe_roles", out_roles)
     add_system_log("INFO", "shoes", f"Assigned shoe '{gid}' role -> {role}.")
     return {"status": "PERSISTED", "gear_id": gid, "role": role, "shoe_roles": out_roles}
 
@@ -1133,24 +1112,19 @@ def trigger_rolling_backup_now():
         add_system_log("INFO", "backup", f"Created manual rolling SQLite backup: {fname}")
     return {"status": "CREATED", "filename": fname, "backup_status": get_backup_status(db_path)}
 
-MAX_DB_UPLOAD_BYTES = 200 * 1024 * 1024
 _ALLOWED_DB_EXTENSIONS = (".db", ".sqlite", ".sqlite3")
 
 
-def _finalize_db_restore(res: dict, log_verb: str = "Restored") -> dict:
+def _finalize_db_restore_locked(res: dict, log_verb: str = "Restored") -> dict:
+    """Reloads live EngineConfig from restored DB. Caller must hold `_SYNC_PUSH_LOCK`."""
     db_path = database.resolve_db_path()
-    # Reload persisted settings into live EngineConfig (resetting stale keys first)
-    persisted = load_settings(db_path)
+    # Hold CFG_LOCK across read + reset + apply so concurrent readers never observe half-reset config
     with CFG_LOCK:
+        persisted = load_settings(db_path)
         cfg.reset_to_defaults()
         if persisted:
             cfg.apply_persisted(persisted)
         sync_h = cfg.auto_sync_hour
-    # Invalidate engine state cache AFTER live cfg reload completes
-    with _STATE_CACHE_LOCK:
-        _STATE_CACHE["key"] = None
-        _STATE_CACHE["value"] = None
-    _bump_db_version()
     update_scheduler_hour(sync_h)
     add_system_log(
         "INFO", "backup",
@@ -1161,17 +1135,39 @@ def _finalize_db_restore(res: dict, log_verb: str = "Restored") -> dict:
 
 @app.post("/api/system/restore-backup")
 def restore_rolling_backup(req: RestoreBackupRequest):
-    db_path = database.resolve_db_path()
-    backup_dir = os.path.join(os.path.dirname(os.path.abspath(db_path)) or ".", "backups")
+    if not _SYNC_PUSH_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Sync or database operation already in progress. Try again shortly.")
     try:
-        res = restore_sqlite_backup(req.filename, backup_dir=backup_dir, db_path=db_path)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Restore failed: {exc}")
-    return _finalize_db_restore(res, log_verb="Restored")
+        db_path = database.resolve_db_path()
+        backup_dir = os.path.join(os.path.dirname(os.path.abspath(db_path)) or ".", "backups")
+        try:
+            res = restore_sqlite_backup(req.filename, backup_dir=backup_dir, db_path=db_path)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Restore failed: {exc}")
+        return _finalize_db_restore_locked(res, log_verb="Restored")
+    finally:
+        _SYNC_PUSH_LOCK.release()
+
+
+def _import_db_backup_blocking(tmp_path: str, clean_name: str) -> dict:
+    if not _SYNC_PUSH_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Sync or database operation already in progress. Try again shortly.")
+    try:
+        db_path = database.resolve_db_path()
+        backup_dir = os.path.join(os.path.dirname(os.path.abspath(db_path)) or ".", "backups")
+        res = restore_sqlite_from_path(
+            tmp_path,
+            backup_dir=backup_dir,
+            db_path=db_path,
+            source_label=clean_name,
+        )
+        return _finalize_db_restore_locked(res, log_verb="Imported")
+    finally:
+        _SYNC_PUSH_LOCK.release()
 
 
 @app.post("/api/system/import-backup")
@@ -1189,7 +1185,7 @@ async def import_db_backup(file: UploadFile = File(...)):
         total_bytes = 0
         with open(tmp_path, "wb") as out_fh:
             while True:
-                chunk = await file.read(1024 * 1024)
+                chunk = await file.read(_UPLOAD_CHUNK_BYTES)
                 if not chunk:
                     break
                 total_bytes += len(chunk)
@@ -1198,14 +1194,7 @@ async def import_db_backup(file: UploadFile = File(...)):
                 out_fh.write(chunk)
         if total_bytes == 0:
             raise HTTPException(status_code=400, detail="Uploaded database file is empty.")
-        db_path = database.resolve_db_path()
-        backup_dir = os.path.join(os.path.dirname(os.path.abspath(db_path)) or ".", "backups")
-        res = restore_sqlite_from_path(
-            tmp_path,
-            backup_dir=backup_dir,
-            db_path=db_path,
-            source_label=clean_name,
-        )
+        return await run_in_threadpool(_import_db_backup_blocking, tmp_path, clean_name)
     except HTTPException:
         raise
     except ValueError as exc:
@@ -1216,7 +1205,6 @@ async def import_db_backup(file: UploadFile = File(...)):
     finally:
         await file.close()
         _cleanup_temp_file(tmp_path)
-    return _finalize_db_restore(res, log_verb="Imported")
 
 @app.post("/api/system/test-webhook")
 def test_notification_webhook(req: Optional[WebhookTestRequest] = None):
@@ -1313,7 +1301,7 @@ def _plan_summary(plan: dict) -> dict:
 def plan_preview(req: PlanPreviewRequest):
     """Compares the saved plan with one built from an unsaved risk level. Saves nothing."""
     saved_cfg = snapshot_config(cfg)
-    sanitized, _, metrics, zones, _, _ = _get_engine_state(saved_cfg)
+    sanitized, _, metrics, zones, _ = _get_engine_state(saved_cfg)
     if not metrics:
         raise HTTPException(status_code=404, detail="No wellness or activity data loaded.")
     today, races = date.today(), load_races()
@@ -1338,7 +1326,7 @@ def simulate_today(req: SimulationRequest):
     cfg_snap = snapshot_config(cfg)
     if req.risk_tolerance is not None:
         cfg_snap.risk_tolerance = normalize_risk_tolerance(req.risk_tolerance)
-    sanitized, _, metrics, zones, _, _ = _get_engine_state(cfg_snap)
+    sanitized, _, metrics, zones, _ = _get_engine_state(cfg_snap)
     if not metrics:
         raise HTTPException(status_code=404, detail="No wellness or activity data loaded.")
     today = date.today()
@@ -1430,12 +1418,13 @@ def update_calibration(req: CalibrationRequest):
 
     # Current engine state is needed to validate a single override against the active opposite threshold
     # and to record the sustained peak a lowered Max HR rejects (computed outside CFG_LOCK, like apply).
+    cfg_snap = snapshot_config(cfg)
     needs_state = (not req.reset_zones_to_auto) and (
         (validated.get("lthr_override_bpm") or 0) > 0
         or (validated.get("lt1_override_bpm") or 0) > 0
-        or ("max_hr_default" in validated and int(validated["max_hr_default"]) != int(cfg.max_hr_default))
+        or ("max_hr_default" in validated and int(validated["max_hr_default"]) != int(cfg_snap.max_hr_default))
     )
-    cur_zones = _get_engine_state()[3] if needs_state else {}
+    cur_zones = _get_engine_state(cfg_snap)[3] if needs_state else {}
 
     with CFG_LOCK:
         eff_tau1 = float(validated["tau1_fitness"]) if "tau1_fitness" in validated else float(cfg.tau1_fitness)
@@ -1594,6 +1583,40 @@ def _validate_target_peak_km(val: Optional[float]) -> Optional[float]:
     return round(max(20.0, min(160.0, float(val))), 1) if val > 0 else None
 
 
+def _clamp_elevation_m(raw: Optional[float], fallback: float = 0.0) -> float:
+    val = float(raw if raw is not None else fallback)
+    if not math.isfinite(val):
+        raise HTTPException(status_code=400, detail="Elevation must be a finite number.")
+    return round(max(0.0, min(20000.0, val)), 1)
+
+
+def _validate_race_request(req: RaceCreateRequest) -> dict:
+    clean_name = req.name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Race name cannot be empty.")
+    if not math.isfinite(req.distance_km) or req.distance_km <= 0 or req.distance_km > 500:
+        raise HTTPException(status_code=400, detail="Race distance must be between 0.1 and 500 km.")
+    prio = req.priority.strip().upper()
+    if prio not in ("A", "B", "C"):
+        raise HTTPException(status_code=400, detail="Race priority must be A, B, or C.")
+    terr = (req.terrain or "ROAD").strip().upper()
+    if terr not in ("ROAD", "TRAIL"):
+        terr = "ROAD"
+    elev = _clamp_elevation_m(req.elevation_gain_m, 0.0)
+    elev_loss = _clamp_elevation_m(req.elevation_loss_m, elev) if req.elevation_loss_m is not None else elev
+    return {
+        "name": clean_name,
+        "race_date": req.race_date,
+        "distance_km": round(float(req.distance_km), 2),
+        "priority": prio,
+        "elevation_gain_m": elev,
+        "elevation_loss_m": elev_loss,
+        "terrain": terr,
+        "target_peak_km": _validate_target_peak_km(req.target_peak_km),
+        "is_qualifier": bool(req.is_qualifier),
+    }
+
+
 @app.get("/api/race-need")
 def preview_race_need(distance_km: float, ambition: Optional[str] = None, goal_time_min: Optional[float] = None,
                       target_peak_km: Optional[float] = None):
@@ -1609,36 +1632,12 @@ def preview_race_need(distance_km: float, ambition: Optional[str] = None, goal_t
 
 @app.post("/api/races")
 def add_race(req: RaceCreateRequest):
-    clean_name = req.name.strip()
-    if not clean_name:
-        raise HTTPException(status_code=400, detail="Race name cannot be empty.")
-    if req.distance_km <= 0 or req.distance_km > 500:
-        raise HTTPException(status_code=400, detail="Race distance must be between 0.1 and 500 km.")
-    prio = req.priority.strip().upper()
-    if prio not in ("A", "B", "C"):
-        raise HTTPException(status_code=400, detail="Race priority must be A, B, or C.")
-    terr = (req.terrain or "ROAD").strip().upper()
-    if terr not in ("ROAD", "TRAIL"):
-        terr = "ROAD"
-    elev = max(0.0, min(20000.0, float(req.elevation_gain_m or 0.0)))
-    elev_loss = (
-        max(0.0, min(20000.0, float(req.elevation_loss_m)))
-        if req.elevation_loss_m is not None
-        else elev
-    )
+    fields = _validate_race_request(req)
     race = RaceGoal(
         race_id=f"r_{uuid.uuid4().hex[:6]}",
-        name=clean_name,
-        race_date=req.race_date,
-        distance_km=round(float(req.distance_km), 2),
-        priority=prio,
-        elevation_gain_m=round(elev, 1),
-        elevation_loss_m=round(elev_loss, 1),
-        terrain=terr,
-        target_peak_km=_validate_target_peak_km(req.target_peak_km),
         ambition=normalize_ambition(req.ambition),
         goal_time_min=_goal_time(req.goal_time_min),
-        is_qualifier=bool(req.is_qualifier),
+        **fields,
     )
     save_races([race])
     add_system_log("INFO", "races", f"Added {race.priority}-Race: {race.name} ({race.race_date.isoformat()}, {race.distance_km} km).")
@@ -1649,41 +1648,25 @@ def update_race(race_id: str, req: RaceCreateRequest):
     existing = get_race(race_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"Race ID '{race_id}' not found.")
-    clean_name = req.name.strip()
-    if not clean_name:
-        raise HTTPException(status_code=400, detail="Race name cannot be empty.")
-    if req.distance_km <= 0 or req.distance_km > 500:
-        raise HTTPException(status_code=400, detail="Race distance must be between 0.1 and 500 km.")
-    prio = req.priority.strip().upper()
-    if prio not in ("A", "B", "C"):
-        raise HTTPException(status_code=400, detail="Race priority must be A, B, or C.")
-    terr = (req.terrain or "ROAD").strip().upper()
-    if terr not in ("ROAD", "TRAIL"):
-        terr = "ROAD"
-    elev = max(0.0, min(20000.0, float(req.elevation_gain_m or 0.0)))
-    elev_loss = (
-        max(0.0, min(20000.0, float(req.elevation_loss_m)))
-        if req.elevation_loss_m is not None
-        else elev
-    )
+    fields = _validate_race_request(req)
     if race_id.startswith("icu_race_"):
         existing_loss = float(
             existing.elevation_loss_m if existing.elevation_loss_m is not None else existing.elevation_gain_m or 0.0
         )
         changed_upstream: List[str] = []
-        if clean_name != existing.name:
+        if fields["name"] != existing.name:
             changed_upstream.append("name")
-        if req.race_date != existing.race_date:
+        if fields["race_date"] != existing.race_date:
             changed_upstream.append("race_date")
-        if abs(round(float(req.distance_km), 2) - round(float(existing.distance_km), 2)) > 1e-6:
+        if abs(fields["distance_km"] - round(float(existing.distance_km), 2)) > 1e-6:
             changed_upstream.append("distance_km")
-        if prio != (existing.priority or "A").strip().upper():
+        if fields["priority"] != (existing.priority or "A").strip().upper():
             changed_upstream.append("priority")
-        if abs(round(elev, 1) - round(float(existing.elevation_gain_m or 0.0), 1)) > 1e-6:
+        if abs(fields["elevation_gain_m"] - round(float(existing.elevation_gain_m or 0.0), 1)) > 1e-6:
             changed_upstream.append("elevation_gain_m")
-        if abs(round(elev_loss, 1) - round(existing_loss, 1)) > 1e-6:
+        if abs(fields["elevation_loss_m"] - round(existing_loss, 1)) > 1e-6:
             changed_upstream.append("elevation_loss_m")
-        if terr != (existing.terrain or "ROAD").strip().upper():
+        if fields["terrain"] != (existing.terrain or "ROAD").strip().upper():
             changed_upstream.append("terrain")
         if changed_upstream:
             raise HTTPException(
@@ -1696,19 +1679,11 @@ def update_race(race_id: str, req: RaceCreateRequest):
             )
     updated = RaceGoal(
         race_id=race_id,
-        name=clean_name,
-        race_date=req.race_date,
-        distance_km=round(float(req.distance_km), 2),
-        priority=prio,
-        elevation_gain_m=round(elev, 1),
-        elevation_loss_m=round(elev_loss, 1),
-        terrain=terr,
-        target_peak_km=_validate_target_peak_km(req.target_peak_km),
         target_pace_sec_km=existing.target_pace_sec_km,
         # Left alone when the form does not send them.
         ambition=normalize_ambition(req.ambition) if req.ambition is not None else existing.ambition,
         goal_time_min=_goal_time(req.goal_time_min) if "goal_time_min" in req.model_fields_set else existing.goal_time_min,
-        is_qualifier=bool(req.is_qualifier),
+        **fields,
     )
     save_races([updated])
     add_system_log("INFO", "races", f"Updated {updated.priority}-Race: {updated.name} ({updated.race_date.isoformat()}, {updated.distance_km} km).")
@@ -1720,29 +1695,34 @@ def remove_race(race_id: str):
     add_system_log("INFO", "races", f"Deleted race ID {race_id}.")
     return {"status": "DELETED", "race_id": race_id}
 
+def _parse_and_save_race_gpx(race_id: str, race_name: str, content: str, filename: str) -> dict:
+    course = parse_gpx_course(content, filename=filename)
+    save_race_course(race_id, course)
+    add_system_log(
+        "INFO", "races",
+        f"Uploaded GPX '{course['filename']}' for {race_name} ({course['distance_km']} km, +{course['elevation_gain_m']}m / -{course['elevation_loss_m']}m)."
+    )
+    return {
+        "status": "UPLOADED",
+        "race_id": race_id,
+        "course": course,
+        "suggested_elevation_gain_m": course["elevation_gain_m"],
+        "suggested_elevation_loss_m": course["elevation_loss_m"],
+    }
+
+
 @app.post("/api/races/{race_id}/gpx")
 async def upload_race_gpx(race_id: str, file: UploadFile = File(...)):
     race = get_race(race_id)
     if race is None:
+        await file.close()
         raise HTTPException(status_code=404, detail=f"Race ID '{race_id}' not found.")
     try:
-        raw_bytes = await file.read()
-        if len(raw_bytes) > 15 * 1024 * 1024:
-            raise HTTPException(status_code=400, detail="GPX file exceeds 15 MB limit.")
+        raw_bytes = await _read_upload_bytes_capped(file, MAX_GPX_UPLOAD_BYTES, "GPX file")
         content = raw_bytes.decode("utf-8-sig", errors="replace")
-        course = parse_gpx_course(content, filename=file.filename or "course.gpx")
-        save_race_course(race_id, course)
-        add_system_log(
-            "INFO", "races",
-            f"Uploaded GPX '{course['filename']}' for {race.name} ({course['distance_km']} km, +{course['elevation_gain_m']}m / -{course['elevation_loss_m']}m)."
+        return await run_in_threadpool(
+            _parse_and_save_race_gpx, race_id, race.name, content, file.filename or "course.gpx"
         )
-        return {
-            "status": "UPLOADED",
-            "race_id": race_id,
-            "course": course,
-            "suggested_elevation_gain_m": course["elevation_gain_m"],
-            "suggested_elevation_loss_m": course["elevation_loss_m"],
-        }
     except HTTPException:
         raise
     except ValueError as exc:
@@ -1759,7 +1739,7 @@ def remove_race_gpx(race_id: str):
 @app.post("/api/backtest")
 def post_backtest(req: BacktestRequest):
     cfg_snap = snapshot_config(cfg)
-    _, _, metrics, _, _, _ = _get_engine_state(cfg_snap)
+    _, _, metrics, _, _ = _get_engine_state(cfg_snap)
     return run_backtest(metrics, req, cfg=cfg_snap)
 
 @app.post("/api/gaps/dismiss")
@@ -1768,7 +1748,7 @@ def dismiss_data_gaps(req: GapDismissRequest):
     if tag not in VALID_STATE_TAGS:
         raise HTTPException(status_code=400, detail=f"Invalid state_tag '{tag}'.")
 
-    _, wellness, _, _, gaps, _ = _get_engine_state()
+    _, wellness, _, _, gaps = _get_engine_state()
     w_by_day = {w.day: w for w in wellness}
     ranges: list = []
 
@@ -1840,9 +1820,6 @@ def set_quality_tss_modifier(req: QualityTssModifierRequest):
     with CFG_LOCK:
         cfg.next_quality_tss_modifier = normalized
         save_settings(cfg.export_persisted())
-    with _STATE_CACHE_LOCK:
-        _STATE_CACHE["key"] = None
-        _STATE_CACHE["value"] = None
     add_system_log("INFO", "coaching", f"Applied one-shot Quality Load Adjustment (-{normalized['pct_reduction']}% TSS) from {normalized['source_date']}.")
     return {"status": "APPLIED", "modifier": normalized}
 
@@ -1852,9 +1829,6 @@ def clear_quality_tss_modifier():
     with CFG_LOCK:
         cfg.next_quality_tss_modifier = None
         save_settings(cfg.export_persisted())
-    with _STATE_CACHE_LOCK:
-        _STATE_CACHE["key"] = None
-        _STATE_CACHE["value"] = None
     add_system_log("INFO", "coaching", "Cleared active one-shot Quality Load Adjustment.")
     return {"status": "CLEARED", "cleared": True}
 
@@ -1867,16 +1841,45 @@ def set_state_tag(override: DailyOverride):
     add_system_log("INFO", "state-tag", f"Set state tag {tag} on {override.day.isoformat()}.")
     return {"status": "UPDATED", "day": override.day.isoformat(), "state_tag": tag}
 
-@app.post("/api/patch-csv")
-async def upload_patch_csv(file: UploadFile = File(...)):
+
+def _import_patch_csv_blocking(content: str) -> dict:
+    if not _SYNC_PUSH_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Sync or database operation already in progress. Try again shortly.")
     try:
-        content = (await file.read()).decode("utf-8-sig")
         patched = parse_gap_patch_csv(content)
         if not patched:
             raise HTTPException(status_code=400, detail="No valid wellness rows found. Check CSV headers (date,hrv_rmssd,rhr,sleep_hours,state_tag).")
         count = save_wellness(patched)
         add_system_log("INFO", "csv-import", f"Patched {count} wellness rows from CSV.")
         return {"status": "PATCHED", "rows_updated": count}
+    finally:
+        _SYNC_PUSH_LOCK.release()
+
+
+def _import_activities_csv_blocking(content: str) -> dict:
+    if not _SYNC_PUSH_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Sync or database operation already in progress. Try again shortly.")
+    try:
+        parsed = parse_activities_csv(content)
+        if not parsed:
+            raise HTTPException(status_code=400, detail="No valid activity rows found. Check CSV headers.")
+        db_path = database.resolve_db_path()
+        needs_wx = filter_activities_needing_weather(parsed, db_path=db_path)
+        if needs_wx:
+            maybe_backfill_activities_weather(needs_wx, snapshot_config(cfg))
+        count = save_activities(parsed)
+        add_system_log("INFO", "csv-import", f"Imported {count} activities from CSV.")
+        return {"status": "IMPORTED", "activities_saved": count}
+    finally:
+        _SYNC_PUSH_LOCK.release()
+
+
+@app.post("/api/patch-csv")
+async def upload_patch_csv(file: UploadFile = File(...)):
+    try:
+        raw_bytes = await _read_upload_bytes_capped(file, MAX_CSV_UPLOAD_BYTES, "CSV file")
+        content = raw_bytes.decode("utf-8-sig")
+        return await run_in_threadpool(_import_patch_csv_blocking, content)
     except HTTPException:
         raise
     except Exception as exc:
@@ -1886,14 +1889,9 @@ async def upload_patch_csv(file: UploadFile = File(...)):
 @app.post("/api/import-activities-csv")
 async def upload_activities_csv(file: UploadFile = File(...)):
     try:
-        content = (await file.read()).decode("utf-8-sig")
-        parsed = parse_activities_csv(content)
-        if not parsed:
-            raise HTTPException(status_code=400, detail="No valid activity rows found. Check CSV headers.")
-        maybe_backfill_activities_weather(parsed, snapshot_config(cfg))
-        count = save_activities(parsed)
-        add_system_log("INFO", "csv-import", f"Imported {count} activities from CSV.")
-        return {"status": "IMPORTED", "activities_saved": count}
+        raw_bytes = await _read_upload_bytes_capped(file, MAX_CSV_UPLOAD_BYTES, "CSV file")
+        content = raw_bytes.decode("utf-8-sig")
+        return await run_in_threadpool(_import_activities_csv_blocking, content)
     except HTTPException:
         raise
     except Exception as exc:
@@ -1902,8 +1900,9 @@ async def upload_activities_csv(file: UploadFile = File(...)):
 
 @app.post("/api/intervals/test")
 def test_intervals_connection(req: IntervalsSyncRequest):
-    aid = (req.athlete_id or cfg.intervals_athlete_id or "0").strip() or "0"
-    key = (req.api_key or cfg.intervals_api_key or "").strip()
+    cfg_snap = snapshot_config(cfg)
+    aid = (req.athlete_id or cfg_snap.intervals_athlete_id or "0").strip() or "0"
+    key = (req.api_key or cfg_snap.intervals_api_key or "").strip()
     if not key:
         raise HTTPException(status_code=400, detail="Provide an Intervals.icu API Key or save one in Settings & Logs first.")
     try:
@@ -1925,10 +1924,13 @@ def sync_from_intervals(req: IntervalsSyncRequest):
             status_code=400,
             detail="replace_existing requires lookback_days >= 365 to prevent accidental loss of older history.",
         )
-    aid = (req.athlete_id or cfg.intervals_athlete_id or "0").strip() or "0"
-    key = (req.api_key or cfg.intervals_api_key or "").strip()
+    cfg_snap = snapshot_config(cfg)
+    aid = (req.athlete_id or cfg_snap.intervals_athlete_id or "0").strip() or "0"
+    key = (req.api_key or cfg_snap.intervals_api_key or "").strip()
     if not key:
         raise HTTPException(status_code=400, detail="Provide an Intervals.icu API Key or save one in Settings & Logs.")
+    if not _SYNC_PUSH_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Sync or database operation already in progress. Try again shortly.")
     try:
         client = IntervalsClient(aid, key)
         newest = date.today()
@@ -1944,8 +1946,10 @@ def sync_from_intervals(req: IntervalsSyncRequest):
             )
         # Seasonal (181-365d) runs need shade WBGT for the SEASONAL_365D LT1 drift gate
         wx_lookback = max(180, min(365, int(req.lookback_days)))
-        maybe_backfill_activities_weather(acts, snapshot_config(cfg), lookback_days=wx_lookback)
         db_path = database.resolve_db_path()
+        wx_targets = acts if req.replace_existing else filter_activities_needing_weather(acts, db_path=db_path)
+        if wx_targets:
+            maybe_backfill_activities_weather(wx_targets, cfg_snap, lookback_days=wx_lookback)
         if req.replace_existing and (acts or well):
             backup_dir = os.path.join(os.path.dirname(os.path.abspath(db_path)) or ".", "backups")
             bak_path = create_rolling_backup(backup_dir, keep=4, prefix="pre-wipe", db_path=db_path)
@@ -1953,8 +1957,8 @@ def sync_from_intervals(req: IntervalsSyncRequest):
                 add_system_log("INFO", "backup", f"Created pre-wipe SQLite backup: {os.path.basename(bak_path)}")
             n_a, n_w = replace_all_training_data(acts, well, clear_seed_races=True)
         else:
-            n_a = save_activities(acts)
-            n_w = save_wellness(well)
+            n_a = save_activities(acts) if acts else 0
+            n_w = save_wellness(well) if well else 0
         n_pc = 0
         try:
             pc_pts = client.fetch_run_pace_curves()
@@ -1999,7 +2003,7 @@ def sync_from_intervals(req: IntervalsSyncRequest):
         except Exception as exc:
             add_system_log("WARN", "intervals", f"Activity stream backfill failed: {exc}")
         n_races = 0
-        if cfg.sync_intervals_races:
+        if cfg_snap.sync_intervals_races:
             try:
                 race_end = newest + timedelta(days=365)
                 icu_races = client.fetch_race_events(newest, race_end)
@@ -2068,7 +2072,7 @@ def sync_from_intervals(req: IntervalsSyncRequest):
             "streams_remaining": stream_res["remaining_candidates"],
             "races_imported": n_races,
             "replaced_existing": req.replace_existing,
-            "synced_max_hr": cfg.max_hr_default,
+            "synced_max_hr": snapshot_config(cfg).max_hr_default,
         }
     except IntervalsAPIError as exc:
         add_system_log("ERROR", "intervals", f"Sync failed: {exc}")
@@ -2076,6 +2080,8 @@ def sync_from_intervals(req: IntervalsSyncRequest):
     except Exception as exc:
         add_system_log("ERROR", "intervals", f"Unexpected sync error: {exc}")
         raise HTTPException(status_code=500, detail=f"Unexpected sync error: {exc}")
+    finally:
+        _SYNC_PUSH_LOCK.release()
 
 @app.post("/api/intervals/focus-sync")
 def focus_sync_from_intervals(lookback_days: int = 3):
@@ -2140,7 +2146,7 @@ def push_today_to_intervals(planned_type: str = "AUTO", modality: str = "HYBRID"
 @app.post("/api/zones/apply-proposal")
 def apply_zone_proposal(req: Optional[ZoneProposalApplyRequest] = None):
     payload = req or ZoneProposalApplyRequest()
-    _, _, _, cur_zones, _, _ = _get_engine_state()
+    _, _, _, cur_zones, _ = _get_engine_state()
     prop = cur_zones.get("pending_proposal") or {}
 
     raw_lt1 = payload.lt1_bpm if payload.lt1_bpm is not None else (prop.get("proposed_lt1_bpm") or cur_zones.get("candidate_lt1_bpm") or cur_zones.get("lt1_bpm"))
@@ -2198,9 +2204,8 @@ def apply_zone_proposal(req: Optional[ZoneProposalApplyRequest] = None):
         save_settings(cfg.export_persisted())
         aid = cfg.intervals_athlete_id or "0"
         api_key = cfg.intervals_api_key or ""
-    _invalidate_state_cache()
 
-    _, _, _, updated_zones, _, _ = _get_engine_state(snapshot_config(cfg))
+    _, _, _, updated_zones, _ = _get_engine_state(snapshot_config(cfg))
     add_system_log("INFO", "zones", f"Confirmed empirical HR zones: LT1={updated_zones['lt1_bpm']} bpm, LT2={updated_zones['lt2_bpm']} bpm, MaxHR={updated_zones['max_hr_used']} bpm.")
 
     intervals_sync = {"synced": False, "skipped": not bool(payload.sync_to_intervals)}
@@ -2227,7 +2232,7 @@ def apply_zone_proposal(req: Optional[ZoneProposalApplyRequest] = None):
 @app.post("/api/zones/dismiss-proposal")
 def dismiss_zone_proposal(req: Optional[ZoneProposalDismissRequest] = None):
     payload = req or ZoneProposalDismissRequest()
-    _, _, _, cur_zones, _, _ = _get_engine_state()
+    _, _, _, cur_zones, _ = _get_engine_state()
     prop = cur_zones.get("pending_proposal") or {}
     lt1_v = int(round(float(payload.lt1_bpm if payload.lt1_bpm is not None else (prop.get("proposed_lt1_bpm") or cur_zones.get("candidate_lt1_bpm") or 0))))
     lt2_v = int(round(float(payload.lt2_bpm if payload.lt2_bpm is not None else (prop.get("proposed_lt2_bpm") or cur_zones.get("candidate_lt2_bpm") or 0))))
@@ -2241,7 +2246,6 @@ def dismiss_zone_proposal(req: Optional[ZoneProposalDismissRequest] = None):
     with CFG_LOCK:
         cfg.dismissed_zone_proposal = norm
         save_settings(cfg.export_persisted())
-    _invalidate_state_cache()
     add_system_log("INFO", "zones", f"Dismissed proposed zone update (LT1={lt1_v}, LT2={lt2_v}) for 14 days.")
     return {"status": "DISMISSED", "dismissed_zone_proposal": norm}
 
@@ -2251,7 +2255,7 @@ def sync_zones_to_intervals():
     cfg_snap = snapshot_config(cfg)
     if not cfg_snap.intervals_api_key:
         raise HTTPException(status_code=400, detail="Configure your Intervals.icu API Key in Settings & Logs first.")
-    _, _, _, cur_zones, _, _ = _get_engine_state(cfg_snap)
+    _, _, _, cur_zones, _ = _get_engine_state(cfg_snap)
     try:
         client = IntervalsClient(cfg_snap.intervals_athlete_id or "0", cfg_snap.intervals_api_key)
         res = client.update_run_hr_zones(
@@ -2308,7 +2312,6 @@ def log_hr_test_anchor(req: HrTestCreateRequest):
         cfg.dismissed_zone_proposal = None
         save_settings(cfg.export_persisted())
         out_anchors = list(cfg.hr_test_anchors)
-    _invalidate_state_cache()
     add_system_log("INFO", "zones", f"Logged {t_type} HR anchor on {entry['test_date']} (LT1={entry['lt1_bpm'] or '-'}, LT2={entry['lt2_bpm'] or '-'}).")
     return {"status": "LOGGED", "test": entry, "hr_test_anchors": out_anchors}
 
@@ -2323,7 +2326,6 @@ def delete_hr_test_anchor(test_id: str):
             raise HTTPException(status_code=404, detail=f"Test anchor '{tid}' not found.")
         cfg.hr_test_anchors = after
         save_settings(cfg.export_persisted())
-    _invalidate_state_cache()
     add_system_log("INFO", "zones", f"Deleted HR test anchor '{tid}'.")
     return {"status": "DELETED", "test_id": tid, "hr_test_anchors": after}
 
@@ -2346,7 +2348,6 @@ def schedule_calibration_test(req: CalibrationTestScheduleRequest):
         prompts.pop(t_type, None)
         cfg.dismissed_calibration_prompts = normalize_dismissed_calibration_prompts(prompts)
         save_settings(cfg.export_persisted())
-    _invalidate_state_cache()
     add_system_log("INFO", "zones", f"Scheduled opt-in {t_type} calibration test on {norm['scheduled_date']}.")
     return {"status": "SCHEDULED", "scheduled_calibration_test": norm}
 
@@ -2363,7 +2364,6 @@ def cancel_or_dismiss_calibration_test(dismiss_type: Optional[str] = None):
         else:
             cfg.scheduled_calibration_test = None
         save_settings(cfg.export_persisted())
-    _invalidate_state_cache()
     return {"status": "UPDATED"}
 
 FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend")

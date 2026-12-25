@@ -1009,3 +1009,98 @@ def test_s8_t406_icu_race_rejects_non_goal_edits_with_409():
             assert r_ok.json()["race"]["ambition"] == "TIME"
         finally:
             db_mod.DB_PATH = orig_db
+
+
+def test_s10_scheduler_rapid_stop_start_and_digest_dedup_and_focus_cooldown():
+    from datetime import datetime
+    from unittest.mock import patch
+    import pytest
+    import backend.database as db_mod
+    import backend.scheduler as sched_mod
+    from backend.engine_service import expand_horizon_weeks
+
+    # 1. Rapid stop -> start keeps a live scheduler thread running with its own Event
+    cfg_bg = EngineConfig(intervals_api_key="", auto_sync_hour=5)
+    try:
+        sched_mod.start_background_scheduler(cfg_bg)
+        sched_mod.stop_background_scheduler(timeout=2.0)
+        st = sched_mod.start_background_scheduler(cfg_bg)
+        assert st["running"] is True
+        assert sched_mod._scheduler_thread is not None and sched_mod._scheduler_thread.is_alive()
+    finally:
+        sched_mod.stop_background_scheduler(timeout=2.0)
+    assert sched_mod.get_scheduler_status()["running"] is False
+
+    # 2. Shared expand_horizon_weeks covers an upcoming A-race beyond 52w
+    far_race = RaceGoal(
+        race_id="far_a", name="Far Ultra", race_date=date.today() + timedelta(weeks=60),
+        distance_km=100.0, priority="A",
+    )
+    assert expand_horizon_weeks([far_race], date.today(), 52) >= 62
+
+    # 3. Morning digest dedup across biometric retries + focus sync cooldown on failure + lock contention
+    with tempfile.TemporaryDirectory() as td:
+        db_path = os.path.join(td, "sched_s10.db")
+        orig_db = db_mod.DB_PATH
+        db_mod.DB_PATH = db_path
+        init_db(db_path)
+        today = date(2026, 11, 25)
+        save_activities([ActivityIn(
+            activity_id="wx_cached", activity_date=today - timedelta(days=1),
+            sport_type="Run", name="Cached Run", duration_min=45.0, distance_km=9.0,
+            raw_tss=50.0, temp_c=18.0, dew_point_c=11.0,
+        )], db_path=db_path)
+        save_wellness([WellnessDay(day=today - timedelta(days=i), hrv_rmssd=62.0, rhr=49.0, sleep_hours=7.5) for i in range(1, 20)], db_path=db_path)
+        try:
+            # filter_activities_needing_weather skips already-stored temp/dew
+            a_cached = ActivityIn(activity_id="wx_cached", activity_date=today - timedelta(days=1), sport_type="Run", name="Cached Run", duration_min=45.0, distance_km=9.0, raw_tss=50.0)
+            a_new = ActivityIn(activity_id="wx_new", activity_date=today, sport_type="Run", name="New Run", duration_min=40.0, distance_km=8.0, raw_tss=44.0)
+            assert [a.activity_id for a in sched_mod.filter_activities_needing_weather([a_cached, a_new], db_path=db_path)] == ["wx_new"]
+
+            # Lock contention returns IN_PROGRESS
+            with sched_mod._SCHEDULER_LOCK:
+                sched_mod._last_focus_sync_ts = None
+                sched_mod._focus_sync_in_progress = False
+            cfg_key = EngineConfig(intervals_athlete_id="0", intervals_api_key="k", notification_webhook_url="https://ntfy.example/topic")
+            with sched_mod._SYNC_PUSH_LOCK:
+                res_busy = sched_mod.run_focus_delta_sync(cfg_key, now=datetime(2026, 11, 25, 10, 0), db_path=db_path)
+            assert res_busy["status"] == "IN_PROGRESS"
+
+            # Failed focus sync sets cooldown timestamp so immediate retry is THROTTLED
+            class _BoomClient:
+                def __init__(self, aid, key):
+                    pass
+                def fetch_multi_year(self, oldest, newest):
+                    raise RuntimeError("network down")
+
+            t0 = datetime(2026, 11, 25, 10, 0)
+            with patch.object(sched_mod, "IntervalsClient", _BoomClient):
+                with pytest.raises(RuntimeError, match="network down"):
+                    sched_mod.run_focus_delta_sync(cfg_key, min_interval_sec=300, now=t0, db_path=db_path)
+            res_throttled = sched_mod.run_focus_delta_sync(cfg_key, min_interval_sec=300, now=t0 + timedelta(seconds=30), db_path=db_path)
+            assert res_throttled["status"] == "THROTTLED"
+
+            # Biometric retry sends only 1 morning digest when workout signature is unchanged
+            class _OkMorningClient:
+                def __init__(self, aid, key):
+                    pass
+                def fetch_multi_year(self, oldest, newest):
+                    return [], [WellnessDay(day=today, state_tag="NORMAL")]
+                def fetch_run_pace_curves(self):
+                    return []
+                def fetch_run_hr_curves(self):
+                    return []
+                def push_daily_workout(self, *args, **kwargs):
+                    return {"action": "PUSHED"}
+
+            sent_digests = []
+            with patch.object(sched_mod, "IntervalsClient", _OkMorningClient), \
+                 patch.object(sched_mod, "send_morning_digest_webhook", lambda *a, **kw: sent_digests.append(a)):
+                sched_mod.run_morning_sync_and_push(cfg_key, now=datetime(2026, 11, 25, 5, 0))
+                sched_mod.run_morning_sync_and_push(cfg_key, now=datetime(2026, 11, 25, 5, 30))
+            assert len(sent_digests) == 1
+        finally:
+            db_mod.DB_PATH = orig_db
+            with sched_mod._SCHEDULER_LOCK:
+                sched_mod._last_focus_sync_ts = None
+                sched_mod._focus_sync_in_progress = False

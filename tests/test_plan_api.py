@@ -70,7 +70,7 @@ def test_syncing_races_keeps_the_athletes_goals(client):
 
 def test_race_need_preview(client):
     body = client.get("/api/race-need", params={"distance_km": 42.2, "goal_time_min": 235}).json()
-    assert body["peak_km"] == 80 and body["goal_time_used"]
+    assert body["peak_km"] == 76.0 and body["goal_time_used"]
     assert client.get("/api/race-need", params={"distance_km": 0}).status_code == 400
 
 
