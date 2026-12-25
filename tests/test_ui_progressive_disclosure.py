@@ -280,6 +280,7 @@ if pytest is not None:
 
             page.locator('.tab-btn[data-tab="lab"]').click()
             page.wait_for_selector("#phase3DiagnosticsContent .p3-diag-grid")
+            page.locator('.lab-rail-btn[data-lab-pane="calibration"]').click()
             assert page.locator("#calAutoAssessments").is_visible()
             tolerance = page.locator("#calRiskTolerance input")
             assert tolerance.count() == 5
@@ -310,6 +311,7 @@ if pytest is not None:
             page.locator('.info-tip-btn[data-term="risk_tolerance"]').first.click()
             assert pop.is_visible()
             page.keyboard.press("Escape")
+            page.locator('.lab-rail-btn[data-lab-pane="zones"]').click()
             page.locator('#phase3DiagnosticsCard .info-tip-btn[data-term="bottleneck_profile"]').first.click()
             assert pop.is_visible()
 

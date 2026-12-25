@@ -1,6 +1,5 @@
 import { state, localIsoDate, escHtml, showToast, withBusyButton, updateActivePreset, isTreadmillEnabled } from "./state.js";
 import { apiFetch } from "./api.js";
-import { renderStretchDiagram } from "./stretch_diagrams.js";
 
 const checkedStretchIds = new Set();
 const activeAltStretchIds = new Set();
@@ -235,41 +234,21 @@ function renderTimerCard() {
   const phaseTotal = Math.max(1, timer.phaseTotalSec || seg.totalSec);
   const fracRem = Math.min(1, Math.max(0, timer.remainingSec / phaseTotal));
   const pct = (1 - fracRem) * 100;
-  const ringR = 54;
-  const ringCirc = 2 * Math.PI * ringR;
-  const ringOffset = +(ringCirc * (1 - fracRem)).toFixed(1);
 
   el.style.display = "block";
   el.classList.toggle("is-fullscreen", timer.fullscreen);
   el.classList.toggle("is-transition", timer.inTransition);
   document.body.style.overflow = timer.fullscreen ? "hidden" : "";
 
-  const diagramHtml = renderStretchDiagram(seg.stretch.id, {
-    isAlt: disp.isAlt,
-    mirror: !!seg.mirror,
-    label: `${disp.name} (${seg.side})`,
-  });
-
   const voiceSupported = typeof window !== "undefined" && ("speechSynthesis" in window);
 
   el.innerHTML = `
     <div class="mobility-timer-layout">
-      <div class="stretch-diagram-frame mobility-hero-diagram">
-        ${diagramHtml}
-        <span class="stretch-diagram-side-tag">${escHtml(seg.side)}${seg.mirror ? " (Mirrored)" : ""}</span>
+      <div class="mobility-timer-clock-col" aria-label="Guided countdown timer">
+        <div class="mobility-clock">${fmtClock(timer.remainingSec)}</div>
+        <div class="breathing-cue">${timer.paused ? "PAUSED" : (timer.inTransition ? escHtml(timer.transitionLabel.toUpperCase()) : "INHALE &middot; EXHALE")}</div>
       </div>
-      <div class="breathing-ring-wrap${timer.paused ? " is-paused" : ""}" aria-label="Guided countdown timer with breathing halo">
-        <div class="breathing-halo"></div>
-        <svg class="mobility-ring-svg" viewBox="0 0 132 132" aria-hidden="true">
-          <circle class="mr-track" cx="66" cy="66" r="${ringR}"></circle>
-          <circle class="mr-fill" cx="66" cy="66" r="${ringR}" stroke-dasharray="${ringCirc.toFixed(1)}" stroke-dashoffset="${ringOffset}"></circle>
-        </svg>
-        <div class="mobility-ring-center">
-          <div class="mobility-clock">${fmtClock(timer.remainingSec)}</div>
-          <div class="breathing-cue">${timer.paused ? "PAUSED" : (timer.inTransition ? escHtml(timer.transitionLabel.toUpperCase()) : "INHALE · EXHALE")}</div>
-        </div>
-      </div>
-      <div style="flex:1 1 300px;min-width:0;">
+      <div style="flex:1 1 320px;min-width:0;">
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:5px;">
           <span class="badge green">Step ${timer.segIdx + 1} / ${timer.segments.length}</span>
           <span class="badge purple">${escHtml(seg.side)}</span>
@@ -277,9 +256,9 @@ function renderTimerCard() {
           ${timer.inTransition ? `<span class="badge amber">${escHtml(timer.transitionLabel)}</span>` : ""}
           ${disp.isAlt ? `<span class="badge amber">Alternative Active</span>` : ""}
         </div>
-        <h3 style="margin:2px 0 6px;font-size:1.2rem;">${escHtml(disp.name)}</h3>
+        <h3 style="margin:2px 0 6px;font-size:1.35rem;letter-spacing:-0.02em;">${escHtml(disp.name)}</h3>
         <div class="mobility-progress-track"><div class="mobility-progress-fill" style="width:${pct.toFixed(1)}%;"></div></div>
-        <p class="stretch-cue" style="margin-bottom:10px;">${escHtml(disp.cue)}</p>
+        <p class="stretch-cue" style="margin-bottom:12px;">${escHtml(disp.cue)}</p>
         <div class="mobility-actions">
           <button type="button" class="hero-cta" onclick="toggleMobilityTimerPause()">${timer.paused ? "Resume" : "Pause"}</button>
           <button type="button" class="secondary sm" onclick="stepMobilityTimer(-1)">Prev</button>
@@ -632,8 +611,7 @@ function renderLibraryPicker() {
         const name = isAlt ? it.alternative.name : it.name;
         return `
           <div class="mobility-lib-item">
-            <div class="stretch-diagram-frame">${renderStretchDiagram(it.id, { isAlt, label: name })}</div>
-            <div style="font-weight:700;color:var(--cream);font-size:0.84rem;line-height:1.25;">${escHtml(name)}</div>
+            <div style="font-weight:700;color:var(--cream);font-size:0.86rem;line-height:1.25;">${escHtml(name)}</div>
             <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
               <span class="badge green">${escHtml(it.target_area)}</span>
               <span class="badge blue mono">${escHtml(formatStretchDurationLabel(it))}</span>
@@ -721,7 +699,6 @@ export function renderMobility(plan) {
       isChecked ? "checked" : "",
       disp.isAlt ? "using-alt" : "",
     ].filter(Boolean).join(" ");
-    const diagramHtml = renderStretchDiagram(st.id, { isAlt: disp.isAlt, label: disp.name });
     const altHtml = st.alternative ? `
       <details class="stretch-alt-box">
         <summary class="stretch-alt-summary">
@@ -737,16 +714,12 @@ export function renderMobility(plan) {
     return `
       <div class="${cls}" data-stretch-idx="${idx}" data-stretch-id="${escHtml(st.id)}">
         <div>
-          <div class="stretch-diagram-frame">
-            ${diagramHtml}
-            <span class="stretch-diagram-side-tag">${st.bilateral ? "L / R" : "Hold"}</span>
-          </div>
           <div class="stretch-card-head">
             <label class="stretch-check-label">
               <input type="checkbox" data-stretch-check="${escHtml(st.id)}" ${isChecked ? "checked" : ""} onchange="toggleStretchCheck('${escHtml(st.id)}')" />
               <span>${idx + 1}. ${escHtml(disp.name)}</span>
             </label>
-            <span class="badge blue mono" style="white-space:nowrap;">${escHtml(formatStretchDurationLabel(st))}</span>
+            <span class="badge blue mono" style="white-space:nowrap;">${escHtml(formatStretchDurationLabel(st))} &middot; ${st.bilateral ? "L/R" : "HOLD"}</span>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin:7px 0 8px;">
             <span class="badge green">${escHtml(st.target_area)}</span>
@@ -925,7 +898,6 @@ export function renderStrengthPrehab(plan) {
     const numSets = parseSetCount(ex.prescription);
     const doneSet = strengthSetsDone.get(ex.id) || new Set();
     const allSetsDone = doneToday || (doneSet.size >= numSets);
-    const diagramHtml = renderStretchDiagram(ex.id, { label: ex.name });
     const pills = [];
     for (let s = 1; s <= numSets; s += 1) {
       const isDone = doneToday || doneSet.has(s);
@@ -936,13 +908,9 @@ export function renderStrengthPrehab(plan) {
     return `
       <div class="stretch-card ${allSetsDone ? "checked" : ""}" data-strength-id="${escHtml(ex.id)}">
         <div>
-          <div class="stretch-diagram-frame">
-            ${diagramHtml}
-            <span class="stretch-diagram-side-tag">Strength</span>
-          </div>
           <div class="stretch-card-head">
             <strong style="color:var(--cream);font-size:0.96rem;">${idx + 1}. ${escHtml(ex.name)}</strong>
-            <span class="badge purple mono" style="white-space:nowrap;">${escHtml(ex.prescription)}</span>
+            <span class="badge purple mono" style="white-space:nowrap;">${escHtml(ex.prescription)} &middot; STRENGTH</span>
           </div>
           <div style="margin:7px 0 6px;"><span class="badge green">${escHtml(ex.target_area)}</span></div>
           <div class="strength-sets-row" role="group" aria-label="Set tracker for ${escHtml(ex.name)}">

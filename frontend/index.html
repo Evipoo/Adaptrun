@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#1c2214" />
+  <meta name="theme-color" content="#0f1411" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="AdaptRun" />
@@ -22,28 +22,22 @@
 
     <nav class="tabs" aria-label="Primary Navigation">
       <button class="tab-btn active" data-tab="today">
-        <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
-        <span>Today</span>
+        <span>01 Today</span>
       </button>
       <button class="tab-btn" data-tab="calendar">
-        <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>
-        <span>Calendar</span>
+        <span>02 Calendar</span>
       </button>
       <button class="tab-btn" data-tab="plan">
-        <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/></svg>
-        <span>Plan &amp; Races</span>
+        <span>03 Plan</span>
       </button>
       <button class="tab-btn" data-tab="mobility">
-        <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="4.5" r="2"/><path d="M7 9.5l5 2 5-2M12 11.5V16l-4 5M12 16l4 5"/></svg>
-        <span>Stretches</span>
+        <span>04 Stretches</span>
       </button>
       <button class="tab-btn" data-tab="lab">
-        <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
-        <span>Lab</span>
+        <span>05 Lab</span>
       </button>
       <button class="tab-btn" data-tab="system">
-        <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-        <span>System</span>
+        <span>06 System</span>
       </button>
     </nav>
 
@@ -51,6 +45,7 @@
       <span id="phaseBadge" class="badge blue">Loading...</span>
       <span id="gapBadge" class="badge green" style="cursor:pointer;" onclick="switchTab('system')">0 Gaps</span>
       <span id="schedBadge" class="badge purple" style="cursor:pointer;" onclick="switchTab('system')" title="Click to open Settings & Logs">Auto-Sync</span>
+      <button type="button" class="topbar-sync-btn" data-action="quick-sync" title="Trigger immediate sync">SYNC ↻</button>
     </div>
   </header>
 
@@ -260,6 +255,7 @@
           <div id="weatherForecastStrip"></div>
         </div>
       </details>
+      <div id="calBlockWave" class="cal-wave-band cal-desktop-only"></div>
       <div id="calDayDetail" class="card cal-desktop-only" style="display:none;border-color:var(--accent);"></div>
 
       <div id="calendarBoard">
@@ -272,6 +268,41 @@
       <div id="planThrottleBanner" class="alert-banner" style="display:none;"></div>
       <div id="planWeekProgress"></div>
       <div id="dailyPlanRange" class="card dp-card" style="display:none;"></div>
+      <div class="plan-hero-84">
+        <div class="plan-hero-left">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+            <span class="kpi-label">Season: Phases &amp; Likely Weekly Volume</span>
+            <div class="preset-bar" style="margin:0;">
+              <button type="button" class="secondary sm" data-horizon="16" onclick="setHorizon(16)">16W</button>
+              <button type="button" class="secondary sm" data-horizon="26" onclick="setHorizon(26)">26W</button>
+              <button type="button" class="secondary sm active" data-horizon="52" onclick="setHorizon(52)">52W</button>
+              <button type="button" class="secondary sm" data-horizon="0" onclick="setHorizon(0)">Auto</button>
+            </div>
+          </div>
+          <div id="macroMetaLine" class="kpi-sub" style="margin-bottom:8px;"></div>
+          <div id="macroPhaseLegend" class="phase-legend"></div>
+          <div class="chart-wrap macro">
+            <div id="macroChartEmpty" class="skeleton skeleton-chart"></div>
+            <canvas id="macroChart" style="display:none;"></canvas>
+          </div>
+          <div id="planWeekReadout" class="plan-wk-readout">Click any week on the season chart to inspect target volume, vert, and focus.</div>
+        </div>
+        <div class="plan-hero-right" id="planRaceHero">
+          <div>
+            <div class="kpi-label">Next A-Race Target</div>
+            <div class="kpi-sub" style="margin-top:8px;">Add an A-Race below to project finish time, CTL build, and taper form.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="plan-ws-tabs" role="tablist" aria-label="Plan workspace quick jump">
+        <button type="button" class="plan-ws-tab" data-plan-drawer="planRacePacingDrawer">01 Strategy &amp; Splits</button>
+        <button type="button" class="plan-ws-tab" data-plan-drawer="planRaceTimesDrawer">02 Fitness &amp; Times</button>
+        <button type="button" class="plan-ws-tab" data-plan-drawer="planRaceManagerDrawer">03 Race Goals</button>
+        <button type="button" class="plan-ws-tab" data-plan-drawer="planConstraintsDrawer">04 Constraints</button>
+        <button type="button" class="plan-ws-tab" data-plan-drawer="planWeekInspectorDrawer">05 Week Inspector</button>
+      </div>
+
       <div class="card">
         <h3>
           <span>Next 7 Days Preview <span class="badge blue">Recalculated Every Morning</span></span>
@@ -279,24 +310,6 @@
         </h3>
         <div class="schedule-grid" id="scheduleGrid">
           <div class="empty-state"><strong>Loading 7-day preview...</strong>Fetching adapted workouts.</div>
-        </div>
-      </div>
-
-      <div class="card">
-        <h3>
-          <span>Season: Phases &amp; Likely Weekly Volume</span>
-          <div class="preset-bar" style="margin:0;">
-            <button type="button" class="secondary sm" data-horizon="16" onclick="setHorizon(16)">16W</button>
-            <button type="button" class="secondary sm" data-horizon="26" onclick="setHorizon(26)">26W</button>
-            <button type="button" class="secondary sm active" data-horizon="52" onclick="setHorizon(52)">52W</button>
-            <button type="button" class="secondary sm" data-horizon="0" onclick="setHorizon(0)">Auto (Fit All)</button>
-          </div>
-        </h3>
-        <div id="macroMetaLine" class="kpi-sub" style="margin-bottom:8px;"></div>
-        <div id="macroPhaseLegend" class="phase-legend"></div>
-        <div class="chart-wrap macro">
-          <div id="macroChartEmpty" class="skeleton skeleton-chart"></div>
-          <canvas id="macroChart" style="display:none;"></canvas>
         </div>
       </div>
 
@@ -438,293 +451,338 @@
 
     <!-- VIEW 5: PHYSIOLOGY, ZONES, SANDBOX & WALK-FORWARD BACKTESTER -->
     <section id="lab" class="tab-panel">
-      <div class="card">
-        <div id="lthrSummary"></div>
-        <div id="zoneProposalCard" style="display:none;"></div>
-        <div id="calibrationPromptBannerLab" style="display:none;"></div>
-        <div id="dynamicBaselinesBox" class="kpi-sub" style="margin-bottom:10px;"></div>
-        <div class="table-wrap"><table id="zonesTable"></table></div>
-        <div id="hrEvidenceDrawer" style="margin-top:10px;"></div>
-      </div>
+      <div class="lab-shell">
+        <aside class="lab-rail" aria-label="Lab instruments">
+          <div>
+            <div class="lab-rail-kicker">Instruments</div>
+            <button type="button" class="lab-rail-btn active" data-lab-pane="zones">01 Zones &amp; Diagnostics</button>
+            <button type="button" class="lab-rail-btn" data-lab-pane="efficiency">02 Efficiency &amp; Durability</button>
+            <button type="button" class="lab-rail-btn" data-lab-pane="calibration">03 Calibration &amp; Risk</button>
+            <button type="button" class="lab-rail-btn" data-lab-pane="sandbox">04 What-If Sandbox</button>
+            <button type="button" class="lab-rail-btn" data-lab-pane="backtest">05 Backtester (CV)</button>
+          </div>
+          <div id="labRailBaselines" class="lab-rail-baselines">
+            <div class="kpi-label">Live Baselines</div>
+            <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">LT1 / LT2</span><strong>—</strong></div>
+            <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">EF 90D</span><strong>—</strong></div>
+            <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">RISK</span><strong>NORMAL</strong></div>
+          </div>
+        </aside>
 
-      <div class="card">
-        <h3>
-          <span>Aerobic Efficiency (90d Zone-2 EF <button type="button" class="info-tip-btn" data-term="ef" aria-label="Explain Aerobic Efficiency (EF)" aria-expanded="false">i</button>)</span>
-          <span id="efTrendBadge" class="badge blue">Loading...</span>
-        </h3>
-        <div id="efTrendSummary" class="kpi-sub" style="margin-bottom:10px;">Evaluating early vs recent 45-day Zone-2 Efficiency Factor...</div>
-        <div class="chart-wrap ef">
-          <div id="efChartEmpty" class="empty-state"><strong>No Zone-2 Efficiency Factor samples yet</strong>Sync steady Zone-2 running data to chart aerobic efficiency over time.</div>
-          <canvas id="efChart" style="display:none;"></canvas>
-        </div>
-      </div>
+        <div class="lab-canvas">
+          <div class="lab-pane active" data-lab-panel="zones">
+            <div class="card">
+              <div id="lthrSummary"></div>
+              <div id="zoneProposalCard" style="display:none;"></div>
+              <div id="calibrationPromptBannerLab" style="display:none;"></div>
+              <div id="dynamicBaselinesBox" class="kpi-sub" style="margin-bottom:10px;"></div>
+              <div class="table-wrap"><table id="zonesTable"></table></div>
+              <div id="hrEvidenceDrawer" style="margin-top:10px;"></div>
+            </div>
+            <div class="card" id="phase3DiagnosticsCard">
+              <h3>Performance Bottleneck &amp; Assessments <span class="badge blue">v<sub>m</sub> / E<sub>l</sub> &bull; D' Sizing</span></h3>
+              <div id="phase3DiagnosticsContent"><div class="kpi-sub">Loading bottleneck &amp; assessment diagnostics...</div></div>
+            </div>
+          </div>
 
-      <div class="card" id="phase3DiagnosticsCard" style="margin-bottom:14px;">
-        <h3>Performance Bottleneck &amp; Assessments <span class="badge blue">v<sub>m</sub> / E<sub>l</sub> &bull; D' Sizing</span></h3>
-        <div id="phase3DiagnosticsContent"><div class="kpi-sub">Loading bottleneck &amp; assessment diagnostics...</div></div>
-      </div>
-
-      <div class="grid-2">
-        <div class="card">
-          <h3>Long-Run Durability Log <span class="badge blue">Last 15 Steady Runs (&ge;45m)</span></h3>
-          <div class="table-wrap"><table id="durabilityLogTable"></table></div>
-        </div>
-        <div class="card">
-          <h3>Niggle &amp; Injury Pattern Detector <span class="badge amber">Volume / Downhill / Shoe Links</span></h3>
-          <div id="nigglePatternsContent" class="empty-state"><strong>No niggle or injury patterns logged</strong>Log post-run niggle notes or injury flags on Today to detect recurring triggers.</div>
-        </div>
-      </div>
-
-      <div class="grid-2">
-        <div class="card">
-          <h3>Physiology &amp; Load Calibration</h3>
-
-          <div class="cal-group">
-            <div class="cal-group-title">Heart Rate &amp; Zones</div>
-            <div class="slider-row"><span>Max HR (bpm)</span><input id="calMaxHr" type="range" min="155" max="215" step="1" value="190"><strong id="calMaxHrVal">190</strong></div>
-            <div class="form-row" style="margin-bottom:4px;">
-              <div class="form-group"><label>LT1 <button type="button" class="info-tip-btn" data-term="lt1" aria-label="Explain Aerobic Threshold (LT1)" aria-expanded="false">i</button> Override (0 = Auto)</label><input id="calLt1Override" type="number" min="0" max="215" step="1" value="0" style="width:115px"/></div>
-              <div class="form-group"><label>LTHR (LT2) <button type="button" class="info-tip-btn" data-term="lt2" aria-label="Explain Lactate Threshold (LT2 / LTHR)" aria-expanded="false">i</button> Override (0 = Auto)</label><input id="calLthrOverride" type="number" min="0" max="215" step="1" value="0" style="width:125px"/></div>
-              <div class="form-group" style="flex:1;"><label>HR Zone Model</label>
-                <select id="calHrZoneModel">
-                  <option value="EMPIRICAL_LT1_LT2">Empirical LT1 + LT2 (Personal Data)</option>
-                  <option value="FRIEL_LTHR">Joe Friel (% LTHR)</option>
-                  <option value="KARVONEN_HRR">Karvonen (% HR Reserve)</option>
-                  <option value="PCT_MAX_HR">% Max HR (Standard 5-Zone)</option>
-                </select>
+          <div class="lab-pane" data-lab-panel="efficiency">
+            <div class="card">
+              <h3>
+                <span>Aerobic Efficiency (90d Zone-2 EF <button type="button" class="info-tip-btn" data-term="ef" aria-label="Explain Aerobic Efficiency (EF)" aria-expanded="false">i</button>)</span>
+                <span id="efTrendBadge" class="badge blue">Loading...</span>
+              </h3>
+              <div id="efTrendSummary" class="kpi-sub" style="margin-bottom:10px;">Evaluating early vs recent 45-day Zone-2 Efficiency Factor...</div>
+              <div class="chart-wrap ef">
+                <div id="efChartEmpty" class="empty-state"><strong>No Zone-2 Efficiency Factor samples yet</strong>Sync steady Zone-2 running data to chart aerobic efficiency over time.</div>
+                <canvas id="efChart" style="display:none;"></canvas>
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="card">
+                <h3>Long-Run Durability Log <span class="badge blue">Last 15 Steady Runs (&ge;45m)</span></h3>
+                <div class="table-wrap"><table id="durabilityLogTable"></table></div>
+              </div>
+              <div class="card">
+                <h3>Niggle &amp; Injury Pattern Detector <span class="badge amber">Volume / Downhill / Shoe Links</span></h3>
+                <div id="nigglePatternsContent" class="empty-state"><strong>No niggle or injury patterns logged</strong>Log post-run niggle notes or injury flags on Today to detect recurring triggers.</div>
               </div>
             </div>
           </div>
 
-          <div class="cal-group">
-            <div class="cal-group-title bp-title">Risk &amp; Progression <span id="calSaveState" class="badge green">Saved</span></div>
-            <div class="bp-field" role="radiogroup" aria-labelledby="calRiskToleranceLabel">
-              <div class="bp-head"><span><span id="calRiskToleranceLabel">Risk tolerance</span> <button type="button" class="info-tip-btn" data-term="risk_tolerance" aria-label="Explain Risk Tolerance" aria-expanded="false">i</button></span></div>
-              <div id="calRiskTolerance" class="bp-segments">
-                <label><input type="radio" name="calRiskTolerance" value="VERY_LOW"><span>Very low</span></label>
-                <label><input type="radio" name="calRiskTolerance" value="LOW"><span>Low</span></label>
-                <label><input type="radio" name="calRiskTolerance" value="NORMAL" checked><span>Normal</span></label>
-                <label><input type="radio" name="calRiskTolerance" value="HIGH"><span>High</span></label>
-                <label><input type="radio" name="calRiskTolerance" value="VERY_HIGH"><span>Very high</span></label>
+          <div class="lab-pane" data-lab-panel="calibration">
+            <div class="card">
+              <h3>Physiology &amp; Load Calibration</h3>
+
+              <div class="cal-group">
+                <div class="cal-group-title">Heart Rate &amp; Zones</div>
+                <div class="slider-row"><span>Max HR (bpm)</span><input id="calMaxHr" type="range" min="155" max="215" step="1" value="190"><strong id="calMaxHrVal">190</strong></div>
+                <div class="form-row" style="margin-bottom:4px;">
+                  <div class="form-group"><label>LT1 <button type="button" class="info-tip-btn" data-term="lt1" aria-label="Explain Aerobic Threshold (LT1)" aria-expanded="false">i</button> Override (0 = Auto)</label><input id="calLt1Override" type="number" min="0" max="215" step="1" value="0" style="width:115px"/></div>
+                  <div class="form-group"><label>LTHR (LT2) <button type="button" class="info-tip-btn" data-term="lt2" aria-label="Explain Lactate Threshold (LT2 / LTHR)" aria-expanded="false">i</button> Override (0 = Auto)</label><input id="calLthrOverride" type="number" min="0" max="215" step="1" value="0" style="width:125px"/></div>
+                  <div class="form-group" style="flex:1;"><label>HR Zone Model</label>
+                    <select id="calHrZoneModel">
+                      <option value="EMPIRICAL_LT1_LT2">Empirical LT1 + LT2 (Personal Data)</option>
+                      <option value="FRIEL_LTHR">Joe Friel (% LTHR)</option>
+                      <option value="KARVONEN_HRR">Karvonen (% HR Reserve)</option>
+                      <option value="PCT_MAX_HR">% Max HR (Standard 5-Zone)</option>
+                    </select>
+                  </div>
+                </div>
               </div>
-              <div id="calRiskToleranceHint" class="cal-field-hint"></div>
+
+              <div class="cal-group">
+                <div class="cal-group-title bp-title">Risk &amp; Progression <span id="calSaveState" class="badge green">Saved</span></div>
+                <div class="bp-field" role="radiogroup" aria-labelledby="calRiskToleranceLabel">
+                  <div class="bp-head"><span><span id="calRiskToleranceLabel">Risk tolerance</span> <button type="button" class="info-tip-btn" data-term="risk_tolerance" aria-label="Explain Risk Tolerance" aria-expanded="false">i</button></span></div>
+                  <div id="calRiskTolerance" class="bp-segments">
+                    <label><input type="radio" name="calRiskTolerance" value="VERY_LOW"><span>Very low</span></label>
+                    <label><input type="radio" name="calRiskTolerance" value="LOW"><span>Low</span></label>
+                    <label><input type="radio" name="calRiskTolerance" value="NORMAL" checked><span>Normal</span></label>
+                    <label><input type="radio" name="calRiskTolerance" value="HIGH"><span>High</span></label>
+                    <label><input type="radio" name="calRiskTolerance" value="VERY_HIGH"><span>Very high</span></label>
+                  </div>
+                  <div id="calRiskToleranceHint" class="cal-field-hint"></div>
+                </div>
+                <div id="planPreview" class="bp-preview" aria-live="polite"><div class="cal-field-hint">Loading plan preview...</div></div>
+              </div>
+
+              <div class="cal-group">
+                <div class="cal-group-title">Daily Readiness</div>
+                <div class="slider-row"><span>Min Sleep (h)</span><input id="calSleepMin" type="range" min="4.5" max="7.5" step="0.5" value="5.5"><strong id="calSleepMinVal">5.5h</strong></div>
+                <div class="cal-field-hint">Sleeping below this raises injury risk and downgrades hard or long sessions to easy.</div>
+                <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:0.84rem;cursor:pointer;">
+                  <input id="calAutoAssessments" type="checkbox" checked />
+                  <span>Auto-schedule stale 6m MAS &amp; 3.2k CS assessments (&gt;45d, GREEN only) <button type="button" class="info-tip-btn" data-term="assessment_freshness" aria-label="Explain Assessment Freshness" aria-expanded="false">i</button></span>
+                </label>
+              </div>
+
+              <details class="cal-advanced">
+                <summary>Advanced Load Model (EWMA Windows &amp; ACWR Floors <button type="button" class="info-tip-btn" data-term="acwr_floor" aria-label="Explain ACWR Floor" aria-expanded="false">i</button>)</summary>
+                <div class="cal-advanced-body">
+                  <div class="slider-row"><span>Fitness Window (&tau;1)</span><input id="calTau1" type="range" min="20" max="60" step="1" value="42"><strong id="calTau1Val">42d</strong></div>
+                  <div class="cal-field-hint">How slowly long-term fitness (CTL) builds and decays (standard: 42d).</div>
+                  <div class="slider-row"><span>Fatigue Window (&tau;2)</span><input id="calTau2" type="range" min="3" max="15" step="1" value="7"><strong id="calTau2Val">7d</strong></div>
+                  <div class="cal-field-hint">How quickly short-term fatigue (ATL) spikes and clears (standard: 7d).</div>
+                  <div class="slider-row"><span>Min Cardio Baseline</span><input id="calSysFloor" type="range" min="10" max="35" step="1" value="20"><strong id="calSysFloorVal">20</strong></div>
+                  <div class="cal-field-hint">Systemic ACWR floor: prevents false cardio overload alerts when CTL is very low (turns off once CTL exceeds floor).</div>
+                  <div class="slider-row"><span>Min Impact Baseline</span><input id="calMechFloor" type="range" min="10" max="35" step="1" value="18"><strong id="calMechFloorVal">18</strong></div>
+                  <div class="cal-field-hint">Mechanical ACWR floor: prevents false leg-overload alerts during low-mileage or comeback weeks.</div>
+                </div>
+              </details>
+
+              <div class="bp-actions"><button type="button" onclick="saveCalibration()">Save &amp; Recalculate</button><button type="button" id="buildUndoBtn" class="secondary" disabled>Undo Risk Change</button></div>
+              <div id="calStatus" class="kpi-sub" style="margin-top:8px;">Changes immediately recalculate CTL, ATL, ACWR, and training zones.</div>
+              <div id="calSuggestionsBox" class="cal-suggestions-box"></div>
             </div>
-            <div id="planPreview" class="bp-preview" aria-live="polite"><div class="cal-field-hint">Loading plan preview...</div></div>
           </div>
 
-          <div class="cal-group">
-            <div class="cal-group-title">Daily Readiness</div>
-            <div class="slider-row"><span>Min Sleep (h)</span><input id="calSleepMin" type="range" min="4.5" max="7.5" step="0.5" value="5.5"><strong id="calSleepMinVal">5.5h</strong></div>
-            <div class="cal-field-hint">Sleeping below this raises injury risk and downgrades hard or long sessions to easy.</div>
-            <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:0.84rem;cursor:pointer;">
-              <input id="calAutoAssessments" type="checkbox" checked />
-              <span>Auto-schedule stale 6m MAS &amp; 3.2k CS assessments (&gt;45d, GREEN only) <button type="button" class="info-tip-btn" data-term="assessment_freshness" aria-label="Explain Assessment Freshness" aria-expanded="false">i</button></span>
-            </label>
-          </div>
-
-          <details class="cal-advanced">
-            <summary>Advanced Load Model (EWMA Windows &amp; ACWR Floors <button type="button" class="info-tip-btn" data-term="acwr_floor" aria-label="Explain ACWR Floor" aria-expanded="false">i</button>)</summary>
-            <div class="cal-advanced-body">
-              <div class="slider-row"><span>Fitness Window (&tau;1)</span><input id="calTau1" type="range" min="20" max="60" step="1" value="42"><strong id="calTau1Val">42d</strong></div>
-              <div class="cal-field-hint">How slowly long-term fitness (CTL) builds and decays (standard: 42d).</div>
-              <div class="slider-row"><span>Fatigue Window (&tau;2)</span><input id="calTau2" type="range" min="3" max="15" step="1" value="7"><strong id="calTau2Val">7d</strong></div>
-              <div class="cal-field-hint">How quickly short-term fatigue (ATL) spikes and clears (standard: 7d).</div>
-              <div class="slider-row"><span>Min Cardio Baseline</span><input id="calSysFloor" type="range" min="10" max="35" step="1" value="20"><strong id="calSysFloorVal">20</strong></div>
-              <div class="cal-field-hint">Systemic ACWR floor: prevents false cardio overload alerts when CTL is very low (turns off once CTL exceeds floor).</div>
-              <div class="slider-row"><span>Min Impact Baseline</span><input id="calMechFloor" type="range" min="10" max="35" step="1" value="18"><strong id="calMechFloorVal">18</strong></div>
-              <div class="cal-field-hint">Mechanical ACWR floor: prevents false leg-overload alerts during low-mileage or comeback weeks.</div>
+          <div class="lab-pane" data-lab-panel="sandbox">
+            <div class="card">
+              <h3>What-If Biometric, Load &amp; Heat Sandbox <span class="badge purple">Interactive</span></h3>
+              <div class="preset-bar">
+                <button type="button" class="secondary sm" onclick="applyPreset('normal')">Reset to Actual</button>
+                <button type="button" class="secondary sm" onclick="applyPreset('hrv_crash')">HRV Crash</button>
+                <button type="button" class="secondary sm" onclick="applyPreset('overload')">ACWR Overload</button>
+                <button type="button" class="secondary sm" onclick="applyPreset('sleep_debt')">Sleep Debt</button>
+                <button type="button" class="secondary sm" onclick="applyPreset('decoupling')">Pa:Hr Drift</button>
+              </div>
+              <div class="slider-row"><span>HRV Z-Score <button type="button" class="info-tip-btn" data-term="hrv_z" aria-label="Explain HRV Z-Score" aria-expanded="false">i</button></span><input id="simHrvZ" type="range" min="-2.8" max="2.0" step="0.1" value="0.0"><strong id="simHrvZVal">0.0</strong></div>
+              <div class="slider-row"><span>7d ln(HRV) CV% <button type="button" class="info-tip-btn" data-term="hrv_cv" aria-label="Explain HRV CV%" aria-expanded="false">i</button></span><input id="simHrvCv" type="range" min="0.5" max="12" step="0.5" value="3.0"><strong id="simHrvCvVal">3.0%</strong></div>
+              <div class="slider-row"><span>RHR Z-Score <button type="button" class="info-tip-btn" data-term="rhr_z" aria-label="Explain RHR Z-Score" aria-expanded="false">i</button></span><input id="simRhrZ" type="range" min="-2.0" max="3.0" step="0.1" value="0.0"><strong id="simRhrZVal">0.0</strong></div>
+              <div class="slider-row"><span>Sleep (hours)</span><input id="simSleep" type="range" min="3.5" max="10.0" step="0.5" value="7.5"><strong id="simSleepVal">7.5h</strong></div>
+              <div class="slider-row"><span>Systemic ACWR <button type="button" class="info-tip-btn" data-term="sys_acwr" aria-label="Explain Cardio Load Ratio (ACWR)" aria-expanded="false">i</button></span><input id="simSysAcwr" type="range" min="0.5" max="1.9" step="0.05" value="1.05"><strong id="simSysAcwrVal">1.05</strong></div>
+              <div class="slider-row"><span>Mech ACWR <button type="button" class="info-tip-btn" data-term="mech_acwr" aria-label="Explain Leg Impact Ratio (Mech ACWR)" aria-expanded="false">i</button></span><input id="simMechAcwr" type="range" min="0.5" max="1.9" step="0.05" value="1.02"><strong id="simMechAcwrVal">1.02</strong></div>
+              <div class="slider-row"><span>Single-Session Spike</span><input id="simSpikeRatio" type="range" min="0.8" max="2.2" step="0.05" value="1.0"><strong id="simSpikeRatioVal">1.00x</strong></div>
+              <div class="slider-row"><span>Foster Monotony (7d) <button type="button" class="info-tip-btn" data-term="monotony" aria-label="Explain Monotony / Strain" aria-expanded="false">i</button></span><input id="simMonotony" type="range" min="0.5" max="3.0" step="0.1" value="1.2"><strong id="simMonotonyVal">1.2</strong></div>
+              <div class="slider-row"><span>Steady Pa:Hr % <button type="button" class="info-tip-btn" data-term="pahr" aria-label="Explain Cardiac Drift (Pa:Hr)" aria-expanded="false">i</button></span><input id="simPaHr" type="range" min="0" max="10" step="0.5" value="3.0"><strong id="simPaHrVal">3.0%</strong></div>
+              <div class="slider-row"><span>Simulated CTL <button type="button" class="info-tip-btn" data-term="ctl" aria-label="Explain Fitness (CTL)" aria-expanded="false">i</button></span><input id="simCtl" type="range" min="20" max="95" step="5" value="50"><strong id="simCtlVal">50</strong></div>
+              <div class="slider-row"><span>Temp (&deg;C)</span><input id="simTempC" type="range" min="5" max="40" step="1" value="18"><strong id="simTempCVal">18&deg;C</strong></div>
+              <div class="slider-row"><span>Dew Point (&deg;C)</span><input id="simDewC" type="range" min="0" max="26" step="1" value="10"><strong id="simDewCVal">10&deg;C</strong></div>
+              <div class="form-row" style="margin-top:8px;margin-bottom:0;">
+                <div class="form-group"><label>Phase</label><select id="simPhase"><option value="General Base">Base</option><option value="Build" selected>Build</option><option value="Peak / Specific">Peak</option><option value="Taper">Taper</option></select></div>
+                <div class="form-group"><label>Race Dist (km)</label><select id="simRaceDist"><option value="10">10 km</option><option value="21.1" selected>21.1 km</option><option value="42.2">42.2 km</option><option value="50">50 km Ultra</option><option value="56">56 km (Two Oceans)</option><option value="89">89 km (Comrades)</option></select></div>
+                <label style="font-size:0.82rem;padding-bottom:8px;"><input id="simStrengthYest" type="checkbox" /> Heavy Strength Yesterday</label>
+              </div>
+              <div id="simAdaptationCard" style="margin-top:12px;"></div>
             </div>
-          </details>
-
-          <div class="bp-actions"><button type="button" onclick="saveCalibration()">Save &amp; Recalculate</button><button type="button" id="buildUndoBtn" class="secondary" disabled>Undo Risk Change</button></div>
-          <div id="calStatus" class="kpi-sub" style="margin-top:8px;">Changes immediately recalculate CTL, ATL, ACWR, and training zones.</div>
-          <div id="calSuggestionsBox" class="cal-suggestions-box"></div>
-        </div>
-
-        <div class="card">
-          <h3>What-If Biometric, Load &amp; Heat Sandbox <span class="badge purple">Interactive</span></h3>
-          <div class="preset-bar">
-            <button type="button" class="secondary sm" onclick="applyPreset('normal')">Reset to Actual</button>
-            <button type="button" class="secondary sm" onclick="applyPreset('hrv_crash')">HRV Crash</button>
-            <button type="button" class="secondary sm" onclick="applyPreset('overload')">ACWR Overload</button>
-            <button type="button" class="secondary sm" onclick="applyPreset('sleep_debt')">Sleep Debt</button>
-            <button type="button" class="secondary sm" onclick="applyPreset('decoupling')">Pa:Hr Drift</button>
           </div>
-          <div class="slider-row"><span>HRV Z-Score <button type="button" class="info-tip-btn" data-term="hrv_z" aria-label="Explain HRV Z-Score" aria-expanded="false">i</button></span><input id="simHrvZ" type="range" min="-2.8" max="2.0" step="0.1" value="0.0"><strong id="simHrvZVal">0.0</strong></div>
-          <div class="slider-row"><span>7d ln(HRV) CV% <button type="button" class="info-tip-btn" data-term="hrv_cv" aria-label="Explain HRV CV%" aria-expanded="false">i</button></span><input id="simHrvCv" type="range" min="0.5" max="12" step="0.5" value="3.0"><strong id="simHrvCvVal">3.0%</strong></div>
-          <div class="slider-row"><span>RHR Z-Score <button type="button" class="info-tip-btn" data-term="rhr_z" aria-label="Explain RHR Z-Score" aria-expanded="false">i</button></span><input id="simRhrZ" type="range" min="-2.0" max="3.0" step="0.1" value="0.0"><strong id="simRhrZVal">0.0</strong></div>
-          <div class="slider-row"><span>Sleep (hours)</span><input id="simSleep" type="range" min="3.5" max="10.0" step="0.5" value="7.5"><strong id="simSleepVal">7.5h</strong></div>
-          <div class="slider-row"><span>Systemic ACWR <button type="button" class="info-tip-btn" data-term="sys_acwr" aria-label="Explain Cardio Load Ratio (ACWR)" aria-expanded="false">i</button></span><input id="simSysAcwr" type="range" min="0.5" max="1.9" step="0.05" value="1.05"><strong id="simSysAcwrVal">1.05</strong></div>
-          <div class="slider-row"><span>Mech ACWR <button type="button" class="info-tip-btn" data-term="mech_acwr" aria-label="Explain Leg Impact Ratio (Mech ACWR)" aria-expanded="false">i</button></span><input id="simMechAcwr" type="range" min="0.5" max="1.9" step="0.05" value="1.02"><strong id="simMechAcwrVal">1.02</strong></div>
-          <div class="slider-row"><span>Single-Session Spike</span><input id="simSpikeRatio" type="range" min="0.8" max="2.2" step="0.05" value="1.0"><strong id="simSpikeRatioVal">1.00x</strong></div>
-          <div class="slider-row"><span>Foster Monotony (7d) <button type="button" class="info-tip-btn" data-term="monotony" aria-label="Explain Monotony / Strain" aria-expanded="false">i</button></span><input id="simMonotony" type="range" min="0.5" max="3.0" step="0.1" value="1.2"><strong id="simMonotonyVal">1.2</strong></div>
-          <div class="slider-row"><span>Steady Pa:Hr % <button type="button" class="info-tip-btn" data-term="pahr" aria-label="Explain Cardiac Drift (Pa:Hr)" aria-expanded="false">i</button></span><input id="simPaHr" type="range" min="0" max="10" step="0.5" value="3.0"><strong id="simPaHrVal">3.0%</strong></div>
-          <div class="slider-row"><span>Simulated CTL <button type="button" class="info-tip-btn" data-term="ctl" aria-label="Explain Fitness (CTL)" aria-expanded="false">i</button></span><input id="simCtl" type="range" min="20" max="95" step="5" value="50"><strong id="simCtlVal">50</strong></div>
-          <div class="slider-row"><span>Temp (&deg;C)</span><input id="simTempC" type="range" min="5" max="40" step="1" value="18"><strong id="simTempCVal">18&deg;C</strong></div>
-          <div class="slider-row"><span>Dew Point (&deg;C)</span><input id="simDewC" type="range" min="0" max="26" step="1" value="10"><strong id="simDewCVal">10&deg;C</strong></div>
-          <div class="form-row" style="margin-top:8px;margin-bottom:0;">
-            <div class="form-group"><label>Phase</label><select id="simPhase"><option value="General Base">Base</option><option value="Build" selected>Build</option><option value="Peak / Specific">Peak</option><option value="Taper">Taper</option></select></div>
-            <div class="form-group"><label>Race Dist (km)</label><select id="simRaceDist"><option value="10">10 km</option><option value="21.1" selected>21.1 km</option><option value="42.2">42.2 km</option><option value="50">50 km Ultra</option><option value="56">56 km (Two Oceans)</option><option value="89">89 km (Comrades)</option></select></div>
-            <label style="font-size:0.82rem;padding-bottom:8px;"><input id="simStrengthYest" type="checkbox" /> Heavy Strength Yesterday</label>
-          </div>
-          <div id="simAdaptationCard" style="margin-top:12px;"></div>
-        </div>
-      </div>
 
-      <div class="card">
-        <h3>Walk-Forward Historical Backtester (Probabilistic 7d Risk CV)</h3>
-        <div class="form-row">
-          <div class="form-group"><label>Risk Tolerance</label>
-            <select id="btRiskTolerance">
-              <option value="VERY_LOW">Very Low</option>
-              <option value="LOW">Low</option>
-              <option value="NORMAL" selected>Normal</option>
-              <option value="HIGH">High</option>
-              <option value="VERY_HIGH">Very High</option>
-            </select>
+          <div class="lab-pane" data-lab-panel="backtest">
+            <div class="card">
+              <h3>Walk-Forward Historical Backtester (Probabilistic 7d Risk CV)</h3>
+              <div class="form-row">
+                <div class="form-group"><label>Risk Tolerance</label>
+                  <select id="btRiskTolerance">
+                    <option value="VERY_LOW">Very Low</option>
+                    <option value="LOW">Low</option>
+                    <option value="NORMAL" selected>Normal</option>
+                    <option value="HIGH">High</option>
+                    <option value="VERY_HIGH">Very High</option>
+                  </select>
+                </div>
+                <div class="form-group"><label>HRV Z-Score</label><input id="btHrvZ" type="number" step="0.05" value="-0.75" style="width:85px"/></div>
+                <div class="form-group"><label>ln(HRV) CV%</label><input id="btHrvCv" type="number" step="0.5" value="6" style="width:85px"/></div>
+                <div class="form-group"><label>RHR Z-Score</label><input id="btRhrZ" type="number" step="0.1" value="1.0" style="width:85px"/></div>
+                <div class="form-group"><label>ACWR Caution</label><input id="btAcwr" type="number" step="0.05" value="1.35" style="width:85px"/></div>
+                <div class="form-group"><label>Lead Window (d)</label><input id="btLead" type="number" step="1" value="3" style="width:85px"/></div>
+                <div class="form-group"><label>Train Fold (d)</label><input id="btTrainDays" type="number" step="30" value="180" style="width:85px"/></div>
+                <div class="form-group"><label>Test Fold (d)</label><input id="btTestDays" type="number" step="30" value="90" style="width:85px"/></div>
+                <button type="button" id="runBacktestBtn">Run Walk-Forward CV</button>
+              </div>
+              <div id="backtestResults" class="empty-state"><strong>Ready to Backtest</strong>Click "Run Walk-Forward CV" to evaluate the probabilistic injury-risk model (ROC-AUC, Brier score, F1/FPR) across all 5 risk tolerance levels out-of-sample.</div>
+            </div>
           </div>
-          <div class="form-group"><label>HRV Z-Score</label><input id="btHrvZ" type="number" step="0.05" value="-0.75" style="width:85px"/></div>
-          <div class="form-group"><label>ln(HRV) CV%</label><input id="btHrvCv" type="number" step="0.5" value="6" style="width:85px"/></div>
-          <div class="form-group"><label>RHR Z-Score</label><input id="btRhrZ" type="number" step="0.1" value="1.0" style="width:85px"/></div>
-          <div class="form-group"><label>ACWR Caution</label><input id="btAcwr" type="number" step="0.05" value="1.35" style="width:85px"/></div>
-          <div class="form-group"><label>Lead Window (d)</label><input id="btLead" type="number" step="1" value="3" style="width:85px"/></div>
-          <div class="form-group"><label>Train Fold (d)</label><input id="btTrainDays" type="number" step="30" value="180" style="width:85px"/></div>
-          <div class="form-group"><label>Test Fold (d)</label><input id="btTestDays" type="number" step="30" value="90" style="width:85px"/></div>
-          <button type="button" id="runBacktestBtn">Run Walk-Forward CV</button>
         </div>
-        <div id="backtestResults" class="empty-state"><strong>Ready to Backtest</strong>Click "Run Walk-Forward CV" to evaluate the probabilistic injury-risk model (ROC-AUC, Brier score, F1/FPR) across all 5 risk tolerance levels out-of-sample.</div>
       </div>
     </section>
 
-    <!-- VIEW 4: SYNC, DATA SANITIZER, COMPLIANCE & SYSTEM LOGS -->
+    <!-- VIEW 6: SYNC, SETTINGS, BACKUPS & AUDIT DRAWERS (LAYOUT C) -->
     <section id="system" class="tab-panel">
-      <div class="grid-2">
-        <div class="card">
-          <h3>Intervals.icu Multi-Year API Sync</h3>
-          <div id="syncCredsSummary" class="kpi-sub" style="margin-bottom:10px;">Connected Athlete: Not configured (enter credentials in Settings below)</div>
-          <div class="form-row">
-            <div class="form-group"><label>Lookback</label>
-              <select id="icuDays"><option value="90">90 Days</option><option value="365" selected>1 Year</option><option value="730">2 Years</option><option value="1825">5 Years</option></select>
-            </div>
-            <label style="font-size:0.82rem;padding-bottom:8px;"><input id="icuReplaceSeed" type="checkbox" /> Replace existing data (pre-wipe backup taken)</label>
-            <button type="button" class="secondary" onclick="testIntervals()">Test Connection</button>
-            <button type="button" onclick="syncIntervals()">Sync Now</button>
-          </div>
-          <div id="syncStatus" class="kpi-sub">Uses credentials saved in Intervals.icu &amp; Weather Settings below.</div>
-        </div>
-
-        <div class="card">
-          <h3>Offline CSV Importers &amp; Gap Patcher</h3>
-          <div id="gapsContainer" style="margin-bottom:10px;"></div>
-          <div class="form-row" style="margin-bottom:10px;">
-            <input type="file" id="patchFile" accept=".csv" />
-            <button type="button" class="secondary sm" onclick="uploadPatchCsv()">Upload Wellness Patch CSV</button>
-            <a class="btn secondary sm" href="/api/templates/wellness-patch.csv" download="wellness-patch.csv">Template</a>
-          </div>
-          <div class="form-row" style="margin:0;">
-            <input type="file" id="actFile" accept=".csv" />
-            <button type="button" class="secondary sm" onclick="uploadActivitiesCsv()">Upload Activities CSV</button>
-            <a class="btn secondary sm" href="/api/templates/activities.csv" download="activities.csv">Template</a>
-          </div>
-          <div id="csvStatus" class="kpi-sub" style="margin-top:8px;">Supports Garmin Connect, Intervals.icu, and AdaptRun CSV exports. Re-importing is deduplicated automatically.</div>
-        </div>
-      </div>
-
-      <div class="grid-2">
-        <div class="card">
-          <h3>Intervals.icu &amp; Weather Settings <span class="badge green">Persisted in SQLite</span></h3>
-
-          <div class="cal-group">
-            <div class="cal-group-title">Intervals.icu Connection &amp; Auto-Sync</div>
-            <div class="settings-grid-2">
-              <div class="form-group"><label>Intervals.icu Athlete ID</label><input id="sysAthleteId" placeholder="0 or i12345" /></div>
-              <div class="form-group"><label>Intervals.icu API Key</label><input id="sysApiKey" type="password" placeholder="Enter new API key (leave blank to keep saved)" /></div>
-            </div>
-            <div class="settings-grid-3" style="margin-top:8px;">
-              <div class="form-group"><label>Auto-Sync Hour (0-23)</label><input id="sysSyncHour" type="number" min="0" max="23" value="5" /></div>
-              <div class="form-group"><label>Watch Push Horizon</label>
-                <select id="sysPushHorizon"><option value="1">1 Day (Today)</option><option value="3">3 Days</option><option value="7">7 Days</option></select>
+      <div class="sys-ops-desk">
+        <div class="sys-ops-left">
+          <div class="card">
+            <h3>Intervals.icu Multi-Year API Sync</h3>
+            <div id="syncCredsSummary" class="kpi-sub" style="margin-bottom:10px;">Connected Athlete: Not configured (enter credentials in Settings)</div>
+            <div class="form-row">
+              <div class="form-group"><label>Lookback</label>
+                <select id="icuDays"><option value="90">90 Days</option><option value="365" selected>1 Year</option><option value="730">2 Years</option><option value="1825">5 Years</option></select>
               </div>
-              <label class="toggle-pill" style="align-self:end;margin-bottom:4px;"><input id="sysSyncRaces" type="checkbox" /><span>Import Races</span></label>
+              <label style="font-size:0.82rem;padding-bottom:8px;"><input id="icuReplaceSeed" type="checkbox" /> Replace existing data (pre-wipe backup taken)</label>
+              <button type="button" class="secondary" onclick="testIntervals()">Test Connection</button>
+              <button type="button" onclick="syncIntervals()">Sync Now</button>
             </div>
+            <div id="syncStatus" class="kpi-sub">Uses credentials saved in Intervals.icu &amp; Weather Settings.</div>
           </div>
 
-          <div class="cal-group">
-            <div class="cal-group-title">Weather, Heat Calibration &amp; Athlete Profile</div>
-            <div class="settings-grid-3">
-              <div class="form-group"><label>Latitude</label><input id="sysLat" type="number" step="0.001" value="-33.96" /></div>
-              <div class="form-group"><label>Longitude</label><input id="sysLon" type="number" step="0.001" value="25.60" /></div>
-              <div class="form-group"><label>Preferred Run Hour (0-23)</label><input id="sysRunHour" type="number" min="0" max="23" value="6" /></div>
-              <div class="form-group"><label title="Temp + Dew Point (°C); e.g. 45 = 29°C + 16°C dew">HR Fallback (T+Dew &deg;C)</label><input id="sysHeatThresh" type="number" min="30" max="65" step="1" value="45" /></div>
-              <div class="form-group"><label>Weight (kg, Carb-Load)</label><input id="sysBodyWeightKg" type="number" min="40" max="130" step="0.5" value="70" title="Used to scale race-week carb-load grams/day"/></div>
-              <div class="form-group"><label>Shoe Alert (km)</label><input id="sysShoeAlertKm" type="number" min="150" max="2000" step="50" value="600" /></div>
+          <div class="card">
+            <h3>Offline CSV Importers &amp; Gap Patcher</h3>
+            <div id="gapsContainer" style="margin-bottom:10px;"></div>
+            <div class="form-row" style="margin-bottom:10px;">
+              <input type="file" id="patchFile" accept=".csv" />
+              <button type="button" class="secondary sm" onclick="uploadPatchCsv()">Upload Wellness Patch CSV</button>
+              <a class="btn secondary sm" href="/api/templates/wellness-patch.csv" download="wellness-patch.csv">Template</a>
             </div>
-            <div class="form-group" style="margin-top:8px;">
-              <label for="sysMaxWeeklyRunHours">Weekly Time-on-Feet Ceiling (hours, optional)</label>
-              <input id="sysMaxWeeklyRunHours" type="number" min="2" max="20" step="0.5" placeholder="Unset (use daily caps only)" />
-              <div class="kpi-sub" style="margin-top:3px;">Optional soft-cap (2.0&ndash;20.0h) on weekly distance targets using your Z2 pace to limit excess time-on-feet at slower or heat-adjusted paces. Leave blank to disable.</div>
+            <div class="form-row" style="margin:0;">
+              <input type="file" id="actFile" accept=".csv" />
+              <button type="button" class="secondary sm" onclick="uploadActivitiesCsv()">Upload Activities CSV</button>
+              <a class="btn secondary sm" href="/api/templates/activities.csv" download="activities.csv">Template</a>
             </div>
-            <div class="toggle-row" style="margin-top:10px;">
-              <label class="toggle-pill"><input id="sysWeatherEnabled" type="checkbox" /><span>Enable Open-Meteo Weather</span></label>
-              <label class="toggle-pill" title="Display-only fueling reminder on >=90m runs; never affects compliance"><input id="sysFuelingCues" type="checkbox" /><span>Optional Fueling Cues</span></label>
-              <label class="toggle-pill" title="Display-only shoe retirement badge on Today when mileage reaches alert km; zero impact on readiness or compliance"><input id="sysShoeAlerts" type="checkbox" /><span>Optional Shoe Alerts</span></label>
-            </div>
+            <div id="csvStatus" class="kpi-sub" style="margin-top:8px;">Supports Garmin Connect, Intervals.icu, and AdaptRun CSV exports. Re-importing is deduplicated automatically.</div>
           </div>
 
-          <div class="cal-group">
-            <div class="cal-group-title">Notifications &amp; Webhooks</div>
-            <div class="form-group"><label>Morning Digest Webhook URL (ntfy / Discord / Slack / Telegram)</label><input id="sysWebhookUrl" type="password" placeholder="https://ntfy.sh/your-topic (leave blank to keep saved)" /></div>
-            <div class="toggle-row" style="margin-top:9px;">
-              <label class="toggle-pill" title="Send a Monday morning Weekly Training Review summary to your webhook"><input id="sysWeeklyDigest" type="checkbox" /><span>Monday Weekly Review Digest</span></label>
-              <label class="toggle-pill"><input id="sysClearWebhook" type="checkbox" /><span>Clear Saved Webhook</span></label>
+          <div class="card" style="border-bottom:none;">
+            <h3>System Actions &amp; Backups</h3>
+            <div class="form-row">
+              <button type="button" onclick="runSyncNow()">Run Morning Sync Now</button>
+              <button type="button" class="secondary" onclick="triggerBackupNow()">Backup Now (Rolling)</button>
+              <button type="button" class="secondary" onclick="downloadDbBackup()">Download SQLite DB Backup</button>
+              <button type="button" class="secondary" onclick="refreshSystemLogs()">Refresh Logs</button>
             </div>
+            <div class="form-row" style="margin-bottom:8px;">
+              <input type="file" id="dbImportFile" accept=".db,.sqlite,.sqlite3" aria-label="SQLite database backup file" />
+              <button type="button" class="secondary sm" onclick="importDbBackup()">Import SQLite DB Backup</button>
+            </div>
+            <div id="backupStatusReadout" class="kpi-sub" style="margin-bottom:6px;">Automated weekly backups: checking...</div>
+            <div id="sysActionStatus" class="kpi-sub" style="margin-bottom:10px;">Trigger an immediate delta-sync + idempotent Intervals.icu push, create a WAL-safe rolling backup, download or import a SQLite snapshot, or restore safely below.</div>
+            <div class="table-wrap"><table id="backupSnapshotsTable"></table></div>
           </div>
-
-          <div class="form-row" style="margin-bottom:8px;">
-            <button type="button" onclick="saveSystemSettings()">Save Settings</button>
-            <button type="button" class="secondary sm" onclick="testWebhook()">Test Morning</button>
-            <button type="button" class="secondary sm" onclick="testWeeklyDigest()">Test Weekly</button>
-          </div>
-          <div id="sysSettingsStatus" class="kpi-sub">Saved directly to SQLite. Takes effect immediately without restarting Docker.</div>
         </div>
 
-        <div class="card">
-          <h3>System Actions &amp; Backups</h3>
-          <div class="form-row">
-            <button type="button" onclick="runSyncNow()">Run Morning Sync Now</button>
-            <button type="button" class="secondary" onclick="triggerBackupNow()">Backup Now (Rolling)</button>
-            <button type="button" class="secondary" onclick="downloadDbBackup()">Download SQLite DB Backup</button>
-            <button type="button" class="secondary" onclick="refreshSystemLogs()">Refresh Logs</button>
+        <div class="sys-ops-right">
+          <div class="card" style="border-bottom:none;">
+            <h3>Intervals.icu &amp; Weather Settings <span class="badge green">Persisted in SQLite</span></h3>
+
+            <div class="cal-group">
+              <div class="cal-group-title">Intervals.icu Connection &amp; Auto-Sync</div>
+              <div class="settings-grid-2">
+                <div class="form-group"><label>Intervals.icu Athlete ID</label><input id="sysAthleteId" placeholder="0 or i12345" /></div>
+                <div class="form-group"><label>Intervals.icu API Key</label><input id="sysApiKey" type="password" placeholder="Enter new API key (leave blank to keep saved)" /></div>
+              </div>
+              <div class="settings-grid-3" style="margin-top:8px;">
+                <div class="form-group"><label>Auto-Sync Hour (0-23)</label><input id="sysSyncHour" type="number" min="0" max="23" value="5" /></div>
+                <div class="form-group"><label>Watch Push Horizon</label>
+                  <select id="sysPushHorizon"><option value="1">1 Day (Today)</option><option value="3">3 Days</option><option value="7">7 Days</option></select>
+                </div>
+                <label class="toggle-pill" style="align-self:end;margin-bottom:4px;"><input id="sysSyncRaces" type="checkbox" /><span>Import Races</span></label>
+              </div>
+            </div>
+
+            <div class="cal-group">
+              <div class="cal-group-title">Weather, Heat Calibration &amp; Athlete Profile</div>
+              <div class="settings-grid-3">
+                <div class="form-group"><label>Latitude</label><input id="sysLat" type="number" step="0.001" value="-33.96" /></div>
+                <div class="form-group"><label>Longitude</label><input id="sysLon" type="number" step="0.001" value="25.60" /></div>
+                <div class="form-group"><label>Preferred Run Hour (0-23)</label><input id="sysRunHour" type="number" min="0" max="23" value="6" /></div>
+                <div class="form-group"><label title="Temp + Dew Point (°C); e.g. 45 = 29°C + 16°C dew">HR Fallback (T+Dew &deg;C)</label><input id="sysHeatThresh" type="number" min="30" max="65" step="1" value="45" /></div>
+                <div class="form-group"><label>Weight (kg, Carb-Load)</label><input id="sysBodyWeightKg" type="number" min="40" max="130" step="0.5" value="70" title="Used to scale race-week carb-load grams/day"/></div>
+                <div class="form-group"><label>Shoe Alert (km)</label><input id="sysShoeAlertKm" type="number" min="150" max="2000" step="50" value="600" /></div>
+              </div>
+              <div class="form-group" style="margin-top:8px;">
+                <label for="sysMaxWeeklyRunHours">Weekly Time-on-Feet Ceiling (hours, optional)</label>
+                <input id="sysMaxWeeklyRunHours" type="number" min="2" max="20" step="0.5" placeholder="Unset (use daily caps only)" />
+                <div class="kpi-sub" style="margin-top:3px;">Optional soft-cap (2.0&ndash;20.0h) on weekly distance targets using your Z2 pace to limit excess time-on-feet at slower or heat-adjusted paces. Leave blank to disable.</div>
+              </div>
+              <div class="toggle-row" style="margin-top:10px;">
+                <label class="toggle-pill"><input id="sysWeatherEnabled" type="checkbox" /><span>Enable Open-Meteo Weather</span></label>
+                <label class="toggle-pill" title="Display-only fueling reminder on >=90m runs; never affects compliance"><input id="sysFuelingCues" type="checkbox" /><span>Optional Fueling Cues</span></label>
+                <label class="toggle-pill" title="Display-only shoe retirement badge on Today when mileage reaches alert km; zero impact on readiness or compliance"><input id="sysShoeAlerts" type="checkbox" /><span>Optional Shoe Alerts</span></label>
+              </div>
+            </div>
+
+            <div class="cal-group" style="border-bottom:none;">
+              <div class="cal-group-title">Notifications &amp; Webhooks</div>
+              <div class="form-group"><label>Morning Digest Webhook URL (ntfy / Discord / Slack / Telegram)</label><input id="sysWebhookUrl" type="password" placeholder="https://ntfy.sh/your-topic (leave blank to keep saved)" /></div>
+              <div class="toggle-row" style="margin-top:9px;">
+                <label class="toggle-pill" title="Send a Monday morning Weekly Training Review summary to your webhook"><input id="sysWeeklyDigest" type="checkbox" /><span>Monday Weekly Review Digest</span></label>
+                <label class="toggle-pill"><input id="sysClearWebhook" type="checkbox" /><span>Clear Saved Webhook</span></label>
+              </div>
+            </div>
+
+            <div class="form-row" style="margin-bottom:8px;">
+              <button type="button" onclick="saveSystemSettings()">Save Settings</button>
+              <button type="button" class="secondary sm" onclick="testWebhook()">Test Morning</button>
+              <button type="button" class="secondary sm" onclick="testWeeklyDigest()">Test Weekly</button>
+            </div>
+            <div id="sysSettingsStatus" class="kpi-sub">Saved directly to SQLite. Takes effect immediately without restarting Docker.</div>
           </div>
-          <div class="form-row" style="margin-bottom:8px;">
-            <input type="file" id="dbImportFile" accept=".db,.sqlite,.sqlite3" aria-label="SQLite database backup file" />
-            <button type="button" class="secondary sm" onclick="importDbBackup()">Import SQLite DB Backup</button>
-          </div>
-          <div id="backupStatusReadout" class="kpi-sub" style="margin-bottom:6px;">Automated weekly backups: checking...</div>
-          <div id="sysActionStatus" class="kpi-sub" style="margin-bottom:10px;">Trigger an immediate delta-sync + idempotent Intervals.icu push, create a WAL-safe rolling backup, download or import a SQLite snapshot, or restore safely below.</div>
-          <div class="table-wrap"><table id="backupSnapshotsTable"></table></div>
         </div>
       </div>
 
-      <div class="card">
-        <h3>Midsole Cushioning / Shoe Mileage <span class="badge blue">Display-Only (Zero Readiness Impact)</span></h3>
-        <div class="table-wrap"><table id="shoeMileageTable"></table></div>
-      </div>
+      <details class="section-drawer" id="sysShoesDrawer">
+        <summary>
+          <span class="section-drawer-title">Midsole Cushioning / Shoe Mileage <span class="badge blue">Display-Only</span></span>
+        </summary>
+        <div class="section-drawer-body">
+          <div class="table-wrap"><table id="shoeMileageTable"></table></div>
+        </div>
+      </details>
 
-      <div class="card">
-        <h3>Automated Workout Compliance Audit <span id="compSummaryBadge" class="badge blue">No Prescriptions Yet</span></h3>
-        <div class="table-wrap"><table id="complianceTable"></table></div>
-      </div>
+      <details class="section-drawer" id="sysComplianceDrawer">
+        <summary>
+          <span class="section-drawer-title">Automated Workout Compliance Audit <span id="compSummaryBadge" class="badge blue">No Prescriptions Yet</span></span>
+        </summary>
+        <div class="section-drawer-body">
+          <div class="table-wrap"><table id="complianceTable"></table></div>
+        </div>
+      </details>
 
-      <div class="card">
-        <h3>Ingestion Sanitizer Audit Log (Cadence Lock, GPS Spikes, Pa:Hr <button type="button" class="info-tip-btn" data-term="pahr" aria-label="Explain Cardiac Drift (Pa:Hr)" aria-expanded="false">i</button> Gates)</h3>
-        <div class="table-wrap"><table id="sanitizerTable"></table></div>
-      </div>
+      <details class="section-drawer" id="sysSanitizerDrawer">
+        <summary>
+          <span class="section-drawer-title">Ingestion Sanitizer Audit Log (Cadence Lock, GPS Spikes, Pa:Hr <button type="button" class="info-tip-btn" data-term="pahr" aria-label="Explain Cardiac Drift (Pa:Hr)" aria-expanded="false">i</button> Gates)</span>
+        </summary>
+        <div class="section-drawer-body">
+          <div class="table-wrap"><table id="sanitizerTable"></table></div>
+        </div>
+      </details>
 
-      <div class="card">
-        <h3>System &amp; Scheduler Logs (Last 50 Events)</h3>
-        <div class="table-wrap"><table id="sysLogsTable"></table></div>
-      </div>
+      <details class="section-drawer" id="sysLogsDrawer">
+        <summary>
+          <span class="section-drawer-title">System &amp; Scheduler Logs (Last 50 Events)</span>
+        </summary>
+        <div class="section-drawer-body">
+          <div class="table-wrap"><table id="sysLogsTable"></table></div>
+        </div>
+      </details>
     </section>
   </main>
 

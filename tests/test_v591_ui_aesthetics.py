@@ -11,7 +11,7 @@ def _read_fe(*parts: str) -> str:
 
 def test_v591_charts_contrast_fonts_pills_and_tooltips():
     charts = _read_fe("js", "charts.js")
-    assert 'CHART_MUTED = "#c8ceb8"' in charts
+    assert 'CHART_MUTED = "#8b978a"' in charts
     assert "Chart.defaults.font.family" in charts
     assert "function drawCanvasPillLabel(" in charts
     assert 'id: "normalCorridorBand"' in charts
@@ -22,19 +22,18 @@ def test_v591_charts_contrast_fonts_pills_and_tooltips():
 
 def test_v591_styles_focus_contrast_density_and_breakpoints():
     css = _read_fe("styles.css")
-    # Preserve canonical palette tokens tested by v5.4
-    for tok in ("--bg: #1c2214;", "--card-elevated: #455230;", "--accent-mid: #637545;", "--muted: #9ba685;", "--text: #ebebd8;"):
+    # Preserve canonical Pine-Carbon Dark Swiss Broadsheet palette tokens
+    for tok in ("--bg: #0f1411;", "--card-elevated: #19221c;", "--accent: #ff5a1f;", "--muted: #8b978a;", "--text: #eef0ea;"):
         assert tok in css
 
-    assert ":is(button, a.btn, summary, .tab-btn, .cal-day-card, .week-tile):focus-visible" in css
+    assert ":focus-visible" in css
     assert 'input[type="file"]::file-selector-button' in css
-    assert ".card .grid-4 > .card" in css
-    assert "grid-template-columns: 168px repeat(7, minmax(0, 1fr));" in css
+    assert ".cal-7col-grid" in css
     assert "min-height: 118px;" in css
     assert "@media (max-width: 1080px)" in css
     assert "@media (max-width: 440px)" in css
-    assert ".stretch-card.checked {\n  background:" in css
-    assert ".milestone-item.done {\n  background:" in css
+    assert ".stretch-card.checked" in css
+    assert ".milestone-item.done" in css
 
 
 def test_v591_js_markup_and_version_bump():
@@ -50,7 +49,7 @@ def test_v591_js_markup_and_version_bump():
     assert "<span>LT1: ${escHtml(lt1Bpm)} bpm &middot; LT2 (LTHR): ${escHtml(lt2Bpm)} bpm</span>" in hr_zones_js
     assert 'display:inline-flex;gap:6px;flex-wrap:wrap' in hr_zones_js
     assert 'style="color:var(--text-soft);font-weight:600;"' in app_js
-    assert 'style="font-size:0.74rem;color:var(--text-soft);font-weight:700;margin-bottom:6px;"' in cal_js
+    assert "cal-week-sheet-head" in cal_js
     assert 'id="raceGpxInput" accept=".gpx,application/gpx+xml" style="max-width:220px;"' in plan_js
     assert "v5." in html
     assert "adaptrun-v5." in sw

@@ -1,8 +1,8 @@
 import { state, escHtml, setChartVisibility } from "./state.js";
 
-const CHART_INK = "#ebebd8";
-const CHART_MUTED = "#c8ceb8";
-const CHART_GRID = "rgba(235, 235, 216, 0.10)";
+const CHART_INK = "#eef0ea";
+const CHART_MUTED = "#8b978a";
+const CHART_GRID = "rgba(39, 51, 42, 0.85)";
 const CHART_FONT_SANS = "'Space Grotesk', system-ui, sans-serif";
 const CHART_FONT_MONO = "'JetBrains Mono', ui-monospace, monospace";
 if (typeof Chart !== "undefined" && Chart.defaults && Chart.defaults.font) {
@@ -17,35 +17,23 @@ function drawCanvasPillLabel(c, text, x, y, textColor) {
   const w = c.measureText(text).width + padX * 2;
   const rx = x;
   const ry = y - h + 3;
-  const r = 4;
-  c.fillStyle = "rgba(28, 34, 20, 0.88)";
-  c.strokeStyle = "rgba(99, 117, 69, 0.55)";
+  c.fillStyle = "rgba(15, 20, 17, 0.92)";
+  c.strokeStyle = "#27332a";
   c.lineWidth = 1;
-  c.beginPath();
-  c.moveTo(rx + r, ry);
-  c.lineTo(rx + w - r, ry);
-  c.quadraticCurveTo(rx + w, ry, rx + w, ry + r);
-  c.lineTo(rx + w, ry + h - r);
-  c.quadraticCurveTo(rx + w, ry + h, rx + w - r, ry + h);
-  c.lineTo(rx + r, ry + h);
-  c.quadraticCurveTo(rx, ry + h, rx, ry + h - r);
-  c.lineTo(rx, ry + r);
-  c.quadraticCurveTo(rx, ry, rx + r, ry);
-  c.closePath();
-  c.fill();
-  c.stroke();
+  c.fillRect(rx, ry, w, h);
+  c.strokeRect(rx, ry, w, h);
   c.fillStyle = textColor;
   c.fillText(text, rx + padX, y);
   c.restore();
 }
 const SHARED_TOOLTIP = {
-  backgroundColor: "#1c2214",
-  titleColor: "#ebebd8",
-  bodyColor: "#d8dcc6",
-  borderColor: "#637545",
+  backgroundColor: "#0f1411",
+  titleColor: "#eef0ea",
+  bodyColor: "#ccd2c7",
+  borderColor: "#27332a",
   borderWidth: 1,
   padding: 10,
-  cornerRadius: 8,
+  cornerRadius: 0,
   displayColors: true,
 };
 
@@ -294,11 +282,11 @@ export function renderLoadAndBioCharts(data) {
 export function renderMacroChart(data, onInspectWeek) {
   const pWeeks = (data.periodization && data.periodization.weeks) ? data.periodization.weeks : [];
   const phaseColors = {
-    Build: "#6e854c",
-    Peak: "#89b87a",
-    Taper: "#d4a359",
-    Race: "#b89bbd",
-    Recovery: "#354025",
+    Build: "#8fa393",
+    Peak: "#d6a554",
+    Taper: "#ccd2c7",
+    Race: "#ff5a1f",
+    Recovery: "#445448",
   };
   const legEl = document.getElementById("macroPhaseLegend");
   if (legEl) {
@@ -395,7 +383,7 @@ export function renderMacroChart(data, onInspectWeek) {
         const tag = hasRace ? `${raceList[0].priority}-Race` : "Today";
         const pillW = c.measureText(tag).width + 10;
         const tx = Math.min(chartArea.right - pillW - 2, xPx + 3);
-        drawCanvasPillLabel(c, tag, Math.max(chartArea.left + 2, tx), chartArea.top + (hasRace ? 15 : 29), hasRace ? "#e4d4e7" : "#ebebd8");
+        drawCanvasPillLabel(c, tag, Math.max(chartArea.left + 2, tx), chartArea.top + (hasRace ? 15 : 29), hasRace ? "#ff5a1f" : "#eef0ea");
       });
       c.restore();
     },

@@ -124,8 +124,8 @@ def test_v54_cream_sage_ui_theme_charts_and_controls():
         html = f.read()
     js = _read_frontend_js(base_dir)
 
-    # Cream & Sage CSS tokens
-    assert "--bg: #1c2214;" in css and "--card-elevated: #455230;" in css and "--accent-mid: #637545;" in css and "--muted: #9ba685;" in css and "--text: #ebebd8;" in css
+    # Pine-Carbon Dark Swiss Broadsheet CSS tokens
+    assert "--bg: #0f1411;" in css and "--card-elevated: #19221c;" in css and "--accent: #ff5a1f;" in css and "--muted: #8b978a;" in css and "--text: #eef0ea;" in css
     # New v5.4 UI controls
     assert 'id="raceElevLoss"' in html and 'id="sysFuelingCues"' in html
     assert 'value="SUSTAINED_CLIMB"' in html and 'value="DOWNHILL_CONDITIONING"' in html and 'value="B2B_FATIGUE_RUN"' in html
@@ -283,7 +283,7 @@ def test_v551_morning_first_ux_wcag_contrast_and_chart_clarity():
     assert "--text-soft:" in css
     assert ".session-options" in css
     assert "tabular-nums" in css
-    assert "#4a5a32" in css
+    assert "#151c17" in css
 
     # 3. JS features, fixes & sandbox isolation
     assert "function editRace(" in js

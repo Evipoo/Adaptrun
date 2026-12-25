@@ -185,22 +185,21 @@ def test_browser_stretches_rework_end_to_end(_stretches_server):
 
         page.goto(_stretches_server, wait_until="networkidle")
         page.locator('.tab-btn[data-tab="mobility"]').click()
-        page.wait_for_selector("#mobilityCardsGrid .stretch-card .stretch-diagram-svg")
+        page.wait_for_selector("#mobilityCardsGrid .stretch-card")
 
-        # 1. Stretch cards show SVG diagrams + 14-day streak strip
-        assert page.locator("#mobilityCardsGrid .stretch-card .stretch-diagram-svg").count() >= 4
+        # 1. Diagram-free typographic stretch spec sheet + 14-day streak strip
+        assert page.locator("#mobilityCardsGrid .stretch-card").count() >= 4
+        assert page.locator("#mobilityCardsGrid .stretch-diagram-svg").count() == 0
         assert page.locator("#mobilityHeaderSummary .streak-day-cell").count() == 14
-        svg_box = page.locator("#mobilityCardsGrid .stretch-card .stretch-diagram-svg").first.bounding_box()
-        assert svg_box is not None and svg_box["width"] > 40 and svg_box["height"] > 40
 
-        # 2. Swap alternative updates diagram and persists via /api/mobility/prefs across reload
+        # 2. Swap alternative updates title and persists via /api/mobility/prefs across reload
         first_card = page.locator("#mobilityCardsGrid .stretch-card").first
         first_id = first_card.get_attribute("data-stretch-id")
-        svg_before = first_card.locator(".stretch-diagram-svg").inner_html()
+        title_before = first_card.locator(".stretch-check-label").inner_text()
         first_card.locator(".stretch-alt-swap-btn").click()
         page.wait_for_timeout(250)
-        svg_after = page.locator(f'#mobilityCardsGrid .stretch-card[data-stretch-id="{first_id}"] .stretch-diagram-svg').inner_html()
-        assert svg_before != svg_after
+        title_after = page.locator(f'#mobilityCardsGrid .stretch-card[data-stretch-id="{first_id}"] .stretch-check-label').inner_text()
+        assert title_before != title_after
 
         # Reload and verify alt preference persisted
         page.reload(wait_until="networkidle")
@@ -211,20 +210,23 @@ def test_browser_stretches_rework_end_to_end(_stretches_server):
         )
 
         # 3. Body-area focus chip re-tailors routine
-        page.locator('#mobilityFocusChips .focus-chip[data-mobfocus="calves"]').click()
-        page.wait_for_timeout(300)
+        with page.expect_response("**/api/mobility*"):
+            page.locator('#mobilityFocusChips .focus-chip[data-mobfocus="calves"]').click()
+        page.wait_for_function('() => (document.getElementById("mobilityFocusBadge")?.innerText || "").toUpperCase().includes("CALVES")', timeout=5000)
         assert "CALVES" in page.locator("#mobilityFocusBadge").inner_text().upper()
 
-        # 4. Inline Add Stretch library picker adds a drill
+        # 4. Inline Add Stretch library picker adds a drill (diagram-free)
         count_before = page.locator("#mobilityCardsGrid .stretch-card").count()
         page.locator('#mobilityHeaderSummary button:has-text("+ Add Stretch")').click()
-        page.wait_for_selector("#mobilityLibraryDrawer .mobility-lib-item .stretch-diagram-svg")
+        page.wait_for_selector("#mobilityLibraryDrawer .mobility-lib-item button")
+        assert page.locator("#mobilityLibraryDrawer .stretch-diagram-svg").count() == 0
         page.locator("#mobilityLibraryDrawer .mobility-lib-item button").first.click()
         assert page.locator("#mobilityCardsGrid .stretch-card").count() == count_before + 1
 
-        # 5. Guided session: inline -> fullscreen -> Escape -> step to Right Side mirrored SVG
+        # 5. Guided session (diagram-free floor timer): inline -> fullscreen -> Escape -> step to Right Side
         page.locator('#mobilityHeaderSummary button:has-text("Start Guided Session")').click()
-        page.wait_for_selector("#mobilityTimerCard .mobility-hero-diagram .stretch-diagram-svg")
+        page.wait_for_selector("#mobilityTimerCard .mobility-clock")
+        assert page.locator("#mobilityTimerCard .stretch-diagram-svg").count() == 0
         # Skip initial 5s Get Ready wait -> Left Side active
         page.locator('#mobilityTimerCard button:has-text("Skip Wait")').click()
         # Toggle Focus Fullscreen and exit with Escape
@@ -232,16 +234,15 @@ def test_browser_stretches_rework_end_to_end(_stretches_server):
         assert "is-fullscreen" in (page.locator("#mobilityTimerCard").get_attribute("class") or "")
         page.keyboard.press("Escape")
         assert "is-fullscreen" not in (page.locator("#mobilityTimerCard").get_attribute("class") or "")
-        # Step to Right Side -> SVG should mirror with scale(-1,1)
+        # Step to Right Side
         page.locator('#mobilityTimerCard button:has-text("Next")').click()
-        hero_svg = page.locator("#mobilityTimerCard .mobility-hero-diagram .stretch-diagram-svg").inner_html()
-        assert "scale(-1,1)" in hero_svg
+        assert "RIGHT" in page.locator("#mobilityTimerCard").inner_text().upper()
         page.locator('#mobilityTimerCard button:has-text("Stop")').click()
 
-        # 6. Strength & Prehab: 8 SVG diagrams + set pills + rest countdown bar
+        # 6. Strength & Prehab: diagram-free cards + set pills + rest countdown bar
         page.locator('button[data-mobmode="strength"]').click()
         page.wait_for_selector("#mobilityCardsGrid .strength-set-pill")
-        assert page.locator("#mobilityCardsGrid .stretch-diagram-svg").count() >= 4
+        assert page.locator("#mobilityCardsGrid .stretch-diagram-svg").count() == 0
         page.locator("#mobilityCardsGrid .strength-set-pill").first.click()
         assert page.locator("#strengthRestBar").is_visible()
         page.locator('#strengthRestBar button:has-text("Skip")').click()
@@ -250,7 +251,7 @@ def test_browser_stretches_rework_end_to_end(_stretches_server):
         # 7. Mobile 390px viewport sanity check
         page.set_viewport_size({"width": 390, "height": 844})
         page.locator('button[data-mobmode="post_run"]').click()
-        page.wait_for_selector("#mobilityCardsGrid .stretch-card .stretch-diagram-svg")
+        page.wait_for_selector("#mobilityCardsGrid .stretch-card")
         m_box = page.locator("#mobilityCardsGrid .stretch-card").first.bounding_box()
         assert m_box is not None and m_box["width"] <= 390
 

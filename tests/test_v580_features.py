@@ -430,7 +430,7 @@ def test_v580_frontend_ui_wiring_and_sw_version():
         assert f'id="{dom_id}"' in html, f"Missing v5.8.0 DOM id {dom_id}"
     assert 'data-mobmode="strength"' in html
 
-    for cls in (".xtrain-box", ".countdown-card", ".weather-strip-5d", ".weekly-review-grid", ".split-band-box", ".niggle-pattern-item", ".hero-split-layout", ".hero-heat-aside", ".hero-drawer-pill", ".readiness-ring", ".kpi-dial", ".race-bib-card", ".breathing-ring-wrap"):
+    for cls in (".xtrain-box", ".countdown-card", ".weather-strip-5d", ".weekly-review-grid", ".split-band-box", ".niggle-pattern-item", ".hero-split-layout", ".hero-heat-aside", ".hero-drawer-pill", ".race-bib-card", ".sw-seg-svg", ".kpi-bar-track"):
         assert cls in css, f"Missing v5.8.0 CSS class {cls}"
 
     # Verify self-hosted woff2 fonts exist and are precached in SW

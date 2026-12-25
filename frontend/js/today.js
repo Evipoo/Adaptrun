@@ -14,17 +14,102 @@ export function renderWorkoutStepBar(steps) {
   const totalSec = steps.reduce((acc, s) => acc + Math.max(1, Number(s.duration_sec || 0)), 0);
   if (totalSec <= 0) return "";
   const zoneTotals = {};
-  const segsHtml = steps.map((s, idx) => {
+  const w = 680, h = 136;
+  const axisX = 32, plotW = w - axisX - 4, topY = 20, baseY = 112;
+  const gap = steps.length > 8 ? 2 : 3;
+
+  const yForZone = (z) => {
+    if (z === "Z5") return 24;
+    if (z === "Z4") return 34;
+    if (z === "Z3") return 56;
+    if (z === "Z2") return 74;
+    return 92;
+  };
+  const colForZone = (z) => {
+    if (z === "Z4" || z === "Z5") return "var(--seg-high)";
+    if (z === "Z3") return "var(--seg-mid)";
+    return "var(--seg-low)";
+  };
+
+  let defaultIdx = steps.findIndex(s => /^Z[3-5]$/i.test(String(s.zone || "")));
+  if (defaultIdx < 0) defaultIdx = 0;
+
+  const parsedSteps = steps.map((s) => {
     const durS = Math.max(1, Number(s.duration_sec || 0));
     const z = String(s.zone || "Z2").toUpperCase();
-    const zCls = /^Z[1-5]$/.test(z) ? z.toLowerCase() : "z2";
-    zoneTotals[z] = (zoneTotals[z] || 0) + durS;
+    const zKey = /^Z[1-5]$/.test(z) ? z : "Z2";
+    zoneTotals[zKey] = (zoneTotals[zKey] || 0) + durS;
     const durLbl = durS >= 60 ? `${+(durS / 60).toFixed(1)}m` : `${durS}s`;
     const repBit = s.rep_index ? ` (${s.rep_index}/${s.rep_total})` : "";
-    const tip = `${s.label || "Step"}${repBit}: ${durLbl} @ ${s.target || z}`;
-    return `<div class="step-seg ${zCls}" style="flex:${durS} 1 0;--seg-i:${idx};" title="${escHtml(tip)}"></div>`;
+    return {
+      durS,
+      zKey,
+      durLbl,
+      stage: `${s.label || "Segment"}${repBit}`,
+      target: s.target || zKey,
+    };
+  });
+
+  const guides = [
+    { label: "Z4", y: 34 },
+    { label: "Z2", y: 74 },
+    { label: "Z1", y: 92 },
+  ].map(g =>
+    `<line x1="${axisX}" y1="${g.y}" x2="${w - 4}" y2="${g.y}" stroke="var(--border-soft)" stroke-width="1" stroke-dasharray="3 3" />`
+    + `<text x="0" y="${g.y + 4}" font-size="11" font-family="var(--font-mono)" fill="var(--muted)">${g.label}</text>`
+  ).join("");
+
+  const shortStageLabel = (stage, widthPx) => {
+    const clean = String(stage || "").replace(/\s*\(\d+\/\d+\)\s*$/, "").trim();
+    const upper = clean.toUpperCase();
+    if (widthPx >= upper.length * 7.5 + 10) return upper;
+    const first = upper.split(/\s+/)[0] || "";
+    const abbrevMap = [
+      ["WARM", "WARM"],
+      ["COOL", "COOL"],
+      ["RECOV", "REC"],
+      ["ACTIV", "STRIDE"],
+      ["STRID", "STRIDE"],
+      ["THRESH", "LT2"],
+      ["TEMPO", "TEMPO"],
+      ["VO2", "VO2"],
+      ["INTERV", "INT"],
+      ["LONG", "LONG"],
+      ["EASY", "EASY"],
+      ["HILL", "HILL"],
+      ["PROG", "PROG"],
+      ["REST", "REST"],
+    ];
+    for (const [prefix, short] of abbrevMap) {
+      if (upper.startsWith(prefix)) {
+        return widthPx >= short.length * 7 + 8 ? short : "";
+      }
+    }
+    return (first && widthPx >= first.length * 7 + 8) ? first : "";
+  };
+
+  let cx = axisX;
+  const bars = parsedSteps.map((ps, idx) => {
+    const rawW = (ps.durS / totalSec) * plotW;
+    const bw = Math.max(10, rawW - gap);
+    const x = cx;
+    cx += rawW;
+    const y = yForZone(ps.zKey);
+    const bh = baseY - y;
+    const fill = colForZone(ps.zKey);
+    const isAct = idx === defaultIdx;
+    const shortLbl = bw > 34 ? shortStageLabel(ps.stage, bw) : "";
+    const tip = `${ps.stage}: ${ps.durLbl} @ ${ps.target}`;
+    return `<g class="seg-hit${isAct ? " is-active" : ""}" data-step-idx="${idx}" data-stage="${escHtml(ps.stage)}" data-dur="${escHtml(ps.durLbl)}" data-target="${escHtml(ps.target)}" data-zone="${escHtml(ps.zKey)}" role="button" tabindex="0" aria-label="${escHtml(tip)}">
+      <rect x="${x.toFixed(1)}" y="${topY}" width="${bw.toFixed(1)}" height="${baseY - topY}" fill="transparent" />
+      <rect class="seg-fill" x="${x.toFixed(1)}" y="${y}" width="${bw.toFixed(1)}" height="${bh}" fill="${fill}" fill-opacity="${isAct ? "0.38" : "0.16"}" />
+      <line class="seg-cap" x1="${x.toFixed(1)}" y1="${y}" x2="${(x + bw).toFixed(1)}" y2="${y}" stroke="${fill}" stroke-width="${isAct ? "3" : "2"}" />
+      <line class="seg-active-mark" x1="${x.toFixed(1)}" y1="${topY - 6}" x2="${(x + bw).toFixed(1)}" y2="${topY - 6}" stroke="var(--accent)" stroke-width="3" style="opacity:${isAct ? "1" : "0"};" />
+      ${shortLbl ? `<text x="${(x + bw / 2).toFixed(1)}" y="${h - 6}" text-anchor="middle" font-size="11" font-family="var(--font-mono)" fill="${isAct ? "var(--text)" : "var(--muted)"}">${escHtml(shortLbl)}</text>` : ""}
+    </g>`;
   }).join("");
 
+  const act = parsedSteps[defaultIdx];
   const legendOrder = ["Z1", "Z2", "Z3", "Z4", "Z5"].filter(z => zoneTotals[z] > 0);
   const legendHtml = legendOrder.map(z => {
     const m = Math.round(zoneTotals[z] / 60);
@@ -35,10 +120,18 @@ export function renderWorkoutStepBar(steps) {
   return `
     <div class="step-bar-wrap" aria-label="Workout intensity step profile">
       <div class="step-bar-header">
-        <strong>Workout Intensity Profile</strong>
-        <span class="mono">${Math.round(totalSec / 60)}m total &bull; ${steps.length} segment${steps.length === 1 ? "" : "s"}</span>
+        <strong>Run Segment Profile</strong>
+        <span class="mono">${Math.round(totalSec / 60)}m total &bull; ${steps.length} segment${steps.length === 1 ? "" : "s"} &bull; Click any block</span>
       </div>
-      <div class="step-bar">${segsHtml}</div>
+      <svg class="sw-seg-svg" viewBox="0 0 ${w} ${h}" aria-label="Interactive run segment intensity graph">
+        ${guides}
+        <line x1="${axisX}" y1="${baseY}" x2="${w - 4}" y2="${baseY}" stroke="var(--border-strong)" stroke-width="1" />
+        ${bars}
+      </svg>
+      <div class="sw-seg-readout">
+        <span><strong data-seg-out="stage">${escHtml(act.stage.toUpperCase())}</strong> &middot; <span data-seg-out="dur">${escHtml(act.durLbl)}</span> &middot; <span class="seg-pace" data-seg-out="target">${escHtml(act.target)}</span> &middot; <span data-seg-out="zone">${escHtml(act.zKey)}</span></span>
+        <span style="color:var(--muted);">Segment readout</span>
+      </div>
       <div class="step-legend">${legendHtml}</div>
     </div>
   `;
@@ -369,7 +462,24 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
   const hw = weatherInfo && (weatherInfo.heat_window || weatherInfo.morning_window)
     ? (weatherInfo.heat_window || weatherInfo.morning_window)
     : null;
-  let heatAsideHtml = "";
+  const ringSub = isDoneToday ? "LOGGED" : (ir.hard_override ? "SAFETY" : `${Math.round(riskPct)}% RISK`);
+  const verdictHeadHtml = `
+    <div class="hero-verdict-head">
+      <div>
+        <div class="hero-kicker">Readiness Index</div>
+        <div class="hero-verdict-num">${isDoneToday ? "OK" : (ir.hard_override ? "!" : Math.round(Math.max(0, 100 - riskPct)))}</div>
+      </div>
+      <div style="text-align:right;">
+        <div class="hero-verdict-lbl">${sm.label}</div>
+        <div class="mono" style="font-size:11px;color:var(--muted);">${escHtml(ringSub)}</div>
+      </div>
+    </div>
+  `;
+  let heatAsideHtml = `
+    <aside class="hero-heat-aside" aria-label="Readiness Index">
+      <div>${verdictHeadHtml}</div>
+    </aside>
+  `;
   if (!isDoneToday && hw && Array.isArray(hw.slots) && hw.slots.length) {
     const slots = hw.slots;
     const prefHr = hw.preferred_hour;
@@ -417,12 +527,15 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
     }).join("");
     heatAsideHtml = `
       <aside class="hero-heat-aside" aria-label="Full-day hourly weather and heat curve">
-        <div class="heat-aside-head">
-          <span class="heat-aside-title">Weather &amp; Heat Curve</span>
-          <span class="kpi-sub mono" style="font-size:0.68rem;">${escHtml(hw.scan_range || "05:00–21:00")}</span>
+        <div>
+          ${verdictHeadHtml}
+          <div class="heat-aside-head" style="margin-top:14px;">
+            <span class="heat-aside-title">Weather &amp; Heat Curve</span>
+            <span class="kpi-sub mono" style="font-size:11px;">${escHtml(hw.scan_range || "05:00–21:00")}</span>
+          </div>
+          <div class="heat-aside-pills" style="margin:6px 0 8px;">${bestPmBadge}${bestAmBadge}</div>
+          <div class="heat-bar-chart">${barsHtml}</div>
         </div>
-        <div class="heat-aside-pills">${bestPmBadge}${bestAmBadge}</div>
-        <div class="heat-bar-chart">${barsHtml}</div>
         ${hw.advice ? `<div class="heat-aside-foot" title="${escHtml(hw.advice)}">${escHtml(hw.advice)}</div>` : ""}
       </aside>
     `;
@@ -519,26 +632,6 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
        </details>`
     : lockedRxHtml;
 
-  const ringFrac = isDoneToday ? 1.0 : (ir.hard_override ? 0.15 : Math.max(0.15, Math.min(0.98, 1.0 - riskPct / 100.0)));
-  const ringCirc = 2 * Math.PI * 28;
-  const ringOffset = +(ringCirc * (1 - ringFrac)).toFixed(1);
-  const ringSub = isDoneToday ? "LOGGED" : (ir.hard_override ? "SAFETY" : `${Math.round(riskPct)}% RISK`);
-  const ringTitle = isDoneToday
-    ? "Readiness Ring • Run completed today"
-    : (ir.hard_override ? `Readiness Ring • Hard safety/medical override` : `Readiness Ring • ${riskPct.toFixed(1)}% 7-day risk (${tolLabel} tolerance)`);
-  const readinessRingHtml = `
-    <div class="readiness-ring ${sm.pill}" title="${escHtml(ringTitle)}">
-      <svg viewBox="0 0 68 68" aria-hidden="true">
-        <circle class="rr-track" cx="34" cy="34" r="28"></circle>
-        <circle class="rr-fill" cx="34" cy="34" r="28" stroke-dasharray="${ringCirc.toFixed(1)}" stroke-dashoffset="${ringOffset}"></circle>
-      </svg>
-      <div class="rr-center">
-        <span class="rr-label">${sm.label}</span>
-        <span class="rr-sub mono">${ringSub}</span>
-      </div>
-    </div>
-  `;
-
   const condBannerHtml = (!isDoneToday && condAdv && condAdv.suggest_treadmill && !isTreadmillEnabled())
     ? `<div class="cond-advisory-banner">
          <div><strong>Heavy Rain / Storm Advisory:</strong> ${escHtml(condAdv.advisory_note || "Severe wet weather at run hour.")}</div>
@@ -546,24 +639,27 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
        </div>`
     : "";
 
+  const bigKm = ad.distance_km
+    ? `<div class="hero-giant-km">${escHtml(ad.distance_km)}<span class="hero-giant-unit">KM</span></div>`
+    : `<div class="hero-giant-km">${durMin}<span class="hero-giant-unit">M</span></div>`;
+
   const mainColHtml = `
     <div class="hero-main-col">
-      <div class="hero-header">
-        <div class="hero-title-group">
-          ${readinessRingHtml}
-          <div>
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <span class="status-pill ${sm.pill}">${sm.label} &bull; ${escHtml(isDoneToday ? "COMPLETED TODAY" : ad.status)}</span>
-              <span class="badge blue">${keyMetricText}</span>
-            </div>
-            <h2 class="hero-title">${escHtml(ad.workout.title)}</h2>
-          </div>
+      <div class="hero-kicker">
+        <span class="status-pill ${sm.pill}">${sm.label} &bull; ${escHtml(isDoneToday ? "COMPLETED TODAY" : ad.status)}</span>
+        <span>&middot;</span>
+        <span>${keyMetricText}</span>
+      </div>
+      <div class="hero-headline-row">
+        ${bigKm}
+        <div>
+          <h2 class="hero-title">${escHtml(ad.workout.title)}</h2>
+          <p class="hero-summary">${escHtml(ad.workout.summary)}</p>
         </div>
-        <div class="hero-actions">${actionsHtml}</div>
       </div>
       ${condBannerHtml}
-      <p class="hero-summary">${escHtml(ad.workout.summary)}</p>
       ${stepBarHtml}
+      <div class="hero-actions">${actionsHtml}</div>
       <div class="hero-meta-strip">${metaItems.join("")}</div>
       <div class="hero-drawers-stack">
         ${xtrainDrawerHtml}

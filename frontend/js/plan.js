@@ -112,6 +112,11 @@ export function inspectWeek(idx) {
     <div class="kpi-sub" style="margin-top:6px;"><span class="badge amber">${escHtml(w.phase)}${share}</span>${w.plan_mode === "taper" ? infoTip("adaptive_taper") : ""} ${escHtml(w.plan_rationale)}</div>`;
   const longPart = w.long_run_km ? ` | Long run <strong>${w.long_run_km} km</strong>` : "";
   const range = w.low_km != null && w.low_km !== w.target_km ? `${w.low_km}–${w.target_km}` : w.target_km;
+  const readoutEl = document.getElementById("planWeekReadout");
+  if (readoutEl) {
+    const rTag = w.races && w.races.length ? ` &middot; <strong style="color:var(--accent);">${escHtml(w.races[0].priority)}-RACE: ${escHtml(w.races[0].name)}</strong>` : "";
+    readoutEl.innerHTML = `<strong>WK ${w.week_num} (${escHtml(w.start_date)})</strong> &middot; ${escHtml(w.phase)} &middot; <strong>${range} KM</strong>${w.target_vert_m ? ` &middot; +${w.target_vert_m}M` : ""} &middot; ~${w.target_tss} rTSS${rTag}`;
+  }
   document.getElementById("weekDetail").innerHTML = `
     <strong>Week ${w.week_num} (${w.start_date}) — ${escHtml(w.phase)}</strong><br/>
     <span class="kpi-sub">Likely: <strong>${range} km</strong>${w.target_vert_m ? ` &bull; <strong>+${w.target_vert_m}m vert</strong>` : ""} | ~${w.target_tss} rTSS${infoTip("rtss")}${longPart} | Focus: ${escHtml(w.focus)}</span><br/>
@@ -144,6 +149,33 @@ export function renderRaceDayProjection(proj) {
   const timesTbl = document.getElementById("raceDayTimesTable");
   const timesMeta = document.getElementById("raceDayTimesMeta");
   const timesBadge = document.getElementById("raceDayTimesBadge");
+  const heroEl = document.getElementById("planRaceHero");
+  if (heroEl) {
+    if (!proj) {
+      heroEl.innerHTML = `<div><div class="kpi-label">Next A-Race Target</div><div class="kpi-sub" style="margin-top:8px;">Add an A-Race in Race Goals to project finish time, CTL build, and taper form.</div></div>`;
+    } else {
+      const hs85 = proj.realistic_85 || {};
+      const hs100 = proj.ceiling_100 || {};
+      const marRow = (proj.comparison_rows || []).find(r => /marathon|ultra|race/i.test(r.event)) || (proj.comparison_rows || [])[0];
+      const ceilTime = marRow ? marRow.ceiling_100_time : `${proj.weeks_to_race}w`;
+      const realTime = marRow ? marRow.realistic_85_time : "—";
+      const tsbTone = hs100.taper_status === "OPTIMAL_FRESH" ? "var(--green)" : (hs100.taper_status === "FATIGUED" ? "var(--accent)" : "var(--amber)");
+      heroEl.innerHTML = `
+        <div>
+          <div class="kpi-label">Next A-Race &middot; D-${escHtml(proj.days_to_race)}</div>
+          <div style="font-size:22px;font-weight:800;text-transform:uppercase;letter-spacing:-0.015em;margin-top:6px;">${escHtml(proj.race_name)}</div>
+          <div class="mono" style="font-size:12px;color:var(--muted);margin-top:2px;">${escHtml(proj.race_date)} &middot; ${escHtml(proj.weeks_to_race)}w out</div>
+          <div class="plan-race-hero-time">${escHtml(ceilTime)}</div>
+          <div class="mono" style="font-size:12px;color:var(--text-soft);">100% CEILING &middot; 85% ${escHtml(realTime)}</div>
+        </div>
+        <div class="mono" style="border-top:1px solid var(--border);padding-top:12px;display:flex;flex-direction:column;gap:5px;font-size:12px;">
+          <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">CTL BUILD</span><strong>${escHtml(proj.current_ctl)} &rarr; ${escHtml(hs100.peak_ctl)} &rarr; ${escHtml(hs100.race_day_ctl)}</strong></div>
+          <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">TAPER FORM</span><strong style="color:${tsbTone};">${hs100.race_day_tsb >= 0 ? "+" : ""}${escHtml(hs100.race_day_tsb)} TSB</strong></div>
+          <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">PEAK 4WK</span><strong>${escHtml(hs85.peak_4wk_km)}/${escHtml(hs100.peak_4wk_km)} KM/WK</strong></div>
+        </div>
+      `;
+    }
+  }
   if (!fitEl || !timesTbl) return;
   if (!proj) {
     if (fitBadge) { fitBadge.className = "badge blue"; fitBadge.innerText = "No Upcoming A-Race"; }

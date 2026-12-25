@@ -239,72 +239,34 @@ async function refreshDashboard() {
   const mechTone = mechVal >= acwrDang ? "kpi-bad" : (mechVal >= acwrCaut ? "kpi-warn" : "kpi-ok");
   const bioTone = (hrvZVal <= -1.8 || (sleepVal != null && sleepVal < 5.5)) ? "kpi-bad" : ((hrvZVal <= -1.1 || (sleepVal != null && sleepVal < 6.5)) ? "kpi-warn" : "kpi-ok");
 
-  const renderArcDial = (val, min, max, sweetLo, sweetHi, tone, tagTxt) => {
-    const r = 30;
-    const cx = 42, cy = 40;
-    const semi = Math.PI * r; // ~94.25
-    const clamp01 = (x) => Math.max(0.02, Math.min(0.98, (x - min) / Math.max(0.001, max - min)));
-    const fVal = clamp01(val);
-    const fLo = clamp01(sweetLo);
-    const fHi = clamp01(sweetHi);
-    const sweetLen = Math.max(4, (fHi - fLo) * semi);
-    const sweetOff = -fLo * semi;
-    const valLen = fVal * semi;
-    const theta = Math.PI * (1 - fVal);
-    const nx = (cx + r * Math.cos(theta)).toFixed(1);
-    const ny = (cy - r * Math.sin(theta)).toFixed(1);
-    return `
-      <div class="kpi-dial ${tone}" aria-hidden="true">
-        <svg viewBox="0 0 84 48">
-          <path class="kd-track" d="M 12 40 A 30 30 0 0 1 72 40"></path>
-          <path class="kd-sweet" d="M 12 40 A 30 30 0 0 1 72 40" stroke-dasharray="${sweetLen.toFixed(1)} 200" stroke-dashoffset="${sweetOff.toFixed(1)}"></path>
-          <path class="kd-fill" d="M 12 40 A 30 30 0 0 1 72 40" stroke-dasharray="${valLen.toFixed(1)} 200"></path>
-          <circle class="kd-dot" cx="${nx}" cy="${ny}" r="3.6"></circle>
-        </svg>
-        <span class="kd-tag mono">${escHtml(tagTxt)}</span>
-      </div>
-    `;
+  const renderKpiBar = (val, min, max, tone) => {
+    const pct = Math.max(3, Math.min(100, Math.round(((val - min) / Math.max(0.001, max - min)) * 100)));
+    return `<div class="kpi-bar-track ${tone}" aria-hidden="true"><div class="kpi-bar-fill" style="width:${pct}%;"></div></div>`;
   };
 
   document.getElementById("kpiGrid").innerHTML = `
     <div class="card kpi-card ${tsbTone}" style="--card-i:0;">
-      <div class="kpi-head-row">
-        <div>
-          <div class="kpi-label">Fitness / Fatigue / Form ${infoTip("ctl", "Explain Fitness (CTL)")}</div>
-          <div class="kpi-val">${l.ctl} <span class="kpi-sep">/</span> ${l.atl} <span class="kpi-sep">/</span> ${l.tsb}</div>
-        </div>
-        ${renderArcDial(tsbVal, -35, 25, -15, 12, tsbTone, `TSB ${tsbVal >= 0 ? "+" : ""}${tsbVal}`)}
-      </div>
+      <div class="kpi-label">Fitness / Fatigue / Form ${infoTip("ctl", "Explain Fitness (CTL)")}</div>
+      <div class="kpi-val">${l.ctl} <span class="kpi-sep">/</span> ${l.atl} <span class="kpi-sep">/</span> ${l.tsb}</div>
+      ${renderKpiBar(tsbVal, -35, 25, tsbTone)}
       <div class="kpi-sub">CTL ${infoTip("ctl")} / ATL ${infoTip("atl")} / TSB ${infoTip("tsb")} (Run + Ride + Strength)</div>
     </div>
     <div class="card kpi-card ${sysTone}" style="--card-i:1;">
-      <div class="kpi-head-row">
-        <div>
-          <div class="kpi-label">Cardio Load Ratio (ACWR) ${infoTip("sys_acwr")}</div>
-          <div class="kpi-val">${l.sys_acwr}</div>
-        </div>
-        ${renderArcDial(sysVal, 0.4, 1.8, 0.8, acwrCaut, sysTone, "ACWR")}
-      </div>
+      <div class="kpi-label">Cardio Load Ratio (ACWR) ${infoTip("sys_acwr")}</div>
+      <div class="kpi-val">${l.sys_acwr}</div>
+      ${renderKpiBar(sysVal, 0.4, 1.8, sysTone)}
       <div class="kpi-sub">Floor${infoTip("acwr_floor")}: ${l.sys_floor_active ? "ACTIVE" : "OFF"} &bull; 7d CTL Ramp: ${l.ctl_ramp_7d}</div>
     </div>
     <div class="card kpi-card ${mechTone}" style="--card-i:2;">
-      <div class="kpi-head-row">
-        <div>
-          <div class="kpi-label">Leg Impact Ratio ${infoTip("mech_acwr")}</div>
-          <div class="kpi-val">${l.mech_acwr}</div>
-        </div>
-        ${renderArcDial(mechVal, 0.4, 1.8, 0.8, acwrCaut, mechTone, "IMPACT")}
-      </div>
+      <div class="kpi-label">Leg Impact Ratio ${infoTip("mech_acwr")}</div>
+      <div class="kpi-val">${l.mech_acwr}</div>
+      ${renderKpiBar(mechVal, 0.4, 1.8, mechTone)}
       <div class="kpi-sub">7d: ${l.vol_7d_km} km &bull; +${vert7}m / -${loss7}m &bull; Loss: ${l.loss_acwr ?? "-"}</div>
     </div>
     <div class="card kpi-card ${bioTone}" style="--card-i:3;">
-      <div class="kpi-head-row">
-        <div>
-          <div class="kpi-label">HRV Z ${infoTip("hrv_z")} / CV% ${infoTip("hrv_cv")} / Sleep</div>
-          <div class="kpi-val">${l.hrv_z} <span class="kpi-sep">/</span> ${l.hrv_cv}%</div>
-        </div>
-        ${renderArcDial(sleepVal != null ? sleepVal : 7.0, 4.0, 9.5, 7.0, 9.0, bioTone, sleepVal != null ? `${sleepVal}h` : "SLEEP")}
-      </div>
+      <div class="kpi-label">HRV Z ${infoTip("hrv_z")} / CV% ${infoTip("hrv_cv")} / Sleep</div>
+      <div class="kpi-val">${l.hrv_z} <span class="kpi-sep">/</span> ${l.hrv_cv}%</div>
+      ${renderKpiBar(sleepVal != null ? sleepVal : 7.0, 4.0, 9.5, bioTone)}
       <div class="kpi-sub">RHR Z${infoTip("rhr_z")}: ${l.rhr_z} &bull; Sleep: ${l.sleep_hours ?? "-"}h &bull; Pa:Hr${infoTip("pahr")}: ${pahrDisplay}</div>
     </div>
   `;
@@ -428,6 +390,23 @@ async function refreshDashboard() {
   }
 
   renderLabHrZonesSection(data.zones, modality, data.state_vector, l, data.system);
+
+  const railBaseEl = document.getElementById("labRailBaselines");
+  if (railBaseEl) {
+    const z = data.zones || {};
+    const lt1 = z.lt1_bpm ?? (z.empirical && z.empirical.lt1_bpm) ?? null;
+    const lt2 = z.lthr_bpm ?? z.lt2_bpm ?? (z.empirical && z.empirical.lt2_bpm) ?? null;
+    const ef = data.ef_trend || {};
+    const efRaw = ef.recent_median_ef ?? ef.latest_ef ?? ef.mean_90d ?? ef.early_median_ef ?? null;
+    const efLatest = efRaw != null ? Number(efRaw).toFixed(3) : "—";
+    const riskTol = String(c.risk_tolerance || "NORMAL").toUpperCase();
+    railBaseEl.innerHTML = `
+      <div class="kpi-label">Live Baselines</div>
+      <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">LT1 / LT2</span><strong>${lt1 ?? "—"} / ${lt2 ?? "—"}</strong></div>
+      <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">EF 90D</span><strong>${escHtml(efLatest)}</strong></div>
+      <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">RISK</span><strong>${escHtml(riskTol)}</strong></div>
+    `;
+  }
 
   document.getElementById("gapsContainer").innerHTML = data.gaps.length
     ? `
@@ -593,30 +572,94 @@ Object.assign(window, {
   dismissAllGaps,
 });
 
-// Wire navigation, delegated clicks, cursor rim-glow, and reactive inputs
+// Wire navigation and delegated clicks/keys
 document.querySelectorAll(".tab-btn").forEach(btn => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
 
-// Subtle cursor-tracking spotlight on cards (desktop fine pointers only, rAF-throttled)
-if (window.matchMedia && window.matchMedia("(pointer: fine) and (prefers-reduced-motion: no-preference)").matches) {
-  let glowRaf = 0;
-  let lastEv = null;
-  document.addEventListener("pointermove", (ev) => {
-    lastEv = ev;
-    if (glowRaf) return;
-    glowRaf = window.requestAnimationFrame(() => {
-      glowRaf = 0;
-      const e = lastEv;
-      if (!e || !e.target || typeof e.target.closest !== "function") return;
-      const card = e.target.closest(".card, .hero-card, .stretch-card, .cal-day-card");
-      if (!card) return;
-      const rect = card.getBoundingClientRect();
-      card.style.setProperty("--mx", `${Math.round(e.clientX - rect.left)}px`);
-      card.style.setProperty("--my", `${Math.round(e.clientY - rect.top)}px`);
-    });
-  }, { passive: true });
+function selectSegmentStep(segEl) {
+  const wrap = segEl.closest(".step-bar-wrap");
+  if (!wrap) return;
+  wrap.querySelectorAll(".seg-hit").forEach(g => {
+    const isAct = g === segEl;
+    g.classList.toggle("is-active", isAct);
+    const fill = g.querySelector(".seg-fill");
+    const cap = g.querySelector(".seg-cap");
+    const mark = g.querySelector(".seg-active-mark");
+    const lbl = g.querySelector("text");
+    if (fill) fill.setAttribute("fill-opacity", isAct ? "0.38" : "0.16");
+    if (cap) cap.setAttribute("stroke-width", isAct ? "3" : "2");
+    if (mark) mark.style.opacity = isAct ? "1" : "0";
+    if (lbl) lbl.setAttribute("fill", isAct ? "var(--text)" : "var(--muted)");
+  });
+  const setOut = (k, v) => {
+    const el = wrap.querySelector(`[data-seg-out="${k}"]`);
+    if (el && v != null) el.textContent = v;
+  };
+  setOut("stage", String(segEl.getAttribute("data-stage") || "").toUpperCase());
+  setOut("dur", segEl.getAttribute("data-dur"));
+  setOut("target", segEl.getAttribute("data-target"));
+  setOut("zone", segEl.getAttribute("data-zone"));
 }
 
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Enter" && ev.key !== " ") return;
+  const segEl = ev.target.closest && ev.target.closest(".sw-seg-svg [data-step-idx]");
+  if (segEl) {
+    ev.preventDefault();
+    selectSegmentStep(segEl);
+    return;
+  }
+  const wkNode = ev.target.closest && ev.target.closest("[data-scroll-week]");
+  if (wkNode) {
+    ev.preventDefault();
+    const target = document.getElementById(`calWeek-${wkNode.getAttribute("data-scroll-week")}`);
+    if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+});
+
 document.addEventListener("click", (ev) => {
+  const segEl = ev.target.closest(".sw-seg-svg [data-step-idx]");
+  if (segEl) {
+    selectSegmentStep(segEl);
+    return;
+  }
+  if (ev.target.closest('[data-action="quick-sync"]')) {
+    runSyncNow();
+    return;
+  }
+  const scrollWk = ev.target.closest("[data-scroll-week]");
+  if (scrollWk) {
+    const target = document.getElementById(`calWeek-${scrollWk.getAttribute("data-scroll-week")}`);
+    if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
+  }
+  const planTab = ev.target.closest("[data-plan-drawer]");
+  if (planTab) {
+    const drawerId = planTab.getAttribute("data-plan-drawer");
+    document.querySelectorAll(".plan-ws-tab").forEach(b => b.classList.toggle("active", b === planTab));
+    document.querySelectorAll("#plan details.section-drawer").forEach(d => {
+      if (d.id === drawerId) {
+        d.open = true;
+        d.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      } else {
+        d.open = false;
+      }
+    });
+    return;
+  }
+  const labBtn = ev.target.closest("[data-lab-pane]");
+  if (labBtn) {
+    const pane = labBtn.getAttribute("data-lab-pane");
+    document.querySelectorAll(".lab-rail-btn").forEach(b => b.classList.toggle("active", b === labBtn));
+    document.querySelectorAll(".lab-pane[data-lab-panel]").forEach(p => {
+      p.classList.toggle("active", p.getAttribute("data-lab-panel") === pane);
+    });
+    if (pane === "efficiency" && state.efChart) {
+      requestAnimationFrame(() => state.efChart.resize());
+    } else if (pane === "calibration") {
+      refreshPlanPreview();
+    }
+    return;
+  }
   const calCard = ev.target.closest("[data-cal-date]");
   if (calCard) {
     inspectCalendarDay(calCard.getAttribute("data-cal-date"));
