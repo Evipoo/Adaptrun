@@ -9,7 +9,7 @@ import urllib.error
 from datetime import date, datetime, timedelta
 from unittest.mock import patch
 
-from backend.backtester import evaluate_thresholds
+from backend.backtester import evaluate_risk_tolerance
 from backend.config import EngineConfig, DEFAULT_DAY_CONSTRAINTS
 from backend.database import (
     init_db,
@@ -173,7 +173,7 @@ def test_v581_backtester_final_day_and_strength_prehab_pin_guards():
          "sys_acwr": 1.0, "mech_acwr": 1.0, "sleep_hours": 7.5, "state_tag": "NORMAL", "negative_outcome": False}
         for i in range(5)
     ]
-    res = evaluate_thresholds(rows, -1.2, 10.0, 1.5, 1.35, start_idx=0, end_idx=None)
+    res = evaluate_risk_tolerance(rows, "NORMAL", start_idx=0, end_idx=None)
     assert res["confusion_matrix"]["fp"] == 0
 
     # Strength prehab Loop 1 must skip day before PIN_LONG_RUN / PIN_SPEEDWORK and Loop 2 must skip UNAVAILABLE
@@ -349,10 +349,12 @@ def test_v581_config_reset_and_webhook_header_sanitization():
         def read(self): return b"ok"
 
     captured_reqs = []
-    def _cap(req, timeout=8):
+    def _cap(self, req, timeout=8):
         captured_reqs.append(req)
         return _FakeResp()
-    with patch("urllib.request.urlopen", side_effect=_cap):
+    fake_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 443))]
+    with patch("socket.getaddrinfo", return_value=fake_addrinfo), \
+         patch("urllib.request.OpenerDirector.open", side_effect=_cap, autospec=True):
         res = send_morning_digest_webhook(
             "https://ntfy.sh/test-v581",
             {"status": "AS_PLANNED", "adapted_type": "EASY_AEROBIC", "date": "2026-06-01",

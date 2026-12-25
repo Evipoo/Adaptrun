@@ -169,7 +169,7 @@ def test_lab_calibration_unchanged_max_or_no_confirmed_zones_leaves_confirmed_ma
     _confirm(conf_max=205)
     M.update_calibration(_cal_req())  # max_hr_default unchanged (198)
     assert M.cfg.confirmed_max_hr_bpm == 205
-    M.reset_zones_to_auto(M.ZoneResetRequest())
+    M.update_calibration(M.CalibrationRequest(reset_zones_to_auto=True))
     M.update_calibration(_cal_req(max_hr_default=185))
     assert M.cfg.confirmed_max_hr_bpm == 0
 
@@ -215,34 +215,21 @@ def test_manual_profile_sync_seeds_max_hr_during_onboarding(api_env, monkeypatch
 
 # ---------------------------------------------------------------- Reset to AUTO
 
-def test_reset_to_auto_endpoint_clears_confirmed_and_overrides(api_env):
+def test_reset_to_auto_via_calibration_clears_confirmed_and_overrides(api_env):
     _confirm(conf_max=201)
     with M.CFG_LOCK:
         M.cfg.lt1_override_bpm = 150
         M.cfg.lt1_source = "MANUAL"
         M.cfg.lthr_override_bpm = 175
         M.cfg.lthr_source = "MANUAL"
-    res = M.reset_zones_to_auto(M.ZoneResetRequest())
-    assert res["status"] == "RESET"
+    res = M.update_calibration(_cal_req(lthr_override_bpm=176, lt1_override_bpm=150, reset_zones_to_auto=True))
+    assert res["calibration"]["lthr_source"] == "AUTO"
     for k in ("confirmed_lt1_bpm", "confirmed_lt2_bpm", "confirmed_max_hr_bpm", "lt1_override_bpm", "lthr_override_bpm"):
         assert getattr(M.cfg, k) == 0, k
     assert M.cfg.lt1_source == "AUTO" and M.cfg.lthr_source == "AUTO"
-    assert res["zones"]["lt2_source"] not in ("MANUAL", "CONFIRMED")
     persisted = DB.load_settings(api_env)
     assert persisted["confirmed_lt2_bpm"] == 0 and persisted["lthr_override_bpm"] == 0
-
-
-def test_reset_to_auto_endpoint_selective_and_calibration_option(api_env):
-    _confirm(conf_max=201)
-    M.reset_zones_to_auto(M.ZoneResetRequest(lt1=False, lt2=False, max_hr=True))
-    assert M.cfg.confirmed_max_hr_bpm == 0
-    assert M.cfg.confirmed_lt2_bpm == 170 and M.cfg.confirmed_lt1_bpm == 146
-
-    _confirm(conf_max=201)
-    res = M.update_calibration(_cal_req(lthr_override_bpm=176, lt1_override_bpm=150, reset_zones_to_auto=True))
-    assert res["calibration"]["lthr_source"] == "AUTO"
-    assert M.cfg.lthr_override_bpm == 0 and M.cfg.lt1_override_bpm == 0
-    assert M.cfg.confirmed_lt1_bpm == 0 and M.cfg.confirmed_lt2_bpm == 0 and M.cfg.confirmed_max_hr_bpm == 0
+    assert not hasattr(M, "reset_zones_to_auto")
 
 
 # ---------------------------------------------------------------- 400 / 409 validation parity
@@ -331,7 +318,7 @@ def test_settings_persistence_holds_config_lock_across_mutating_endpoints(api_en
 
     monkeypatch.setattr(M, "save_settings", _spy)
     M.update_calibration(_cal_req())
-    M.apply_thresholds(M.ThresholdsRequest(hrv_z_downgrade=-1.0, hrv_cv_alert=10.0, rhr_z_alert=1.5, acwr_caution=1.3))
+    M.apply_thresholds(M.ThresholdsRequest(risk_tolerance="LOW"))
     M.apply_zone_proposal(M.ZoneProposalApplyRequest(lt1_bpm=150, lt2_bpm=172, max_hr_bpm=198))
     M.dismiss_zone_proposal(M.ZoneProposalDismissRequest(lt1_bpm=150, lt2_bpm=179))
     res = M.log_hr_test_anchor(M.HrTestCreateRequest(test_date=date.today(), lt1_bpm=150, lt2_bpm=172))
@@ -340,7 +327,7 @@ def test_settings_persistence_holds_config_lock_across_mutating_endpoints(api_en
     M.cancel_or_dismiss_calibration_test()
     M.clear_rtr_gate()
     M.clear_quality_tss_modifier()
-    M.reset_zones_to_auto(M.ZoneResetRequest())
+    M.update_calibration(M.CalibrationRequest(reset_zones_to_auto=True))
     monkeypatch.setattr(M, "IntervalsClient", _ProfileSyncClient)
     M.sync_from_intervals(M.IntervalsSyncRequest(lookback_days=30, api_key="new_key"))
     assert len(seen) >= 12
@@ -449,8 +436,8 @@ def test_lab_calibration_lowering_max_hr_rejects_current_sustained_peak(api_env)
     assert prop_new["has_proposal"] is True
     assert prop_new["proposed_max_hr_bpm"] == 209
 
-    # Reset-to-AUTO for Max HR forgets the rejection
-    M.reset_zones_to_auto(M.ZoneResetRequest(lt1=False, lt2=False, max_hr=True))
+    # Reset-to-AUTO forgets the rejection
+    M.update_calibration(M.CalibrationRequest(reset_zones_to_auto=True))
     assert M.cfg.rejected_max_hr_bpm == 0
 
 

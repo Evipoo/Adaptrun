@@ -1,20 +1,23 @@
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 import hmac
+import json
 import math
 import os
 import re
+import sys
 import tempfile
 import threading
 import uuid
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 from datetime import date, timedelta
 from typing import Any, Dict, Optional
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, PlainTextResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
-from pydantic import BaseModel
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from pydantic import BaseModel, Field
 from .config import (
     EngineConfig, CFG_LOCK, normalize_day_constraints, migrate_weekly_schedule_to_constraints,
     snapshot_config, resolve_day_constraint, normalize_date_overrides, VALID_SHOE_ROLES,
@@ -80,9 +83,13 @@ cfg = EngineConfig()
 async def lifespan(app: FastAPI):
     os.makedirs(os.path.dirname(database.resolve_db_path()) or ".", exist_ok=True)
     init_db()
-    if not load_wellness() and not load_activities():
+    if (
+        os.getenv("ADAPTRUN_DEMO", "").strip() == "1"
+        and not load_wellness()
+        and not load_activities()
+    ):
         seed_realistic_dataset()
-        add_system_log("INFO", "startup", "Initialized 730-day deterministic multi-sport seed dataset.")
+        add_system_log("INFO", "startup", "ADAPTRUN_DEMO=1: initialized 730-day deterministic multi-sport seed dataset.")
     persisted = load_settings()
     if persisted:
         with CFG_LOCK:
@@ -98,6 +105,14 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="AdaptRun Engine v5.13.0", version="5.13.0", lifespan=lifespan)
 
+_allowed_hosts = ["localhost", "127.0.0.1", "[::1]", "::1"]
+_extra_hosts = [h.strip() for h in os.getenv("ADAPTRUN_ALLOWED_HOSTS", "").split(",") if h.strip()]
+_allowed_hosts.extend(_extra_hosts)
+if "pytest" in sys.modules:
+    _allowed_hosts.append("testserver")
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=_allowed_hosts)
+
+
 def _extract_request_token(request) -> str:
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
@@ -107,23 +122,88 @@ def _extract_request_token(request) -> str:
         return hdr.strip()
     return unquote(request.cookies.get("adaptrun_token") or "").strip()
 
+
+def _parse_host_port(netloc: str, scheme: str) -> tuple:
+    p = urlparse(f"{scheme}://{netloc}")
+    host = (p.hostname or "").strip().lower()
+    if p.port is not None:
+        port = p.port
+    else:
+        port = 443 if scheme == "https" else 80
+    return host, port
+
+
+def _is_cross_origin_request(request) -> bool:
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+        return True
+    origin = (request.headers.get("origin") or "").strip()
+    if not origin:
+        return False
+    if origin.lower() == "null":
+        return True
+    op = urlparse(origin)
+    if op.scheme not in ("http", "https") or not op.netloc:
+        return True
+    req_host_hdr = (request.headers.get("host") or "").strip()
+    if not req_host_hdr:
+        return True
+    o_host, o_port = _parse_host_port(op.netloc, op.scheme)
+    r_host, r_port = _parse_host_port(req_host_hdr, op.scheme)
+    return (o_host != r_host) or (o_port != r_port)
+
+
+def _reject_non_finite_constant(token: str):
+    raise ValueError(f"Non-finite JSON number '{token}' is not allowed.")
+
+
+def _intervals_http_exception(exc: IntervalsAPIError) -> HTTPException:
+    upstream = int(exc.status_code) if exc.status_code else None
+    if upstream in (401, 403):
+        return HTTPException(
+            status_code=502,
+            detail={"message": str(exc), "upstream_status": upstream},
+        )
+    return HTTPException(status_code=upstream or 502, detail=str(exc))
+
+
 @app.middleware("http")
 async def api_token_guard(request, call_next):
     """
-    Optional shared-secret guard. When ADAPTRUN_AUTH_TOKEN is set, every /api/* call (including the
-    database backup download) plus OpenAPI/docs routes must present it as `Authorization: Bearer`,
-    `X-AdaptRun-Token`, or the `adaptrun_token` cookie. Unset = open (only safe on localhost).
+    Cross-origin CSRF guard (always active on mutating /api/* requests) plus optional shared-secret
+    token guard when ADAPTRUN_AUTH_TOKEN is set. Also rejects non-finite JSON numbers (NaN/Infinity)
+    with HTTP 400.
     """
     expected = os.getenv("ADAPTRUN_AUTH_TOKEN", "").strip()
     norm_path = re.sub(r"^/+", "/", request.url.path or "/")
+    is_api = norm_path.startswith("/api/")
     is_protected = (
-        norm_path.startswith("/api/")
+        is_api
         or norm_path in ("/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect")
     )
+    if is_api and request.method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+        if _is_cross_origin_request(request):
+            return JSONResponse({"detail": "Forbidden: cross-origin request rejected."}, status_code=403)
     if expected and is_protected:
         supplied = _extract_request_token(request)
         if not hmac.compare_digest(supplied.encode(), expected.encode()):
             return JSONResponse({"detail": "Unauthorized: missing or invalid AdaptRun access token."}, status_code=401)
+    if is_api and request.method.upper() in ("POST", "PUT", "PATCH"):
+        ctype = (request.headers.get("content-type") or "").lower()
+        if "application/json" in ctype:
+            raw_body = await request.body()
+            if raw_body:
+                try:
+                    parsed_body = json.loads(raw_body, parse_constant=_reject_non_finite_constant)
+                except ValueError as exc:
+                    return JSONResponse({"detail": f"Invalid JSON payload: {exc}"}, status_code=400)
+                if isinstance(parsed_body, dict):
+                    for k, v in parsed_body.items():
+                        if k in EngineConfig._BOUNDS and isinstance(v, bool):
+                            return JSONResponse(
+                                {"detail": f"Invalid JSON payload: '{k}' must be a number, not a boolean."},
+                                status_code=400,
+                            )
     return await call_next(request)
 
 class SimulationRequest(BaseModel):
@@ -150,35 +230,16 @@ class SimulationRequest(BaseModel):
     indoor_treadmill: bool = False
 
 class CalibrationRequest(BaseModel):
-    tau1_fitness: float = 42.0
-    tau2_fatigue: float = 7.0
-    max_hr_default: int = 190
-    lthr_override_bpm: int = 0
+    tau1_fitness: Optional[float] = None
+    tau2_fatigue: Optional[float] = None
+    max_hr_default: Optional[int] = None
+    lthr_override_bpm: Optional[int] = None
     lt1_override_bpm: Optional[int] = None
     reset_zones_to_auto: bool = False
-    hr_zone_model: str = "EMPIRICAL_LT1_LT2"
-    metabolic_chronic_floor: float = 20.0
-    mechanical_chronic_floor: float = 18.0
-    sleep_downgrade_hours: float = 5.5
-    vol_ramp_2w_pct: Optional[float] = None
-    vol_ramp_low_vol_floor_km: Optional[float] = None
-    single_session_spike_pct: Optional[float] = None
-    adaptive_deload_streak_days: Optional[int] = None
-    cardiac_cost_drift_ratio: Optional[float] = None
-    compliance_min_score_pct: Optional[float] = None
-    compliance_max_easy_creep_pct: Optional[float] = None
-    ctl_scale_min: Optional[float] = None
-    ctl_scale_max: Optional[float] = None
-    ctl_factor_min: Optional[float] = None
-    ctl_factor_max: Optional[float] = None
-    mech_acwr_caution: Optional[float] = None
-    vert_acwr_block: Optional[float] = None
-    loss_acwr_block: Optional[float] = None
-    vert_chronic_floor_m_day: Optional[float] = None
-    strength_nm_threshold_multiplier: Optional[float] = None
-    strength_nm_fallback_threshold: Optional[float] = None
-    enable_heavy_strength_guard: Optional[bool] = None
-    assume_generic_strength_is_lower_body: Optional[bool] = None
+    hr_zone_model: Optional[str] = None
+    metabolic_chronic_floor: Optional[float] = None
+    mechanical_chronic_floor: Optional[float] = None
+    sleep_downgrade_hours: Optional[float] = None
     risk_tolerance: Optional[str] = None
     auto_schedule_assessments: Optional[bool] = None
 
@@ -192,14 +253,11 @@ class WeeklyScheduleRequest(BaseModel):
 
 class ThresholdsRequest(BaseModel):
     risk_tolerance: Optional[str] = None
-    hrv_z_downgrade: float = -0.75
-    hrv_cv_alert: float = 6.0
-    rhr_z_alert: float = 1.0
-    acwr_caution: float = 1.35
 
 class SystemSettingsRequest(BaseModel):
     intervals_athlete_id: Optional[str] = None
     intervals_api_key: Optional[str] = None
+    clear_intervals_api_key: Optional[bool] = None
     auto_sync_hour: Optional[int] = None
     training_modality: Optional[str] = None
     weather_enabled: Optional[bool] = None
@@ -251,8 +309,8 @@ class MobilityPrefsRequest(BaseModel):
 
 class RpeLogRequest(BaseModel):
     day: date
-    rpe: float
-    expected_rpe: float = 5.0
+    rpe: float = Field(..., ge=1, le=10)
+    expected_rpe: float = Field(default=5.0, ge=1, le=10)
     failed_workout: bool = False
     injury_flag: bool = False
     niggle_notes: str = ""
@@ -294,7 +352,7 @@ class GapDismissRequest(BaseModel):
 class IntervalsSyncRequest(BaseModel):
     athlete_id: Optional[str] = None
     api_key: Optional[str] = None
-    lookback_days: int = 365
+    lookback_days: int = Field(default=365, ge=1, le=3650)
     replace_existing: bool = False
 
 
@@ -595,13 +653,6 @@ def get_dashboard(
         today=today,
         body_weight_kg=cfg_snap.body_weight_kg,
     )
-    weekly_review = compute_weekly_review(
-        metrics,
-        sanitized,
-        zones_info=zones,
-        prescriptions=b["prescriptions"],
-        today=today,
-    )
     niggle_patterns = compute_niggle_correlations(metrics, sanitized, shoe_mileage=shoe_mileage)
     durability_log = compute_long_run_durability_log(sanitized, zones_info=zones, limit=15)
     cal_suggestions = compute_calibration_suggestions(metrics, cfg_snap)
@@ -619,12 +670,10 @@ def get_dashboard(
 
     return {
         "latest": metrics[-1],
-        "resolved_planned_type": adaptation["adapted_type"],
         "adaptation": adaptation,
         "calibration_prompt": calibration_prompt,
         "daily_mobility": daily_mobility,
         "strength_prehab": strength_prehab,
-        "weekly_review": weekly_review,
         "race_week_countdown": race_week_countdown,
         "race_split_band": race_split_band,
         "niggle_patterns": niggle_patterns,
@@ -636,7 +685,6 @@ def get_dashboard(
         "weather": weather_info,
         "heat_acclimation": heat_acc,
         "active_quality_tss_modifier": active_q_mod,
-        "adaptive_deload": deload,
         "daily_plan": {
             **{k: v for k, v in b["daily_plan"].items() if k != "outline"},
             "missed_days": missed_days(today, metrics),
@@ -655,8 +703,6 @@ def get_dashboard(
         "weekly_config": {
             "day_constraints": cfg_snap.day_constraints,
             "date_overrides": cfg_snap.date_overrides,
-            "weekly_schedule": cfg_snap.weekly_schedule,
-            "max_weekday_run_min": cfg_snap.max_weekday_run_min,
         },
         "scheduler": get_scheduler_status(),
         "schedule_14d": schedule_14d,
@@ -676,38 +722,11 @@ def get_dashboard(
             "tau2_fatigue": cfg_snap.tau2_fatigue,
             "max_hr_default": cfg_snap.max_hr_default,
             "lthr_override_bpm": cfg_snap.lthr_override_bpm,
-            "lthr_source": cfg_snap.lthr_source,
             "lt1_override_bpm": cfg_snap.lt1_override_bpm,
-            "lt1_source": cfg_snap.lt1_source,
-            "confirmed_lt1_bpm": cfg_snap.confirmed_lt1_bpm,
-            "confirmed_lt2_bpm": cfg_snap.confirmed_lt2_bpm,
-            "confirmed_max_hr_bpm": cfg_snap.confirmed_max_hr_bpm,
-            "confirmed_zones_updated_at": cfg_snap.confirmed_zones_updated_at,
-            "hr_test_anchors": cfg_snap.hr_test_anchors,
-            "scheduled_calibration_test": cfg_snap.scheduled_calibration_test,
             "hr_zone_model": cfg_snap.hr_zone_model,
             "metabolic_chronic_floor": cfg_snap.metabolic_chronic_floor,
             "mechanical_chronic_floor": cfg_snap.mechanical_chronic_floor,
             "sleep_downgrade_hours": cfg_snap.sleep_downgrade_hours,
-            "vol_ramp_2w_pct": cfg_snap.vol_ramp_2w_pct,
-            "vol_ramp_low_vol_floor_km": cfg_snap.vol_ramp_low_vol_floor_km,
-            "single_session_spike_pct": cfg_snap.single_session_spike_pct,
-            "adaptive_deload_streak_days": cfg_snap.adaptive_deload_streak_days,
-            "cardiac_cost_drift_ratio": cfg_snap.cardiac_cost_drift_ratio,
-            "compliance_min_score_pct": cfg_snap.compliance_min_score_pct,
-            "compliance_max_easy_creep_pct": cfg_snap.compliance_max_easy_creep_pct,
-            "ctl_scale_min": cfg_snap.ctl_scale_min,
-            "ctl_scale_max": cfg_snap.ctl_scale_max,
-            "ctl_factor_min": cfg_snap.ctl_factor_min,
-            "ctl_factor_max": cfg_snap.ctl_factor_max,
-            "mech_acwr_caution": cfg_snap.mech_acwr_caution,
-            "vert_acwr_block": cfg_snap.vert_acwr_block,
-            "loss_acwr_block": cfg_snap.loss_acwr_block,
-            "vert_chronic_floor_m_day": cfg_snap.vert_chronic_floor_m_day,
-            "strength_nm_threshold_multiplier": cfg_snap.strength_nm_threshold_multiplier,
-            "strength_nm_fallback_threshold": cfg_snap.strength_nm_fallback_threshold,
-            "enable_heavy_strength_guard": cfg_snap.enable_heavy_strength_guard,
-            "assume_generic_strength_is_lower_body": cfg_snap.assume_generic_strength_is_lower_body,
             "risk_tolerance": cfg_snap.risk_tolerance,
             "auto_schedule_assessments": cfg_snap.auto_schedule_assessments,
         },
@@ -849,13 +868,6 @@ def mark_strength_complete(req: Optional[MobilityCompleteRequest] = None):
     add_system_log("INFO", "strength", f"{'Completed' if payload.completed else 'Unmarked'} runner strength/prehab session for {iso}.")
     return {"status": "UPDATED", "day": iso, "completed": payload.completed, "strength_prehab": get_strength_prehab()}
 
-@app.get("/api/weekly-review")
-def get_weekly_review():
-    b = _build_today_adaptation_bundle(planned_type="AUTO", modality=cfg.training_modality, horizon_weeks=52)
-    return compute_weekly_review(
-        b["metrics"], b["sanitized"], zones_info=b["zones"], prescriptions=b["prescriptions"], today=b["today"]
-    )
-
 @app.get("/api/calendar")
 def get_calendar(
     weeks: int = 4,
@@ -882,14 +894,13 @@ def update_weekly_schedule(req: WeeklyScheduleRequest):
         if req.day_constraints:
             cfg.day_constraints = normalize_day_constraints(req.day_constraints)
         elif req.weekly_schedule:
-            cfg.max_weekday_run_min = max(25, min(150, int(req.max_weekday_run_min)))
-            cfg.day_constraints = migrate_weekly_schedule_to_constraints(req.weekly_schedule, cfg.max_weekday_run_min)
+            legacy_cap = max(25, min(150, int(req.max_weekday_run_min)))
+            cfg.day_constraints = migrate_weekly_schedule_to_constraints(req.weekly_schedule, legacy_cap)
         save_settings(cfg.export_persisted())
     add_system_log("INFO", "schedule", "Updated v4.0 flexible day constraints & per-day duration caps.")
     return {
         "status": "PERSISTED",
         "day_constraints": cfg.day_constraints,
-        "max_weekday_run_min": cfg.max_weekday_run_min,
     }
 
 @app.post("/api/schedule/swap-days")
@@ -990,44 +1001,69 @@ def update_system_settings(req: SystemSettingsRequest):
                 )
             validated_max_weekly_hrs = round(raw_hrs, 2)
 
+    validated_num: dict = {}
+    for num_field in (
+        "auto_sync_hour",
+        "weather_lat",
+        "weather_lon",
+        "heat_hr_fallback_threshold_c",
+        "max_heat_dampening_pct",
+        "heat_hr_fallback_wbgt_c",
+        "preferred_run_hour",
+        "push_horizon_days",
+        "shoe_alert_km",
+        "body_weight_kg",
+    ):
+        val = getattr(req, num_field)
+        if num_field in req.model_fields_set and val is not None:
+            try:
+                coerced = EngineConfig.validate_field(num_field, val)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            if num_field == "push_horizon_days" and coerced not in (1, 3, 7):
+                raise HTTPException(status_code=400, detail="push_horizon_days must be 1, 3, or 7.")
+            validated_num[num_field] = coerced
+
     with CFG_LOCK:
         if req.intervals_athlete_id is not None:
             cfg.intervals_athlete_id = req.intervals_athlete_id.strip()
-        if req.intervals_api_key is not None and req.intervals_api_key.strip() != "":
+        if req.clear_intervals_api_key:
+            cfg.intervals_api_key = ""
+        elif "intervals_api_key" in req.model_fields_set and req.intervals_api_key is not None:
             cfg.intervals_api_key = req.intervals_api_key.strip()
-        if req.auto_sync_hour is not None:
-            cfg.auto_sync_hour = max(0, min(23, int(req.auto_sync_hour)))
+        if "auto_sync_hour" in validated_num:
+            cfg.auto_sync_hour = int(validated_num["auto_sync_hour"])
         if req.training_modality is not None:
             tm_val = req.training_modality.strip().upper()
             if tm_val in ("HYBRID", "HR_ONLY", "PACE_ONLY"):
                 cfg.training_modality = tm_val
         if req.weather_enabled is not None:
             cfg.weather_enabled = bool(req.weather_enabled)
-        if req.weather_lat is not None:
-            cfg.weather_lat = max(-90.0, min(90.0, float(req.weather_lat)))
-        if req.weather_lon is not None:
-            cfg.weather_lon = max(-180.0, min(180.0, float(req.weather_lon)))
-        if req.heat_hr_fallback_threshold_c is not None:
-            cfg.heat_hr_fallback_threshold_c = max(30.0, min(65.0, float(req.heat_hr_fallback_threshold_c)))
-        if req.max_heat_dampening_pct is not None:
-            cfg.max_heat_dampening_pct = round(max(0.0, min(75.0, float(req.max_heat_dampening_pct))), 1)
-        if req.heat_hr_fallback_wbgt_c is not None:
-            cfg.heat_hr_fallback_wbgt_c = round(max(18.0, min(35.0, float(req.heat_hr_fallback_wbgt_c))), 1)
-        if req.preferred_run_hour is not None:
-            cfg.preferred_run_hour = max(0, min(23, int(req.preferred_run_hour)))
-        if req.push_horizon_days is not None:
-            ph = int(req.push_horizon_days)
-            cfg.push_horizon_days = ph if ph in (1, 3, 7) else 1
+        if "weather_lat" in validated_num:
+            cfg.weather_lat = float(validated_num["weather_lat"])
+        if "weather_lon" in validated_num:
+            cfg.weather_lon = float(validated_num["weather_lon"])
+        if "heat_hr_fallback_threshold_c" in validated_num:
+            cfg.heat_hr_fallback_threshold_c = float(validated_num["heat_hr_fallback_threshold_c"])
+        if "max_heat_dampening_pct" in validated_num:
+            cfg.max_heat_dampening_pct = round(float(validated_num["max_heat_dampening_pct"]), 1)
+        if "heat_hr_fallback_wbgt_c" in validated_num:
+            cfg.heat_hr_fallback_wbgt_c = round(float(validated_num["heat_hr_fallback_wbgt_c"]), 1)
+        if "preferred_run_hour" in validated_num:
+            cfg.preferred_run_hour = int(validated_num["preferred_run_hour"])
+        if "push_horizon_days" in validated_num:
+            cfg.push_horizon_days = int(validated_num["push_horizon_days"])
         if req.sync_intervals_races is not None:
             cfg.sync_intervals_races = bool(req.sync_intervals_races)
         if req.enable_fueling_cues is not None:
             cfg.enable_fueling_cues = bool(req.enable_fueling_cues)
         if req.enable_shoe_alerts is not None:
             cfg.enable_shoe_alerts = bool(req.enable_shoe_alerts)
-        if req.shoe_alert_km is not None:
-            cfg.shoe_alert_km = round(max(150.0, min(2000.0, float(req.shoe_alert_km))), 1)
-        if req.body_weight_kg is not None:
-            cfg.body_weight_kg = round(max(40.0, min(130.0, float(req.body_weight_kg))), 1)
+        if "shoe_alert_km" in validated_num:
+            cfg.shoe_alert_km = round(float(validated_num["shoe_alert_km"]), 1)
+        if "body_weight_kg" in validated_num:
+            cfg.body_weight_kg = round(float(validated_num["body_weight_kg"]), 1)
+            cfg.weight_source = "MANUAL"
         if update_max_weekly_hrs:
             cfg.max_weekly_run_hours = validated_max_weekly_hrs
         if req.enable_weekly_digest_webhook is not None:
@@ -1200,7 +1236,7 @@ def test_notification_webhook(req: Optional[WebhookTestRequest] = None):
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         add_system_log("ERROR", "webhook", f"Test notification webhook failed: {exc}")
-        raise HTTPException(status_code=502, detail=f"Webhook request failed: {exc}")
+        raise HTTPException(status_code=502, detail="Webhook delivery failed.")
     add_system_log("INFO", "webhook", f"Test notification webhook delivered (HTTP {res['http_status']}).")
     return res
 
@@ -1222,7 +1258,7 @@ def test_weekly_digest_webhook(req: Optional[WebhookTestRequest] = None):
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         add_system_log("ERROR", "webhook", f"Test weekly digest webhook failed: {exc}")
-        raise HTTPException(status_code=502, detail=f"Webhook request failed: {exc}")
+        raise HTTPException(status_code=502, detail="Webhook delivery failed.")
     add_system_log("INFO", "webhook", f"Test weekly digest webhook delivered (HTTP {res['http_status']}).")
     return res
 
@@ -1352,32 +1388,81 @@ def simulate_today(req: SimulationRequest):
         indoor_treadmill=req.indoor_treadmill,
         phase_override=req.macrocycle_phase,
         race_km_override=req.target_race_distance_km,
+        previous_plan=previous_plan(today),
+        planned_rest_days=planned_rest_days(today),
     )
     return {"adaptation": b["adaptation"], "schedule_14d": b["schedule"]}
 
 @app.post("/api/calibration")
 def update_calibration(req: CalibrationRequest):
+    fields = set(req.model_fields_set or ())
+    # Validate explicitly provided numeric fields strictly against EngineConfig._BOUNDS (HTTP 400)
+    validated: dict = {}
+    for k in (
+        "tau1_fitness",
+        "tau2_fatigue",
+        "max_hr_default",
+        "lthr_override_bpm",
+        "lt1_override_bpm",
+        "metabolic_chronic_floor",
+        "mechanical_chronic_floor",
+        "sleep_downgrade_hours",
+    ):
+        if k in fields:
+            raw_v = getattr(req, k)
+            if raw_v is None:
+                continue
+            try:
+                val = EngineConfig.validate_field(k, raw_v)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            if k == "lthr_override_bpm" and val > 0 and val < 110:
+                raise HTTPException(status_code=400, detail="lthr_override_bpm must be 0 or between 110 and 215.")
+            if k == "lt1_override_bpm" and val > 0 and val < 90:
+                raise HTTPException(status_code=400, detail="lt1_override_bpm must be 0 or between 90 and 195.")
+            validated[k] = val
+
+    if "hr_zone_model" in fields and req.hr_zone_model is not None:
+        zm_check = req.hr_zone_model.strip().upper()
+        if zm_check not in VALID_HR_ZONE_MODELS:
+            raise HTTPException(status_code=400, detail=f"Invalid hr_zone_model '{req.hr_zone_model}'.")
+        validated["hr_zone_model"] = zm_check
+
     # Current engine state is needed to validate a single override against the active opposite threshold
     # and to record the sustained peak a lowered Max HR rejects (computed outside CFG_LOCK, like apply).
     needs_state = (not req.reset_zones_to_auto) and (
-        (req.lthr_override_bpm or 0) > 0
-        or (req.lt1_override_bpm or 0) > 0
-        or (req.lt1_override_bpm is None and int(cfg.lt1_override_bpm or 0) > 0)
-        or max(140, min(220, int(req.max_hr_default))) != int(cfg.max_hr_default)
+        (validated.get("lthr_override_bpm") or 0) > 0
+        or (validated.get("lt1_override_bpm") or 0) > 0
+        or ("max_hr_default" in validated and int(validated["max_hr_default"]) != int(cfg.max_hr_default))
     )
     cur_zones = _get_engine_state()[3] if needs_state else {}
+
     with CFG_LOCK:
-        new_max_hr = max(140, min(220, int(req.max_hr_default)))
-        max_hr_changed = new_max_hr != int(cfg.max_hr_default)
+        eff_tau1 = float(validated["tau1_fitness"]) if "tau1_fitness" in validated else float(cfg.tau1_fitness)
+        eff_tau2 = float(validated["tau2_fatigue"]) if "tau2_fatigue" in validated else float(cfg.tau2_fatigue)
+        if eff_tau1 < eff_tau2 + 5.0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"tau1_fitness ({eff_tau1}) must be at least 5.0 days greater than tau2_fatigue ({eff_tau2}).",
+            )
+        eff_sleep_down = float(validated["sleep_downgrade_hours"]) if "sleep_downgrade_hours" in validated else float(cfg.sleep_downgrade_hours)
+        if eff_sleep_down < float(cfg.sleep_rest_hours) + 0.5:
+            raise HTTPException(
+                status_code=400,
+                detail=f"sleep_downgrade_hours ({eff_sleep_down}) must be at least 0.5h greater than sleep_rest_hours ({cfg.sleep_rest_hours}).",
+            )
+
+        max_hr_changed = "max_hr_default" in validated and int(validated["max_hr_default"]) != int(cfg.max_hr_default)
+        new_max_hr = int(validated["max_hr_default"]) if "max_hr_default" in validated else int(cfg.max_hr_default)
+
         if req.reset_zones_to_auto:
             _reset_zone_baselines_locked()
         else:
-            new_lt2_ov = max(110, min(215, int(req.lthr_override_bpm))) if (req.lthr_override_bpm and req.lthr_override_bpm > 0) else 0
-            if req.lt1_override_bpm is None:
-                new_lt1_ov = int(cfg.lt1_override_bpm or 0)
-            else:
-                new_lt1_ov = max(90, min(195, int(req.lt1_override_bpm))) if req.lt1_override_bpm > 0 else 0
-            if new_lt1_ov > 0 or new_lt2_ov > 0:
+            has_lt2 = "lthr_override_bpm" in validated
+            has_lt1 = "lt1_override_bpm" in validated
+            new_lt2_ov = int(validated["lthr_override_bpm"]) if has_lt2 else int(cfg.lthr_override_bpm or 0)
+            new_lt1_ov = int(validated["lt1_override_bpm"]) if has_lt1 else int(cfg.lt1_override_bpm or 0)
+            if (has_lt2 and new_lt2_ov > 0) or (has_lt1 and new_lt1_ov > 0):
                 # Validate against the effective opposite threshold: override > confirmed > active automatic
                 conf_lt1 = int(cfg.confirmed_lt1_bpm or 0)
                 conf_lt2 = int(cfg.confirmed_lt2_bpm or 0)
@@ -1385,21 +1470,25 @@ def update_calibration(req: CalibrationRequest):
                     new_lt1_ov or conf_lt1 or _auto_threshold(cur_zones, "lt1", cfg.lt1_override_bpm, conf_lt1),
                     new_lt2_ov or conf_lt2 or _auto_threshold(cur_zones, "lt2", cfg.lthr_override_bpm, conf_lt2),
                 )
-            if new_lt2_ov > 0:
-                cfg.lthr_source = "MANUAL"
-                cfg.lthr_override_bpm = new_lt2_ov
-            else:
-                cfg.lthr_override_bpm = 0
-                cfg.lthr_source = "CONFIRMED" if int(cfg.confirmed_lt2_bpm or 0) > 0 else "AUTO"
-            if req.lt1_override_bpm is not None:
+            if has_lt2:
+                if new_lt2_ov > 0:
+                    cfg.lthr_source = "MANUAL"
+                    cfg.lthr_override_bpm = new_lt2_ov
+                else:
+                    cfg.lthr_override_bpm = 0
+                    cfg.lthr_source = "CONFIRMED" if int(cfg.confirmed_lt2_bpm or 0) > 0 else "AUTO"
+            if has_lt1:
                 cfg.lt1_override_bpm = new_lt1_ov
                 if new_lt1_ov > 0:
                     cfg.lt1_source = "MANUAL"
                 else:
                     cfg.lt1_source = "CONFIRMED" if int(cfg.confirmed_lt1_bpm or 0) > 0 else "AUTO"
-        cfg.tau1_fitness = max(15.0, min(65.0, req.tau1_fitness))
-        cfg.tau2_fatigue = max(3.0, min(18.0, req.tau2_fatigue))
-        cfg.max_hr_default = new_max_hr
+
+        cfg.tau1_fitness = eff_tau1
+        cfg.tau2_fatigue = eff_tau2
+        if "max_hr_default" in validated:
+            cfg.max_hr_default = new_max_hr
+            cfg.max_hr_source = "MANUAL"
         # An explicit Lab Calibration Max HR edit replaces the confirmed Max HR so lowering a bad optical
         # Max HR immediately updates active zones (confirmed Max HR otherwise wins via max(confirmed, default)).
         # The sustained peak above the new value is remembered as rejected so it cannot re-propose.
@@ -1408,54 +1497,16 @@ def update_calibration(req: CalibrationRequest):
             rejected_peak = int(cur_zones.get("sustained_max_hr_bpm") or 0)
             if rejected_peak > new_max_hr:
                 cfg.rejected_max_hr_bpm = max(int(cfg.rejected_max_hr_bpm or 0), rejected_peak)
-        zm = (req.hr_zone_model or "EMPIRICAL_LT1_LT2").strip().upper()
-        cfg.hr_zone_model = zm if zm in VALID_HR_ZONE_MODELS else "EMPIRICAL_LT1_LT2"
-        cfg.metabolic_chronic_floor = max(5.0, min(50.0, req.metabolic_chronic_floor))
-        cfg.mechanical_chronic_floor = max(5.0, min(50.0, req.mechanical_chronic_floor))
-        cfg.sleep_downgrade_hours = max(4.0, min(8.0, req.sleep_downgrade_hours))
-        if req.vol_ramp_2w_pct is not None:
-            cfg.vol_ramp_2w_pct = round(max(0.05, min(0.60, float(req.vol_ramp_2w_pct))), 3)
-        if req.vol_ramp_low_vol_floor_km is not None:
-            cfg.vol_ramp_low_vol_floor_km = round(max(0.0, min(50.0, float(req.vol_ramp_low_vol_floor_km))), 1)
-        if req.single_session_spike_pct is not None:
-            cfg.single_session_spike_pct = round(max(0.05, min(0.50, float(req.single_session_spike_pct))), 3)
-        if req.adaptive_deload_streak_days is not None:
-            cfg.adaptive_deload_streak_days = max(2, min(10, int(req.adaptive_deload_streak_days)))
-        if req.cardiac_cost_drift_ratio is not None:
-            cfg.cardiac_cost_drift_ratio = round(max(1.05, min(1.60, float(req.cardiac_cost_drift_ratio))), 2)
-        if req.compliance_min_score_pct is not None:
-            cfg.compliance_min_score_pct = round(max(40.0, min(95.0, float(req.compliance_min_score_pct))), 1)
-        if req.compliance_max_easy_creep_pct is not None:
-            cfg.compliance_max_easy_creep_pct = round(max(5.0, min(50.0, float(req.compliance_max_easy_creep_pct))), 1)
-        if req.ctl_scale_min is not None:
-            cfg.ctl_scale_min = round(max(5.0, min(80.0, float(req.ctl_scale_min))), 1)
-        if req.ctl_scale_max is not None:
-            cfg.ctl_scale_max = round(max(30.0, min(180.0, float(req.ctl_scale_max))), 1)
-        cfg.ctl_scale_max = round(max(cfg.ctl_scale_max, cfg.ctl_scale_min + 10.0), 1)
-        if req.ctl_factor_min is not None:
-            cfg.ctl_factor_min = round(max(0.40, min(1.00, float(req.ctl_factor_min))), 2)
-        if req.ctl_factor_max is not None:
-            cfg.ctl_factor_max = round(max(1.00, min(1.80, float(req.ctl_factor_max))), 2)
-        cfg.ctl_factor_max = round(max(cfg.ctl_factor_max, cfg.ctl_factor_min + 0.10), 2)
-        if req.mech_acwr_caution is not None:
-            cfg.mech_acwr_caution = round(max(1.10, min(2.50, float(req.mech_acwr_caution))), 2)
-        if req.vert_acwr_block is not None:
-            cfg.vert_acwr_block = round(max(1.10, min(2.50, float(req.vert_acwr_block))), 2)
-        if req.loss_acwr_block is not None:
-            cfg.loss_acwr_block = round(max(1.10, min(2.50, float(req.loss_acwr_block))), 2)
-        if req.vert_chronic_floor_m_day is not None:
-            cfg.vert_chronic_floor_m_day = round(max(5.0, min(200.0, float(req.vert_chronic_floor_m_day))), 1)
-        if req.strength_nm_threshold_multiplier is not None:
-            cfg.strength_nm_threshold_multiplier = round(max(0.40, min(1.50, float(req.strength_nm_threshold_multiplier))), 2)
-        if req.strength_nm_fallback_threshold is not None:
-            cfg.strength_nm_fallback_threshold = round(max(10.0, min(100.0, float(req.strength_nm_fallback_threshold))), 1)
-        if req.enable_heavy_strength_guard is not None:
-            cfg.enable_heavy_strength_guard = bool(req.enable_heavy_strength_guard)
-        if req.assume_generic_strength_is_lower_body is not None:
-            cfg.assume_generic_strength_is_lower_body = bool(req.assume_generic_strength_is_lower_body)
-        if req.risk_tolerance is not None:
+        if "hr_zone_model" in validated:
+            cfg.hr_zone_model = validated["hr_zone_model"]
+        if "metabolic_chronic_floor" in validated:
+            cfg.metabolic_chronic_floor = float(validated["metabolic_chronic_floor"])
+        if "mechanical_chronic_floor" in validated:
+            cfg.mechanical_chronic_floor = float(validated["mechanical_chronic_floor"])
+        cfg.sleep_downgrade_hours = eff_sleep_down
+        if "risk_tolerance" in fields and req.risk_tolerance is not None:
             cfg.risk_tolerance = normalize_risk_tolerance(req.risk_tolerance)
-        if req.auto_schedule_assessments is not None:
+        if "auto_schedule_assessments" in fields and req.auto_schedule_assessments is not None:
             cfg.auto_schedule_assessments = bool(req.auto_schedule_assessments)
         save_settings(cfg.export_persisted())
         cal_out = {
@@ -1473,25 +1524,6 @@ def update_calibration(req: CalibrationRequest):
             "metabolic_chronic_floor": cfg.metabolic_chronic_floor,
             "mechanical_chronic_floor": cfg.mechanical_chronic_floor,
             "sleep_downgrade_hours": cfg.sleep_downgrade_hours,
-            "vol_ramp_2w_pct": cfg.vol_ramp_2w_pct,
-            "vol_ramp_low_vol_floor_km": cfg.vol_ramp_low_vol_floor_km,
-            "single_session_spike_pct": cfg.single_session_spike_pct,
-            "adaptive_deload_streak_days": cfg.adaptive_deload_streak_days,
-            "cardiac_cost_drift_ratio": cfg.cardiac_cost_drift_ratio,
-            "compliance_min_score_pct": cfg.compliance_min_score_pct,
-            "compliance_max_easy_creep_pct": cfg.compliance_max_easy_creep_pct,
-            "ctl_scale_min": cfg.ctl_scale_min,
-            "ctl_scale_max": cfg.ctl_scale_max,
-            "ctl_factor_min": cfg.ctl_factor_min,
-            "ctl_factor_max": cfg.ctl_factor_max,
-            "mech_acwr_caution": cfg.mech_acwr_caution,
-            "vert_acwr_block": cfg.vert_acwr_block,
-            "loss_acwr_block": cfg.loss_acwr_block,
-            "vert_chronic_floor_m_day": cfg.vert_chronic_floor_m_day,
-            "strength_nm_threshold_multiplier": cfg.strength_nm_threshold_multiplier,
-            "strength_nm_fallback_threshold": cfg.strength_nm_fallback_threshold,
-            "enable_heavy_strength_guard": cfg.enable_heavy_strength_guard,
-            "assume_generic_strength_is_lower_body": cfg.assume_generic_strength_is_lower_body,
             "risk_tolerance": cfg.risk_tolerance,
             "auto_schedule_assessments": cfg.auto_schedule_assessments,
         }
@@ -1506,12 +1538,6 @@ def apply_thresholds(req: ThresholdsRequest):
     with CFG_LOCK:
         if req.risk_tolerance is not None:
             cfg.risk_tolerance = normalize_risk_tolerance(req.risk_tolerance)
-        cfg.hrv_z_downgrade = float(req.hrv_z_downgrade)
-        cfg.hrv_z_rest = min(cfg.hrv_z_rest, round(cfg.hrv_z_downgrade - 0.3, 2))
-        cfg.hrv_cv_alert = float(req.hrv_cv_alert)
-        cfg.rhr_z_alert = float(req.rhr_z_alert)
-        cfg.acwr_caution = float(req.acwr_caution)
-        cfg.acwr_danger = max(cfg.acwr_danger, round(cfg.acwr_caution + 0.15, 2))
         save_settings(cfg.export_persisted())
         out_th = {
             "risk_tolerance": cfg.risk_tolerance,
@@ -1522,18 +1548,19 @@ def apply_thresholds(req: ThresholdsRequest):
             "acwr_caution": cfg.acwr_caution,
             "acwr_danger": cfg.acwr_danger,
         }
-    add_system_log("INFO", "backtester", f"Applied backtester settings (tolerance={out_th['risk_tolerance']}, HRV Z={out_th['hrv_z_downgrade']}, CV={out_th['hrv_cv_alert']}%, ACWR={out_th['acwr_caution']}/{out_th['acwr_danger']}).")
+    add_system_log("INFO", "backtester", f"Applied backtester risk tolerance ({out_th['risk_tolerance']}).")
     return {"status": "PERSISTED", "thresholds": out_th}
 
 @app.post("/api/log-rpe")
 def post_log_rpe(req: RpeLogRequest):
+    clean_notes = (req.niggle_notes or "").replace("[", "").replace("]", "")
     res = log_post_run_feedback(
         target_date=req.day,
         rpe=req.rpe,
         expected_rpe=req.expected_rpe,
         failed_workout=req.failed_workout,
         injury_flag=req.injury_flag,
-        niggle_notes=req.niggle_notes,
+        niggle_notes=clean_notes,
     )
     add_system_log("INFO", "rpe", f"Logged post-run RPE {req.rpe}/{req.expected_rpe} for {req.day.isoformat()}.")
     return {"status": "LOGGED", **res}
@@ -1873,19 +1900,6 @@ async def upload_activities_csv(file: UploadFile = File(...)):
         add_system_log("ERROR", "csv-import", f"Activities CSV import failed: {exc}")
         raise HTTPException(status_code=400, detail=f"Invalid activities CSV: {exc}")
 
-@app.get("/api/templates/wellness-patch.csv", response_class=PlainTextResponse)
-def download_wellness_template():
-    return "date,hrv_rmssd,rhr,sleep_hours,state_tag\n2026-05-01,64.5,48,7.4,NORMAL\n2026-05-02,61.0,49,7.1,NORMAL\n"
-
-@app.get("/api/templates/activities.csv", response_class=PlainTextResponse)
-def download_activities_template():
-    return (
-        "activity_id,activity_date,sport_type,name,duration_min,distance_km,elevation_gain_m,elevation_loss_m,"
-        "avg_hr,max_hr,avg_cadence,avg_pace_sec_km,gap_sec_km,raw_tss,pa_hr_decoupling,rpe,expected_rpe\n"
-        "csv_1,2026-05-01,Run,Easy Aerobic Run,50,9.5,60,60,144,158,175,315,310,48,2.8,4,4\n"
-        "csv_2,2026-05-02,Ride,Zone 2 Bike,60,30.0,150,150,136,152,,0,0,50,,5,5\n"
-    )
-
 @app.post("/api/intervals/test")
 def test_intervals_connection(req: IntervalsSyncRequest):
     aid = (req.athlete_id or cfg.intervals_athlete_id or "0").strip() or "0"
@@ -1899,13 +1913,18 @@ def test_intervals_connection(req: IntervalsSyncRequest):
         return info
     except IntervalsAPIError as exc:
         add_system_log("ERROR", "intervals", f"Connection test failed: {exc}")
-        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc))
+        raise _intervals_http_exception(exc)
     except Exception as exc:
         add_system_log("ERROR", "intervals", f"Connection test error: {exc}")
         raise HTTPException(status_code=500, detail=f"Connection test error: {exc}")
 
 @app.post("/api/intervals/sync")
 def sync_from_intervals(req: IntervalsSyncRequest):
+    if req.replace_existing and int(req.lookback_days) < 365:
+        raise HTTPException(
+            status_code=400,
+            detail="replace_existing requires lookback_days >= 365 to prevent accidental loss of older history.",
+        )
     aid = (req.athlete_id or cfg.intervals_athlete_id or "0").strip() or "0"
     key = (req.api_key or cfg.intervals_api_key or "").strip()
     if not key:
@@ -1995,15 +2014,24 @@ def sync_from_intervals(req: IntervalsSyncRequest):
             hr_prof = client.fetch_athlete_hr_profile()
             with CFG_LOCK:
                 settings_changed = False
-                # Intervals.icu Max HR only seeds onboarding; confirmed/calibrated Max HR is AdaptRun-owned
-                if hr_prof.get("max_hr") and int(cfg.confirmed_max_hr_bpm or 0) == 0:
+                # Intervals.icu Max HR only seeds onboarding; confirmed or manually-set Max HR is AdaptRun-owned
+                if (
+                    hr_prof.get("max_hr")
+                    and int(cfg.confirmed_max_hr_bpm or 0) == 0
+                    and str(getattr(cfg, "max_hr_source", "AUTO") or "AUTO").upper() != "MANUAL"
+                ):
                     cfg.max_hr_default = int(hr_prof["max_hr"])
+                    cfg.max_hr_source = "INTERVALS_ICU"
                     settings_changed = True
                 if hr_prof.get("resting_hr"):
                     cfg.resting_hr_default = int(hr_prof["resting_hr"])
                     settings_changed = True
-                if hr_prof.get("weight_kg"):
+                if (
+                    hr_prof.get("weight_kg")
+                    and str(getattr(cfg, "weight_source", "AUTO") or "AUTO").upper() != "MANUAL"
+                ):
                     cfg.body_weight_kg = round(max(40.0, min(130.0, float(hr_prof["weight_kg"]))), 1)
+                    cfg.weight_source = "INTERVALS_ICU"
                     settings_changed = True
                 # Clear completed/expired opt-in calibration test schedule if date passed or test synced
                 if should_clear_scheduled_calibration_test(getattr(cfg, "scheduled_calibration_test", None), acts, newest):
@@ -2044,7 +2072,7 @@ def sync_from_intervals(req: IntervalsSyncRequest):
         }
     except IntervalsAPIError as exc:
         add_system_log("ERROR", "intervals", f"Sync failed: {exc}")
-        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc))
+        raise _intervals_http_exception(exc)
     except Exception as exc:
         add_system_log("ERROR", "intervals", f"Unexpected sync error: {exc}")
         raise HTTPException(status_code=500, detail=f"Unexpected sync error: {exc}")
@@ -2055,7 +2083,7 @@ def focus_sync_from_intervals(lookback_days: int = 3):
         return run_focus_delta_sync(cfg, lookback_days=lookback_days, min_interval_sec=300)
     except IntervalsAPIError as exc:
         add_system_log("WARN", "focus-sync", f"Auto focus sync skipped: {exc}")
-        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc))
+        raise _intervals_http_exception(exc)
     except Exception as exc:
         add_system_log("WARN", "focus-sync", f"Auto focus sync error: {exc}")
         raise HTTPException(status_code=500, detail=str(exc))
@@ -2104,7 +2132,7 @@ def push_today_to_intervals(planned_type: str = "AUTO", modality: str = "HYBRID"
                 action_lbl = resp.get("action", "PUSHED") if isinstance(resp, dict) else "PUSHED"
     except IntervalsAPIError as exc:
         add_system_log("ERROR", "intervals", f"Push failed: {exc}")
-        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc))
+        raise _intervals_http_exception(exc)
     add_system_log("INFO", "intervals", f"{action_lbl}: '{adaptation['workout']['title']}' ({adaptation['adapted_type']}) to Intervals.icu calendar.")
     return {"status": "PUSHED", "action": action_lbl, "event": resp, "workout": adaptation["workout"]}
 
@@ -2218,19 +2246,6 @@ def dismiss_zone_proposal(req: Optional[ZoneProposalDismissRequest] = None):
     return {"status": "DISMISSED", "dismissed_zone_proposal": norm}
 
 
-@app.post("/api/zones/reset-to-auto")
-def reset_zones_to_auto(req: Optional[ZoneResetRequest] = None):
-    payload = req or ZoneResetRequest()
-    with CFG_LOCK:
-        _reset_zone_baselines_locked(lt1=payload.lt1, lt2=payload.lt2, max_hr=payload.max_hr)
-        save_settings(cfg.export_persisted())
-    _invalidate_state_cache()
-    _, _, _, updated_zones, _, _ = _get_engine_state(snapshot_config(cfg))
-    cleared = [n for n, on in (("LT1", payload.lt1), ("LT2", payload.lt2), ("Max HR", payload.max_hr)) if on]
-    add_system_log("INFO", "zones", f"Reset {', '.join(cleared) or 'no'} baselines to AUTO.")
-    return {"status": "RESET", "cleared": cleared, "zones": updated_zones}
-
-
 @app.post("/api/zones/sync-intervals")
 def sync_zones_to_intervals():
     cfg_snap = snapshot_config(cfg)
@@ -2248,7 +2263,7 @@ def sync_zones_to_intervals():
         return {"status": "SYNCED", "synced": True, **res}
     except IntervalsAPIError as exc:
         add_system_log("ERROR", "zones", f"Intervals.icu sportSettings zone sync failed: {exc}")
-        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc))
+        raise _intervals_http_exception(exc)
     except Exception as exc:
         add_system_log("ERROR", "zones", f"Intervals.icu sportSettings zone sync failed: {exc}")
         raise HTTPException(status_code=502, detail=str(exc))

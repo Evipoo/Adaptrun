@@ -94,7 +94,7 @@ def test_v20_automated_workout_compliance_loop_and_walk_forward():
 
 
 def test_v44_backtester_inherits_live_calibration_config():
-    from backend.backtester import evaluate_thresholds
+    from backend.backtester import evaluate_risk_tolerance
     base = date(2026, 9, 1)
     metrics = []
     for i in range(35):
@@ -108,11 +108,11 @@ def test_v44_backtester_inherits_live_calibration_config():
     metrics[32]["negative_outcome"] = True
 
     # With default sleep_downgrade_hours=5.5, 6.0h sleep is NOT flagged
-    res_default = evaluate_thresholds(metrics, -1.2, 10.0, 1.5, 1.35, start_idx=30, end_idx=35, cfg=EngineConfig(sleep_downgrade_hours=5.5))
+    res_default = evaluate_risk_tolerance(metrics, "NORMAL", start_idx=30, end_idx=35, cfg=EngineConfig(sleep_downgrade_hours=5.5))
     assert len(res_default["sample_flagged_days"]) == 0
 
     # With athlete's live sleep_downgrade_hours=6.5, 6.0h sleep IS flagged via inherited cfg
-    res_custom = evaluate_thresholds(metrics, -1.2, 10.0, 1.5, 1.35, start_idx=30, end_idx=35, cfg=EngineConfig(sleep_downgrade_hours=6.5))
+    res_custom = evaluate_risk_tolerance(metrics, "NORMAL", start_idx=30, end_idx=35, cfg=EngineConfig(sleep_downgrade_hours=6.5))
     assert len(res_custom["sample_flagged_days"]) == 5
 
 
@@ -134,7 +134,7 @@ def test_v54_cream_sage_ui_theme_charts_and_controls():
 
 
 def test_v545_backtester_causality_onset_and_unbiased_fold_selection():
-    from backend.backtester import evaluate_thresholds, run_walk_forward_backtest
+    from backend.backtester import evaluate_risk_tolerance, run_walk_forward_backtest
 
     base = date(2026, 1, 1)
     def mk_day(idx, **overrides):
@@ -173,7 +173,7 @@ def test_v545_backtester_causality_onset_and_unbiased_fold_selection():
     metrics[42]["hrv_z"] = -1.5
     metrics[42]["negative_outcome"] = True
 
-    res = evaluate_thresholds(metrics, -1.2, 10.0, 1.5, 1.35, lead_window_days=3, start_idx=30, end_idx=45)
+    res = evaluate_risk_tolerance(metrics, "NORMAL", lead_window_days=3, start_idx=30, end_idx=45)
     # 15 days minus 4 INJURY - 1 NO_DATA - 1 ILLNESS = 9 evaluated days
     assert res["total_evaluated_days"] == 9
     flagged_by_date = {ev["date"]: ev for ev in res["sample_flagged_days"]}
@@ -190,7 +190,7 @@ def test_v545_backtester_causality_onset_and_unbiased_fold_selection():
     cont_metrics[32]["hrv_z"] = -1.5
     cont_metrics[32]["negative_outcome"] = True
     cont_metrics[33]["negative_outcome"] = True  # Continuation of day 32, NOT a new onset!
-    res_cont = evaluate_thresholds(cont_metrics, -1.2, 10.0, 1.5, 1.35, lead_window_days=2, start_idx=30, end_idx=40)
+    res_cont = evaluate_risk_tolerance(cont_metrics, "NORMAL", lead_window_days=2, start_idx=30, end_idx=40)
     ev32 = next(ev for ev in res_cont["sample_flagged_days"] if ev["date"] == cont_metrics[32]["date"])
     assert ev32["outcome_in_window"] is False
 
@@ -417,7 +417,7 @@ def _readiness(metrics, recent, cfg):
 
 
 def test_v43_backtester_matches_live_readiness_engine():
-    from backend.backtester import evaluate_thresholds
+    from backend.backtester import evaluate_risk_tolerance
 
     # Build 35 days of metrics: days 0..29 warmup, days 30..34 test distinct readiness paths
     base = date(2026, 9, 1)
@@ -452,9 +452,9 @@ def test_v43_backtester_matches_live_readiness_engine():
     metrics[34]["negative_outcome"] = True
 
     cand_cfg = EngineConfig(
-        hrv_z_downgrade=-1.2, hrv_cv_alert=10.0, rhr_z_alert=1.5, acwr_caution=1.35, acwr_danger=1.50
+        risk_tolerance="NORMAL", hrv_z_downgrade=-1.2, hrv_cv_alert=10.0, rhr_z_alert=1.5, acwr_caution=1.35, acwr_danger=1.50
     )
-    res = evaluate_thresholds(metrics, -1.2, 10.0, 1.5, 1.35, lead_window_days=1, start_idx=30, end_idx=35)
+    res = evaluate_risk_tolerance(metrics, "NORMAL", lead_window_days=1, start_idx=30, end_idx=35, cfg=cand_cfg)
     flagged_dates = {ev["date"] for ev in res["sample_flagged_days"]}
 
     expected_flagged = set()

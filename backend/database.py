@@ -44,6 +44,7 @@ def get_conn(db_path: Optional[str] = None) -> sqlite3.Connection:
     db_path = resolve_db_path(db_path)
     conn = sqlite3.connect(db_path, timeout=15.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA trusted_schema=OFF;")
     conn.execute("PRAGMA busy_timeout=15000;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     return conn
@@ -1192,6 +1193,20 @@ def _sqlite_ro_uri(path: str) -> str:
     return f"{Path(path).resolve().as_uri()}?mode=ro"
 
 
+_RESTORE_TABLE_ALLOWLIST = frozenset({
+    "activities",
+    "wellness",
+    "settings",
+    "prescriptions",
+    "races",
+    "pace_curves",
+    "hr_curves",
+    "activity_streams",
+    "race_courses",
+    "daily_plans",
+})
+
+
 def inspect_sqlite_counts(db_path: str) -> dict:
     """Returns record counts for core tables in a SQLite DB file for snapshot diff previews."""
     out = {"activities": 0, "wellness": 0, "races": 0, "prescriptions": 0}
@@ -1199,6 +1214,7 @@ def inspect_sqlite_counts(db_path: str) -> dict:
         return out
     conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=5.0)
     try:
+        conn.execute("PRAGMA trusted_schema=OFF;")
         for tbl in out:
             try:
                 row = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()
@@ -1210,6 +1226,22 @@ def inspect_sqlite_counts(db_path: str) -> dict:
     return out
 
 
+def _validate_json_column(conn: sqlite3.Connection, table: str, col: str, required_dict: bool = True) -> None:
+    try:
+        rows = conn.execute(f"SELECT rowid, {col} FROM {table}").fetchall()
+    except sqlite3.OperationalError:
+        return
+    for rowid, raw in rows:
+        if raw is None:
+            raise ValueError(f"Backup table '{table}' row {rowid} has NULL {col}.")
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Backup table '{table}' row {rowid} contains invalid JSON in '{col}'.") from exc
+        if required_dict and not isinstance(parsed, dict):
+            raise ValueError(f"Backup table '{table}' row {rowid} '{col}' must be a JSON object.")
+
+
 def restore_sqlite_from_path(
     src_path: str,
     backup_dir: str,
@@ -1219,10 +1251,11 @@ def restore_sqlite_from_path(
     """
     Safely restores a SQLite backup file at `src_path` into `db_path`:
     1. Verifies `src_path` exists, is not `db_path` itself, starts with the SQLite 3 header,
-       passes `PRAGMA integrity_check`, and has the required core tables & columns.
+       passes `PRAGMA integrity_check`, rejects any triggers/views, validates required tables,
+       columns, and JSON payload rows.
     2. Takes a `pre-restore-*.db` safety snapshot of the live DB first (if non-empty).
-    3. Preserves current live `intervals_api_key` and `notification_webhook_url` secrets
-       (since exported/rolling backups intentionally scrub secrets).
+    3. Drops any non-allowlisted tables and unconditionally deletes imported
+       `intervals_api_key` and `notification_webhook_url` before restoring current live secrets.
     4. Atomically copies the backup via `sqlite3.Connection.backup()`, ensures WAL & newer tables
        via `init_db(db_path)`, and bumps `_DB_VERSION`.
     """
@@ -1247,6 +1280,13 @@ def restore_sqlite_from_path(
     except sqlite3.DatabaseError as exc:
         raise ValueError(f"Invalid or corrupted SQLite database: {exc}") from exc
     try:
+        chk.execute("PRAGMA trusted_schema=OFF;")
+        unsafe_objs = chk.execute(
+            "SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view')"
+        ).fetchall()
+        if unsafe_objs:
+            names = ", ".join(f"{t}:{n}" for t, n in unsafe_objs[:5])
+            raise ValueError(f"Backup rejected: contains disallowed SQLite triggers/views ({names}).")
         integ = chk.execute("PRAGMA integrity_check;").fetchone()
         if not integ or str(integ[0]).lower() != "ok":
             raise ValueError(f"Backup failed integrity check: {integ}")
@@ -1258,6 +1298,13 @@ def restore_sqlite_from_path(
             present = {str(r[1]) for r in chk.execute(f"PRAGMA table_info({tbl})").fetchall()}
             if not cols.issubset(present):
                 raise ValueError(f"Backup table '{tbl}' missing required columns: {sorted(cols - present)}")
+        # Validate JSON rows BEFORE swapping/backing up over the live DB
+        _validate_json_column(chk, "activities", "payload", required_dict=True)
+        _validate_json_column(chk, "wellness", "payload", required_dict=True)
+        _validate_json_column(chk, "settings", "value", required_dict=False)
+        for opt_tbl in ("prescriptions", "races", "race_courses", "daily_plans"):
+            if opt_tbl in tables:
+                _validate_json_column(chk, opt_tbl, "payload", required_dict=True)
     except sqlite3.DatabaseError as exc:
         raise ValueError(f"Invalid or corrupted SQLite database: {exc}") from exc
     finally:
@@ -1284,7 +1331,22 @@ def restore_sqlite_from_path(
     src_conn = sqlite3.connect(_sqlite_ro_uri(src_path), uri=True, timeout=15.0)
     dst_conn = get_conn(db_path)
     try:
+        src_conn.execute("PRAGMA trusted_schema=OFF;")
         src_conn.backup(dst_conn)
+        dst_conn.execute("PRAGMA trusted_schema=OFF;")
+        restored_tables = [
+            str(r[0])
+            for r in dst_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        ]
+        for tbl in restored_tables:
+            if tbl.startswith("sqlite_") or tbl in _RESTORE_TABLE_ALLOWLIST:
+                continue
+            safe_tbl = tbl.replace('"', '""')
+            dst_conn.execute(f'DROP TABLE IF EXISTS "{safe_tbl}"')
+        # Unconditionally scrub secrets imported from the uploaded DB before re-inserting live secrets
+        dst_conn.execute(
+            "DELETE FROM settings WHERE key IN ('intervals_api_key', 'notification_webhook_url')"
+        )
         if preserved_secrets:
             for sk, sv in preserved_secrets.items():
                 dst_conn.execute(

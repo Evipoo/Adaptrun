@@ -167,10 +167,6 @@ class DailyOverride(BaseModel):
 
 class BacktestRequest(BaseModel):
     risk_tolerance: Optional[str] = None
-    hrv_z_downgrade: float = -0.75
-    hrv_cv_alert: float = 6.0
-    rhr_z_alert: float = 1.0
-    acwr_caution: float = 1.35
     lead_window_days: int = 3
     run_grid_search: bool = True
     walk_forward: bool = True

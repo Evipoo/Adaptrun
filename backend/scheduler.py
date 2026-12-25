@@ -1,6 +1,10 @@
+import http.client
+import ipaddress
 import json
 import logging
 import os
+import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -166,6 +170,155 @@ def _sanitize_http_header(value: str) -> str:
     return cleaned.encode("latin-1", errors="replace").decode("latin-1").strip()
 
 
+_ZERO_NET_V4 = ipaddress.ip_network("0.0.0.0/8")
+_CGNAT_TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _allow_lan_webhooks() -> bool:
+    return os.getenv("ADAPTRUN_ALLOW_LAN_WEBHOOKS", "").strip() == "1"
+
+
+def _is_blocked_webhook_ip(raw_ip: str, allow_lan: bool = False) -> bool:
+    ip_obj = ipaddress.ip_address(raw_ip)
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None:
+        ip_obj = mapped
+    if (
+        ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+        or ip_obj.is_reserved
+    ):
+        return True
+    if ip_obj.version == 4 and ip_obj in _ZERO_NET_V4:
+        return True
+    if not allow_lan:
+        if ip_obj.is_private:
+            return True
+        if ip_obj.version == 4 and ip_obj in _CGNAT_TAILSCALE_V4:
+            return True
+    return False
+
+
+def validate_webhook_url(webhook_url: str) -> tuple:
+    """Validates webhook URL scheme, hostname, and all resolved IPs against SSRF rules.
+    Returns `(parsed, hostname, pinned_ip, port)`."""
+    url = (webhook_url or "").strip()
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Webhook URL must start with http:// or https:// and include a valid host.")
+    if parsed.username or parsed.password:
+        raise ValueError("Webhook URL must not include embedded credentials.")
+    hostname = parsed.hostname.strip().lower().rstrip(".")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Webhook host could not be resolved: {hostname}") from exc
+    if not infos:
+        raise ValueError(f"Webhook host resolved to no addresses: {hostname}")
+    allow_lan = _allow_lan_webhooks()
+    resolved_ips = []
+    for info in infos:
+        sockaddr = info[4]
+        ip_str = sockaddr[0] if sockaddr else ""
+        if not ip_str or _is_blocked_webhook_ip(ip_str, allow_lan=allow_lan):
+            raise ValueError("Webhook URL resolves to a blocked or non-public IP address.")
+        if ip_str not in resolved_ips:
+            resolved_ips.append(ip_str)
+    return parsed, hostname, resolved_ips[0], port
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError(f"Webhook redirects are not allowed (HTTP {code}).")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, port=None, pinned_ip=None, **kwargs):
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        target = self._pinned_ip or self.host
+        self.sock = socket.create_connection((target, self.port), self.timeout, self.source_address)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port=None, pinned_ip=None, **kwargs):
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        target = self._pinned_ip or self.host
+        sock = socket.create_connection((target, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self.sock = sock
+            self._tunnel()
+        server_hostname = self._tunnel_host if self._tunnel_host else self.host
+        self.sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, pinned_ip: str):
+        super().__init__()
+        self._pinned_ip = pinned_ip
+
+    def http_open(self, req):
+        return self.do_open(
+            lambda host, **kw: _PinnedHTTPConnection(host, pinned_ip=self._pinned_ip, **kw),
+            req,
+        )
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pinned_ip: str):
+        super().__init__(context=ssl.create_default_context())
+        self._pinned_ip = pinned_ip
+
+    def https_open(self, req):
+        return self.do_open(
+            lambda host, **kw: _PinnedHTTPSConnection(host, pinned_ip=self._pinned_ip, **kw),
+            req,
+            context=self._context,
+        )
+
+
+def _format_webhook_payload(parsed: urllib.parse.ParseResult, hostname: str, body_text: str, title: str, tags: str) -> tuple:
+    path_l = (parsed.path or "").lower()
+    headers = {"User-Agent": "AdaptRun/5.13.0"}
+    if hostname in ("discord.com", "discordapp.com") or hostname.endswith(".discord.com") or hostname.endswith(".discordapp.com"):
+        payload = json.dumps({"content": body_text}).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif hostname == "hooks.slack.com":
+        payload = json.dumps({"text": body_text}).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif hostname == "api.telegram.org" and "sendmessage" in path_l:
+        payload = json.dumps({"text": body_text}).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    else:
+        payload = body_text.encode("utf-8")
+        headers["Content-Type"] = "text/plain; charset=utf-8"
+        headers["Title"] = _sanitize_http_header(title)
+        headers["Tags"] = tags
+    return payload, headers
+
+
+def _post_webhook_pinned(url: str, body_text: str, title: str, tags: str, timeout: int = 8) -> dict:
+    parsed, hostname, pinned_ip, _port = validate_webhook_url(url)
+    payload, headers = _format_webhook_payload(parsed, hostname, body_text, title, tags)
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    opener = urllib.request.build_opener(
+        _NoRedirectHandler(),
+        _PinnedHTTPHandler(pinned_ip),
+        _PinnedHTTPSHandler(pinned_ip),
+    )
+    with opener.open(req, timeout=timeout) as resp:
+        code = int(getattr(resp, "status", 200))
+    return {"status": "SENT", "http_status": code, "message": body_text}
+
+
 def send_morning_digest_webhook(
     webhook_url: str,
     adaptation: dict,
@@ -175,13 +328,9 @@ def send_morning_digest_webhook(
 ) -> dict:
     """
     Sends a concise morning digest notification to ntfy.sh, Discord, Slack, Telegram, or any generic HTTP webhook.
-    Validates http/https scheme only and never raises on callers that wrap non-fatally.
+    Enforces SSRF validation (public IPs only unless ADAPTRUN_ALLOW_LAN_WEBHOOKS=1, IP pinning, no redirects).
     """
     url = (webhook_url or "").strip()
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError("Webhook URL must start with http:// or https:// and include a valid host.")
-
     wo = adaptation.get("workout") or {}
     status = adaptation.get("status", "AS_PLANNED")
     wtype = adaptation.get("adapted_type", "EASY_AEROBIC")
@@ -205,29 +354,7 @@ def send_morning_digest_webhook(
         f"{summary}\n"
         f"Intervals.icu: {push_action}{heat_line}"
     )
-
-    host_l = parsed.netloc.lower()
-    path_l = parsed.path.lower()
-    headers = {"User-Agent": "AdaptRun/5.9.2"}
-    if "discord.com" in host_l or "discordapp.com" in host_l:
-        payload = json.dumps({"content": body_text}).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    elif "hooks.slack.com" in host_l:
-        payload = json.dumps({"text": body_text}).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    elif "api.telegram.org" in host_l and "sendmessage" in path_l:
-        payload = json.dumps({"text": body_text}).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    else:
-        payload = body_text.encode("utf-8")
-        headers["Content-Type"] = "text/plain; charset=utf-8"
-        headers["Title"] = _sanitize_http_header(f"AdaptRun: {title}")
-        headers["Tags"] = "runner"
-
-    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        code = int(getattr(resp, "status", 200))
-    return {"status": "SENT", "http_status": code, "message": body_text}
+    return _post_webhook_pinned(url, body_text, f"AdaptRun: {title}", "runner", timeout=timeout)
 
 
 def send_weekly_digest_webhook(
@@ -237,10 +364,6 @@ def send_weekly_digest_webhook(
 ) -> dict:
     """Sends a concise Weekly Training Review scorecard to ntfy/Discord/Slack/Telegram/HTTP webhook."""
     url = (webhook_url or "").strip()
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError("Webhook URL must start with http:// or https:// and include a valid host.")
-
     tid = review.get("tid") or {}
     comp_str = f"{review['avg_compliance_pct']}%" if review.get("avg_compliance_pct") is not None else "N/A"
     delta_ctl = review.get("ctl_delta", 0.0)
@@ -252,29 +375,13 @@ def send_weekly_digest_webhook(
         f"Fitness (CTL): {review.get('ctl_start', 0)} → {review.get('ctl_end', 0)} ({ctl_sign}{delta_ctl})\n"
         f"Takeaway: {review.get('takeaway', '')}"
     )
-
-    host_l = parsed.netloc.lower()
-    path_l = parsed.path.lower()
-    headers = {"User-Agent": "AdaptRun/5.9.2"}
-    if "discord.com" in host_l or "discordapp.com" in host_l:
-        payload = json.dumps({"content": body_text}).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    elif "hooks.slack.com" in host_l:
-        payload = json.dumps({"text": body_text}).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    elif "api.telegram.org" in host_l and "sendmessage" in path_l:
-        payload = json.dumps({"text": body_text}).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    else:
-        payload = body_text.encode("utf-8")
-        headers["Content-Type"] = "text/plain; charset=utf-8"
-        headers["Title"] = _sanitize_http_header(f"AdaptRun Weekly Review ({review.get('actual_km', 0)} km)")
-        headers["Tags"] = "bar_chart,runner"
-
-    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        code = int(getattr(resp, "status", 200))
-    return {"status": "SENT", "http_status": code, "message": body_text}
+    return _post_webhook_pinned(
+        url,
+        body_text,
+        f"AdaptRun Weekly Review ({review.get('actual_km', 0)} km)",
+        "bar_chart,runner",
+        timeout=timeout,
+    )
 
 def maybe_run_weekly_backup(
     db_path: Optional[str] = None,

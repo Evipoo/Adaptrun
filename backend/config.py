@@ -25,6 +25,7 @@ PERSISTED_KEYS = {
     "tau1_fitness",
     "tau2_fatigue",
     "max_hr_default",
+    "max_hr_source",
     "resting_hr_default",
     "lthr_override_bpm",
     "lthr_source",
@@ -43,10 +44,6 @@ PERSISTED_KEYS = {
     "hr_zone_model",
     "metabolic_chronic_floor",
     "mechanical_chronic_floor",
-    "ctl_scale_min",
-    "ctl_scale_max",
-    "ctl_factor_min",
-    "ctl_factor_max",
     "hrv_z_downgrade",
     "hrv_z_rest",
     "hrv_cv_alert",
@@ -93,14 +90,13 @@ PERSISTED_KEYS = {
     "mobility_prefs",
     "strength_completed_dates",
     "body_weight_kg",
+    "weight_source",
     "enable_weekly_digest_webhook",
     "last_weekly_digest_date",
     "notification_webhook_url",
     "rtr_cleared_date",
     "next_quality_tss_modifier",
     "day_constraints",
-    "weekly_schedule",
-    "max_weekday_run_min",
     "max_weekly_run_hours",
     "risk_tolerance",
     "plan_keep_two_days_fixed",
@@ -504,6 +500,7 @@ class EngineConfig:
 
     # HR & Sanitizer thresholds
     max_hr_default: int = 190
+    max_hr_source: str = "AUTO"             # AUTO | MANUAL | INTERVALS_ICU
     resting_hr_default: int = 48
     lthr_override_bpm: int = 0              # 0 = auto-detect/confirmed; >0 = locked manual LTHR (LT2)
     lthr_source: str = "AUTO"               # AUTO | CONFIRMED | MANUAL | LAB_TEST | FIELD_TEST | INTERVALS_ICU
@@ -560,11 +557,145 @@ class EngineConfig:
     mobility_prefs: dict = None             # Persisted Stretches tab preferences (preferred alts, audio, transition, scale, rest)
     strength_completed_dates: list = None   # ISO dates where athlete completed runner strength/prehab (last 90d)
     body_weight_kg: float = 70.0            # Optional athlete weight (kg) for race-week carb-load grams/day
+    weight_source: str = "AUTO"             # AUTO | MANUAL | INTERVALS_ICU
     enable_weekly_digest_webhook: bool = False  # Optional Sunday weekly review webhook digest
     last_weekly_digest_date: str = ""       # ISO YYYY-MM-DD of last sent weekly digest (idempotency guard)
     notification_webhook_url: str = os.getenv("ADAPTRUN_WEBHOOK_URL", "")
     rtr_cleared_date: str = ""              # ISO YYYY-MM-DD when athlete manually ended an active Return-to-Run Gate early
     next_quality_tss_modifier: dict = None  # One-shot opt-in quality TSS scale from Rep-Split Debrief
+
+    _BOUNDS = {
+        "tau1_fitness": (15.0, 65.0, float),
+        "tau2_fatigue": (3.0, 18.0, float),
+        "max_hr_default": (140, 220, int),
+        "resting_hr_default": (30, 100, int),
+        "lthr_override_bpm": (0, 215, int),
+        "lt1_override_bpm": (0, 195, int),
+        "metabolic_chronic_floor": (5.0, 50.0, float),
+        "mechanical_chronic_floor": (5.0, 50.0, float),
+        "vol_ramp_2w_pct": (0.05, 0.60, float),
+        "vol_ramp_low_vol_floor_km": (0.0, 50.0, float),
+        "single_session_spike_pct": (0.05, 0.50, float),
+        "adaptive_deload_streak_days": (2, 10, int),
+        "compliance_min_score_pct": (40.0, 95.0, float),
+        "compliance_max_easy_creep_pct": (5.0, 50.0, float),
+        "ctl_scale_min": (5.0, 80.0, float),
+        "ctl_scale_max": (30.0, 180.0, float),
+        "ctl_factor_min": (0.40, 1.00, float),
+        "ctl_factor_max": (1.00, 1.80, float),
+        "hrv_z_downgrade": (-4.0, 0.0, float),
+        "hrv_z_rest": (-5.0, -0.5, float),
+        "hrv_cv_alert": (1.0, 30.0, float),
+        "rhr_z_alert": (0.0, 5.0, float),
+        "acwr_caution": (1.0, 2.5, float),
+        "acwr_danger": (1.1, 3.0, float),
+        "mech_acwr_caution": (1.10, 2.50, float),
+        "vert_acwr_block": (1.10, 2.50, float),
+        "loss_acwr_block": (1.10, 2.50, float),
+        "vert_chronic_floor_m_day": (5.0, 200.0, float),
+        "cardiac_cost_drift_ratio": (1.05, 1.60, float),
+        "pa_hr_decoupling_alert": (1.0, 20.0, float),
+        "sleep_downgrade_hours": (4.0, 8.0, float),
+        "sleep_rest_hours": (2.0, 7.0, float),
+        "strength_nm_threshold_multiplier": (0.40, 1.50, float),
+        "strength_nm_fallback_threshold": (10.0, 100.0, float),
+        "auto_sync_hour": (0, 23, int),
+        "weather_lat": (-90.0, 90.0, float),
+        "weather_lon": (-180.0, 180.0, float),
+        "heat_hr_fallback_threshold_c": (30.0, 65.0, float),
+        "max_heat_dampening_pct": (0.0, 75.0, float),
+        "heat_hr_fallback_wbgt_c": (18.0, 35.0, float),
+        "preferred_run_hour": (0, 23, int),
+        "push_horizon_days": (1, 7, int),
+        "shoe_alert_km": (150.0, 2000.0, float),
+        "body_weight_kg": (40.0, 130.0, float),
+    }
+
+    @classmethod
+    def validate_field(cls, key: str, value):
+        """Strictly validates a numeric config field against `_BOUNDS`, rejecting bools and non-finite floats."""
+        if key not in cls._BOUNDS:
+            return value
+        lo, hi, kind = cls._BOUNDS[key]
+        if isinstance(value, bool):
+            raise ValueError(f"'{key}' must be a number, not a boolean.")
+        try:
+            fval = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"'{key}' must be a finite number.") from exc
+        if not math.isfinite(fval):
+            raise ValueError(f"'{key}' must be finite (got {value}).")
+        if kind is int:
+            if not fval.is_integer():
+                raise ValueError(f"'{key}' must be an integer.")
+            num = int(fval)
+        else:
+            num = float(fval)
+        if num < lo or num > hi:
+            raise ValueError(f"'{key}' must be between {lo} and {hi} (got {num}).")
+        return num
+
+    @classmethod
+    def _coerce_bounded(cls, key: str, value, fallback):
+        lo, hi, kind = cls._BOUNDS[key]
+        if isinstance(value, bool):
+            return fallback
+        try:
+            fval = float(value)
+        except (TypeError, ValueError):
+            return fallback
+        if not math.isfinite(fval):
+            return fallback
+        clamped = max(float(lo), min(float(hi), fval))
+        return int(round(clamped)) if kind is int else float(clamped)
+
+    def _enforce_bounds_and_pairs(self) -> None:
+        fresh_defaults = {
+            "tau1_fitness": 42.0, "tau2_fatigue": 7.0,
+            "max_hr_default": 190, "resting_hr_default": 48,
+            "lthr_override_bpm": 0, "lt1_override_bpm": 0,
+            "metabolic_chronic_floor": 20.0, "mechanical_chronic_floor": 18.0,
+            "vol_ramp_2w_pct": 0.25, "vol_ramp_low_vol_floor_km": 20.0,
+            "single_session_spike_pct": 0.15, "adaptive_deload_streak_days": 4,
+            "compliance_min_score_pct": 75.0, "compliance_max_easy_creep_pct": 15.0,
+            "ctl_scale_min": 20.0, "ctl_scale_max": 95.0,
+            "ctl_factor_min": 0.72, "ctl_factor_max": 1.32,
+            "hrv_z_downgrade": -0.75, "hrv_z_rest": -1.5,
+            "hrv_cv_alert": 6.0, "rhr_z_alert": 1.0,
+            "acwr_caution": 1.35, "acwr_danger": 1.50,
+            "mech_acwr_caution": 1.50, "vert_acwr_block": 1.45,
+            "loss_acwr_block": 1.35, "vert_chronic_floor_m_day": 35.7,
+            "cardiac_cost_drift_ratio": 1.22, "pa_hr_decoupling_alert": 5.0,
+            "sleep_downgrade_hours": 5.5, "sleep_rest_hours": 4.5,
+            "strength_nm_threshold_multiplier": 0.85, "strength_nm_fallback_threshold": 30.0,
+            "auto_sync_hour": 5, "weather_lat": 0.0, "weather_lon": 0.0,
+            "heat_hr_fallback_threshold_c": 45.0, "max_heat_dampening_pct": 45.0,
+            "heat_hr_fallback_wbgt_c": 22.3, "preferred_run_hour": 6,
+            "push_horizon_days": 1, "shoe_alert_km": 600.0, "body_weight_kg": 70.0,
+        }
+        for k in self._BOUNDS:
+            setattr(self, k, self._coerce_bounded(k, getattr(self, k), fresh_defaults[k]))
+        if self.tau1_fitness < self.tau2_fatigue + 5.0:
+            self.tau1_fitness = min(65.0, self.tau2_fatigue + 5.0)
+        if self.sleep_downgrade_hours < self.sleep_rest_hours + 0.5:
+            self.sleep_downgrade_hours = min(8.0, self.sleep_rest_hours + 0.5)
+        if self.ctl_scale_max < self.ctl_scale_min + 10.0:
+            self.ctl_scale_max = min(180.0, self.ctl_scale_min + 10.0)
+        if self.ctl_factor_max < self.ctl_factor_min + 0.10:
+            self.ctl_factor_max = min(1.80, self.ctl_factor_min + 0.10)
+        if self.push_horizon_days not in (1, 3, 7):
+            self.push_horizon_days = 1
+
+    def validate_pairs(self) -> None:
+        """Raises ValueError when cross-field physiologic config invariants are violated."""
+        if self.tau1_fitness < self.tau2_fatigue + 5.0:
+            raise ValueError(
+                f"tau1_fitness ({self.tau1_fitness}) must be at least 5.0 days greater than tau2_fatigue ({self.tau2_fatigue})."
+            )
+        if self.sleep_downgrade_hours < self.sleep_rest_hours + 0.5:
+            raise ValueError(
+                f"sleep_downgrade_hours ({self.sleep_downgrade_hours}) must be at least 0.5h greater than sleep_rest_hours ({self.sleep_rest_hours})."
+            )
 
     def __post_init__(self):
         if not self.weekly_schedule:
@@ -591,10 +722,17 @@ class EngineConfig:
         zm = str(self.hr_zone_model or "EMPIRICAL_LT1_LT2").strip().upper()
         self.hr_zone_model = zm if zm in VALID_HR_ZONE_MODELS else "EMPIRICAL_LT1_LT2"
         self.risk_tolerance = normalize_risk_tolerance(self.risk_tolerance)
+        self.max_hr_source = str(self.max_hr_source or "AUTO").strip().upper()
+        if self.max_hr_source not in ("AUTO", "MANUAL", "INTERVALS_ICU"):
+            self.max_hr_source = "AUTO"
+        self.weight_source = str(self.weight_source or "AUTO").strip().upper()
+        if self.weight_source not in ("AUTO", "MANUAL", "INTERVALS_ICU"):
+            self.weight_source = "AUTO"
         self.mobility_completed_dates = sorted({str(d)[:10] for d in (self.mobility_completed_dates or []) if len(str(d)) >= 10})[-90:]
         self.mobility_prefs = normalize_mobility_prefs(self.mobility_prefs)
         self.strength_completed_dates = sorted({str(d)[:10] for d in (self.strength_completed_dates or []) if len(str(d)) >= 10})[-90:]
         self.max_weekly_run_hours = normalize_max_weekly_run_hours(self.max_weekly_run_hours)
+        self._enforce_bounds_and_pairs()
 
     def export_persisted(self) -> dict:
         d = asdict(self)
@@ -637,21 +775,30 @@ class EngineConfig:
                             setattr(self, k, v)
                         else:
                             setattr(self, k, str(v).strip().lower() in ("true", "1", "yes"))
+                    elif k in self._BOUNDS:
+                        setattr(self, k, self._coerce_bounded(k, v, cur_val))
                     elif cur_type is dict and isinstance(v, dict):
                         setattr(self, k, dict(v))
                     elif cur_type is list and isinstance(v, list):
                         setattr(self, k, list(v))
+                    elif isinstance(v, bool):
+                        continue
                     else:
                         setattr(self, k, cur_type(v))
                 except (ValueError, TypeError):
                     pass
 
-        # Load v4.0 day_constraints if present, otherwise migrate legacy v3.0 weekly_schedule cleanly
+        # Load v4.0 day_constraints if present, otherwise one-way migrate legacy v3.0 weekly_schedule cleanly
         if data.get("day_constraints") and isinstance(data["day_constraints"], dict):
             self.day_constraints = normalize_day_constraints(data["day_constraints"])
         elif data.get("weekly_schedule") and isinstance(data["weekly_schedule"], dict):
+            raw_wk_cap = data.get("max_weekday_run_min")
+            try:
+                legacy_wk_cap = int(raw_wk_cap) if raw_wk_cap is not None and not isinstance(raw_wk_cap, bool) else self.max_weekday_run_min
+            except (ValueError, TypeError):
+                legacy_wk_cap = self.max_weekday_run_min
             self.day_constraints = migrate_weekly_schedule_to_constraints(
-                data["weekly_schedule"], self.max_weekday_run_min
+                data["weekly_schedule"], legacy_wk_cap
             )
         if isinstance(data.get("date_overrides"), dict):
             self.date_overrides = normalize_date_overrides(data["date_overrides"])
@@ -691,6 +838,13 @@ class EngineConfig:
             self.strength_completed_dates = sorted({
                 str(d)[:10] for d in data["strength_completed_dates"] if len(str(d)) >= 10
             })[-90:]
+        self.max_hr_source = str(self.max_hr_source or "AUTO").strip().upper()
+        if self.max_hr_source not in ("AUTO", "MANUAL", "INTERVALS_ICU"):
+            self.max_hr_source = "AUTO"
+        self.weight_source = str(self.weight_source or "AUTO").strip().upper()
+        if self.weight_source not in ("AUTO", "MANUAL", "INTERVALS_ICU"):
+            self.weight_source = "AUTO"
+        self._enforce_bounds_and_pairs()
 
 
 def snapshot_config(cfg: EngineConfig) -> EngineConfig:

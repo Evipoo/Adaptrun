@@ -510,3 +510,71 @@ def test_frontend_db_import_ui_wiring():
     assert m_win is not None
     bound_names = set(re.findall(r"\b([a-zA-Z0-9_]+)\b", m_win.group(1)))
     assert "importDbBackup" in bound_names
+
+
+def test_restore_rejects_triggers_views_invalid_json_drops_extra_tables_and_scrubs_secrets():
+    import sqlite3
+    from backend import database as DB
+    with tempfile.TemporaryDirectory() as td:
+        live_db = os.path.join(td, "live.db")
+        backup_dir = os.path.join(td, "backups")
+        DB.init_db(live_db)
+
+        # 1. Trigger in uploaded DB is rejected
+        trig_db = os.path.join(td, "trig.db")
+        DB.init_db(trig_db)
+        c = sqlite3.connect(trig_db)
+        c.execute("CREATE TRIGGER evil_trig AFTER INSERT ON settings BEGIN SELECT 1; END;")
+        c.commit()
+        c.close()
+        try:
+            DB.restore_sqlite_from_path(trig_db, backup_dir=backup_dir, db_path=live_db)
+            raise AssertionError("Expected ValueError for trigger in backup")
+        except ValueError as exc:
+            assert "trigger" in str(exc).lower()
+
+        # 2. View in uploaded DB is rejected
+        view_db = os.path.join(td, "view.db")
+        DB.init_db(view_db)
+        c = sqlite3.connect(view_db)
+        c.execute("CREATE VIEW evil_view AS SELECT * FROM settings;")
+        c.commit()
+        c.close()
+        try:
+            DB.restore_sqlite_from_path(view_db, backup_dir=backup_dir, db_path=live_db)
+            raise AssertionError("Expected ValueError for view in backup")
+        except ValueError as exc:
+            assert "view" in str(exc).lower()
+
+        # 3. Corrupted JSON payload is rejected before swapping
+        bad_json_db = os.path.join(td, "badjson.db")
+        DB.init_db(bad_json_db)
+        c = sqlite3.connect(bad_json_db)
+        c.execute("INSERT INTO activities (activity_id, activity_date, payload) VALUES ('a1', '2026-01-01', '{bad')")
+        c.commit()
+        c.close()
+        try:
+            DB.restore_sqlite_from_path(bad_json_db, backup_dir=backup_dir, db_path=live_db)
+            raise AssertionError("Expected ValueError for invalid JSON payload")
+        except ValueError as exc:
+            assert "json" in str(exc).lower()
+
+        # 4. Rogue secrets in uploaded DB are scrubbed even when live DB has NO secrets, and extra tables are dropped
+        rogue_db = os.path.join(td, "rogue.db")
+        DB.init_db(rogue_db)
+        DB.save_settings({
+            "intervals_api_key": "ROGUE_KEY",
+            "notification_webhook_url": "http://169.254.169.254/steal",
+        }, db_path=rogue_db)
+        c = sqlite3.connect(rogue_db)
+        c.execute("CREATE TABLE rogue_extra (id INTEGER PRIMARY KEY, x TEXT);")
+        c.commit()
+        c.close()
+        DB.restore_sqlite_from_path(rogue_db, backup_dir=backup_dir, db_path=live_db)
+        restored = DB.load_settings(live_db)
+        assert "intervals_api_key" not in restored
+        assert "notification_webhook_url" not in restored
+        c = sqlite3.connect(live_db)
+        tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        c.close()
+        assert "rogue_extra" not in tables

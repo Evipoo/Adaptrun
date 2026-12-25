@@ -78,9 +78,11 @@ def test_api_smoke_dashboard_cold_start_swaps_shoes_and_backup_restore():
             r_str_done = client.post("/api/strength/complete", json={"completed": True}, headers=headers)
             assert r_str_done.status_code == 200 and r_str_done.json()["strength_prehab"]["completed_today"] is True
 
-            r_wk = client.get("/api/weekly-review", headers=headers)
-            # Endpoint returns compute_weekly_review() unwrapped: null on a fresh DB with too little history.
-            assert r_wk.status_code == 200 and (r_wk.json() is None or isinstance(r_wk.json(), dict))
+            # Pruned endpoints return 404/405
+            assert client.get("/api/weekly-review", headers=headers).status_code == 404
+            assert client.get("/api/templates/activities.csv", headers=headers).status_code == 404
+            assert client.get("/api/templates/wellness-patch.csv", headers=headers).status_code == 404
+            assert client.post("/api/zones/reset-to-auto", headers=headers).status_code == 404
 
             # Create an A-race and upload/clear a synthetic GPX course
             r_race = client.post(
@@ -153,3 +155,152 @@ def test_api_smoke_dashboard_cold_start_swaps_shoes_and_backup_restore():
                 os.environ.pop("ADAPTRUN_AUTH_TOKEN", None)
             else:
                 os.environ["ADAPTRUN_AUTH_TOKEN"] = orig_token
+
+
+def test_s9_security_bounds_demo_seed_and_pruning():
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+    import backend.main as M
+    import backend.database as DB
+    import backend.scheduler as SCH
+    from backend.intervals_client import IntervalsAPIError
+
+    with tempfile.TemporaryDirectory() as td:
+        test_db = os.path.join(td, "s9.db")
+        orig_db_path = DB.DB_PATH
+        orig_token = os.environ.pop("ADAPTRUN_AUTH_TOKEN", None)
+        orig_demo = os.environ.pop("ADAPTRUN_DEMO", None)
+        orig_lan = os.environ.pop("ADAPTRUN_ALLOW_LAN_WEBHOOKS", None)
+        try:
+            DB.DB_PATH = test_db
+            DB.init_db(test_db)
+
+            # 1. Default empty DB startup does NOT auto-seed 730 synthetic days unless ADAPTRUN_DEMO=1
+            with TestClient(M.app) as client:
+                assert DB.load_activities(test_db) == []
+                assert DB.load_wellness(test_db) == []
+
+                # 2. Cross-origin POST to /api/system/import-backup returns 403 even with no auth token
+                r_csrf = client.post(
+                    "/api/system/import-backup",
+                    headers={"Origin": "https://evil.example"},
+                    files={"file": ("b.db", b"SQLite format 3\x00bad", "application/octet-stream")},
+                )
+                assert r_csrf.status_code == 403
+                r_sfs = client.post(
+                    "/api/system/import-backup",
+                    headers={"Sec-Fetch-Site": "cross-site"},
+                    files={"file": ("b.db", b"SQLite format 3\x00bad", "application/octet-stream")},
+                )
+                assert r_sfs.status_code == 403
+
+                # 3. TrustedHostMiddleware rejects rogue Host header
+                assert client.get("/api/dashboard", headers={"Host": "evil.example"}).status_code == 400
+
+                # 4. POST /api/thresholds with NaN returns 400; tolerance-only never resets thresholds
+                with M.CFG_LOCK:
+                    M.cfg.hrv_z_downgrade = -1.1
+                    M.cfg.hrv_cv_alert = 8.5
+                    M.cfg.rhr_z_alert = 1.4
+                    M.cfg.acwr_caution = 1.28
+                    M.cfg.lthr_override_bpm = 171
+                    M.cfg.lthr_source = "MANUAL"
+                    M.cfg.max_hr_default = 191
+                    M.cfg.max_hr_source = "MANUAL"
+                r_nan = client.post(
+                    "/api/thresholds",
+                    content='{"risk_tolerance":"NORMAL","hrv_z_downgrade":NaN}',
+                    headers={"Content-Type": "application/json"},
+                )
+                assert r_nan.status_code == 400
+                r_tol = client.post("/api/thresholds", json={"risk_tolerance": "HIGH"})
+                assert r_tol.status_code == 200
+                th = r_tol.json()["thresholds"]
+                assert th["risk_tolerance"] == "HIGH"
+                assert th["hrv_z_downgrade"] == -1.1 and th["hrv_cv_alert"] == 8.5
+                assert th["rhr_z_alert"] == 1.4 and th["acwr_caution"] == 1.28
+
+                # 5. Partial POST /api/calibration preserves lthr_override_bpm & validates bounds/pairs
+                r_part = client.post("/api/calibration", json={"tau1_fitness": 45.0})
+                assert r_part.status_code == 200
+                assert M.cfg.lthr_override_bpm == 171
+                assert client.post("/api/calibration", json={"tau1_fitness": 10.0, "tau2_fatigue": 9.0}).status_code == 400
+                assert client.post("/api/calibration", json={"tau1_fitness": True}).status_code == 400
+                assert client.post("/api/calibration", json={"sleep_downgrade_hours": 4.7}).status_code == 400
+
+                # 6. /api/dashboard.calibration matches exact 11 UI controls & drops removed keys
+                d = client.get("/api/dashboard").json()
+                assert set(d["calibration"].keys()) == {
+                    "tau1_fitness", "tau2_fatigue", "max_hr_default",
+                    "lthr_override_bpm", "lt1_override_bpm", "hr_zone_model",
+                    "metabolic_chronic_floor", "mechanical_chronic_floor",
+                    "sleep_downgrade_hours", "risk_tolerance", "auto_schedule_assessments",
+                }
+                for removed_key in ("weekly_review", "adaptive_deload", "resolved_planned_type"):
+                    assert removed_key not in d
+
+                # 7. Upstream Intervals 401/403 maps to HTTP 502 with upstream_status
+                class _UnauthClient:
+                    def __init__(self, aid, key): pass
+                    def test_connection(self):
+                        raise IntervalsAPIError("Unauthorized", status_code=401)
+                with patch.object(M, "IntervalsClient", _UnauthClient):
+                    r_401 = client.post("/api/intervals/test", json={"athlete_id": "i1", "api_key": "bad"})
+                assert r_401.status_code == 502
+                assert r_401.json()["detail"]["upstream_status"] == 401
+
+                # 8. replace_existing requires lookback_days >= 365
+                r_rep = client.post("/api/intervals/sync", json={"api_key": "k", "lookback_days": 30, "replace_existing": True})
+                assert r_rep.status_code == 400
+
+                # 9. Webhook SSRF blocks loopback, metadata, RFC1918 (unless ADAPTRUN_ALLOW_LAN_WEBHOOKS=1), and redirects
+                with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 80))]):
+                    with pytest.raises(ValueError):
+                        SCH.validate_webhook_url("http://127.0.0.1:9999/hook")
+                with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("169.254.169.254", 80))]):
+                    with pytest.raises(ValueError):
+                        SCH.validate_webhook_url("http://169.254.169.254/latest/meta-data")
+                with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("192.168.1.50", 8080))]):
+                    with pytest.raises(ValueError):
+                        SCH.validate_webhook_url("http://192.168.1.50:8080/hook")
+                    os.environ["ADAPTRUN_ALLOW_LAN_WEBHOOKS"] = "1"
+                    _, _, pinned, _ = SCH.validate_webhook_url("http://192.168.1.50:8080/hook")
+                    assert pinned == "192.168.1.50"
+                # Redirect handler refuses 302
+                with pytest.raises(ValueError):
+                    SCH._NoRedirectHandler().redirect_request(None, None, 302, "Found", {}, "http://127.0.0.1/")
+                # Provider matching uses parsed.hostname (rejects spoofed userinfo/subdomain)
+                _, hdrs = SCH._format_webhook_payload(
+                    __import__("urllib.parse").parse.urlparse("https://discord.com.evil.example/api"),
+                    "discord.com.evil.example", "hi", "T", "r",
+                )
+                assert hdrs["Content-Type"].startswith("text/plain")
+
+                # 10. RpeLogRequest bounds & bracket stripping; clearing intervals_api_key
+                assert client.post("/api/log-rpe", json={"day": date.today().isoformat(), "rpe": 11}).status_code == 422
+                with M.CFG_LOCK:
+                    M.cfg.intervals_api_key = "TEMP_KEY"
+                assert client.post("/api/system/settings", json={"clear_intervals_api_key": True}).status_code == 200
+                assert M.cfg.intervals_api_key == ""
+                assert client.post("/api/system/settings", json={"auto_sync_hour": True}).status_code == 400
+                assert client.post("/api/system/settings", json={"body_weight_kg": 72.5}).status_code == 200
+                assert M.cfg.weight_source == "MANUAL"
+
+                # 11. ADAPTRUN_DEMO=1 seeds an empty DB on startup
+                os.environ["ADAPTRUN_DEMO"] = "1"
+                with TestClient(M.app):
+                    assert len(DB.load_activities(test_db)) > 0
+        finally:
+            DB.DB_PATH = orig_db_path
+            if orig_token is None:
+                os.environ.pop("ADAPTRUN_AUTH_TOKEN", None)
+            else:
+                os.environ["ADAPTRUN_AUTH_TOKEN"] = orig_token
+            if orig_demo is None:
+                os.environ.pop("ADAPTRUN_DEMO", None)
+            else:
+                os.environ["ADAPTRUN_DEMO"] = orig_demo
+            if orig_lan is None:
+                os.environ.pop("ADAPTRUN_ALLOW_LAN_WEBHOOKS", None)
+            else:
+                os.environ["ADAPTRUN_ALLOW_LAN_WEBHOOKS"] = orig_lan

@@ -179,40 +179,6 @@ def evaluate_risk_tolerance(
     return res
 
 
-def evaluate_thresholds(
-    daily_metrics: List[dict],
-    hrv_z_thresh: float,
-    hrv_cv_thresh: float,
-    rhr_z_thresh: float,
-    acwr_thresh: float,
-    lead_window_days: int = 3,
-    start_idx: Optional[int] = None,
-    end_idx: Optional[int] = None,
-    cfg: Optional[EngineConfig] = None,
-) -> dict:
-    """Compatibility wrapper replaying the unified probabilistic evaluator with custom biometric anchors."""
-    base_cfg = cfg if cfg is not None else EngineConfig()
-    cand_cfg = dataclasses.replace(
-        base_cfg,
-        hrv_z_downgrade=hrv_z_thresh,
-        hrv_z_rest=min(base_cfg.hrv_z_rest, round(hrv_z_thresh - 0.3, 2)),
-        hrv_cv_alert=hrv_cv_thresh,
-        rhr_z_alert=rhr_z_thresh,
-        acwr_caution=acwr_thresh,
-        acwr_danger=max(base_cfg.acwr_danger, round(acwr_thresh + 0.15, 2)),
-    )
-    res, _, _ = _evaluate_with_cfg(
-        daily_metrics, cand_cfg, lead_window_days, start_idx=start_idx, end_idx=end_idx
-    )
-    res["thresholds"] = {
-        "hrv_z_downgrade": hrv_z_thresh,
-        "hrv_cv_alert": hrv_cv_thresh,
-        "rhr_z_alert": rhr_z_thresh,
-        "acwr_caution": acwr_thresh,
-    }
-    return res
-
-
 def _tolerance_sweep_slice(
     daily_metrics: List[dict],
     lead_window_days: int,
@@ -230,14 +196,14 @@ def _tolerance_sweep_slice(
 
     normal_idx = VALID_RISK_TOLERANCES.index("NORMAL")
 
-    def _rank_key(ev: dict, prefer_fpr: bool) -> tuple:
+    def _rank_key(ev: dict) -> tuple:
         idx = VALID_RISK_TOLERANCES.index(ev["risk_tolerance"])
         dist_from_normal = abs(idx - normal_idx)
         return (ev["f1_score"], -dist_from_normal)
 
     under_cap = [ev for ev in sweep if ev["false_positive_rate"] <= 0.20]
     pool = under_cap if under_cap else sweep
-    best = max(pool, key=lambda ev: _rank_key(ev, prefer_fpr=bool(under_cap)))
+    best = max(pool, key=_rank_key)
     return best, sweep
 
 
