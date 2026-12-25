@@ -291,8 +291,8 @@ export function renderRaceDayProjection(proj) {
   const xtNote = proj.carried_daily_cross_train_tss > 0 ? ` • Includes ${proj.carried_daily_cross_train_tss} TSS/d avg cross-training` : "";
   const hasEmigProj = s85.emig_endurance_el != null || s100.emig_endurance_el != null;
   const emigStripHtml = hasEmigProj ? `
-    <div class="sw-busso-strip">
-      <div class="busso-proj-item">
+    <div class="sw-emig-strip">
+      <div class="emig-proj-item">
         <div class="kpi-label">Emig–Peltonen E<sub>l</sub> ${infoTip("emig_endurance")}</div>
         <div class="mono"><strong>${s85.emig_endurance_el != null ? Number(s85.emig_endurance_el).toFixed(3) : "-"}</strong> / <strong>${s100.emig_endurance_el != null ? Number(s100.emig_endurance_el).toFixed(3) : "-"}</strong> <span class="kpi-sub">(85%/100%)</span></div>
       </div>

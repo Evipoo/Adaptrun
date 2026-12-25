@@ -1128,7 +1128,7 @@ details.sw-drawer > .sw-drawer-body { padding: 18px 22px; background: var(--s-bg
   border-bottom: 1px solid var(--s-line-soft);
 }
 .sw-dow-row:last-child { border-bottom: none; }
-.sw-busso-strip {
+.sw-emig-strip {
   display: flex;
   flex-wrap: wrap;
   gap: 10px 24px;

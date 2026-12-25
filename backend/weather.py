@@ -410,7 +410,7 @@ def fetch_open_meteo_weather(
         f"&forecast_days=7&timezone=auto"
     )
     try:
-        req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "AdaptRun/5.11.0"})
+        req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "AdaptRun/5.13.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
 
@@ -944,7 +944,7 @@ def backfill_activities_ambient_weather(
 
     def _fetch_lookup(url: str) -> Optional[Dict[Tuple[str, int], Tuple]]:
         try:
-            req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "AdaptRun/5.11.0"})
+            req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "AdaptRun/5.13.0"})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
             return _parse_hourly_weather_lookup(payload)

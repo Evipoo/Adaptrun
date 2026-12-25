@@ -15,6 +15,7 @@ from .config import EngineConfig, resolve_day_constraint
 from .daily_plan import HARD_PACE_MULT, MIN_HARD_MIN, MIN_RUN_KM, MIN_SINGLE_RUN_CAP_KM
 from .long_run import STEP_MULT
 from .models import RaceGoal
+from .physiology import is_loss_ramp_exceeded, is_vert_ramp_exceeded
 from .planner import (
     append_workout_scaling_triggers,
     build_structured_workout,
@@ -104,7 +105,7 @@ def _climbing_choices(ctx: SessionContext, day: date, bucket: str) -> Dict[str, 
     next_a = min(((r.race_date - day).days for r in ctx.races if r.priority.upper() == "A" and r.race_date > day), default=999)
     if (
         profile in ("DOWNHILL", "UNDULATING") and next_a > 14 and int(row.get("soreness") or 0) < 3
-        and float(row.get("loss_acwr") or 1.0) < ctx.cfg.loss_acwr_block and float(row.get("mech_acwr") or 1.0) < 1.25
+        and not is_loss_ramp_exceeded(row) and float(row.get("mech_acwr") or 1.0) < 1.25
     ):
         out["DOWNHILL_CONDITIONING"] = 14.0 if profile == "DOWNHILL" else 8.0
     return out
@@ -121,7 +122,7 @@ def choose_hard_session(ctx: SessionContext, day: date, minutes: int, recency: D
     if ctx.race_km >= LONG_RACE_KM:
         points.update(_LONG_RACE_CHANGES.get(bucket, {}))
     points.update(_climbing_choices(ctx, day, bucket))
-    if float(ctx.metrics[-1].get("vert_acwr") or 1.0) >= ctx.cfg.vert_acwr_block:
+    if is_vert_ramp_exceeded(ctx.metrics[-1]):
         points.pop("HILL_REPS", None)
         points.pop("SUSTAINED_CLIMB", None)
     for kind in points:

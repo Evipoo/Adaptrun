@@ -53,8 +53,6 @@ PERSISTED_KEYS = {
     "acwr_caution",
     "acwr_danger",
     "mech_acwr_caution",
-    "vert_acwr_block",
-    "loss_acwr_block",
     "vert_chronic_floor_m_day",
     "cardiac_cost_drift_ratio",
     "vol_ramp_2w_pct",
@@ -78,7 +76,6 @@ PERSISTED_KEYS = {
     "heat_hr_fallback_wbgt_c",
     "preferred_run_hour",
     "enable_heavy_strength_guard",
-    "strength_nm_threshold_multiplier",
     "strength_nm_fallback_threshold",
     "assume_generic_strength_is_lower_body",
     "push_horizon_days",
@@ -138,8 +135,6 @@ ENGINE_KEYS = frozenset({
     "acwr_caution",
     "acwr_danger",
     "mech_acwr_caution",
-    "vert_acwr_block",
-    "loss_acwr_block",
     "vert_chronic_floor_m_day",
     "cardiac_cost_drift_ratio",
     "vol_ramp_2w_pct",
@@ -152,7 +147,6 @@ ENGINE_KEYS = frozenset({
     "sleep_downgrade_hours",
     "sleep_rest_hours",
     "enable_heavy_strength_guard",
-    "strength_nm_threshold_multiplier",
     "strength_nm_fallback_threshold",
     "assume_generic_strength_is_lower_body",
     "max_heat_dampening_pct",
@@ -558,8 +552,6 @@ class EngineConfig:
     acwr_caution: float = 1.35
     acwr_danger: float = 1.50
     mech_acwr_caution: float = 1.50         # musculoskeletal heuristic mechanical ACWR caution threshold
-    vert_acwr_block: float = 1.45           # musculoskeletal heuristic vertical climb ACWR block threshold
-    loss_acwr_block: float = 1.35           # musculoskeletal heuristic eccentric descent ACWR block threshold
     vert_chronic_floor_m_day: float = 35.7  # heuristic 250 m/wk vertical/loss chronic floor (m/day)
     cardiac_cost_drift_ratio: float = 1.22  # heuristic hr_load / pace_load drift ratio (confounded by heat stress)
     pa_hr_decoupling_alert: float = 5.0     # % steady-state cardiac drift
@@ -568,7 +560,6 @@ class EngineConfig:
 
     # Strength neuromuscular guard heuristics (Model 5)
     enable_heavy_strength_guard: bool = True
-    strength_nm_threshold_multiplier: float = 0.85
     strength_nm_fallback_threshold: float = 30.0
     assume_generic_strength_is_lower_body: bool = True
 
@@ -664,14 +655,11 @@ class EngineConfig:
         "acwr_caution": (1.0, 2.5, float),
         "acwr_danger": (1.1, 3.0, float),
         "mech_acwr_caution": (1.10, 2.50, float),
-        "vert_acwr_block": (1.10, 2.50, float),
-        "loss_acwr_block": (1.10, 2.50, float),
         "vert_chronic_floor_m_day": (5.0, 200.0, float),
         "cardiac_cost_drift_ratio": (1.05, 1.60, float),
         "pa_hr_decoupling_alert": (1.0, 20.0, float),
         "sleep_downgrade_hours": (4.0, 8.0, float),
         "sleep_rest_hours": (2.0, 7.0, float),
-        "strength_nm_threshold_multiplier": (0.40, 1.50, float),
         "strength_nm_fallback_threshold": (10.0, 100.0, float),
         "auto_sync_hour": (0, 23, int),
         "weather_lat": (-90.0, 90.0, float),
@@ -737,11 +725,11 @@ class EngineConfig:
             "hrv_z_downgrade": -0.75, "hrv_z_rest": -1.5,
             "hrv_cv_alert": 6.0, "rhr_z_alert": 1.0,
             "acwr_caution": 1.35, "acwr_danger": 1.50,
-            "mech_acwr_caution": 1.50, "vert_acwr_block": 1.45,
-            "loss_acwr_block": 1.35, "vert_chronic_floor_m_day": 35.7,
+            "mech_acwr_caution": 1.50,
+            "vert_chronic_floor_m_day": 35.7,
             "cardiac_cost_drift_ratio": 1.22, "pa_hr_decoupling_alert": 5.0,
             "sleep_downgrade_hours": 5.5, "sleep_rest_hours": 4.5,
-            "strength_nm_threshold_multiplier": 0.85, "strength_nm_fallback_threshold": 30.0,
+            "strength_nm_fallback_threshold": 30.0,
             "auto_sync_hour": 5, "weather_lat": 0.0, "weather_lon": 0.0,
             "heat_hr_fallback_threshold_c": 45.0, "max_heat_dampening_pct": 45.0,
             "heat_hr_fallback_wbgt_c": 22.3, "preferred_run_hour": 6,
