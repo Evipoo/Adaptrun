@@ -1669,18 +1669,17 @@ async def upload_race_gpx(race_id: str, file: UploadFile = File(...)):
         content = raw_bytes.decode("utf-8-sig", errors="replace")
         course = parse_gpx_course(content, filename=file.filename or "course.gpx")
         save_race_course(race_id, course)
-        # Update race elevation gain/loss from GPX if they were 0
-        if float(race.elevation_gain_m or 0.0) <= 0.0 and course["elevation_gain_m"] > 0:
-            updated = race.model_copy(update={
-                "elevation_gain_m": float(course["elevation_gain_m"]),
-                "elevation_loss_m": float(course["elevation_loss_m"]),
-            })
-            save_races([updated])
         add_system_log(
             "INFO", "races",
             f"Uploaded GPX '{course['filename']}' for {race.name} ({course['distance_km']} km, +{course['elevation_gain_m']}m / -{course['elevation_loss_m']}m)."
         )
-        return {"status": "UPLOADED", "race_id": race_id, "course": course}
+        return {
+            "status": "UPLOADED",
+            "race_id": race_id,
+            "course": course,
+            "suggested_elevation_gain_m": course["elevation_gain_m"],
+            "suggested_elevation_loss_m": course["elevation_loss_m"],
+        }
     except HTTPException:
         raise
     except ValueError as exc:

@@ -177,8 +177,9 @@ def test_stream_scrubbing_sustained_max_hr_pahr_and_local_tiz():
     grade2 = [0.0] * m_len
     pahr_res = compute_stream_pa_hr_decoupling({"time": t2, "heartrate": hr2, "velocity_smooth": vel2, "grade_smooth": grade2})
     assert pahr_res is not None
-    # EF_1 = 3.0/145, EF_2 = 3.0/156 => drift = 1 - 145/156 = +7.05%
-    assert pahr_res["pa_hr_pct"] == pytest.approx(7.05, abs=0.2)
+    # Constant-pace half-split fallback: b2 = 156 - 145 = 11 bpm => 100 * 11 / 150.5 = +7.31% (slightly lower w/ skipped stop)
+    assert pahr_res["pa_hr_pct"] == pytest.approx(7.31, abs=0.2)
+    assert pahr_res["method"] == "CONSTANT_PACE_DIFF"
     assert pahr_res["steady_avg_hr"] == pytest.approx(150.5, abs=0.3)
 
     # Progressive run (> 12% GAP increase from half 1 to half 2) must be rejected (None)
@@ -283,7 +284,8 @@ def test_lt2_four_tier_hierarchy_and_lt1_wbgt_gating():
     lt1_br = estimate_candidate_lt1(cool_stable + cool_drifted, {}, lt2_bpm=178, cfg=cfg, ref_date=today)
     assert lt1_br["status"] == "BRACKETED"
     assert lt1_br["is_lower_bound"] is False
-    assert lt1_br["confidence"] == "HIGH"
+    # Streamless Intervals.icu-supplied Pa:Hr decoupling is capped at MEDIUM LT1 weight
+    assert lt1_br["confidence"] == "MEDIUM"
     assert 148 <= lt1_br["lt1_bpm"] <= 154
 
     # < 3 qualifying runs -> Friel 89% LT2 cold-start fallback
@@ -684,7 +686,8 @@ def test_lt1_asymmetric_heat_gating_acclimated_seasonal_and_hill_relaxation():
     assert res_accl["status"] == "BRACKETED"
     assert res_accl["lt1_tier"] == "HEAT_ACCLIMATED_180D"
     assert res_accl["confidence"] == "MEDIUM"
-    assert 148 <= res_accl["lt1_bpm"] <= 153
+    # Bracket-edge midpoint of top 2 stable (150, 151 -> 150.5) and drift floor (157, 159 -> 158.0) = 154
+    assert 148 <= res_accl["lt1_bpm"] <= 155
     d_accl = res_accl["filter_diagnostics"]
     assert d_accl["acclimated_yellow_included"] == 2
     assert d_accl["excluded_hot_drift"] == 1  # red_drift stayed excluded
@@ -962,3 +965,117 @@ def test_calibration_prompts_workouts_selection_and_auto_detection():
     assert len(detected) == 1
     assert detected[0]["test_type"] == "LTHR_30M"
     assert detected[0]["lt2_bpm"] == 178
+
+
+def test_s6_lt1_bracket_edge_lt2_maximality_regression_pahr_and_edge_peaks():
+    today = date(2026, 7, 1)
+    cfg = EngineConfig(max_hr_default=195, resting_hr_default=48)
+
+    # 1. Polarized 80/20 test: 18x140 + 3x152 + 2x160 -> LT1 ~156 bpm (never collapsed to 140)
+    pol_runs = (
+        [_san_run(f"e{i}", today - timedelta(days=i * 3 + 1), avg_hr=140.0, pa_hr=2.0) for i in range(18)]
+        + [_san_run(f"m{i}", today - timedelta(days=i * 5 + 2), avg_hr=152.0, pa_hr=2.5) for i in range(3)]
+        + [_san_run(f"d{i}", today - timedelta(days=i * 7 + 4), avg_hr=160.0, pa_hr=6.2) for i in range(2)]
+    )
+    res_pol = estimate_candidate_lt1(pol_runs, {}, lt2_bpm=182, cfg=cfg, ref_date=today, heat_acclimation_pct=0.0)
+    assert res_pol["status"] == "BRACKETED"
+    assert res_pol["lt1_bpm"] == 156
+
+    # LOWER_BOUND never proposes lowering confirmed LT1=155
+    cfg_lb = EngineConfig(
+        max_hr_default=195, resting_hr_default=48,
+        confirmed_lt1_bpm=155, confirmed_lt2_bpm=178,
+        lt1_source="CONFIRMED", lthr_source="CONFIRMED",
+    )
+    lb_runs = [_san_run(f"lb{i}", today - timedelta(days=i * 5 + 1), avg_hr=146.0 + (i % 2), pa_hr=2.0) for i in range(5)]
+    well = [WellnessDay(day=today, rhr=48.0, hrv_rmssd=65.0, sleep_hours=7.5)]
+    full_lb = evaluate_hr_zones_full(lb_runs, well, cfg_lb, reference_date=today, heat_acclimation_pct=0.0)
+    assert full_lb["lt1_bpm"] == 155
+    assert full_lb["pending_proposal"]["has_proposal"] is False
+
+    # 2. 60m easy run at 80.5% MaxHR and 20m at 85% MaxHR do not emit HIGH/MEDIUM LT2 downward proposals
+    cfg_lt2 = EngineConfig(
+        max_hr_default=200, resting_hr_default=48,
+        confirmed_lt1_bpm=155, confirmed_lt2_bpm=180,
+        lt1_source="CONFIRMED", lthr_source="CONFIRMED",
+    )
+    easy60 = _san_run("e60", today - timedelta(days=5), duration_min=65.0)
+    mod20 = _san_run("m20", today - timedelta(days=10), duration_min=25.0)
+    streams_sub = {
+        "e60": {"time": list(range(0, 3900, 10)), "heartrate": [161.0] * 390},  # 80.5% of 200
+        "m20": {"time": list(range(0, 1500, 10)), "heartrate": [170.0] * 150},  # 85.0% of 200
+    }
+    full_sub = evaluate_hr_zones_full([easy60, mod20], well, cfg_lt2, activity_streams=streams_sub, reference_date=today)
+    assert full_sub["lt2_confidence"] == "LOW"
+    assert full_sub["lt2_status"] == "STALE"
+    assert full_sub["pending_proposal"]["has_proposal"] is False
+
+    # 3. Zero-drift synthetic run with +10% second-half speed change produces < 0.5% regression Pa:Hr
+    t_reg = list(range(0, 3000, 5))
+    n_reg = len(t_reg)
+    wu_idx = 600 // 5
+    mid_idx = wu_idx + (n_reg - wu_idx) // 2
+    vel_reg = [3.0 if i < mid_idx else 3.3 for i in range(n_reg)]
+    hr_reg = [110.0 + 15.0 * v for v in vel_reg]  # exact linear HR(GAP), zero time drift
+    pahr_ols = compute_stream_pa_hr_decoupling({"time": t_reg, "heartrate": hr_reg, "velocity_smooth": vel_reg, "grade_smooth": [0.0] * n_reg})
+    assert pahr_ols is not None
+    assert pahr_ols["method"] == "OLS_REGRESSION"
+    assert abs(pahr_ols["pa_hr_pct"]) < 0.5
+
+    # 4. 10s stream [200, 160, 140] 15s peak returns 186.7 bpm (not 173.3)
+    peaks_10s = compute_stream_peak_hrs({"time": [0, 10, 20], "heartrate": [200.0, 160.0, 140.0]}, windows_sec=(15,))
+    assert peaks_10s[15] == pytest.approx(186.7, abs=0.1)
+
+    # 1s GPS blip (max_speed_spike_flagged=True, avg_speed_corrupted_flagged=False) preserves LTHR test detection
+    cal_blip = _san_run("cal_blip", today, duration_min=32.0, distance_km=7.0, avg_hr=174.0, is_interval=True, name="[AdaptRun] 30m LTHR Calibration Test")
+    cal_blip = cal_blip.model_copy(update={"gps_spike_flagged": True, "max_speed_spike_flagged": True, "avg_speed_corrupted_flagged": False})
+    det_blip = detect_completed_calibration_tests([cal_blip], {})
+    assert len(det_blip) == 1
+    assert det_blip[0]["lt2_bpm"] == 174
+
+    # 5. T3-16: reject future candidate test dates within 14d before any A/B race
+    from backend.models import RaceGoal
+    races_16d = [RaceGoal(race_id="ab16", name="Peak 10K", race_date=today + timedelta(days=16), distance_km=10.0, priority="A")]
+    zones_stale = {"lt2_is_stale": True, "lt2_anchor_age_days": 120, "lt1_is_lower_bound": False, "lt1_unbracketed_span_days": 0, "lt1_bpm": 150}
+    prompt_res = evaluate_calibration_test_prompt(zones_stale, {}, {"severity": 0, "status": "OPTIMAL"}, {"active_phase": "Build"}, races_16d, cfg, today=today)
+    if prompt_res.get("available"):
+        assert (races_16d[0].race_date - date.fromisoformat(prompt_res["suggested_date"])).days > 14
+
+    # 6. T3-14: >= 2 robust 365d maxima propose lowering configured max_hr_default prior
+    cfg_hi_max = EngineConfig(max_hr_default=198, resting_hr_default=48, hr_zone_model="EMPIRICAL_LT1_LT2")
+    r_max1 = _san_run("rm1", today - timedelta(days=10), duration_min=20.0)
+    r_max2 = _san_run("rm2", today - timedelta(days=25), duration_min=20.0)
+    streams_max = {
+        "rm1": {"time": list(range(0, 1200, 10)), "heartrate": [186.0] * 120},
+        "rm2": {"time": list(range(0, 1200, 10)), "heartrate": [184.0] * 120},
+    }
+    full_max = evaluate_hr_zones_full([r_max1, r_max2], well, cfg_hi_max, activity_streams=streams_max, reference_date=today)
+    assert full_max["pending_proposal"]["has_proposal"] is True
+    assert full_max["pending_proposal"]["proposed_max_hr_bpm"] == 184
+
+    # 7. M-14: Bad 3-point CS fit (315s, 750s, slow 1710s) fails SE gate / <=20m band; undated 90d curve has age_days=None
+    from backend.physiology import fit_critical_speed_model
+    bad_3pt = [
+        {"window_days": 90, "duration_sec": 315.0, "distance_m": 4.0 * 315.0 + 200.0, "fetched_date": today.isoformat()},
+        {"window_days": 90, "duration_sec": 750.0, "distance_m": 4.0 * 750.0 + 200.0, "fetched_date": today.isoformat()},
+        {"window_days": 90, "duration_sec": 1710.0, "distance_m": 3.8 * 1710.0, "fetched_date": today.isoformat()},
+    ]
+    fit_bad = fit_critical_speed_model([], reference_date=today, pace_curve_points=bad_3pt)
+    assert fit_bad["cs_model"] != "HYPERBOLIC_2P"
+
+    undated_90 = [
+        {"window_days": 90, "duration_sec": 240.0, "distance_m": 1160.0, "fetched_date": today.isoformat()},
+        {"window_days": 90, "duration_sec": 1200.0, "distance_m": 5000.0, "fetched_date": today.isoformat()},
+    ]
+    fit_undated = fit_critical_speed_model([], reference_date=today, pace_curve_points=undated_90)
+    assert fit_undated["cs_model"] == "HYPERBOLIC_2P"
+    assert all(pt["age_days"] is None for pt in fit_undated["cs_points_used"])
+
+    # In-band bad 3-point fit (315s, 600s, slow 1140s) also fails SE gate without 2-point fallback
+    bad_inband = [
+        {"window_days": 90, "duration_sec": 315.0, "distance_m": 4.0 * 315.0 + 200.0, "fetched_date": today.isoformat()},
+        {"window_days": 90, "duration_sec": 600.0, "distance_m": 4.0 * 600.0 + 200.0, "fetched_date": today.isoformat()},
+        {"window_days": 90, "duration_sec": 1140.0, "distance_m": 3.7 * 1140.0, "fetched_date": today.isoformat()},
+    ]
+    fit_bad_ib = fit_critical_speed_model([], reference_date=today, pace_curve_points=bad_inband)
+    assert fit_bad_ib["cs_model"] != "HYPERBOLIC_2P"

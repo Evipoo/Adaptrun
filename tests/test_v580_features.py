@@ -446,3 +446,66 @@ def test_v580_frontend_ui_wiring_and_sw_version():
     for handler in re.findall(r'on(?:click|input|change)="([^"]+)"', html):
         m = re.match(r"\s*([a-zA-Z0-9_]+)\s*\(", handler)
         assert m and m.group(1) in bound_names, f"Handler {handler} not bound to window in app.js"
+
+
+def test_s6_flat_noisy_gpx_upload_no_overwrite_and_10k_zero_gels(tmp_path, monkeypatch):
+    import asyncio
+    import io
+    import math
+    from starlette.datastructures import UploadFile
+    import backend.main as M
+    import backend.database as DB
+
+    # 1. Flat 42 km GPX with +-1m alternating GPS noise -> < 50 m gain and FLAT profile
+    step_lat = 0.00027  # ~30 m per point -> 1400 pts ~= 42 km
+    trkpts = []
+    for i in range(1401):
+        lat = 40.0 + i * step_lat
+        ele = 100.0 + (1.0 if i % 2 == 0 else -1.0)
+        trkpts.append(f'<trkpt lat="{lat:.6f}" lon="-74.0"><ele>{ele:.1f}</ele></trkpt>')
+    flat_gpx = f'<?xml version="1.0"?><gpx version="1.1"><trk><trkseg>{"".join(trkpts)}</trkseg></trk></gpx>'
+    parsed = parse_gpx_course(flat_gpx, filename="flat_42k.gpx")
+    assert 41.0 <= parsed["distance_km"] <= 43.0
+    assert parsed["elevation_gain_m"] < 50
+    assert parsed["terrain_profile"] == "FLAT"
+    assert parsed["noise_score"] > 0.9
+
+    # 2. upload_race_gpx does NOT silently overwrite race.elevation_gain_m / elevation_loss_m
+    dbp = str(tmp_path / "gpx_no_ow.db")
+    DB.init_db(dbp)
+    monkeypatch.setattr(DB, "DB_PATH", dbp)
+    race = RaceGoal(
+        race_id="r_no_ow",
+        name="Flat City 10K",
+        race_date=date(2026, 12, 1),
+        distance_km=10.0,
+        priority="A",
+        elevation_gain_m=0.0,
+        elevation_loss_m=0.0,
+    )
+    DB.save_races([race], dbp)
+    hilly_gpx = _synthetic_gpx(num_pts=80, step_lat=0.002, profile="HILLY")
+    up = UploadFile(filename="hilly.gpx", file=io.BytesIO(hilly_gpx.encode("utf-8")))
+    resp = asyncio.run(M.upload_race_gpx("r_no_ow", up))
+    assert resp["status"] == "UPLOADED"
+    assert resp["suggested_elevation_gain_m"] > 100
+    reloaded = DB.get_race("r_no_ow", dbp)
+    assert reloaded is not None
+    assert reloaded.elevation_gain_m == 0.0
+    assert reloaded.elevation_loss_m == 0.0
+
+    # 3. 10K pacing plan emits 0 gel cues (even when total duration exceeds 30 min)
+    pacing_10k = {
+        "race_id": "r_no_ow",
+        "race_name": "Flat City 10K",
+        "race_date": "2026-12-01",
+        "distance_km": 10.0,
+        "avg_pace_sec_km": 270.0,
+        "predicted_time": "45:00",
+        "first_half": {"hr_ceiling_bpm": 172, "target_pace_sec_km": 272.0},
+        "second_half": {"hr_ceiling_bpm": 178, "target_pace_sec_km": 268.0},
+        "fueling_plan": {"est_gels_25g": 0},
+    }
+    band_10k = build_race_split_band(pacing_10k)
+    assert band_10k is not None
+    assert not any("Gel #" in s["fuel_cue"] for s in band_10k["splits"])

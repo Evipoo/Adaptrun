@@ -90,9 +90,17 @@ def init_db(db_path: Optional[str] = None) -> None:
                 window_days INTEGER NOT NULL,
                 duration_sec REAL NOT NULL,
                 distance_m REAL NOT NULL,
-                fetched_date TEXT NOT NULL
+                fetched_date TEXT NOT NULL,
+                activity_id TEXT,
+                activity_date TEXT
             )
         """)
+        # Safe additive migrations for existing DBs
+        pc_cols = {r[1] for r in cur.execute("PRAGMA table_info(pace_curves)").fetchall()}
+        if "activity_id" not in pc_cols:
+            cur.execute("ALTER TABLE pace_curves ADD COLUMN activity_id TEXT")
+        if "activity_date" not in pc_cols:
+            cur.execute("ALTER TABLE pace_curves ADD COLUMN activity_date TEXT")
         cur.execute("""
             CREATE TABLE IF NOT EXISTS hr_curves (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -707,6 +715,11 @@ def save_pace_curve_points(points: List[dict], db_path: Optional[str] = None) ->
     saved = 0
     try:
         cur = conn.cursor()
+        pc_cols = {r[1] for r in cur.execute("PRAGMA table_info(pace_curves)").fetchall()}
+        if "activity_id" not in pc_cols:
+            cur.execute("ALTER TABLE pace_curves ADD COLUMN activity_id TEXT")
+        if "activity_date" not in pc_cols:
+            cur.execute("ALTER TABLE pace_curves ADD COLUMN activity_date TEXT")
         cur.execute("DELETE FROM pace_curves")
         for pt in points:
             try:
@@ -718,9 +731,13 @@ def save_pace_curve_points(points: List[dict], db_path: Optional[str] = None) ->
                 continue
             if dur_s <= 0 or dist_m <= 0:
                 continue
+            raw_aid = pt.get("activity_id")
+            act_id = str(raw_aid) if raw_aid is not None and str(raw_aid).strip() else None
+            raw_ad = pt.get("activity_date")
+            act_date = str(raw_ad)[:10] if raw_ad is not None and len(str(raw_ad).strip()) >= 10 else None
             cur.execute(
-                "INSERT INTO pace_curves (window_days, duration_sec, distance_m, fetched_date) VALUES (?, ?, ?, ?)",
-                (w_days, round(dur_s, 1), round(dist_m, 1), f_date),
+                "INSERT INTO pace_curves (window_days, duration_sec, distance_m, fetched_date, activity_id, activity_date) VALUES (?, ?, ?, ?, ?, ?)",
+                (w_days, round(dur_s, 1), round(dist_m, 1), f_date, act_id, act_date),
             )
             saved += 1
         conn.commit()
@@ -736,9 +753,16 @@ def load_pace_curve_points(db_path: Optional[str] = None) -> List[dict]:
     db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
-        rows = conn.execute(
-            "SELECT window_days, duration_sec, distance_m, fetched_date FROM pace_curves ORDER BY window_days ASC, duration_sec ASC"
-        ).fetchall()
+        try:
+            rows = conn.execute(
+                "SELECT window_days, duration_sec, distance_m, fetched_date, activity_id, activity_date FROM pace_curves ORDER BY window_days ASC, duration_sec ASC"
+            ).fetchall()
+            has_meta = True
+        except sqlite3.OperationalError:
+            rows = conn.execute(
+                "SELECT window_days, duration_sec, distance_m, fetched_date FROM pace_curves ORDER BY window_days ASC, duration_sec ASC"
+            ).fetchall()
+            has_meta = False
     except sqlite3.OperationalError:
         return []
     finally:
@@ -749,6 +773,8 @@ def load_pace_curve_points(db_path: Optional[str] = None) -> List[dict]:
             "duration_sec": float(r["duration_sec"]),
             "distance_m": float(r["distance_m"]),
             "fetched_date": str(r["fetched_date"]),
+            "activity_id": str(r["activity_id"]) if (has_meta and r["activity_id"] is not None) else None,
+            "activity_date": str(r["activity_date"])[:10] if (has_meta and r["activity_date"] is not None) else None,
         }
         for r in rows
     ]

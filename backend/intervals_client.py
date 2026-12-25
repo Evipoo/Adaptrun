@@ -503,7 +503,8 @@ def parse_intervals_wellness_row(w: dict) -> Optional[WellnessDay]:
 def parse_pace_curve_response(payload, fetched_date: Optional[str] = None) -> List[dict]:
     """
     Parses Intervals.icu GET /athlete/{id}/pace-curves JSON into normalized CS anchor points:
-      [{"window_days": 90|365, "duration_sec": ..., "distance_m": ..., "fetched_date": ...}]
+      [{"window_days": 90|365, "duration_sec": ..., "distance_m": ..., "fetched_date": ...,
+        "activity_id": str|None, "activity_date": "YYYY-MM-DD"|None}]
     Supports both Intervals.icu `{list: [{id, secs: [...], values: [...], distance: [...]}]}`
     and `{curves: [...]}` schemas across 180s-1800s.
     """
@@ -517,6 +518,32 @@ def parse_pace_curve_response(payload, fetched_date: Optional[str] = None) -> Li
     target_secs = (180, 240, 300, 480, 600, 900, 1200, 1500, 1800)
     points: List[dict] = []
     seen = set()
+
+    def _extract_meta(curve: dict, idx: int, dur_s: float) -> Tuple[Optional[str], Optional[str]]:
+        act_ids = curve.get("activity_id") or curve.get("activity_ids")
+        act_dates = curve.get("activity_date") or curve.get("activity_dates") or curve.get("dates")
+        act_map = curve.get("activities") if isinstance(curve.get("activities"), dict) else {}
+        act_id: Optional[str] = None
+        act_date: Optional[str] = None
+        if isinstance(act_ids, list) and idx < len(act_ids) and act_ids[idx] is not None:
+            act_id = str(act_ids[idx])
+        elif isinstance(act_ids, dict):
+            aid_v = act_ids.get(str(int(round(dur_s)))) or act_ids.get(idx)
+            if aid_v is not None:
+                act_id = str(aid_v)
+        if isinstance(act_dates, list) and idx < len(act_dates) and act_dates[idx]:
+            cand = str(act_dates[idx])[:10]
+            if len(cand) == 10:
+                act_date = cand
+        elif isinstance(act_dates, dict):
+            ad_v = act_dates.get(str(int(round(dur_s)))) or act_dates.get(idx)
+            if ad_v and len(str(ad_v)[:10]) == 10:
+                act_date = str(ad_v)[:10]
+        if act_date is None and act_id and act_id in act_map and isinstance(act_map[act_id], dict):
+            raw_d = act_map[act_id].get("start_date_local") or act_map[act_id].get("start_date") or act_map[act_id].get("date")
+            if raw_d and len(str(raw_d)[:10]) == 10:
+                act_date = str(raw_d)[:10]
+        return act_id, act_date
 
     for curve in raw_curves:
         if not isinstance(curve, dict):
@@ -538,8 +565,18 @@ def parse_pace_curve_response(payload, fetched_date: Optional[str] = None) -> Li
                 if dur_s is None or dur_s < 150.0 or dur_s > 2100.0:
                     continue
                 dist_m = _safe_float(dists[idx]) if idx < len(dists) else None
-                if dist_m is None and idx < len(vals):
-                    v = _safe_float(vals[idx])
+                raw_v = vals[idx] if idx < len(vals) else None
+                item_aid: Optional[str] = None
+                item_ad: Optional[str] = None
+                if isinstance(raw_v, dict):
+                    if raw_v.get("activity_id") is not None:
+                        item_aid = str(raw_v.get("activity_id"))
+                    raw_d = raw_v.get("activity_date") or raw_v.get("start_date_local") or raw_v.get("date")
+                    if raw_d and len(str(raw_d)[:10]) == 10:
+                        item_ad = str(raw_d)[:10]
+                    raw_v = raw_v.get("value")
+                if dist_m is None and raw_v is not None:
+                    v = _safe_float(raw_v)
                     if v is not None and v > 0:
                         # Values in m/s (1.5..8.0) vs meters (>= 200)
                         dist_m = (v * dur_s) if (1.5 <= v <= 8.0) else v
@@ -555,15 +592,18 @@ def parse_pace_curve_response(payload, fetched_date: Optional[str] = None) -> Li
                 if n > 25 and not any(abs(dur_s - ts) <= 15.0 for ts in target_secs):
                     continue
                 seen.add(key)
+                m_aid, m_ad = _extract_meta(curve, idx, dur_s)
                 points.append({
                     "window_days": win_days,
                     "duration_sec": round(dur_s, 1),
                     "distance_m": round(dist_m, 1),
                     "fetched_date": f_date,
+                    "activity_id": item_aid or m_aid,
+                    "activity_date": item_ad or m_ad,
                 })
         elif isinstance(dists, list) and isinstance(vals, list) and dists and vals:
             # Intervals.icu sometimes returns distance[] (m) and values[] (seconds to cover distance)
-            for d_raw, t_raw in zip(dists, vals):
+            for idx, (d_raw, t_raw) in enumerate(zip(dists, vals)):
                 dist_m = _safe_float(d_raw)
                 dur_s = _safe_float(t_raw)
                 if dist_m is None or dur_s is None or dur_s < 150.0 or dur_s > 2100.0 or dist_m < 200.0:
@@ -575,11 +615,14 @@ def parse_pace_curve_response(payload, fetched_date: Optional[str] = None) -> Li
                 if key in seen:
                     continue
                 seen.add(key)
+                m_aid, m_ad = _extract_meta(curve, idx, dur_s)
                 points.append({
                     "window_days": win_days,
                     "duration_sec": round(dur_s, 1),
                     "distance_m": round(dist_m, 1),
                     "fetched_date": f_date,
+                    "activity_id": m_aid,
+                    "activity_date": m_ad,
                 })
     return points
 

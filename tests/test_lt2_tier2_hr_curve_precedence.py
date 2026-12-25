@@ -48,42 +48,48 @@ def _curve(win: int, dur: int, bpm: float, fetched_age: int = 5, aid=None) -> di
 CFG = EngineConfig(max_hr_default=188, resting_hr_default=48)
 
 
-# --- AC1: 60m/30m moderate + 20m hard in 90d stays Tier 2 HIGH ------------------------------------
+# --- AC1: M-03 maximality gate: >= 90% MaxHR (or race/test/CS-maximal) stays Tier 2 HIGH; sub-90% falls back ---
 
 def test_streams_60m_below_85pct_plus_hard_20m_stay_tier2_high():
-    # MaxHR 190 -> 85% = 161.5. 60m @160 (implied 160) tops 20m @166 (implied 158).
+    # MaxHR 190 -> 90% = 171. 20m @172 (maximal) qualifies; 60m @160 (84.2%) alone is non-maximal.
     acts = [_run("s60", TODAY - timedelta(days=10), 62.0), _run("s20", TODAY - timedelta(days=20), 26.0)]
-    streams = {"s60": _stream(160.0, 3600), "s20": _stream(166.0, 1500)}
+    streams = {"s60": _stream(160.0, 3600), "s20": _stream(172.0, 1500)}
     res = estimate_candidate_lt2(acts, streams, [], max_hr_used=190, rhr_base=48.0, cfg=CFG, ref_date=TODAY)
     assert res["tier"] == 2
     assert res["status"] == "HIGH_90D"
     assert res["confidence"] == "HIGH"
     assert res["is_stale"] is False
-    assert res["lt2_bpm"] == 160
+    assert res["lt2_bpm"] == int(round(172.0 * 0.95))
+
+    # Without >=90% / race / CS proof, sub-90% 90d peaks fall back to Tier 3 STALE / LOW
+    streams_sub = {"s60": _stream(160.0, 3600), "s20": _stream(166.0, 1500)}
+    res_sub = estimate_candidate_lt2(acts, streams_sub, [], max_hr_used=190, rhr_base=48.0, cfg=CFG, ref_date=TODAY)
+    assert res_sub["tier"] == 3
+    assert res_sub["status"] == "STALE"
+    assert res_sub["confidence"] == "LOW"
 
 
 def test_hr_curve_30m_below_85pct_plus_hard_20m_with_mirrored_1y_curve_stays_tier2_high():
-    # 30m @162 -> 0.98*162=158.8 (159) > 0.95*166=157.7 (158); 162 < 0.85*192=163.2 <= 166.
+    # 30m @162 (84.4%) is sub-maximal; 20m @174 (90.6% of 192) passes M-03 >= 90% MaxHR gate.
     pts = [
-        _curve(90, 1800, 162.0), _curve(90, 1200, 166.0),
-        _curve(365, 1800, 162.0), _curve(365, 1200, 166.0),
+        _curve(90, 1800, 162.0), _curve(90, 1200, 174.0),
+        _curve(365, 1800, 162.0), _curve(365, 1200, 174.0),
     ]
     res = estimate_candidate_lt2([], {}, pts, max_hr_used=192, rhr_base=48.0, cfg=CFG, ref_date=TODAY)
     assert (res["tier"], res["status"], res["confidence"], res["is_stale"]) == (2, "HIGH_90D", "HIGH", False)
-    assert res["lt2_bpm"] == 159
+    assert res["lt2_bpm"] == int(round(174.0 * 0.95))
 
 
 # --- AC2: 365d demotion only for genuinely older anchors implying higher LT2 ----------------------
 
 def test_older_hard_anchor_with_lower_implied_lt2_does_not_demote_moderate_90d():
-    # MaxHR 190: 90d 60m @156 (82%, moderate, implied 156). Older 20m @162 is hard but implies 154.
+    # MaxHR 190: 90d 60m @156 (82%, non-maximal without race/CS proof) falls back to Tier 3 STALE / LOW.
     acts = [_run("r", TODAY - timedelta(days=10), 62.0), _run("old", TODAY - timedelta(days=150), 26.0)]
-    streams = {"r": _stream(156.0, 3600), "old": _stream(162.0, 1500)}
+    streams = {"r": _stream(156.0, 3600), "old": _stream(172.0, 1500)}
     res = estimate_candidate_lt2(acts, streams, [], max_hr_used=190, rhr_base=48.0, cfg=CFG, ref_date=TODAY)
-    assert res["tier"] == 2
-    assert res["status"] == "MODERATE_90D"
-    assert res["confidence"] == "MEDIUM"
-    assert res["lt2_bpm"] == 156
+    assert res["tier"] == 3
+    assert res["status"] == "STALE"
+    assert res["confidence"] == "LOW"
 
 
 def test_older_hard_anchor_with_higher_implied_lt2_demotes_moderate_90d_to_stale():
@@ -96,11 +102,11 @@ def test_older_hard_anchor_with_higher_implied_lt2_demotes_moderate_90d_to_stale
 
 
 def test_unmatched_1y_curve_rows_only_demote_when_genuinely_older():
-    # MaxHR 190: 90d 60m @156 is moderate. A 1y 60m mirror is the same effort -> stays Tier 2.
+    # MaxHR 190: 90d 60m @156 is sub-85% and non-maximal -> Tier 3 STALE / LOW under M-03.
     mirror = [_curve(90, 3600, 156.0), _curve(365, 3600, 156.0)]
     res = estimate_candidate_lt2([], {}, mirror, max_hr_used=190, rhr_base=48.0, cfg=CFG, ref_date=TODAY)
-    assert (res["tier"], res["status"]) == (2, "MODERATE_90D")
-    # A 1y 20m @170 absent from the 90d curve must predate the 90d window and implies 162 > 156.
+    assert (res["tier"], res["status"], res["confidence"]) == (3, "STALE", "LOW")
+    # A 1y 20m @170 absent from the 90d curve implies 162 > 156.
     older = mirror + [_curve(365, 1200, 170.0)]
     res2 = estimate_candidate_lt2([], {}, older, max_hr_used=190, rhr_base=48.0, cfg=CFG, ref_date=TODAY)
     assert (res2["tier"], res2["status"], res2["lt2_bpm"]) == (3, "STALE", 162)
@@ -113,8 +119,9 @@ def test_scrubbed_stream_overrides_spiked_hr_curve_points_for_lt2():
     streams = {"a1": _stream(158.0, 3600)}
     pts = [_curve(90, 1200, 185.0, aid="a1"), _curve(365, 1200, 185.0, aid="a1")]
     res = estimate_candidate_lt2(acts, streams, pts, max_hr_used=195, rhr_base=48.0, cfg=CFG, ref_date=TODAY)
-    assert res["source"] == "STREAM_90D"
     assert res["lt2_bpm"] == 158
+    assert res["tier"] == 3
+    assert res["confidence"] == "LOW"
     assert all(r["source"] == "STREAM" for r in res["supporting_runs"])
 
 

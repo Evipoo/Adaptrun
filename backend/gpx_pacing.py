@@ -43,24 +43,53 @@ def _minetti_cost_ratio(grade_frac: float) -> float:
     return cr / 3.6
 
 
-def _grade_pace_multiplier(grade_frac: float) -> float:
+def grade_pace_multiplier(grade_frac: float, downhill_braking: bool = True) -> float:
     """
-    Grade-adjusted pace multiplier for race split pacing:
-    - Uphills (g >= 0): exact Minetti et al. (2002) metabolic cost ratio C_r(i) / C_r(0).
-    - Gentle downhills (-8% <= g < 0): quad-protection pacing heuristic reaching 0.92x at -8%.
-    - Steep descents (g < -8%): quad-protection pacing heuristic with eccentric braking penalty up to 1.08x.
+    Unified Minetti et al. (2002) grade-adjusted pace multiplier:
+    - Uphills (g >= 0): exact Minetti metabolic cost ratio C_r(i) / C_r(0).
+    - Downhills (g < 0) with downhill_braking=True (race split pacing):
+      gentle descents (-8% <= g < 0) quad-protection ramp reaching 0.92x at -8%;
+      steep descents (g < -8%) eccentric braking penalty up to 1.08x.
+    - Downhills (g < 0) with downhill_braking=False (physiological GAP for HR/stream analysis):
+      exact Minetti metabolic cost ratio floored at 0.85x.
     """
     g = max(-0.25, min(0.30, float(grade_frac)))
-    if g >= 0:
+    if g >= 0.0:
         return _minetti_cost_ratio(g)
+    if not downhill_braking:
+        return max(0.85, _minetti_cost_ratio(g))
     if g >= -0.08:
         return max(0.92, 1.0 + g * 1.0)
     # Steep braking pacing heuristic below -8%
     return min(1.08, 0.92 + (-0.08 - g) * 1.4)
 
 
+def _grade_pace_multiplier(grade_frac: float) -> float:
+    """Backwards-compatible race split pace multiplier alias (with downhill braking)."""
+    return grade_pace_multiplier(grade_frac, downhill_braking=True)
+
+
+GPX_RESAMPLE_STEP_M = 15.0
+GPX_SMOOTH_WINDOW_M = 150.0
+GPX_HYSTERESIS_M = 3.0
+
+
+def _classify_terrain_profile(gain_m: float, distance_km: float) -> str:
+    gain_per_km = gain_m / max(0.5, distance_km)
+    if gain_per_km < 5.0:
+        return "FLAT"
+    if gain_per_km < 15.0:
+        return "ROLLING"
+    if gain_per_km < 30.0:
+        return "HILLY"
+    return "MOUNTAINOUS"
+
+
 def parse_gpx_course(gpx_xml: str, filename: str = "course.gpx") -> dict:
-    """Parses a GPX string into smoothed distance, vert gain/loss, and 1 km elevation segments."""
+    """
+    Parses a GPX string into uniformly resampled (15 m), distance-smoothed (150 m),
+    hysteresis-filtered (3 m) distance, elevation gain/loss, noise score, and 1 km segments.
+    """
     if not gpx_xml or not gpx_xml.strip():
         raise ValueError("Empty GPX file.")
     try:
@@ -100,18 +129,62 @@ def parse_gpx_course(gpx_xml: str, filename: str = "course.gpx") -> dict:
             last_e = e
         filled_eles.append(float(last_e))
 
-    # 5-point moving average smoothing to remove GPS elevation jitter (skip on tiny <5pt tracks)
-    n = len(filled_eles)
-    if n < 5:
-        smooth_eles = list(filled_eles)
-    else:
-        smooth_eles = []
-        for i in range(n):
-            lo = max(0, i - 2)
-            hi = min(n, i + 3)
-            smooth_eles.append(sum(filled_eles[lo:hi]) / (hi - lo))
+    # Build cumulative distance track and compute unsmoothed raw gain/loss
+    raw_dists: List[float] = [0.0]
+    raw_track_eles: List[float] = [filled_eles[0]]
+    raw_gain = 0.0
+    raw_loss = 0.0
+    cum_raw = 0.0
+    for i in range(1, len(pts)):
+        seg_d = _haversine_m(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1])
+        if seg_d <= 0.1 or seg_d > 5000.0:
+            continue
+        de_raw = filled_eles[i] - raw_track_eles[-1]
+        if de_raw > 0:
+            raw_gain += de_raw
+        else:
+            raw_loss += abs(de_raw)
+        cum_raw += seg_d
+        raw_dists.append(cum_raw)
+        raw_track_eles.append(filled_eles[i])
 
-    cum_dist_m = 0.0
+    total_dist_m = raw_dists[-1]
+    total_km = round(total_dist_m / 1000.0, 2)
+    if total_km < 0.5:
+        raise ValueError("GPX track distance is under 0.5 km.")
+
+    # Resample to uniform 15 m spacing via linear interpolation
+    step_m = GPX_RESAMPLE_STEP_M
+    res_dists: List[float] = []
+    res_eles: List[float] = []
+    r_idx = 0
+    d_cur = 0.0
+    n_raw = len(raw_dists)
+    while d_cur < total_dist_m:
+        while r_idx + 1 < n_raw - 1 and raw_dists[r_idx + 1] < d_cur:
+            r_idx += 1
+        d0, d1 = raw_dists[r_idx], raw_dists[r_idx + 1]
+        frac = (d_cur - d0) / max(1e-6, d1 - d0)
+        frac = max(0.0, min(1.0, frac))
+        res_dists.append(d_cur)
+        res_eles.append(raw_track_eles[r_idx] + (raw_track_eles[r_idx + 1] - raw_track_eles[r_idx]) * frac)
+        d_cur += step_m
+    res_dists.append(total_dist_m)
+    res_eles.append(raw_track_eles[-1])
+
+    # Smooth over 150 m distance window (centered moving average)
+    half_win = max(1, int(round((GPX_SMOOTH_WINDOW_M / 2.0) / step_m)))
+    n_res = len(res_eles)
+    smooth_eles: List[float] = []
+    prefix_ele = [0.0] * (n_res + 1)
+    for i, e in enumerate(res_eles):
+        prefix_ele[i + 1] = prefix_ele[i] + e
+    for i in range(n_res):
+        lo = max(0, i - half_win)
+        hi = min(n_res, i + half_win + 1)
+        smooth_eles.append((prefix_ele[hi] - prefix_ele[lo]) / (hi - lo))
+
+    # Accumulate hysteresis-filtered elevation gain/loss, Minetti equivalent distance, and 1 km segments
     minetti_equiv_m = 0.0
     total_gain = 0.0
     total_loss = 0.0
@@ -119,36 +192,78 @@ def parse_gpx_course(gpx_xml: str, filename: str = "course.gpx") -> dict:
     cur_km = 1
     bucket_gain = 0.0
     bucket_loss = 0.0
+    bucket_equiv_m = 0.0
     bucket_start_dist = 0.0
     bucket_start_ele = smooth_eles[0]
 
-    for i in range(1, n):
-        seg_d = _haversine_m(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1])
-        if seg_d <= 0.1 or seg_d > 5000.0:
-            continue
-        prev_dist_m = cum_dist_m
-        prev_ele = smooth_eles[i - 1]
-        de = smooth_eles[i] - prev_ele
-        if de > 0:
-            total_gain += de
+    # Hysteresis state machine (3 m deadband eliminates residual barometric/GPS ripple)
+    hyst_dir = 0  # 0=undecided, +1=climbing, -1=descending
+    hyst_extreme = smooth_eles[0]
+
+    def _apply_hyst(ele: float) -> Tuple[float, float]:
+        nonlocal hyst_dir, hyst_extreme
+        g_add = 0.0
+        l_add = 0.0
+        if hyst_dir == 0:
+            if ele - hyst_extreme >= GPX_HYSTERESIS_M:
+                g_add = ele - hyst_extreme
+                hyst_dir = 1
+                hyst_extreme = ele
+            elif hyst_extreme - ele >= GPX_HYSTERESIS_M:
+                l_add = hyst_extreme - ele
+                hyst_dir = -1
+                hyst_extreme = ele
+        elif hyst_dir == 1:
+            if ele > hyst_extreme:
+                g_add = ele - hyst_extreme
+                hyst_extreme = ele
+            elif hyst_extreme - ele >= GPX_HYSTERESIS_M:
+                l_add = hyst_extreme - ele
+                hyst_dir = -1
+                hyst_extreme = ele
         else:
-            total_loss += abs(de)
+            if ele < hyst_extreme:
+                l_add = hyst_extreme - ele
+                hyst_extreme = ele
+            elif ele - hyst_extreme >= GPX_HYSTERESIS_M:
+                g_add = ele - hyst_extreme
+                hyst_dir = 1
+                hyst_extreme = ele
+        return g_add, l_add
+
+    for i in range(1, n_res):
+        prev_dist_m = res_dists[i - 1]
+        cur_dist_m = res_dists[i]
+        seg_d = cur_dist_m - prev_dist_m
+        if seg_d <= 1e-3:
+            continue
+        prev_ele = smooth_eles[i - 1]
+        cur_ele = smooth_eles[i]
+        de = cur_ele - prev_ele
         seg_grade = max(-0.25, min(0.25, de / seg_d))
-        seg_mult = _minetti_cost_ratio(seg_grade) if seg_grade >= 0 else max(0.85, _minetti_cost_ratio(seg_grade))
+        seg_mult = grade_pace_multiplier(seg_grade, downhill_braking=True)
         minetti_equiv_m += seg_d * seg_mult
-        cum_dist_m += seg_d
+
+        g_add, l_add = _apply_hyst(cur_ele)
+        total_gain += g_add
+        total_loss += l_add
 
         cursor_dist = prev_dist_m
         cursor_ele = prev_ele
-        while cum_dist_m >= cur_km * 1000.0:
+        rem_g = g_add
+        rem_l = l_add
+        while cur_dist_m >= cur_km * 1000.0:
             boundary_m = cur_km * 1000.0
-            frac = max(0.0, min(1.0, (boundary_m - cursor_dist) / max(1e-6, cum_dist_m - cursor_dist)))
-            boundary_ele = cursor_ele + (smooth_eles[i] - cursor_ele) * frac
-            part_de = boundary_ele - cursor_ele
-            if part_de > 0:
-                bucket_gain += part_de
-            else:
-                bucket_loss += abs(part_de)
+            part_d = boundary_m - cursor_dist
+            frac = max(0.0, min(1.0, part_d / max(1e-6, cur_dist_m - cursor_dist)))
+            boundary_ele = cursor_ele + (cur_ele - cursor_ele) * frac
+            bucket_equiv_m += part_d * seg_mult
+            part_g = rem_g * frac
+            part_l = rem_l * frac
+            bucket_gain += part_g
+            bucket_loss += part_l
+            rem_g -= part_g
+            rem_l -= part_l
 
             seg_len_m = max(100.0, boundary_m - bucket_start_dist)
             net_e = boundary_ele - bucket_start_ele
@@ -159,6 +274,7 @@ def parse_gpx_course(gpx_xml: str, filename: str = "course.gpx") -> dict:
                 "loss_m": round(bucket_loss, 1),
                 "net_m": round(net_e, 1),
                 "avg_grade_pct": round((net_e / seg_len_m) * 100.0, 2),
+                "grade_weight": round(bucket_equiv_m / seg_len_m, 4),
                 "end_ele_m": round(boundary_ele, 1),
             })
             cur_km += 1
@@ -166,16 +282,16 @@ def parse_gpx_course(gpx_xml: str, filename: str = "course.gpx") -> dict:
             bucket_start_ele = boundary_ele
             bucket_gain = 0.0
             bucket_loss = 0.0
+            bucket_equiv_m = 0.0
             cursor_dist = boundary_m
             cursor_ele = boundary_ele
 
-        rem_de = smooth_eles[i] - cursor_ele
-        if rem_de > 0:
-            bucket_gain += rem_de
-        else:
-            bucket_loss += abs(rem_de)
+        tail_d = cur_dist_m - cursor_dist
+        bucket_equiv_m += tail_d * seg_mult
+        bucket_gain += rem_g
+        bucket_loss += rem_l
 
-    rem_m = cum_dist_m - bucket_start_dist
+    rem_m = total_dist_m - bucket_start_dist
     if rem_m >= 100.0:
         net_e = smooth_eles[-1] - bucket_start_ele
         km_buckets.append({
@@ -185,12 +301,13 @@ def parse_gpx_course(gpx_xml: str, filename: str = "course.gpx") -> dict:
             "loss_m": round(bucket_loss, 1),
             "net_m": round(net_e, 1),
             "avg_grade_pct": round((net_e / rem_m) * 100.0, 2),
+            "grade_weight": round(bucket_equiv_m / rem_m, 4),
             "end_ele_m": round(smooth_eles[-1], 1),
         })
 
-    total_km = round(cum_dist_m / 1000.0, 2)
-    if total_km < 0.5:
-        raise ValueError("GPX track distance is under 0.5 km.")
+    noise_score = round(max(0.0, min(1.0, 1.0 - (total_gain / raw_gain))), 3) if raw_gain > 0.0 else 0.0
+    noise_ratio = round(raw_gain / max(1.0, total_gain), 2) if raw_gain > 0.0 else 1.0
+    terrain_profile = _classify_terrain_profile(total_gain, total_km)
 
     top_climbs = sorted([k for k in km_buckets if k["gain_m"] >= 20.0], key=lambda x: -x["gain_m"])[:3]
     top_descents = sorted([k for k in km_buckets if k["loss_m"] >= 20.0], key=lambda x: -x["loss_m"])[:3]
@@ -202,6 +319,14 @@ def parse_gpx_course(gpx_xml: str, filename: str = "course.gpx") -> dict:
         "minetti_equiv_km": round(minetti_equiv_m / 1000.0, 2),
         "elevation_gain_m": int(round(total_gain)),
         "elevation_loss_m": int(round(total_loss)),
+        "raw_elevation_gain_m": int(round(raw_gain)),
+        "raw_elevation_loss_m": int(round(raw_loss)),
+        "noise_score": noise_score,
+        "noise_ratio": noise_ratio,
+        "terrain_profile": terrain_profile,
+        "resample_step_m": GPX_RESAMPLE_STEP_M,
+        "smooth_window_m": GPX_SMOOTH_WINDOW_M,
+        "hysteresis_m": GPX_HYSTERESIS_M,
         "min_ele_m": int(round(min(smooth_eles))),
         "max_ele_m": int(round(max(smooth_eles))),
         "km_segments": km_buckets,
@@ -321,7 +446,10 @@ def build_race_split_band(
             grade = float(seg.get("avg_grade_pct", 0.0)) / 100.0
             cur_gain += float(seg.get("gain_m", 0.0))
             cur_loss += float(seg.get("loss_m", 0.0))
-            cur_weight_time += sd * _grade_pace_multiplier(grade)
+            frac = min(1.0, max(0.0, (acc_dist + sd * 0.5) / max(1.0, d_km)))
+            base_p_ratio = (h1_p + (h2_p - h1_p) * frac) / max(1.0, avg_pace_s)
+            terrain_mult = float(seg.get("grade_weight") or grade_pace_multiplier(grade, downhill_braking=True))
+            cur_weight_time += sd * terrain_mult * base_p_ratio
             acc_dist += sd
             if (acc_dist - cur_start) >= (step_km - 0.15):
                 seg_d = acc_dist - cur_start
@@ -398,10 +526,11 @@ def build_race_split_band(
             terrain_tag = "Flat"
 
         fuel_cues = []
-        while cum_sec >= next_gel_sec and c["end_km"] < (d_km - 1.5):
-            gel_num += 1
-            fuel_cues.append(f"Gel #{gel_num} + fluids")
-            next_gel_sec += gel_interval_sec
+        if est_gels > 0:
+            while cum_sec >= next_gel_sec and c["end_km"] < (d_km - 1.5):
+                gel_num += 1
+                fuel_cues.append(f"Gel #{gel_num} + fluids")
+                next_gel_sec += gel_interval_sec
 
         splits.append({
             "label": f"{c['start_km']:g}–{c['end_km']:g} km",
