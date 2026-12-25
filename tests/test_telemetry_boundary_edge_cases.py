@@ -221,7 +221,8 @@ def test_morning_sync_backfill_does_not_retry_unavailable(monkeypatch):
     monkeypatch.setattr(S, "load_activities", lambda *a, **kw: [])
     monkeypatch.setattr(S, "fetch_hr_curves_logged", lambda *a, **kw: [])
     monkeypatch.setattr(S, "backfill_activity_streams", _spy)
-    monkeypatch.setattr(S, "load_pace_curve_points", lambda *a, **kw: (_ for _ in ()).throw(_Stop()))
+    import backend.engine_service as ES
+    monkeypatch.setattr(ES, "load_pace_curve_points", lambda *a, **kw: (_ for _ in ()).throw(_Stop()))
     import copy
     state_backup = copy.deepcopy(S._scheduler_state)
     try:

@@ -73,7 +73,7 @@ from .intervals_client import (
     IntervalsClient, IntervalsAPIError, parse_gap_patch_csv, parse_activities_csv,
     backfill_activity_streams,
 )
-from .weather import fetch_weather_for_config, maybe_backfill_activities_weather
+from .weather import maybe_backfill_activities_weather
 from .scheduler import (
     start_background_scheduler, stop_background_scheduler, get_scheduler_status, update_scheduler_hour,
     run_morning_sync_and_push, run_focus_delta_sync, add_system_log, fetch_hr_curves_logged, get_system_logs, get_backup_status,
@@ -373,12 +373,6 @@ class ZoneProposalDismissRequest(BaseModel):
     max_hr_bpm: Optional[int] = None
 
 
-class ZoneResetRequest(BaseModel):
-    lt1: bool = True
-    lt2: bool = True
-    max_hr: bool = True
-
-
 def _validate_lt1_lt2_pair(lt1: Optional[int], lt2: Optional[int]) -> None:
     """Unified LT1/LT2 guardrail for calibration, proposal apply, and HR test logging (HTTP 400)."""
     if lt1 is None or lt2 is None or int(lt1) <= 0 or int(lt2) <= 0:
@@ -461,11 +455,6 @@ def _invalidate_state_cache() -> None:
 def _get_engine_state(cfg_snap: Optional[EngineConfig] = None):
     snap = cfg_snap or snapshot_config(cfg)
     return get_engine_state(snap, db_path=database.resolve_db_path())
-
-
-def _get_live_weather(cfg_snap: Optional[EngineConfig] = None) -> Optional[dict]:
-    snap = cfg_snap or snapshot_config(cfg)
-    return fetch_weather_for_config(snap)
 
 
 def _validate_planned_type_http(planned_type: Optional[str]) -> str:

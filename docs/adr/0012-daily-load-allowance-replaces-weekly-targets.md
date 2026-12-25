@@ -1,9 +1,9 @@
 # ADR-0012: A Daily Load Allowance Replaces Weekly Targets
 
-- **Status:** Accepted
+- **Status:** Accepted (amended 2026-12-25)
 - **Date:** 2026-12-23
-- **Supersedes:** ADR-0005 (rolling horizon optimizer), ADR-0008 sections on scheduled recovery periods and the plateau notice, ADR-0009's week allocation, ADR-0011's volume allocator and optimizer
-- **Keeps:** ADR-0003 (heat), ADR-0004 (injury risk), ADR-0006 (progression and tests), ADR-0007 (taper search and race-day projection), ADR-0008's recovery debt and strain detector, ADR-0009's 10% long-run step, ADR-0010 (post-race recovery), ADR-0011's risk ceiling and chronic capacity ratio
+- **Supersedes:** ADR-0005 (rolling horizon optimizer), ADR-0007's Busso recursion/taper search, ADR-0008 sections on scheduled recovery periods and the plateau notice, ADR-0009's week allocation, ADR-0011's volume allocator, optimizer, and inverse-logit risk budget
+- **Keeps:** ADR-0003 (solar WBGT heat model), ADR-0004 (Overload Risk Index), ADR-0006 (progression memory, $D'$ rule table, and tests), ADR-0007's Emig–Peltonen $E_l$ indicator, ADR-0008's recovery debt and strain detector, ADR-0009's 10% long-run step and 35 km cap, ADR-0010 (post-race recovery), ADR-0011's risk ceiling and `chronic_capacity_ratio`
 - **Design:** `docs/daily-load-allowance-design.md`
 
 ## Context
@@ -14,12 +14,12 @@ Two engines meant two answers to "what do I run today?". The owner asked for a f
 
 ## Decision
 
-1. **One engine.** `build_daily_plan()` sets the kind and distance of each of the next 14 days. Today, the schedule, calendar, watch, prescriptions, simulator and race projection all read that plan through `assemble_adaptation_bundle()` in `backend/schedule.py`.
-2. **Weeks are a result.** `backend/season.py` decides only phases, the taper and post-race weeks. Weekly distances are the sum of the days, and become a range beyond 14 days.
-3. **No recovery weeks are booked.** The fatigue brake, sustained strain and daily readiness make days lighter when needed.
+1. **One engine, shared service.** `build_daily_plan()` sets the kind and distance of each of the next 14 days. Today, the schedule, calendar, watch, prescriptions, simulator and race projection all read that plan through `assemble_adaptation_bundle()` in `backend/schedule.py`, invoked via the shared `backend/engine_service.py` by both `backend/main.py` and `backend/scheduler.py` (4-entry LRU cache, single-flight per-key locks, identical horizon config).
+2. **Weeks are a result.** `backend/season.py` decides only phases, the unified static taper (`TAPER_SHARES`: 2w `(0.78, 0.63)`, 3w `(0.80, 0.68, 0.57)`), and distance-scaled post-race weeks (`POST_RACE_SHARES_BY_WEEKS`). Weekly distances are the sum of the days, and become a range beyond 14 days.
+3. **No recovery weeks are booked.** The proportional fatigue brake (`backend/allowance.py`), sustained strain (`STRAIN_SUSTAINED`), and daily readiness make days lighter when needed.
 4. **The plan sets the size, `backend/sessions.py` sets the content.** It turns a hard day into threshold, VO2max, tempo, hills or a due test, based on phase, recency and the athlete's limiter. It never changes the distance, except to shorten a session after a failed one.
 5. **Safety comes last and can only reduce.** Today's readiness gates still run on the finished day. Caution does not shorten a long run that the plan already kept inside the risk limits.
-6. **No switch in settings.** To go back, revert the commit. The old settings and the `shadow_plans` table are ignored, not deleted.
+6. **No switch in settings.** To go back, revert the commit. Stored daily plans live in the SQLite `daily_plans` table (initialized in `database.py:init_db()`; legacy weekly settings are retained only as one-way read migrations in `apply_persisted()`).
 
 Four faults found while wiring it up were fixed:
 
@@ -36,6 +36,6 @@ Four faults found while wiring it up were fixed:
 
 ## Consequences
 
-- An athlete whose risk sits above the caution level gets few hard sessions, because a hard day needs a clear morning. In a replay of the owner's 240 days from April to December 2026, only 3 days were hard.
+- **Audit remediation (2026-12-25):** The original replay's "3 hard days in 240" exposed the binary fatigue-brake limit cycle. `backend/allowance.py` now uses sustainable `WEEKLY_GROWTH` rates (`2.5%–6.5%`), proportional brake scaling (no wearable bonus), recalibrated `RECOVERY_DEBT_LIMITS`, and risk-gated `weekly_km(refill, n_hard)` pricing. `plan_problems()` lives in `backend/plan_checks.py` and is shared by `research/replay_daily_plan.py` and `tests/`.
 - Growth and brake values are judgement, not published thresholds. The side-by-side comparison was skipped, so real use is the first test on an athlete.
 - The replay (`research/replay_daily_plan.py`) checks limits, not injury outcomes.

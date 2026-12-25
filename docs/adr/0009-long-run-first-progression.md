@@ -1,6 +1,6 @@
 # ADR-0009: Long-Run-First Progression for Races of 42 km or More
 
-- **Status:** Accepted; the 10% step and 30 km ceiling still apply (`backend/long_run.py`). Week allocation is superseded by ADR-0012
+- **Status:** Accepted (amended 2026-12-25); the 10% step and **35 km ceiling (`MAX_KM = 35.0`)** still apply (`backend/long_run.py`). Week allocation is superseded by ADR-0012.
 - **Date:** 2026-12-22
 - **Related:** ADR-0004 (Injury Risk), ADR-0005 (Rolling Horizon), ADR-0008 (Need-Triggered Recovery, section 8)
 
@@ -95,8 +95,9 @@ Relaxing the check would hide real jumps, and moving the run to Sunday would hit
 
 ## Open questions
 
-- **Step size after several increases.** Whether to hold the long run every third or fourth build week even without a recovery period, given Frandsen's caveat. Recovery periods already interrupt the reference plan after four increases.
-- **Back-to-back long runs** for ultras stay as they are (`B2B_FATIGUE_RUN`, from 60 km/week).
+- **Step size after several increases (implemented 2026-12-25):** `daily_plan.py` now applies a calendar-anchored 4th-week long-run hold (`HOLD_WEEK_ANCHOR`) during sustained builds.
+- **Race-managed pause & smooth break decay (implemented 2026-12-25, Split 2 Option B):** `athlete.ordinary` aging pauses during `race_managed` blocks with explicit `0.80×` week-1 → `1.00×` week-2 return (`POST_RACE_WK1_LONG_MULT = 0.80`, `POST_RACE_RETURN_DAYS = 14`), `longest_recent_km` decays smoothly to `>= 0.70×` (`LONGEST_DECAY_MIN = 0.70`) instead of resetting to 0 km at day 28, hand-picked sessions enforce the race-free `longest_recent_km`/`STEP_MULT` cap, and mid-week A/B races drop `LONG` in race week.
+- **Back-to-back long runs** for ultras stay manual/hand-picked only under ADR-0012.
 
 ## Alternatives considered
 

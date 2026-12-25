@@ -12,4 +12,5 @@
 
 ## Consequences
 
-- `compute_heat_adjustment()` dampens `pace_penalty_pct` up to **45%** at `100%` **Heat Acclimation** (leaving `0% HA = 1.0×` existing Hadley penalty), while `force_hr_fallback`, race hydration/sodium targets, and historical `heat_adj_ef` remain anchored to raw **Heat Stress**.
+- `compute_heat_adjustment()` dampens `pace_penalty_pct` up to **45%** at `100%` **Heat Acclimation** (leaving `0% HA = 1.0×` base penalty), while `force_hr_fallback`, race hydration/sodium targets, and historical `heat_adj_ef` remain anchored to raw **Heat Stress**.
+- **Audit remediation note (2026-12-25):** The 3-day grace / `-2.5 pp/day` decay kinetics remain intact, while pace slowdown and HR fallback are unified onto solar outdoor WBGT (see [ADR-0003](0003-true-hadley-wbgt-heat-model.md) amendment), the `45%` dampening cap (`max_heat_dampening_pct`) is documented as an operational heuristic rather than literature-derived, and the heat-acclimation induction floor in `backend/physiology.py` is raised to `21.0°C` WBGT.

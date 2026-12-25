@@ -179,25 +179,27 @@ def test_engine_state_and_morning_sync_sanitize_each_stream_once(monkeypatch):
 
     monkeypatch.setattr(HZ, "sanitize_hr_stream", _counting)
 
+    import backend.engine_service as ES
+
     # --- /api engine state rebuild ---
     with tempfile.TemporaryDirectory() as tmpdir:
         test_db = os.path.join(tmpdir, "single_pass.db")
         DB.init_db(test_db)
-        monkeypatch.setattr(M, "load_activities", lambda *a, **kw: list(acts))
-        monkeypatch.setattr(M, "load_wellness", lambda *a, **kw: [])
-        monkeypatch.setattr(M, "load_prescriptions", lambda *a, **kw: [])
-        monkeypatch.setattr(M, "load_races", lambda *a, **kw: [])
-        monkeypatch.setattr(M, "load_pace_curve_points", lambda *a, **kw: [])
-        monkeypatch.setattr(M, "load_hr_curve_points", lambda *a, **kw: [])
-        monkeypatch.setattr(M, "load_activity_streams", lambda *a, **kw: {k: dict(v) for k, v in streams.items()})
+        monkeypatch.setattr(ES, "load_activities", lambda *a, **kw: list(acts))
+        monkeypatch.setattr(ES, "load_wellness", lambda *a, **kw: [])
+        monkeypatch.setattr(ES, "load_prescriptions", lambda *a, **kw: [])
+        monkeypatch.setattr(ES, "load_races", lambda *a, **kw: [])
+        monkeypatch.setattr(ES, "load_pace_curve_points", lambda *a, **kw: [])
+        monkeypatch.setattr(ES, "load_hr_curve_points", lambda *a, **kw: [])
+        monkeypatch.setattr(ES, "load_activity_streams", lambda *a, **kw: {k: dict(v) for k, v in streams.items()})
         seen = {}
-        orig_tiz = M.apply_local_stream_time_in_zones
+        orig_tiz = ES.apply_local_stream_time_in_zones
 
         def _spy_tiz(sanitized, act_streams, zones):
             seen["tiz_streams"] = act_streams
             return orig_tiz(sanitized, act_streams, zones)
 
-        monkeypatch.setattr(M, "apply_local_stream_time_in_zones", _spy_tiz)
+        monkeypatch.setattr(ES, "apply_local_stream_time_in_zones", _spy_tiz)
         M._invalidate_state_cache()
         try:
             M._get_engine_state()
@@ -232,12 +234,14 @@ def test_engine_state_and_morning_sync_sanitize_each_stream_once(monkeypatch):
         monkeypatch.setattr(S, fn, lambda *a, **kw: None)
     monkeypatch.setattr(S, "load_activities", lambda *a, **kw: list(acts))
     monkeypatch.setattr(S, "load_wellness", lambda *a, **kw: [])
-    monkeypatch.setattr(S, "load_races", lambda *a, **kw: [])
-    monkeypatch.setattr(S, "load_prescriptions", lambda *a, **kw: [])
-    monkeypatch.setattr(S, "load_pace_curve_points", lambda *a, **kw: [])
-    monkeypatch.setattr(S, "load_hr_curve_points", lambda *a, **kw: [])
-    monkeypatch.setattr(S, "load_activity_streams", lambda *a, **kw: {k: dict(v) for k, v in streams.items()})
-    monkeypatch.setattr(S, "compute_daily_metrics", _stop_metrics)
+    monkeypatch.setattr(ES, "load_activities", lambda *a, **kw: list(acts))
+    monkeypatch.setattr(ES, "load_wellness", lambda *a, **kw: [])
+    monkeypatch.setattr(ES, "load_races", lambda *a, **kw: [])
+    monkeypatch.setattr(ES, "load_prescriptions", lambda *a, **kw: [])
+    monkeypatch.setattr(ES, "load_pace_curve_points", lambda *a, **kw: [])
+    monkeypatch.setattr(ES, "load_hr_curve_points", lambda *a, **kw: [])
+    monkeypatch.setattr(ES, "load_activity_streams", lambda *a, **kw: {k: dict(v) for k, v in streams.items()})
+    monkeypatch.setattr(ES, "compute_daily_metrics", _stop_metrics)
     cfg = EngineConfig(intervals_api_key="k", intervals_athlete_id="i1", sync_intervals_races=False)
     import copy
     state_backup = copy.deepcopy(S._scheduler_state)

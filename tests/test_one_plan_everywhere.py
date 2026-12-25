@@ -18,7 +18,8 @@ def test_api_dashboard_calendar_and_simulate_share_one_plan(tmp_path, monkeypatc
     ])
     save_activities([])
     save_races([RaceGoal(race_id="r1", name="Test HM", race_date=today + timedelta(weeks=8), distance_km=21.1, priority="A")])
-    monkeypatch.setattr(main_mod, "_get_live_weather", lambda _cfg: {
+    from backend import engine_service as es_mod
+    monkeypatch.setattr(es_mod, "fetch_weather_for_config", lambda _cfg: {
         "temp_c": 19.0,
         "dew_point_c": 10.0,
         "forecast_5d": [

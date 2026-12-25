@@ -10,3 +10,4 @@ Structured Intervals.icu quality runs extract compact **Work Rep** summaries int
 ## Consequences
 
 - Automated compliance scoring and `last_quality_failed` remain untouched unless the athlete explicitly triggers an adjustment, and the one-shot TSS scale keeps the scheduled quality archetype intact while expiring automatically after the next quality run or 10 days.
+- **Audit remediation note (2026-12-25):** `hot_start_pct` now compares Rep 1 against the target zone band midpoint (or explicit prescribed pace) rather than the zone slow edge, eliminating false positive hot-start trim suggestions.

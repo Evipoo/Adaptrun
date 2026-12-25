@@ -1,5 +1,8 @@
 # Data-Driven LTHR and Heart Rate Zones — Design Document
 
+> [!NOTE]
+> **Implementation update (2026-12-25, S6 / Split 5 Option B):** The live implementation in `backend/hr_zones.py` supersedes three early design details below: (1) **Pa:Hr Decoupling** uses centered-60s-smoothed, moving-time-trimmed weighted OLS regression (`HR = b0 + b1*GAP + b2*t_norm`, `pa_hr_pct = 100 * b2 / mean_hr`) rather than ratio-of-means, with streamless Intervals.icu decoupling capped at `MEDIUM` weight; (2) **LT1** uses the **bracket-edge estimator** (midpoint of top-2 robust cool stable HRs below drift floor and drift floor; `LOWER_BOUND` upward-only) instead of `_percentile(..., 0.85)`, excluding `WARM_STABLE` (`WBGT >= 22.3°C`) whenever cool stable runs exist; (3) **LT2** enforces a duration-specific **maximality gate** (race/test tag, SE-passing CS `>= 0.97*(CS+D'/t)`, or `>= 0.90*HRmax`), requiring `>= 2` independent maximal efforts or a formal test to lower active LT2; and (4) **unconfirmed zones** cannot auto-lower `> 3 bpm` from their prior or from `LOW` candidates (and confirmed max HR is never forced back up to `max_hr_default`).
+
 AdaptRun will replace its current single-threshold heuristic blend and upstream profile overwrite with an N=1 empirical two-threshold heart rate engine (`EMPIRICAL_LT1_LT2`) that derives both **LT1** (aerobic threshold, Z2 ceiling) and **LT2** (lactate threshold / LTHR, Z4 ceiling) from the athlete's own Intervals.icu **HR Curves** and locally cached per-activity HR/velocity/grade streams. Active zones will carve the 5 training zones around those two personal thresholds (keeping Z4 as a tight ~35% upper band up to **LT2**), derive Max HR from sustained `>= 15s` peaks rather than single-second optical spikes, gate **LT1** estimation to cool/moderate (`WBGT < 22.3°C`) steady `>= 45m` runs using internally computed **Pa:Hr Decoupling**, surface meaningful shifts (`>= 2 bpm`) through a propose-and-confirm diff card with supporting anchor runs, optionally push confirmed **LT2** and custom 5-zone boundaries back to Intervals.icu `sportSettings`, and offer confidence-triggered opt-in calibration test swaps when anchors go stale or unbracketed.
 
 ## Terms
@@ -90,7 +93,9 @@ Example with `LT1 = 152`, `LT2 = 178`, `MaxHR = 202`: Z1 `0–137`, Z2 `138–15
 
 ### 6. Propose-and-confirm governance for zone updates
 
-**Decision:** Recompute candidate **LT1**, **LT2**, and `MaxHR` automatically on sync, but keep active zones locked until the athlete approves a proposed update. Surface a pending update proposal only when the candidate shifts by `>= 2 bpm` on **LT1** or **LT2** (with `HIGH` or `MEDIUM` confidence, or upon completion of a logged formal test), displaying the old-vs-proposed bpm diff and supporting anchor runs with **Apply**, **Apply & Sync to Intervals.icu**, and **Dismiss** actions.
+**Decision:** Recompute candidate **LT1**, **LT2**, and `MaxHR` automatically on sync, but keep confirmed active zones locked until the athlete approves a proposed update. Unconfirmed zones are guarded so they cannot auto-lower `> 3 bpm` from their prior baseline or from `LOW`-confidence / `WARM_STABLE`-only candidates. Surface a pending update proposal only when the candidate shifts by `>= 2 bpm` on **LT1** or **LT2** (with `HIGH` or `MEDIUM` confidence, or upon completion of a logged formal test), displaying the old-vs-proposed bpm diff and supporting anchor runs with **Apply**, **Apply & Sync to Intervals.icu**, and **Dismiss** actions.
+
+- **Downward proposal guardrails (2026-12-25):** `LOWER_BOUND` and warm-only pools can never lower active LT1 (lowering LT1 requires `>= 2` cool drift runs at/below `active_lt1 - 2` or a formal test, capped at `5 bpm` per proposal). Lowering active LT2 requires `>= 2` independent maximal efforts or a formal test. Lowering Max HR requires `>= 2` robust near-maximal 365d peaks within `6 bpm` of each other (never auto-overwriting confirmed Max HR).
 
 | Option | User experience | Technical correctness | Risk | Cost |
 |---|---|---|---|---|
@@ -104,7 +109,7 @@ Example with `LT1 = 152`, `LT2 = 178`, `MaxHR = 202`: Z1 `0–137`, Z2 `138–15
 
 **Decision:** Compute candidate **LT2** via a strict physiological hierarchy (replacing the legacy 45/25/30 whole-run + Karvonen blend):
 1. **Recent formal test (`<= 90d`):** A completed 30-min LTHR field test (average HR of the final 20 minutes from cached stream, or logged value) or a logged lab blood-lactate test anchor (`confidence = HIGH`).
-2. **90-day HR Curve sustained peak:** `max(0.95 × peak_20m_hr, 0.98 × peak_30m_hr, 1.00 × peak_60m_hr)` drawn from Intervals.icu 90-day running **HR Curve** (and/or computed directly from cached non-cadence-locked running streams over the last 90 days so cadence-locked/spiked activities are scrubbed out before taking the peak). Confidence is `HIGH` when backed by a clean `>= 20m` sustained effort (`>= 85%` of sustained `MaxHR`), else `MEDIUM`.
+2. **90-day HR Curve sustained peak (with maximality gate, 2026-12-25):** `max(0.95 × peak_20m_hr, 0.98 × peak_30m_hr, 1.00 × peak_60m_hr)` drawn from Intervals.icu 90-day running **HR Curve** (and/or computed directly from cached non-cadence-locked running streams over the last 90 days, checking both left-trim and right-trim windows). Confidence is `HIGH` when passing the **maximality gate** (race/test tag, SE-passing CS pace `>= 0.97*(CS+D'/t)`, or `>= 0.90 × max_hr_used`); sub-maximal 90d peaks fall back to `STALE` / `LOW`.
 3. **365-day HR Curve fallback (`STALE`):** When no qualifying continuous `>= 20m` hard effort exists within 90 days, fall back to the 365-day **HR Curve** peak (marked `STALE` / `LOW` confidence, which feeds the opt-in calibration test prompt in Decision 9).
 4. **Cold-start fallback:** Only when no HR Curve or sustained runs exist at all, fall back to `rhr_base + 0.88 × (max_hr_used - rhr_base)` (`LOW` confidence).
 
@@ -118,11 +123,11 @@ Example with `LT1 = 152`, `LT2 = 178`, `MaxHR = 202`: Z1 `0–137`, Z2 `138–15
 
 ### 8. Estimate LT1 (Z2 ceiling) via internal Pa:Hr Decoupling ceiling from steady streams
 
-**Decision:** Compute **Pa:Hr Decoupling** internally from cached streams on qualifying steady runs (`>= 45 min`, cool/moderate weather, non-interval, non-cadence-locked):
-1. Trim the first 10 minutes as warmup (and skip stopped/walking segments where velocity `< 1.0 m/s` or HR `< 60 bpm`).
-2. Compute grade-adjusted speed (`GAP m/s` from `velocity_smooth` + `grade_smooth` using Minetti/GAP grade equivalence) and split the remaining steady portion into equal-duration first and second halves.
-3. Compute `EF_1 = mean(GAP_1) / mean(HR_1)`, `EF_2 = mean(GAP_2) / mean(HR_2)`, and `Pa:Hr % = ((EF_1 - EF_2) / EF_1) × 100`.
-4. Place candidate **LT1** at the upper sustained HR boundary where steady runs reliably hold **Pa:Hr Decoupling `< 5.0%`** (e.g., the highest HR cluster/85th percentile of `< 5%` runs that sits cleanly below the lowest HR runs consistently showing `>= 5%` drift, or a recent logged formal 60m AeT Drift Test / lab test).
+**Decision (updated 2026-12-25, Split 5 Option B):** Compute **Pa:Hr Decoupling** internally from cached streams on qualifying steady runs (`>= 45 min`, cool/moderate weather, non-interval, non-cadence-locked):
+1. Trim warmup/cooldown in moving time (skipping stationary/dropout samples without dropping valid post-pause segments) and apply centered 60s smoothing.
+2. Compute grade-adjusted speed (`GAP m/s` using `backend/gpx_pacing.py:grade_pace_multiplier()` / `_minetti_gap_multiplier()`, aligned across `hr_zones.py` and `gpx_pacing.py`).
+3. Fit weighted OLS regression `HR = b0 + b1 * GAP + b2 * t_norm` and report `pa_hr_pct = 100 * b2 / mean_hr` (falling back to `mean_hr_2 - mean_hr_1` only on constant-pace/collinear segments). Streamless Intervals.icu-supplied decoupling is capped at `MEDIUM` LT1 weight.
+4. Place candidate **LT1** via the **bracket-edge estimator**: midpoint of `top_stable` (mean of top-2 robust cool stable HRs below `drift_floor`) and `drift_floor` (mean of lowest-2 non-outlier upper drift HRs). **`WARM_STABLE` (`WBGT >= 22.3°C`) runs are excluded from `edge_stable` whenever cool stable runs exist.** When no drift runs bracket the ceiling, `LOWER_BOUND` uses the mean of the top-2 robust stable HRs and is strictly upward-only in proposal governance.
 5. Clamp **LT1** to the physiological guardrail `[0.78 × LT2, 0.90 × LT2]`.
 6. **Bracketing & confidence check:** Require `>= 3` qualifying steady runs in the 180-day window (else fall back to Friel 89% **LT2** with `LOW` / cold-start badge). If qualifying runs exist with `< 5%` drift but *no* higher-HR steady runs exist with `>= 5%` drift to bracket the upper ceiling, report `LOWER_BOUND` (`MEDIUM` confidence) rather than overstating certainty, and feed the opt-in AeT Drift Test prompt (Decision 9).
 
@@ -153,9 +158,9 @@ Tag both prescriptions and pushed Intervals.icu titles cleanly (e.g., `[AdaptRun
 ### 10. 180-day SQLite stream cache, WBGT `< 22.3°C` LT1 gating, and sustained `>= 15s` Max HR
 
 **Decision:** Store fetched per-activity streams (downsampled/compact JSON arrays for `time`, `heartrate`, `velocity_smooth`, `grade_smooth`) in a dedicated SQLite `activity_streams` table covering qualifying runs from the last **180 days**, backfilled incrementally on sync in rate-limited batches (caching negative/unavailable markers so runs without streams are never re-fetched). Apply explicit data-quality gates:
-- **LT1 eligibility:** `sport_type in VALID_RUN_SPORTS`, `duration_min >= 45.0`, `not is_interval_or_race`, `not cadence_lock_flagged`, `not gps_spike_flagged`, GAP-adjusted ascent `<= 25 m/km`, and ambient shade **WBGT `< 22.3°C`** (ACSM `GREEN` or `MODERATE` via `compute_wbgt_shade_c` / `classify_acsm_wbgt_band`; exclude `YELLOW`/`RED`/`BLACK`).
-- **LT2 & HR Curve eligibility:** Exclude `cadence_lock_flagged` activities and stream windows containing HR dropouts or cadence-lock bursts.
-- **Sustained Max HR:** Derive `max_hr_used` from the highest sustained `>= 15s` rolling-average HR across clean cached streams (or Intervals.icu 15s–30s HR Curve peak), bounded by `cfg.max_hr_default`, eliminating single-second optical HR spikes that currently inflate `max(a.max_hr)`.
+- **LT1 eligibility:** `sport_type in VALID_RUN_SPORTS`, `duration_min >= 45.0`, `not is_interval_or_race`, `not cadence_lock_flagged`, `not gps_spike_flagged`, GAP-adjusted ascent `<= 25 m/km` (`<= 40 m/km` with grade/GAP stream), and ambient **WBGT `< 22.3°C`** (`GREEN` or `MODERATE` for full drift/stable edge eligibility; `WARM_STABLE` runs at `22.3–27.8°C` are excluded from the stable edge whenever cool stable runs exist and cannot propose LT1 shifts on their own).
+- **LT2 & HR Curve eligibility:** Exclude `cadence_lock_flagged` activities and stream windows containing HR dropouts or cadence-lock bursts; HR-only anchor paths use `_is_hr_unreliable_gps()` so runs with isolated 1s speed spikes are preserved.
+- **Sustained Max HR:** Derive `max_hr_used` from the highest sustained `>= 15s` rolling-average HR across clean cached streams (or Intervals.icu 15s–30s HR Curve peak), treating `cfg.max_hr_default` strictly as a prior (never forcing confirmed Max HR back up to `max_hr_default`).
 
 | Option | User experience | Technical correctness | Risk | Cost |
 |---|---|---|---|---|

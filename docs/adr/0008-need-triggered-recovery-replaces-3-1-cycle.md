@@ -1,6 +1,6 @@
 # ADR-0008: Need-Triggered Recovery Replaces the 3:1 Cycle
 
-- **Status:** Accepted; recovery debt and the strain detector still apply. Recovery periods and the plateau notice are superseded by ADR-0012
+- **Status:** Accepted (amended 2026-12-25); recovery debt and the strain detector still apply inside the daily plan's fatigue brake. Scheduled recovery periods, the plateau notice, and `POST /api/recovery/plateau` are superseded/removed by ADR-0012.
 - **Date:** 2026-12-22
 - **Supersedes:** the deload and build-modulation decisions in ADR-0007, and the "Keep" ruling on the 3:1 cycle in `docs/audit/physiology-evidence.md` (Model 3)
 - **Related:** ADR-0004 (Injury Risk), ADR-0005 (Rolling Horizon)
@@ -49,9 +49,9 @@ When the detector recommends a deload, the recovery period starts that day, even
 
 **The detector no longer counts intensity share.** Replaying the owner's history, it recommended a deload on 557 of 1,056 days (53%). The top driver was `high_intensity_share_7d`, which alone exceeds the 30% caution level in an ordinary week with quality sessions. Leaving it out of this signal gives 69 days (6.5%). It still counts in daily readiness and injury risk.
 
-### 4. Recovery ends when debt is repaid
+### 4. Recovery ends when debt is repaid (superseded by ADR-0012 fatigue brake)
 
-Recovery lasts until debt falls below a release level and the detector is clear, with a minimum of 4 days. Separate start and release levels stop it switching on and off daily. Depth stays within today's `0.72–0.84×` range and scales with debt instead of k₂. If the detector is still active after 14 days, the plan holds reduced volume and tells the athlete, rather than cutting further.
+In the daily-plan engine (`backend/allowance.py`), recovery is no longer a booked multi-day period. Instead, the proportional fatigue brake scales daily refill and growth smoothly based on `debt / debt_limit` (`BRAKE_START = 0.75`, `BRAKE_FULL = 1.25`, `BRAKE_DEPTH = 0.30`). Recovery debt is a smoothed ACWR-adjacent planning heuristic (not a validated physiological quantity), and `athlete.ordinary` aging pauses during `race_managed`, medical, rest, and comeback days. Observed sustained strain (`STRAIN_SUSTAINED`) carries the hold length forward consistently in `daily_plan.py` and `/api/simulate` (which now accepts `previous_plan`/`planned_rest_days`).
 
 ### 5. Busso leaves build and deload decisions
 
@@ -98,11 +98,11 @@ The `0.78×` cap reuses the suggested recovery depth and is a planning heuristic
 
 ## Calibration
 
-Chosen values: `τ_debt = 14` days, release at 70% of the limit, and these limits:
+Chosen values (`backend/recovery.py`, recalibrated 2026-12-25 for Split 1 Option B sustainable `WEEKLY_GROWTH` rates): `τ_debt = 14` days, `τ_chronic = 28` days, and these limits (calibrated above `58 · WEEKLY_GROWTH · margin / BRAKE_START` so steady on-plan builds keep `brake == 1.0`):
 
 | Risk tolerance | VERY_LOW | LOW | NORMAL | HIGH | VERY_HIGH |
 |---|---|---|---|---|---|
-| Debt limit | 1.75 | 2.25 | 2.75 | 3.25 | 3.75 |
+| Debt limit | 2.40 | 3.40 | 4.35 | 5.30 | 6.30 |
 
 **How they were chosen.** The first values (`τ_debt = 21`, `NORMAL = 2.5`) recovered *more* than 3:1 did: a 30 km/week runner building for 89 km spent 30% of days recovering and peaked at 59 km/week instead of 92. The chosen values had to keep `NORMAL` below the old 25% of days, in roughly week-long blocks, and still let a faster ramp reach a higher peak.
 
@@ -135,11 +135,11 @@ Tests that assert week 4 is a deload are replaced by these, not loosened. The fi
 
 ## Consequences
 
-- Recovery weeks can move as training is logged. The UI must show why recovery was scheduled or moved, and mark future recovery as a forecast.
-- Future weeks have no HRV, sleep or soreness data, so forecast recovery depends on planned load alone.
-- The heuristics that infer past deloads (`_is_deload_week()`, `pre_deload_baseline_km()`, `robust_build_anchor_km()`) still anchor volume by Monday–Sunday week. They have not been reworked for recovery periods that span two weeks.
-- `POST /api/recovery/plateau` takes `accept`, `dismiss` or `undo`. The choice is stored in settings.
-- In the API, `optimizer_mode`, `busso_multiplier` and `busso_rationale` became `plan_mode`, `volume_multiplier` and `plan_rationale`. `optimizer_model` became `recovery_model` and `taper_model`.
+- Recovery weeks can move as training is logged. The UI must show why days were lightened (`STRAIN_SUSTAINED` + `strain_reasons` in `today.js` / `daily_plan.js`).
+- Future weeks have no HRV, sleep or soreness data, so forecast fatigue braking depends on planned load alone.
+- The legacy Monday–Sunday deload heuristics (`_is_deload_week()`, `pre_deload_baseline_km()`, `robust_build_anchor_km()`) and `POST /api/recovery/plateau` have been removed under ADR-0012.
+- `missed_signal_days` in `backend/allowance.py` pauses recovery-signal streak tracking on a single unrecorded night and resets on a second consecutive missed night.
+- In the API, `optimizer_mode`, `busso_multiplier` and `busso_rationale` were replaced by `plan_mode`, `volume_multiplier` and `plan_rationale`.
 - Runners who build from low volume to a long ultra peak lower than under 3:1 (see Calibration). A higher `risk_tolerance` raises that peak.
 
 ## Alternatives considered

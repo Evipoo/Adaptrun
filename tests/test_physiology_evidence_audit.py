@@ -368,7 +368,7 @@ def test_365d_cs_fallback_no_mixed_decay_tilt_and_no_left_edge_bias():
     fit_dense = fit_critical_speed_model([], reference_date=ref, pace_curve_points=pts_dense)
     assert fit_dense["cs_model"] == "HYPERBOLIC_2P"
     used_durs = [p["duration_min"] for p in fit_dense["cs_points_used"]]
-    assert used_durs == [3.2, 5.2, 8.2, 12.5, 18.5, 28.5]
+    assert used_durs == [3.2, 5.2, 8.2, 12.5, 15.1, 18.5]
 
 
 def test_api_calibration_fields_and_csv_weather_backfill(monkeypatch):
@@ -376,6 +376,7 @@ def test_api_calibration_fields_and_csv_weather_backfill(monkeypatch):
     import io
     from starlette.datastructures import UploadFile
     import backend.main as M
+    import backend.engine_service as ES
     import backend.database as DB
     import backend.weather as W
 
@@ -392,6 +393,15 @@ def test_api_calibration_fields_and_csv_weather_backfill(monkeypatch):
                 "load_races",
                 "load_prescriptions",
                 "load_pace_curve_points",
+            ):
+                orig_fn = getattr(DB, fn_name)
+                monkeypatch.setattr(
+                    ES,
+                    fn_name,
+                    lambda *a, _f=orig_fn, **kw: _f(*a, **kw) if (a or "db_path" in kw) else _f(db_path=test_db, **kw),
+                )
+            for fn_name in (
+                "load_activities",
                 "save_settings",
                 "save_activities",
                 "has_only_seed_data",
@@ -401,9 +411,7 @@ def test_api_calibration_fields_and_csv_weather_backfill(monkeypatch):
             monkeypatch.setattr(M, "load_race_course", lambda rid: DB.load_race_course(rid, db_path=test_db))
             monkeypatch.setattr(M, "get_backup_status", lambda *a, **kw: {"status": "ok"})
             monkeypatch.setattr(M, "add_system_log", lambda *a, **kw: None)
-            with M._STATE_CACHE_LOCK:
-                M._STATE_CACHE["key"] = None
-                M._STATE_CACHE["value"] = None
+            M._invalidate_state_cache()
 
             today = date.today()
             acts = [
@@ -428,39 +436,41 @@ def test_api_calibration_fields_and_csv_weather_backfill(monkeypatch):
             DB.save_activities(acts, db_path=test_db)
             DB.save_wellness(well, db_path=test_db)
 
-            # 1. /api/calibration persists & clamps newly exposed heuristic fields
+            # 1. /api/calibration persists active UI-exposed controls and hides pruned internal fields
             cal_resp = M.update_calibration(M.CalibrationRequest(
-                ctl_scale_min=15.0,
-                ctl_scale_max=100.0,
-                ctl_factor_min=0.70,
-                ctl_factor_max=1.35,
-                mech_acwr_caution=1.45,
-                vert_acwr_block=1.55,
-                loss_acwr_block=1.40,
-                vert_chronic_floor_m_day=42.0,
-                strength_nm_threshold_multiplier=0.90,
-                strength_nm_fallback_threshold=35.0,
-                enable_heavy_strength_guard=False,
-                assume_generic_strength_is_lower_body=False,
+                tau1_fitness=45.0,
+                tau2_fatigue=8.0,
+                metabolic_chronic_floor=20.0,
+                mechanical_chronic_floor=22.0,
+                sleep_downgrade_hours=6.0,
+                risk_tolerance="LOW",
+                auto_schedule_assessments=False,
             ))["calibration"]
-            assert cal_resp["ctl_scale_min"] == pytest.approx(15.0)
-            assert cal_resp["ctl_scale_max"] == pytest.approx(100.0)
-            assert cal_resp["ctl_factor_min"] == pytest.approx(0.70)
-            assert cal_resp["ctl_factor_max"] == pytest.approx(1.35)
-            assert cal_resp["mech_acwr_caution"] == pytest.approx(1.45)
-            assert cal_resp["vert_acwr_block"] == pytest.approx(1.55)
-            assert cal_resp["loss_acwr_block"] == pytest.approx(1.40)
-            assert cal_resp["vert_chronic_floor_m_day"] == pytest.approx(42.0)
-            assert cal_resp["strength_nm_threshold_multiplier"] == pytest.approx(0.90)
-            assert cal_resp["strength_nm_fallback_threshold"] == pytest.approx(35.0)
-            assert cal_resp["enable_heavy_strength_guard"] is False
-            assert cal_resp["assume_generic_strength_is_lower_body"] is False
+            assert cal_resp["tau1_fitness"] == pytest.approx(45.0)
+            assert cal_resp["tau2_fatigue"] == pytest.approx(8.0)
+            assert cal_resp["metabolic_chronic_floor"] == pytest.approx(20.0)
+            assert cal_resp["mechanical_chronic_floor"] == pytest.approx(22.0)
+            assert cal_resp["sleep_downgrade_hours"] == pytest.approx(6.0)
+            assert cal_resp["risk_tolerance"] == "LOW"
+            assert cal_resp["auto_schedule_assessments"] is False
+            for pruned_key in (
+                "ctl_scale_min",
+                "ctl_scale_max",
+                "ctl_factor_min",
+                "ctl_factor_max",
+                "vert_acwr_block",
+                "loss_acwr_block",
+                "strength_nm_threshold_multiplier",
+                "enable_heavy_strength_guard",
+                "assume_generic_strength_is_lower_body",
+            ):
+                assert pruned_key not in cal_resp
 
             dash = M.get_dashboard()
             assert "enable_heavy_strength_guard" not in dash["system"]
             assert "assume_generic_strength_is_lower_body" not in dash["system"]
-            assert dash["calibration"]["ctl_scale_min"] == pytest.approx(15.0)
-            assert dash["calibration"]["strength_nm_fallback_threshold"] == pytest.approx(35.0)
+            assert dash["calibration"]["tau1_fitness"] == pytest.approx(45.0)
+            assert "ctl_scale_min" not in dash["calibration"]
 
             # 2. /api/import-activities-csv triggers ambient weather backfill when weather is enabled
             M.update_system_settings(M.SystemSettingsRequest(
@@ -487,15 +497,16 @@ def test_api_calibration_fields_and_csv_weather_backfill(monkeypatch):
             r_csv = asyncio.run(M.upload_activities_csv(upload))
             assert r_csv["status"] == "IMPORTED"
             assert len(backfill_calls) == 1
-            saved_csv_act = next(a for a in DB.load_activities(db_path=test_db) if a.activity_id == "csv_wb_1")
+            saved_csv_act = next(
+                a for a in DB.load_activities(db_path=test_db)
+                if a.name == "Morning Run" and a.activity_id.startswith("csv_")
+            )
             assert saved_csv_act.temp_c == pytest.approx(24.5)
             assert saved_csv_act.dew_point_c == pytest.approx(15.0)
         finally:
             DB.DB_PATH = orig_db
             M.cfg.apply_persisted(orig_cfg_dump)
-            with M._STATE_CACHE_LOCK:
-                M._STATE_CACHE["key"] = None
-                M._STATE_CACHE["value"] = None
+            M._invalidate_state_cache()
 
 
 def _readiness(metrics, recent, cfg):

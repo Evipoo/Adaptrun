@@ -160,7 +160,7 @@ def test_lab_calibration_lowering_max_hr_updates_confirmed_and_active_zones(api_
     res = M.update_calibration(_cal_req(max_hr_default=192))
     assert res["calibration"]["confirmed_max_hr_bpm"] == 192
     assert M.cfg.confirmed_max_hr_bpm == 192
-    _, _, _, zones, _, _ = M._get_engine_state(M.snapshot_config(M.cfg))
+    _, _, _, zones, _ = M._get_engine_state(M.snapshot_config(M.cfg))
     assert zones["max_hr_used"] == 192
     assert DB.load_settings(api_env)["confirmed_max_hr_bpm"] == 192
 

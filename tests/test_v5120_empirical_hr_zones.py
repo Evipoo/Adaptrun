@@ -914,10 +914,9 @@ def test_calibration_prompts_workouts_selection_and_auto_detection():
     assert prompt["status"] == "PROMPT"
     assert prompt["test_type"] == "LTHR_30M"
 
-    # Blocked in Taper / Deload / AMBER+ severity / upcoming A race <= 14d
+    # Blocked in Taper / AMBER+ severity / upcoming A race <= 14d
     for bad_phase, bad_sev, near_races in [
         ("Taper", 0, []),
-        ("Deload", 0, []),
         ("Build", 1, []),
         ("Build", 0, [RaceGoal(race_id="rA", name="10K", race_date=today + timedelta(days=10), distance_km=10.0, priority="A")]),
     ]:

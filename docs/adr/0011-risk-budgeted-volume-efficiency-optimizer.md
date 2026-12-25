@@ -1,13 +1,13 @@
 # ADR-0011: Risk-Budgeted Volume-Efficiency Optimizer
 
-- **Status:** Accepted (2026-12-22); the risk ceiling and chronic capacity ratio still apply. The allocator and optimizer are superseded by ADR-0012
-- **Related:** [ADR-0004](0004-probabilistic-injury-risk-model.md) (Probabilistic Injury-Risk Model), [ADR-0005](0005-rolling-horizon-beam-search-optimizer.md) (Chained 7-Day Beam-Search MPC), [ADR-0008](0008-need-triggered-recovery-replaces-3-1-cycle.md) (Need-Triggered Recovery Debt), [ADR-0009](0009-long-run-first-progression.md) (Long-Run-First Progression), [ADR-0010](0010-shared-post-race-recovery-and-hard-session-hold.md) (Post-Race Recovery Hold)
+- **Status:** Mostly superseded (2026-12-25). The inverse-logit load budget (`load_budget`, `compute_load_risk_budget`, `evaluate_post_action_injury_risk`, `_logit`) was removed in S5; the allocator and optimizer were superseded by ADR-0012. Only the `risk_tolerance` ceiling (`VERY_LOW..VERY_HIGH` presets) and `chronic_capacity_ratio` (now enforced in `REQUIRED_PRIOR_FEATURES`) remain active in `backend/injury_risk.py`.
+- **Related:** [ADR-0004](0004-probabilistic-injury-risk-model.md) (Overload Risk Index), [ADR-0008](0008-need-triggered-recovery-replaces-3-1-cycle.md) (Need-Triggered Recovery Debt), [ADR-0009](0009-long-run-first-progression.md) (Long-Run-First Progression), [ADR-0010](0010-shared-post-race-recovery-and-hard-session-hold.md) (Post-Race Recovery Hold), [ADR-0012](0012-daily-load-allowance-replaces-weekly-targets.md) (Daily Load Allowance)
 
 ## Context
 
-AdaptRun already scores continuous 7-day injury risk (`backend/injury_risk.py`), solves 14-day schedules via beam-search MPC (`backend/horizon_optimizer.py`), triggers macrocycle recovery by Recovery Debt (`backend/recovery.py`, ADR-0008), plans long runs first for marathon/ultra targets (`backend/long_run.py`, ADR-0009), and holds post-race intensity (`backend/post_race.py`, ADR-0010). However, daily/horizon injury risk remained **reactive** rather than inverted into a volume-maximizing budget:
+AdaptRun originally scored continuous 7-day overload risk (`backend/injury_risk.py`), solved 14-day schedules via the retired beam-search MPC (ADR-0005, removed in ADR-0012), triggered macrocycle recovery by Recovery Debt (`backend/recovery.py`, ADR-0008), planned long runs first for marathon/ultra targets (`backend/long_run.py`, ADR-0009), and held post-race intensity (`backend/post_race.py`, ADR-0010). However, daily/horizon injury risk remained **reactive** rather than inverted into a volume-maximizing budget:
 
-1. `horizon_optimizer.py` scored candidates on pre-action `node_risk_pct` with a single fixed `est_km` per archetype.
+1. The retired beam-search MPC scored candidates on pre-action `node_risk_pct` with a single fixed `est_km` per archetype.
 2. `selector.py:allocate_day_target_km()` ignored Foster Monotony's `<= 1.50` zero-risk free zone and `risk_tolerance`-scaled Frandsen caps when distributing non-long weekly volume.
 3. All load features in `injury_risk.py` were ratios, exposing any volume maximizer to Goodhart's Law (infinite compounding).
 
@@ -15,18 +15,16 @@ AdaptRun already scores continuous 7-day injury risk (`backend/injury_risk.py`),
 
 Layer Phase 5 cleanly on top of ADR-0008, ADR-0009, and ADR-0010 so `risk_tolerance` directly governs maximum safe running volume per unit of injury risk (100% pure Python stdlib; zero new runtime dependencies):
 
-1. **Inverse-Logit Load Risk Budget & Uncoupled Goodhart Guardrail (`backend/injury_risk.py`, `backend/priors/injury_risk_priors.json`, `backend/physiology.py`):**
-   - Adds `chronic_capacity_ratio` (`center = 1.12, scale = 0.15, weight = 0.45, excess_only = true, clip_max = 1.3`) comparing 28-day average weekly km to the **uncoupled 365-day peak weekly km strictly prior to the current 28-day block** (`[idx-393 .. idx-28]`), keeping cold starts (`< 28` active run days) at `1.0`.
-   - Adds `_logit()`, `risk_tolerance_volume_params()` across all 5 presets (`VERY_LOW..VERY_HIGH` + descriptive aliases), `compute_load_risk_budget()` (`p_op = 0.88 * caution_pct`), `load_budget` attached additively to `evaluate_injury_risk()`, and `evaluate_post_action_injury_risk()` (`pre/post/delta` risk and `km_per_risk_pct`).
-2. **Monotony-Aware & Frandsen-Efficient 7-Day Volume Allocator (`backend/selector.py`):**
+1. **Uncoupled Goodhart Guardrail Retained; Inverse-Logit Load Risk Budget Removed (2026-12-25):**
+   - **Retained:** `chronic_capacity_ratio` (`center = 1.12, scale = 0.15, weight = 0.45, excess_only = true, clip_max = 1.3`) comparing 28-day average weekly km to the uncoupled 365-day peak weekly km strictly prior to the current 28-day block (`[idx-393 .. idx-28]`), enforced in `REQUIRED_PRIOR_FEATURES` and patched into `research/archive/train_injury_priors.py`.
+   - **Removed (S5):** `_logit()`, `compute_load_risk_budget()`, `load_budget`, and `evaluate_post_action_injury_risk()` were deleted as test-only dead code after ADR-0012 replaced the MPC. (`operating_ceiling_ratio` had been identical at `0.88` across all 5 presets.)
+2. **Monotony-Aware & Frandsen-Efficient 7-Day Volume Allocator (`backend/selector.py`, superseded by ADR-0012):**
    - Adds `effective_single_session_cap_km()` scaling monotonically with `risk_tolerance` (`1.08 / 1.10 / 1.15 / 1.18 / 1.22×`, preserving exact `1.15×` default at `NORMAL`).
    - Adds `allocate_week_volume_plan()` redistributing Frandsen-capped overflow onto MLR/easy slots (`<= 0.95 × max_30d`) and shaping daily variance so Foster Monotony stays `<= 1.48`.
    - Preserves ADR-0009 verbatim: when `long_run_km` is set, the planned long run is returned directly and reserved before `allocate_week_volume_plan()` distributes the remaining non-long days.
    - Tightens Base/Build `tid_high_cap` to `18.0%` (`20.0%` Peak `>= 35 km`) matching `high_intensity_share_7d.center = 0.18`.
-3. **Post-Action Marginal-Risk MPC with Volume Branching (`backend/horizon_optimizer.py`, `backend/periodization.py`):**
-   - Transitions candidate load histories **before** scoring under a phase-aware Lagrangian objective (`alpha_phase`: `0.25` Base, `0.50` Build, `0.70` Peak, `0.85` Taper/Recovery; `lambda_risk` shadow price; operating-ceiling quadratic barrier).
-   - Adds lean duration/volume tier branching (`EASY_AEROBIC`, `MEDIUM_LONG_RUN`, and `LONG_RUN` when ADR-0009 `long_run_km` is not fixed), preserves 48h `MEDIUM_LONG_RUN` spacing, advances `rec` in `COMPLETED_TODAY`, pads sparse-slice `mech_hist` from `cur_ctl * 0.65` (`< 14` rows, `cur_ctl >= 25`), and emits `day0_post_risk_pct`, `day0_delta_risk_pct`, `projected_7d_km`, `projected_7d_peak_risk_pct`, `projected_7d_monotony`, `volume_per_risk_ratio`, and `risk_budget` on `horizon_plan`.
-   - Preserves ADR-0008 `recovery_debt_v1` and ADR-0009 `long_run_km` in `build_periodization_plan()` while attaching additive per-week `projected_risk_pct` and `planned_max_run_km`.
+3. **Post-Action Marginal-Risk MPC (retired by ADR-0012):**
+   - The beam-search MPC with volume branching and `projected_7d_km` / `volume_per_risk_ratio` / `risk_budget` outputs was removed when `backend/daily_plan.py` became the single planning engine.
 4. **Backtester Frontier & Progressive-Disclosure UI (`backend/backtester.py`, `frontend/js/{glossary,today,plan,lab}.js`, `frontend/styles.css`):**
    - Exposes `unblocked_volume_pct`, `mean_risk_pct`, and `km_per_risk_unit` across all 5 `risk_tolerance` sweep tiers.
    - Adds zero new open cards on Today: `.risk-budget-strip` renders inside the collapsed `Why This Workout & Gates` drawer; Plan `inspectWeek()` displays `Proj Risk` alongside `Long Run` / `Longest Run <=`; Lab appends `Allow Vol` and `km / Risk` columns; adds `risk_budget` and `volume_efficiency` glossary entries.

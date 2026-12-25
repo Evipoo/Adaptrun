@@ -212,11 +212,15 @@ def test_non_destructive_wind_and_rain_workout_and_webhook():
         def __exit__(self, *args):
             return False
 
-    def _fake_urlopen(req, timeout=8):
-        captured["text"] = req.data.decode("utf-8")
-        return _FakeResp(b"{}")
+    class _FakeOpener:
+        def open(self, req, timeout=8):
+            captured["text"] = req.data.decode("utf-8")
+            return _FakeResp(b"{}")
 
-    with patch("backend.scheduler.urllib.request.urlopen", side_effect=_fake_urlopen):
+    fake_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 443))]
+    with patch("backend.scheduler.socket.getaddrinfo", return_value=fake_addrinfo), patch(
+        "backend.scheduler.urllib.request.build_opener", return_value=_FakeOpener()
+    ):
         wh_res = send_morning_digest_webhook(
             "https://example.invalid/webhook",
             ad_out,

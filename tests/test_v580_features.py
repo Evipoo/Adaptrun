@@ -241,10 +241,22 @@ def test_v580_niggle_correlations_durability_log_and_weekly_review():
         def __exit__(self, *a): return False
         def read(self): return b"ok"
 
-    with patch("urllib.request.urlopen", return_value=_FakeHookResp()) as mock_post:
+    class _FakeOpener:
+        def __init__(self):
+            self.called = False
+
+        def open(self, req, timeout=8):
+            self.called = True
+            return _FakeHookResp()
+
+    fake_opener = _FakeOpener()
+    fake_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 443))]
+    with patch("backend.scheduler.socket.getaddrinfo", return_value=fake_addrinfo), patch(
+        "backend.scheduler.urllib.request.build_opener", return_value=fake_opener
+    ):
         res_ok = send_weekly_digest_webhook("https://ntfy.sh/adaptrun-test", wk)
         assert res_ok["status"] == "SENT" and res_ok["http_status"] == 200
-        assert mock_post.called
+        assert fake_opener.called
 
 
 def test_v580_gpx_course_parser_split_band_db_cascade_and_race_week_countdown():

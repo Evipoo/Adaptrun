@@ -133,14 +133,15 @@ def test_backfill_default_window_keeps_seasonal_streams(tmp_path):
 
 def test_engine_and_scheduler_load_streams_with_370_day_cutoff():
     import inspect
+    import backend.engine_service as ES
     import backend.main as M
     import backend.scheduler as S
 
-    for src in (inspect.getsource(M), inspect.getsource(S)):
+    for src in (inspect.getsource(ES), inspect.getsource(M), inspect.getsource(S)):
         assert "days=185" not in src
         assert "window_days=180" not in src
-    assert "STREAM_RETENTION_DAYS" in inspect.getsource(M)
-    assert "STREAM_RETENTION_DAYS" in inspect.getsource(S)
+    assert "STREAM_RETENTION_DAYS" in inspect.getsource(ES)
+    assert "build_today_bundle" in inspect.getsource(S)
 
 
 # ---------------------------------------------------------------- AC4: prioritization
@@ -184,13 +185,14 @@ def test_manual_sync_weather_backfill_extends_to_365_days(monkeypatch):
             pass
 
         def fetch_multi_year(self, oldest, newest):
-            return ([], [])
+            return ([_run("sync_wx_1", 10)], [])
 
     def _fake_wx(acts, cfg_snap, lookback_days=180):
         seen.append(lookback_days)
         raise _Stop()
 
     monkeypatch.setattr(M, "IntervalsClient", _Client)
+    monkeypatch.setattr(M, "filter_activities_needing_weather", lambda acts, **kw: list(acts))
     monkeypatch.setattr(M, "maybe_backfill_activities_weather", _fake_wx)
     for days, expected in ((365, 365), (730, 365), (90, 180), (240, 240)):
         with pytest.raises(Exception):

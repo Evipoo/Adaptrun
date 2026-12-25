@@ -29,9 +29,10 @@ This guide is written for **Android 13**. Allow about 30 minutes, most of it wai
 ## Step 1: Bring your existing data (skip if you're starting fresh)
 
 1. On the device you use AdaptRun on now, open the **System** tab and tap **Download SQLite DB Backup**.
-   You get a file called `adaptrun-backup-YYYY-MM-DD.db`.
+   You get a file called `adaptrun-backup-YYYY-MM-DD.db`. *(Downloaded backups scrub plaintext secrets — `intervals_api_key` and `notification_webhook_url` — so you will re-enter them in **System** after importing.)*
 2. Put that file in the tablet's **Download** folder (USB cable, Google Drive, email or Quick Share
-   all work). The installer finds it there and imports it.
+   all work). The installer finds it there and imports it. After the first login, open **System** and
+   re-enter your Intervals.icu API key (and webhook URL, if used).
 
 ## Step 2: Install
 
@@ -140,15 +141,14 @@ To get the widget buttons, long-press your home screen, choose **Widgets → Ter
 | Stop | Stop-AdaptRun | `~/stop-adaptrun.sh` |
 | Update to the latest version | Update-AdaptRun | `~/update-adaptrun.sh` |
 
-- **Updating** restarts AdaptRun automatically. Your data and token are kept.
-- **Crash protection:** if AdaptRun crashes, it restarts by itself within seconds. If it freezes, it
-  restarts within about three minutes.
+- **Updating** restarts AdaptRun automatically. Your data and token are kept. Launcher scripts live under `~/adaptrun/scripts/termux/` with thin stubs in `~/` and `~/.shortcuts/`.
+- **Crash protection:** if AdaptRun crashes, it restarts by itself within ~5 seconds (backing off to 60 seconds if it crashes within the first minute). If it freezes, it restarts after 3 failed health checks (~90 seconds).
 - **Backups:** AdaptRun keeps rolling backups in `~/adaptrun/backups` on the tablet. Old tablet
   storage can fail, so every few weeks use **System → Download SQLite DB Backup** on your desktop to
-  keep a copy somewhere else.
+  keep a copy somewhere else. Exported backups omit your Intervals.icu API key and webhook URL, so re-enter them in **System** after restoring onto a new device.
 - **Change the token** (e.g. a device was lost): edit `~/.adaptrun-server.env`, then run
   `~/stop-adaptrun.sh && ~/run-adaptrun.sh`. Every device asks for the new token.
-- **Turn off server mode:** `bash ~/adaptrun/install-termux.sh --local`.
+- **Turn off server mode:** re-run `bash ~/adaptrun/install-termux.sh --local` (only after stopping any running instance if changing launch mode).
 
 ## Battery safety
 
@@ -168,4 +168,3 @@ to bulge.
 | It keeps asking for the token | The token was mistyped. Copy it exactly from `~/adaptrun-info.sh`. |
 | Works for a while, then stops | Re-check Step 3, especially the battery setting and the child process limit. Look at the log: `tail -n 50 ~/adaptrun/adaptrun.log`. |
 | Not running after a restart | Open the Termux:Boot app once, then check that `~/.termux/boot/start-adaptrun` exists (re-run the installer with `--server` if it doesn't). |
-| The solar app gets closed | The tablet is short on memory. Close other apps, or stop AdaptRun to confirm it's the cause. |

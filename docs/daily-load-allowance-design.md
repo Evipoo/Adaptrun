@@ -16,11 +16,11 @@ The allowance is a balance of training load. It refills daily and running spends
 | Rule | Value | Basis |
 |---|---|---|
 | Daily refill | `R`, starting at the load you currently absorb per day | |
-| Growth of `R` | 4 / 5.5 / 7 / 8.5 / 10% a week, Very Low to Very High | Judgement, below the rates trials have tested (see Growth evidence) |
-| When `R` grows | Only if the last 7 days averaged at least 90% of `R`, with no comeback or fatigue brake active | Heuristic |
-| Fatigue brake | Refill falls by up to 30% as recovery debt goes from 75% to 125% of its limit when recovery signals are missing or strained. Once sleep and HRV have both been recorded and normal for 3 days in a row (one missed night does not break the run), onset shifts to 100%–150% and depth halves to 15% | Debt from ADR-0008; thresholds adjusted to avoid stalling normal steady builds with normal signals (owner decision, 2026-12-24) |
+| Growth of `R` | 2.5 / 3.5 / 4.5 / 5.5 / 6.5% a week, Very Low to Very High (`WEEKLY_GROWTH`) | Sustainable rates (Split 1 Option B, 2026-12-25), compounded daily as `(1 + g * brake_factor)^(1/7)` |
+| When `R` grows | When the last 7 days averaged at least 90% of `R`, with `brake_factor > 0`, no comeback, and no active strain | Proportional growth scaling replaces the binary `brake >= 1.0` gate |
+| Fatigue brake | Single-knob linear brake: refill falls by up to 30% as recovery debt goes from 75% to 125% of its limit (`BRAKE_START=0.75, BRAKE_FULL=1.25, BRAKE_DEPTH=0.30`). **No wearable mileage bonus** — biometrics act strictly as downward safety gates | Debt from ADR-0008 (`RECOVERY_DEBT_LIMITS`: 2.40 / 3.40 / 4.35 / 5.30 / 6.30); calibrated above `58g · margin / BRAKE_START` so steady on-plan builds keep `brake == 1.0` |
 | Poor sleep or HRV | Refill ×0.6 that day | Heuristic |
-| Maximum balance | 3 days of refill | Allows a long run; stops rest piling up |
+| Maximum balance | 3 days of refill (`MAX_BALANCE_DAYS = 3.0`), raised up to **6 days** (`MAX_WEEKEND_BALANCE_DAYS = 6.0`) for weekend-only runners based on `usual_break_days` | Allows a long run or weekend running without piling up unbounded rest |
 
 `R` stops growing at the race need (section 2). Growth is still an assumed rate, but it is continuous, can be saved up, and pauses when training is not absorbed. It is not a weekly step.
 
@@ -51,8 +51,8 @@ No study identifies a best or safe weekly rate, or supports a different rate per
 | [New York City Marathon 2023](https://doi.org/10.1136/bjsports-2022-105670), 735 runners | More days with 7-day load at least 1.5 × the 28-day average: slightly more injuries |
 
 - 3–7% is therefore cautious by the evidence. The slower end is a preference, not a proven protection. The trials were short and mostly low mileage, so they do not show that 10–24% can be sustained for months or at high mileage.
-- In the prototype the brake, not the rate, set the pace. Starting at 50% of the debt limit, it treated a steady 5% build as fatigue: rates from 5% to 20% all gave about 3–4% a week. A 30 km/week runner reached only 50 km by week 16 of a 55 km marathon build.
-- Starting at 75%, the same runner reached 55 km in week 16. The 8-week rise stays below the doubling limit at every tolerance (largest 1.66×).
+- In the original prototype the binary brake (`brake >= 1.0`) created a limit cycle where the brake, not the rate, set the pace. The 2026-12-25 remediation (Split 1 Option B) switched to sustainable `WEEKLY_GROWTH` rates (`2.5–6.5%`), proportional `brake_factor` growth scaling, recalibrated `RECOVERY_DEBT_LIMITS`, removed the wearable mileage bonus, and priced `weekly_km(refill, n_hard)` by actual allowed hard-day frequency so all-easy / risk-gated / 2-day runners grow instead of detraining.
+- Starting at 75% of the debt limit with the recalibrated limits keeps steady on-plan builds at `brake == 1.0`, and the 8-week rise stays well below doubling at every tolerance (`1.065^8 ≈ 1.65×`).
 - The strongest finding concerns single runs, so the 10% cap applies at every tolerance (owner decision, 2026-12-23).
 - The cap can slow a build. At 40 km/week with a longest run of 11 km, it trailed a 15% cap by up to 4.7 km and caught up in week 11 of a 16-week marathon build. Starting from 14 km, the gap closed by week 6. [Mockup](https://claude.ai/artifact/JwdijkhYhotCkEUV3v9jyC) (private to the owner).
 - Long runs are rounded to the minute, never above the cap. Rounding to 5 minutes cut growth to about 8% a week in the current engine.
@@ -84,6 +84,9 @@ The athlete picks an ambition per race. Values are the **peak** week and the lon
 - If the peak week or the protected long run cannot be reached in time, the plan says so early and shows what is realistic. It never speeds up the build.
 - Ultra rows are labelled low confidence in the app.
 - There is no race-pace distance target: no good basis was found. Workout selection keeps that job.
+- **Smooth interpolation (`backend/race_need.py`):** Distance knots (`5 / 10 / 21.1 / 42.2 / 60 / 100 km`) and goal-time knots (`_HALF_GOALS`, `_MARATHON_GOALS`) are interpolated smoothly rather than stepped at bracket boundaries, and the target long run is capped by `min(MAX_KM=35.0, 0.90 * distance_km, 0.45 * peak_km)`.
+- **Long-run build plateau & hold:** Build targets hold near `peak / 1.26` (`PEAK_PLATEAU_DIV`) until the final `5` ramp weeks (`PEAK_RAMP_WEEKS`), with a calendar-anchored 4th-week long-run hold (`HOLD_WEEK_ANCHOR`).
+- **Continuous hard-session ramp:** The 1st hard session ramps continuously from `20 → 30 km/week`; the 2nd ramps from `40 → 50 km/week`.
 - **No race:** the athlete picks Maintain (default) or Build. Build grows slowly up to the weekly hours limit.
 
 ### Long runs
@@ -92,7 +95,7 @@ The athlete picks an ambition per race. Values are the **peak** week and the lon
 
 `rate = (target / longest run in the last 30 days) ^ (1 / weeks left)`
 
-- Never more than 10% beyond the longest run of the last 30 days, or 45% of the week, for any race distance. Easy runs get the rest.
+- Never more than 10% beyond the longest **training** run of the last 30 days (races excluded), or **45% of the week** (`MAX_WEEK_SHARE = 0.45`) for 3+ run days — raised to **60% (`WEEKEND_ONLY_MAX_SHARE = 0.60`)** for 2-day/weekend-only schedules. Beyond the protected distance, long runs keep at least **50% of the week** when capped by `min(ceiling, cap, 0.50 * week_km)` in `week_shape()`, and easy runs get the rest.
 - From 40 km/week and a 14 km longest run, growth is about 6% a week. Missing the week 5 and week 10 long runs, the prototype still reached 30 km.
 
 **Protected distance.** Below it, the long run has priority. Above it, the long run grows only while the week's other runs average at least 80% of their length at the start of the build.
@@ -120,9 +123,9 @@ These sources show what runners did, not what a race requires. Faster runners al
 
 Never overridden: rest days, long-run day, maximum weekly hours, maximum daily time. The system may change the number of run days and hard sessions, with at most two hard sessions a week and never on consecutive days.
 
-Each day the optimizer plans the next 14 days so the balance never goes below zero and every day stays under the injury-risk ceiling and single-run limit. For races of 42 km or more, the long run is paid for first, up to its just-enough distance; for shorter races the hard session is. Easy days take the rest.
+Each day the planner schedules the next 14 days so the balance never goes below zero and every day stays under the Overload Risk Index ceiling and single-run limit. For races of 42 km or more, the long run is protected alongside hard sessions (`protect_long = race is not None and float(race.distance_km) >= 42.0`); easy days take the rest.
 
-**Stability setting:** "Keep today and tomorrow fixed" is on by default. Only safety may change a fixed day, and only to make it shorter, easier or rest. When off, any day may change until today's run has started. Later changes under 10% are ignored.
+**Stability setting ("keep today fixed" / `plan_keep_two_days_fixed`):** When on (default), previously shown today and tomorrow are held fixed unless safety (medical, post-race recovery, risk limit, strain) reduces them to shorter, easier, or rest. When off, any day may change until today's run has started. Later changes under 10% are ignored.
 
 **Extra running** spends the balance, so later easy days shrink and the long run is protected.
 
@@ -142,8 +145,8 @@ After a break, the plan returns to the pre-break level, not to an average that i
 |---|---|---|
 | 3–6 | 85% | 1 week |
 | 7–13 | 60% | 3 weeks |
-| 14–27 | 45%, and `R` falls 1% for each day past 13 | 5 weeks |
-| 28 or more | Rebuilt from current training, as for a new athlete | |
+| 14–63 | 45% first refill, and `R` falls smoothly by 1% for each day past 13 (`DETRAINING_FREE_DAYS = 13`, `DETRAINING_PER_DAY = 0.01`), down to a floor of `max(COLD_START_WEEKLY_KM = 20.0, 0.50 * pre_break_R)` (`DETRAINING_MIN_KEEP = 0.50`) — **no 27→28d cliff** (Split 2 Option B) | 5 weeks |
+| Over 63 | Floor stays at `max(COLD_START_WEEKLY_KM = 20.0, 0.50 * pre_break_R)` while `longest_recent_km` decays smoothly to `>= 0.70×` (`LONGEST_DECAY_MIN = 0.70`) instead of resetting to 0 km | |
 
 - The first three runs back are easy, with no long run and no hard session in the first week. If the long-run day falls there, it becomes an easy run.
 - The fatigue baseline and longest-run reference are held through the break. Without this, a 10-day break still had not recovered to its pre-break week by week 16. With it, the prototype was back in week 8, after a break in weeks 4–5.
@@ -157,17 +160,17 @@ Replaying the owner's logged training exposed gaps in the rules above. Runners w
 | Gap | Rule |
 |---|---|
 | Overspending could stop all running for weeks | The balance never falls below −1 day of refill, and is repaid over the next 7 days. Sustained overload is left to the fatigue brake. Only the larger of the brake and the repayment applies on a day, because both measure the same running |
-| Rest the plan itself asked for was treated as a break | Days spent repaying, and planned rest, do not count towards a break |
+| Rest the plan itself asked for was treated as a break | Days spent repaying, and planned rest, do not count towards a break (capped at `MAX_PLANNED_GAP_DAYS = 7`); medical zero-run days earn no refill even on negative balance |
 | Saved allowance after time off | At most 1 day |
-| `R` drifted above real training, or lagged below it | At most 1.05 × the highest 7-day average of the last 28 ordinary days, and at least the 28-day average |
+| `R` drifted above real training, or lagged below it | At most 1.05 × the highest 7-day average of the last 28 ordinary days, and at least the 28-day average; `athlete.ordinary` aging pauses during `race_managed` blocks with explicit `0.80×` week-1 → `1.00×` week-2 return (ADR-0009) |
 | Regular rest days looked like breaks | A break is 3 days off, or one more than the gap the athlete regularly takes (up to 7) |
 | Saved allowance could make one week jump | Any 7 planned days cost at most 1.05 × 7 × `R`, and no week exceeds the race peak |
-| Which runs shrink first | Easy runs to half, then long and hard runs to half, then all. A long or hard run cut below 70% becomes easy |
+| Which runs shrink first | Easy runs to half, then long and hard runs to half, then all. A long or hard run cut below 70% becomes easy (`MIN_HARD_MIN = 25` min) |
 | Run days | The athlete's recent number of runs. Missed runs move to days left in the week. Another run is added only when easy runs would grow by over 40% |
 | Runs too short to be worth it | Under 3 km becomes rest |
-| Around a race | At most 5 km the day before; easy only for 2 days after |
+| Around a race | At most 5 km the day before; easy only for 2 days after; mid-week A/B races omit `LONG` in race week |
 
-"Tomorrow" becomes fixed on the morning it is first shown as tomorrow. A second hard session is planned only from 40 km a week.
+"Tomorrow" becomes fixed on the morning it is first shown as tomorrow (`plan_history.remember_plan()`). The 1st hard session ramps continuously from `20 → 30 km/week`, and the 2nd from `40 → 50 km/week`.
 
 ## 5. Recovery and taper
 
