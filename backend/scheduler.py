@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta
 from typing import List, Optional
 from .config import EngineConfig, CFG_LOCK, snapshot_config
 from .database import (
-    resolve_db_path, load_activities, load_wellness, load_races, load_prescriptions,
+    resolve_db_path, load_activities, load_activities_since, load_wellness, load_wellness_since, load_races, load_prescriptions,
     save_activities, save_wellness, save_synced_races, prune_missing_icu_races, save_prescriptions, save_settings,
     save_pace_curve_points, load_pace_curve_points, save_hr_curve_points, load_hr_curve_points,
     load_activity_streams, STREAM_RETENTION_DAYS, STREAM_BACKFILL_WINDOW_DAYS, create_rolling_backup, inspect_sqlite_counts
@@ -372,17 +372,24 @@ def run_focus_delta_sync(
 
         before_acts = {
             a.activity_id: a.model_dump_json()
-            for a in load_activities(db_path)
-            if oldest <= a.activity_date <= today
+            for a in load_activities_since(oldest, db_path)
+            if a.activity_date <= today
         }
         before_well = {
             w.day.isoformat(): w.model_dump_json()
-            for w in load_wellness(db_path)
-            if oldest <= w.day <= today
+            for w in load_wellness_since(oldest, db_path)
+            if w.day <= today
         }
 
         client = IntervalsClient(cfg_snap.intervals_athlete_id or "0", cfg_snap.intervals_api_key)
         acts, well = client.fetch_multi_year(oldest, today)
+        failed_chunks = list(getattr(client, "last_failed_chunks", None) or [])
+        if failed_chunks:
+            add_system_log(
+                "WARN",
+                "focus-sync",
+                f"Focus sync had {len(failed_chunks)} failed chunk(s).",
+            )
         if acts:
             # Backfill Open-Meteo ambient weather only for runs not already stored with it; stored values are
             # preserved by the upsert merge, so re-querying them would waste API calls.
@@ -424,13 +431,13 @@ def run_focus_delta_sync(
 
         after_acts = {
             a.activity_id: a.model_dump_json()
-            for a in load_activities(db_path)
-            if oldest <= a.activity_date <= today
+            for a in load_activities_since(oldest, db_path)
+            if a.activity_date <= today
         }
         after_well = {
             w.day.isoformat(): w.model_dump_json()
-            for w in load_wellness(db_path)
-            if oldest <= w.day <= today
+            for w in load_wellness_since(oldest, db_path)
+            if w.day <= today
         }
 
         new_act_count = len(set(after_acts.keys()) - set(before_acts.keys()))
@@ -502,6 +509,13 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
     try:
         client = IntervalsClient(cfg_snap.intervals_athlete_id or "0", cfg_snap.intervals_api_key)
         acts, well = client.fetch_multi_year(today - timedelta(days=7), today)
+        failed_chunks = list(getattr(client, "last_failed_chunks", None) or [])
+        if failed_chunks:
+            add_system_log(
+                "WARN",
+                "scheduler",
+                f"Morning sync had {len(failed_chunks)} failed chunk(s).",
+            )
         maybe_backfill_activities_weather(acts, cfg_snap, lookback_days=180)
         save_activities(acts)
         save_wellness(well)
@@ -524,8 +538,8 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
                 if icu_races:
                     save_synced_races(icu_races)
                 prune_missing_icu_races(today, race_end, {r.race_id for r in icu_races})
-            except Exception:
-                pass
+            except Exception as exc:
+                add_system_log("WARN", "scheduler", f"Morning race event sync skipped (existing races kept): {exc}")
 
         raw_all = load_activities()
         try:
@@ -626,6 +640,14 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
         if push_days > 1:
             items = workouts_to_push(bundle, push_days)
             push_resp = client.push_schedule_horizon(items, run_hour=cfg_snap.preferred_run_hour)
+            failed_days = list(push_resp.get("failed_days") or []) if isinstance(push_resp, dict) else []
+            if failed_days:
+                add_system_log(
+                    "WARN",
+                    "scheduler",
+                    f"Morning horizon push had {len(failed_days)} failed day(s): "
+                    + ", ".join(str(fd.get("date")) for fd in failed_days),
+                )
             push_resp["action"] = f"SYNCED_{len(items)}D_UPCOMING" if already_done else f"SYNCED_{push_days}D"
         elif already_done:
             push_resp = {"action": "COMPLETED_TODAY"}

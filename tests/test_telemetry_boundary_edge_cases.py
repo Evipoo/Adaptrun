@@ -357,3 +357,81 @@ def test_hr_profile_prefers_exact_run_sport_settings():
     prof_trail = parse_athlete_hr_profile({"sportSettings": [{"id": 31, "types": ["TrailRun"], "lthr": 168}]})
     assert prof_trail["run_sport_settings_id"] == "31"
     assert prof_trail["lthr"] == 168
+
+
+# --- 7. S8 M-22: UNAVAILABLE TTL, 5xx retry cap, and flush-every-5 --------------------------------
+
+def test_s8_unavailable_ttl_expires_after_14_days(tmp_path):
+    db_file = str(tmp_path / "ttl.db")
+    DB.init_db(db_file)
+    DB.save_activity_streams([{
+        "activity_id": "stale_unavail",
+        "activity_date": (TODAY - timedelta(days=20)).isoformat(),
+        "status": "UNAVAILABLE",
+        "sample_step_sec": 1,
+        "payload": {},
+        "fetched_date": (TODAY - timedelta(days=15)).isoformat(),
+    }], db_path=db_file)
+    acts = [ActivityIn(
+        activity_id="stale_unavail", activity_date=TODAY - timedelta(days=20),
+        sport_type="Run", name="Steady", duration_min=50.0, distance_km=9.0,
+    )]
+    fetched = []
+
+    class _C:
+        def fetch_activity_streams(self, aid):
+            fetched.append(aid)
+            return None
+
+    backfill_activity_streams(_C(), acts, db_path=db_file, sleep_sec=0.0, today_ref=TODAY)
+    assert fetched == ["stale_unavail"]
+
+
+def test_s8_5xx_stream_hits_retry_cap_and_flushes_every_5(tmp_path):
+    from backend.intervals_client import IntervalsAPIError
+
+    db_file = str(tmp_path / "err_cap.db")
+    DB.init_db(db_file)
+    bad_act = ActivityIn(
+        activity_id="bad_500", activity_date=TODAY - timedelta(days=1),
+        sport_type="Run", name="Boom", duration_min=50.0, distance_km=9.0,
+    )
+    calls = []
+
+    class _BadClient:
+        def fetch_activity_streams(self, aid):
+            calls.append(aid)
+            raise IntervalsAPIError("Internal Server Error", status_code=500)
+
+    for _ in range(5):
+        backfill_activity_streams(_BadClient(), [bad_act], db_path=db_file, sleep_sec=0.0, today_ref=TODAY)
+    # Stopped after STREAM_ERROR_MAX_RETRIES (3) instead of stalling forever
+    assert len(calls) == DB.STREAM_ERROR_MAX_RETRIES
+    assert "bad_500" in DB.load_cached_stream_ids(db_path=db_file, today_ref=TODAY)
+
+    # Flush every 5 streams
+    ok_acts = [
+        ActivityIn(
+            activity_id=f"ok_{i}", activity_date=TODAY - timedelta(days=i + 1),
+            sport_type="Run", name=f"Run {i}", duration_min=50.0, distance_km=9.0,
+        )
+        for i in range(12)
+    ]
+    save_batch_sizes = []
+    orig_save = DB.save_activity_streams
+
+    def _spy_save(items, db_path=None):
+        save_batch_sizes.append(len(items))
+        return orig_save(items, db_path=db_path)
+
+    class _OkClient:
+        def fetch_activity_streams(self, aid):
+            return {"time": list(range(60)), "heartrate": [145.0] * 60, "sample_step_sec": 1}
+
+    DB.save_activity_streams = _spy_save
+    try:
+        res = backfill_activity_streams(_OkClient(), ok_acts, db_path=db_file, max_per_sync=12, sleep_sec=0.0, today_ref=TODAY)
+    finally:
+        DB.save_activity_streams = orig_save
+    assert res["fetched_ok"] == 12
+    assert save_batch_sizes == [5, 5, 2]

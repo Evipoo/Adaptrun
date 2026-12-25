@@ -1639,6 +1639,34 @@ def update_race(race_id: str, req: RaceCreateRequest):
         if req.elevation_loss_m is not None
         else elev
     )
+    if race_id.startswith("icu_race_"):
+        existing_loss = float(
+            existing.elevation_loss_m if existing.elevation_loss_m is not None else existing.elevation_gain_m or 0.0
+        )
+        changed_upstream: List[str] = []
+        if clean_name != existing.name:
+            changed_upstream.append("name")
+        if req.race_date != existing.race_date:
+            changed_upstream.append("race_date")
+        if abs(round(float(req.distance_km), 2) - round(float(existing.distance_km), 2)) > 1e-6:
+            changed_upstream.append("distance_km")
+        if prio != (existing.priority or "A").strip().upper():
+            changed_upstream.append("priority")
+        if abs(round(elev, 1) - round(float(existing.elevation_gain_m or 0.0), 1)) > 1e-6:
+            changed_upstream.append("elevation_gain_m")
+        if abs(round(elev_loss, 1) - round(existing_loss, 1)) > 1e-6:
+            changed_upstream.append("elevation_loss_m")
+        if terr != (existing.terrain or "ROAD").strip().upper():
+            changed_upstream.append("terrain")
+        if changed_upstream:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Race '{existing.name}' is synced from Intervals.icu. Edit {', '.join(changed_upstream)} "
+                    "in Intervals.icu (local edits are limited to training goals: target_peak_km, ambition, "
+                    "goal_time_min, and is_qualifier)."
+                ),
+            )
     updated = RaceGoal(
         race_id=race_id,
         name=clean_name,
@@ -1887,6 +1915,14 @@ def sync_from_intervals(req: IntervalsSyncRequest):
         newest = date.today()
         oldest = newest - timedelta(days=req.lookback_days)
         acts, well = client.fetch_multi_year(oldest, newest)
+        failed_chunks = list(getattr(client, "last_failed_chunks", None) or [])
+        if failed_chunks:
+            add_system_log(
+                "WARN",
+                "intervals",
+                f"Sync succeeded with {len(failed_chunks)} failed chunk(s): "
+                + "; ".join(f"{c.get('kind')} {c.get('window')}" for c in failed_chunks[:3]),
+            )
         # Seasonal (181-365d) runs need shade WBGT for the SEASONAL_365D LT1 drift gate
         wx_lookback = max(180, min(365, int(req.lookback_days)))
         maybe_backfill_activities_weather(acts, snapshot_config(cfg), lookback_days=wx_lookback)
@@ -1952,8 +1988,8 @@ def sync_from_intervals(req: IntervalsSyncRequest):
                     save_synced_races(icu_races)
                     n_races = len(icu_races)
                 prune_missing_icu_races(newest, race_end, {r.race_id for r in icu_races})
-            except Exception:
-                pass
+            except Exception as exc:
+                add_system_log("WARN", "intervals", f"Race event sync skipped (existing races kept): {exc}")
         hr_synced_note = ""
         try:
             hr_prof = client.fetch_athlete_hr_profile()
@@ -2046,6 +2082,14 @@ def push_today_to_intervals(planned_type: str = "AUTO", modality: str = "HYBRID"
             if push_days > 1:
                 items = workouts_to_push(b, push_days)
                 resp = client.push_schedule_horizon(items, run_hour=cfg_snap.preferred_run_hour)
+                failed_days = list(resp.get("failed_days") or []) if isinstance(resp, dict) else []
+                if failed_days:
+                    add_system_log(
+                        "WARN",
+                        "intervals",
+                        f"Horizon push had {len(failed_days)} failed day(s): "
+                        + ", ".join(str(fd.get("date")) for fd in failed_days),
+                    )
                 action_lbl = f"SYNCED_{len(items)}D_UPCOMING" if already_done else f"SYNCED_{push_days}D"
             elif already_done:
                 return {"status": "SKIPPED", "action": "COMPLETED_TODAY", "event": {}, "workout": adaptation["workout"]}

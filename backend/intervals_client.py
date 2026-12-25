@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import math
+import re
 import statistics
 import time
 import urllib.error
@@ -196,15 +197,40 @@ def parse_work_reps(a: dict, is_quality: bool) -> Optional[List[dict]]:
             break
     return reps if len(reps) >= 2 else None
 
+_LOCAL_START_HOUR_RE = re.compile(r"(?:^|[T\s])(\d{1,2}):\d{2}")
+_INTERVAL_REP_RE = re.compile(r"\b\d+\s*[x×]\s*\d+(?:\.\d+)?\s*(?:k|km|m|mi|min|s|sec)?\b", re.IGNORECASE)
+_QUALITY_KEYWORDS = (
+    "race", "interval", "threshold", "vo2", "track", "tempo",
+    "time trial", "fartlek", "hill rep", "repeats", "speedwork",
+    "sustained climb", "sustained road climb", "road climb",
+    "downhill conditioning", "downhill eccentric",
+)
+
+
+def _classify_is_quality_or_race(name: str, is_race_flag: bool = False, work_iv_count: int = 0) -> bool:
+    """Shared classifier identifying intervals, tempo/threshold, hill reps, races, and LTHR tests."""
+    name_clean = strip_phase_tag(name).lower()
+    easy_named = name_has(name_clean, *STRICT_EASY_NAME_TOKENS)
+    return (
+        bool(is_race_flag)
+        or work_iv_count >= 2
+        or (
+            not easy_named
+            and (name_has(name_clean, *_QUALITY_KEYWORDS) or bool(_INTERVAL_REP_RE.search(name_clean)))
+        )
+        or is_lthr_calibration_name(name_clean)
+    )
+
+
 def _parse_local_start_hour(start_local: Optional[str]) -> Optional[int]:
-    """Extracts the local start hour (0-23) from an ISO `YYYY-MM-DDTHH:MM[:SS]` string; None when absent."""
+    """Extracts the local start hour (0-23) from an ISO or space-separated timestamp; None when absent."""
     s = str(start_local or "").strip()
-    if len(s) < 13 or s[10] not in ("T", " "):
+    if not s:
         return None
-    try:
-        hr = int(s[11:13])
-    except ValueError:
+    m = _LOCAL_START_HOUR_RE.search(s)
+    if not m:
         return None
+    hr = int(m.group(1))
     return hr if 0 <= hr <= 23 else None
 
 def parse_intervals_activity(a: dict) -> Optional[ActivityIn]:
@@ -251,24 +277,15 @@ def parse_intervals_activity(a: dict) -> Optional[ActivityIn]:
         elev_loss = elev_gain
 
     act_name = str(a.get("name") or "Intervals Activity")
-    name_clean = strip_phase_tag(act_name).lower()
     raw_ivs = a.get("icu_intervals")
     work_iv_count = sum(
         1 for iv in (raw_ivs if isinstance(raw_ivs, list) else [])
         if isinstance(iv, dict) and str(iv.get("type") or "").strip().upper() == "WORK"
     )
-    quality_keywords = (
-        "race", "interval", "threshold", "vo2", "track", "tempo",
-        "time trial", "fartlek", "hill rep", "repeats", "speedwork",
-        "sustained climb", "sustained road climb", "road climb",
-        "downhill conditioning", "downhill eccentric",
-    )
-    easy_named = name_has(name_clean, *STRICT_EASY_NAME_TOKENS)
-    is_quality_or_race = (
-        bool(a.get("race"))
-        or work_iv_count >= 2
-        or (not easy_named and name_has(name_clean, *quality_keywords))
-        or is_lthr_calibration_name(name_clean)
+    is_quality_or_race = _classify_is_quality_or_race(
+        act_name,
+        is_race_flag=bool(a.get("race")),
+        work_iv_count=work_iv_count,
     )
 
     raw_gear = a.get("gear")
@@ -890,6 +907,34 @@ def compact_activity_stream(stream_dict: dict, target_step_sec: int = 5) -> dict
         res[k] = out_opt[k]
     return res
 
+_RACE_DIST_KM_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*k(?:m)?\b", re.IGNORECASE)
+_RACE_DIST_MI_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(?:mi|miles?|miler)\b", re.IGNORECASE)
+_RACE_HALF_RE = re.compile(r"\bhalf(?:\s+marathon)?\b", re.IGNORECASE)
+_RACE_MARATHON_RE = re.compile(r"\bmarathon\b", re.IGNORECASE)
+
+
+def guess_race_distance_km(name: str) -> Optional[float]:
+    """Infers race distance (km) from word-bounded title tokens; returns None when unknown."""
+    s = str(name or "").strip()
+    if not s:
+        return None
+    m_km = _RACE_DIST_KM_RE.search(s)
+    if m_km:
+        val = float(m_km.group(1))
+        if 1.0 <= val <= 500.0:
+            return round(val, 2)
+    m_mi = _RACE_DIST_MI_RE.search(s)
+    if m_mi:
+        val = float(m_mi.group(1)) * 1.60934
+        if 1.0 <= val <= 500.0:
+            return round(val, 2)
+    if _RACE_HALF_RE.search(s):
+        return 21.1
+    if _RACE_MARATHON_RE.search(s):
+        return 42.2
+    return None
+
+
 class IntervalsClient:
     """
     Chunked multi-year Intervals.icu API v1 client (GET activities & wellness)
@@ -1082,28 +1127,55 @@ class IntervalsClient:
     def fetch_multi_year(self, oldest: date, newest: date) -> Tuple[List[ActivityIn], List[WellnessDay]]:
         activities: List[ActivityIn] = []
         wellness: List[WellnessDay] = []
+        failed_chunks: List[dict] = []
+        total_requests = 0
+        failed_requests = 0
+        last_exc: Optional[IntervalsAPIError] = None
 
         cursor = oldest
         while cursor <= newest:
             batch_end = min(newest, cursor + timedelta(days=364))
             o_str, n_str = cursor.isoformat(), batch_end.isoformat()
 
-            raw_acts = self._request("GET", f"/athlete/{self.athlete_id}/activities?oldest={o_str}&newest={n_str}")
-            if isinstance(raw_acts, list):
-                for a in raw_acts:
-                    parsed = parse_intervals_activity(a)
-                    if parsed is not None:
-                        activities.append(parsed)
+            total_requests += 1
+            try:
+                raw_acts = self._request("GET", f"/athlete/{self.athlete_id}/activities?oldest={o_str}&newest={n_str}")
+                if isinstance(raw_acts, list):
+                    for a in raw_acts:
+                        parsed = parse_intervals_activity(a)
+                        if parsed is not None:
+                            activities.append(parsed)
+            except IntervalsAPIError as exc:
+                if exc.status_code in (401, 403):
+                    self.last_failed_chunks = failed_chunks
+                    raise
+                failed_requests += 1
+                last_exc = exc
+                failed_chunks.append({"window": f"{o_str}..{n_str}", "kind": "activities", "status_code": exc.status_code, "error": str(exc)})
+                logger.warning("Intervals activities chunk %s..%s failed: %s", o_str, n_str, exc)
 
-            raw_well = self._request("GET", f"/athlete/{self.athlete_id}/wellness?oldest={o_str}&newest={n_str}")
-            if isinstance(raw_well, list):
-                for w in raw_well:
-                    parsed_w = parse_intervals_wellness_row(w)
-                    if parsed_w is not None:
-                        wellness.append(parsed_w)
+            total_requests += 1
+            try:
+                raw_well = self._request("GET", f"/athlete/{self.athlete_id}/wellness?oldest={o_str}&newest={n_str}")
+                if isinstance(raw_well, list):
+                    for w in raw_well:
+                        parsed_w = parse_intervals_wellness_row(w)
+                        if parsed_w is not None:
+                            wellness.append(parsed_w)
+            except IntervalsAPIError as exc:
+                if exc.status_code in (401, 403):
+                    self.last_failed_chunks = failed_chunks
+                    raise
+                failed_requests += 1
+                last_exc = exc
+                failed_chunks.append({"window": f"{o_str}..{n_str}", "kind": "wellness", "status_code": exc.status_code, "error": str(exc)})
+                logger.warning("Intervals wellness chunk %s..%s failed: %s", o_str, n_str, exc)
 
             cursor = batch_end + timedelta(days=1)
 
+        self.last_failed_chunks = failed_chunks
+        if failed_requests > 0 and failed_requests == total_requests and last_exc is not None:
+            raise last_exc
         return activities, wellness
 
     def push_daily_workout(
@@ -1169,11 +1241,11 @@ class IntervalsClient:
           and DELETEs stale `[AdaptRun]` events on days that shifted to REST.
         """
         if not schedule_days:
-            return {"created": 0, "updated": 0, "deleted": 0, "skipped": 0, "events": []}
+            return {"created": 0, "updated": 0, "deleted": 0, "skipped": 0, "events": [], "failed_days": []}
 
         dates = sorted(str(d["date"])[:10] for d in schedule_days if d.get("date"))
         if not dates:
-            return {"created": 0, "updated": 0, "deleted": 0, "skipped": 0, "events": []}
+            return {"created": 0, "updated": 0, "deleted": 0, "skipped": 0, "events": [], "failed_days": []}
         oldest_iso, newest_iso = dates[0], dates[-1]
         hr = max(0, min(23, int(run_hour)))
 
@@ -1191,6 +1263,7 @@ class IntervalsClient:
 
         created = updated = deleted = skipped = 0
         results = []
+        failed_days: List[dict] = []
 
         for item in schedule_days:
             day_iso = str(item.get("date") or "")[:10]
@@ -1202,9 +1275,15 @@ class IntervalsClient:
             if wtype == "REST":
                 if existing_ids:
                     for eid in existing_ids:
-                        self._request("DELETE", f"/athlete/{self.athlete_id}/events/{eid}")
-                        deleted += 1
-                        results.append({"date": day_iso, "id": eid, "action": "DELETED"})
+                        try:
+                            self._request("DELETE", f"/athlete/{self.athlete_id}/events/{eid}")
+                            deleted += 1
+                            results.append({"date": day_iso, "id": eid, "action": "DELETED"})
+                        except IntervalsAPIError as exc:
+                            if exc.status_code in (401, 403):
+                                raise
+                            failed_days.append({"date": day_iso, "id": eid, "action": "DELETE", "error": str(exc)})
+                            logger.warning("Failed to delete event %s on %s: %s", eid, day_iso, exc)
                 else:
                     skipped += 1
                 continue
@@ -1220,19 +1299,38 @@ class IntervalsClient:
             }
             if existing_ids:
                 primary_id = existing_ids[0]
-                resp = self._request("PUT", f"/athlete/{self.athlete_id}/events/{primary_id}", body=payload)
-                updated += 1
-                results.append({"date": day_iso, "id": primary_id, "action": "UPDATED", "name": payload["name"]})
+                try:
+                    self._request("PUT", f"/athlete/{self.athlete_id}/events/{primary_id}", body=payload)
+                    updated += 1
+                    results.append({"date": day_iso, "id": primary_id, "action": "UPDATED", "name": payload["name"]})
+                except IntervalsAPIError as exc:
+                    if exc.status_code in (401, 403):
+                        raise
+                    failed_days.append({"date": day_iso, "id": primary_id, "action": "UPDATE", "error": str(exc)})
+                    logger.warning("Failed to update event %s on %s: %s", primary_id, day_iso, exc)
+                    continue
                 # Clean up any duplicate [AdaptRun] events on the same day
                 for extra_id in existing_ids[1:]:
-                    self._request("DELETE", f"/athlete/{self.athlete_id}/events/{extra_id}")
-                    deleted += 1
-                    results.append({"date": day_iso, "id": extra_id, "action": "DELETED"})
+                    try:
+                        self._request("DELETE", f"/athlete/{self.athlete_id}/events/{extra_id}")
+                        deleted += 1
+                        results.append({"date": day_iso, "id": extra_id, "action": "DELETED"})
+                    except IntervalsAPIError as exc:
+                        if exc.status_code in (401, 403):
+                            raise
+                        failed_days.append({"date": day_iso, "id": extra_id, "action": "DELETE", "error": str(exc)})
+                        logger.warning("Failed to delete duplicate event %s on %s: %s", extra_id, day_iso, exc)
             else:
-                resp = self._request("POST", f"/athlete/{self.athlete_id}/events", body=payload)
-                created += 1
-                new_id = str(resp.get("id")) if isinstance(resp, dict) and resp.get("id") is not None else None
-                results.append({"date": day_iso, "id": new_id, "action": "CREATED", "name": payload["name"]})
+                try:
+                    resp = self._request("POST", f"/athlete/{self.athlete_id}/events", body=payload)
+                    created += 1
+                    new_id = str(resp.get("id")) if isinstance(resp, dict) and resp.get("id") is not None else None
+                    results.append({"date": day_iso, "id": new_id, "action": "CREATED", "name": payload["name"]})
+                except IntervalsAPIError as exc:
+                    if exc.status_code in (401, 403):
+                        raise
+                    failed_days.append({"date": day_iso, "action": "CREATE", "error": str(exc)})
+                    logger.warning("Failed to create event on %s: %s", day_iso, exc)
 
         return {
             "created": created,
@@ -1240,6 +1338,7 @@ class IntervalsClient:
             "deleted": deleted,
             "skipped": skipped,
             "events": results,
+            "failed_days": failed_days,
         }
 
     def fetch_race_events(self, oldest: date, newest: date) -> List[RaceGoal]:
@@ -1251,9 +1350,11 @@ class IntervalsClient:
             "GET",
             f"/athlete/{self.athlete_id}/events?oldest={oldest.isoformat()}&newest={newest.isoformat()}",
         )
-        races: List[RaceGoal] = []
         if not isinstance(raw, list):
-            return races
+            raise IntervalsAPIError(
+                f"Malformed Intervals.icu race-events response: expected list, got {type(raw).__name__}."
+            )
+        races: List[RaceGoal] = []
 
         cat_map = {"RACE_A": "A", "RACE_B": "B", "RACE_C": "C"}
         for ev in raw:
@@ -1279,17 +1380,13 @@ class IntervalsClient:
             if dist_raw is not None and dist_raw > 0:
                 dist_km = round(dist_raw / 1000.0, 2) if dist_raw > 250.0 else round(dist_raw, 2)
             else:
-                name_l = name.lower()
-                if "ultra" in name_l or "50k" in name_l or "50 km" in name_l:
-                    dist_km = 50.0
-                elif "half" in name_l or "21" in name_l:
-                    dist_km = 21.1
-                elif "marathon" in name_l or "42" in name_l:
-                    dist_km = 42.2
-                elif "5k" in name_l or "5 km" in name_l:
-                    dist_km = 5.0
-                else:
-                    dist_km = 10.0
+                dist_km = guess_race_distance_km(name)
+                if dist_km is None:
+                    logger.warning(
+                        "Skipping Intervals.icu race %s ('%s' on %s): unknown distance (no distance field or title match).",
+                        ev_id, name, r_date.isoformat(),
+                    )
+                    continue
 
             elev_m = _safe_float(ev.get("total_elevation_gain") or ev.get("elevation_gain") or ev.get("elevation")) or 0.0
             elev_loss_raw = _safe_float(ev.get("total_elevation_loss") or ev.get("elevation_loss"))
@@ -1492,9 +1589,12 @@ def parse_activities_csv(csv_text: str) -> List[ActivityIn]:
             raw_d = fnum(["distance"], 0.0)
             raw_d = 0.0 if raw_d is None else raw_d
             implied_kmh = (raw_d / (dur_min / 60.0)) if (dur_min > 0 and raw_d > 0) else 0.0
+            is_foot_sport = sport in ("Run", "TrailRun", "VirtualRun", "Walk", "Hike")
             if sport == "Swim" and raw_d > 50:
                 dist_km = round(raw_d / 1000.0, 3)
-            elif raw_d > 200 or (sport in ("Run", "TrailRun", "VirtualRun", "Walk", "Hike") and raw_d >= 50 and implied_kmh > 30.0):
+            elif dur_min > 0 and ((is_foot_sport and implied_kmh > 30.0) or (not is_foot_sport and implied_kmh > 60.0)):
+                dist_km = round(raw_d / 1000.0, 3 if raw_d < 1000 else 2)
+            elif dur_min <= 0 and raw_d > 500:
                 dist_km = round(raw_d / 1000.0, 3 if raw_d < 1000 else 2)
             else:
                 dist_km = round(raw_d, 2)
@@ -1528,7 +1628,7 @@ def parse_activities_csv(csv_text: str) -> List[ActivityIn]:
 
         explicit_id = (row.get("id") or row.get("activity_id") or "").strip()
         if explicit_id:
-            act_id = explicit_id
+            act_id = "csv_" + hashlib.sha1(f"{explicit_id}|{d.isoformat()}".encode("utf-8")).hexdigest()[:12]
         else:
             start_time_part = (row.get("start_time") or "").strip()
             if not start_time_part and len(d_raw) > 10:
@@ -1558,6 +1658,7 @@ def parse_activities_csv(csv_text: str) -> List[ActivityIn]:
             max_speed_ms=fnum(["max_speed_ms", "max_speed"]),
             raw_tss=raw_tss,
             pa_hr_decoupling=fnum(["pa_hr_decoupling", "decoupling"]),
+            is_interval_or_race=_classify_is_quality_or_race(name),
             rpe=fnum(["rpe", "icu_rpe"]),
             expected_rpe=fnum(["expected_rpe"]),
             failed_workout=str(row.get("failed_workout", "")).strip().lower() in ("true", "1", "yes"),
@@ -1593,7 +1694,8 @@ def backfill_activity_streams(
     unless `retry_unavailable_if_empty=True` and zero OK streams are cached yet.
     """
     from .database import (
-        load_cached_stream_ids, save_activity_streams, prune_old_activity_streams, STREAM_BACKFILL_WINDOW_DAYS,
+        load_cached_stream_ids, load_stream_retry_counts, save_activity_streams,
+        prune_old_activity_streams, STREAM_BACKFILL_WINDOW_DAYS,
     )
     from .hr_zones import compute_stream_pa_hr_decoupling
 
@@ -1603,9 +1705,14 @@ def backfill_activity_streams(
     recent_cutoff = ref_d - timedelta(days=180)
     if retry_unavailable_if_empty:
         ok_ids = load_cached_stream_ids(db_path, include_unavailable=False)
-        cached_ids = set() if len(ok_ids) == 0 else load_cached_stream_ids(db_path, include_unavailable=True)
+        cached_ids = (
+            set()
+            if len(ok_ids) == 0
+            else load_cached_stream_ids(db_path, include_unavailable=True, today_ref=ref_d)
+        )
     else:
-        cached_ids = load_cached_stream_ids(db_path, include_unavailable=True)
+        cached_ids = load_cached_stream_ids(db_path, include_unavailable=True, today_ref=ref_d)
+    retry_counts = load_stream_retry_counts(db_path=db_path)
 
     def _is_steady_45(a: ActivityIn) -> bool:
         return float(a.duration_min or 0.0) >= 45.0 and not a.is_interval_or_race
@@ -1634,6 +1741,7 @@ def backfill_activity_streams(
     to_save: List[dict] = []
     fetched_ok = 0
     marked_unavailable = 0
+    marked_error = 0
     errors = 0
     rate_limited = False
     last_error: Optional[str] = None
@@ -1652,6 +1760,7 @@ def backfill_activity_streams(
                     "sample_step_sec": int(stream.get("sample_step_sec", 1)),
                     "payload": stream,
                     "fetched_date": ref_d.isoformat(),
+                    "retry_count": 0,
                 }
                 if act.pa_hr_decoupling is None and _is_steady_45(act):
                     try:
@@ -1671,6 +1780,7 @@ def backfill_activity_streams(
                     "sample_step_sec": 1,
                     "payload": {},
                     "fetched_date": ref_d.isoformat(),
+                    "retry_count": 0,
                 })
                 marked_unavailable += 1
         except IntervalsAPIError as exc:
@@ -1681,9 +1791,25 @@ def backfill_activity_streams(
                 break
             if exc.status_code in (401, 403):
                 break
+            if exc.status_code is not None and 500 <= exc.status_code < 600:
+                next_rc = int(retry_counts.get(act.activity_id, 0)) + 1
+                retry_counts[act.activity_id] = next_rc
+                to_save.append({
+                    "activity_id": act.activity_id,
+                    "activity_date": act.activity_date.isoformat(),
+                    "status": "ERROR",
+                    "sample_step_sec": 1,
+                    "payload": {"status_code": exc.status_code, "error": str(exc)[:240]},
+                    "fetched_date": ref_d.isoformat(),
+                    "retry_count": next_rc,
+                })
+                marked_error += 1
         except Exception as exc:
             errors += 1
             last_error = str(exc)
+        if len(to_save) >= 5:
+            save_activity_streams(to_save, db_path=db_path)
+            to_save.clear()
         if sleep_sec > 0 and idx + 1 < len(batch):
             time.sleep(sleep_sec)
 
@@ -1695,6 +1821,7 @@ def backfill_activity_streams(
         "fetched_ok": fetched_ok,
         "pahr_persisted": pahr_persisted,
         "marked_unavailable": marked_unavailable,
+        "marked_error": marked_error,
         "errors": errors,
         "rate_limited": rate_limited,
         "last_error": last_error,

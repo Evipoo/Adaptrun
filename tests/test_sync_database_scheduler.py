@@ -727,3 +727,285 @@ def test_v563_focus_delta_sync_pull_only_cooldown_and_change_detection():
             sched_mod._last_focus_sync_ts = None
             sched_mod._focus_sync_in_progress = False
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_s8_schema_tables_indexes_migrations_and_malformed_row_skip():
+    import sqlite3
+    import backend.database as db_mod
+
+    with tempfile.TemporaryDirectory() as td:
+        db_path = os.path.join(td, "schema.db")
+        init_db(db_path)
+        conn = get_conn(db_path)
+        try:
+            tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            }
+            assert tables == {
+                "activities", "wellness", "settings", "prescriptions", "races",
+                "pace_curves", "hr_curves", "activity_streams", "race_courses", "daily_plans",
+            }
+            indexes = {
+                r[0]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+            }
+            assert "idx_activities_date" in indexes
+            assert "idx_activity_streams_status_date" in indexes
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == db_mod.SCHEMA_VERSION
+
+            # Query planner uses idx_activities_date
+            plan_rows = conn.execute(
+                "EXPLAIN QUERY PLAN SELECT payload FROM activities WHERE activity_date >= '2026-01-01'"
+            ).fetchall()
+            plan_text = " ".join(str(r[3]) for r in plan_rows)
+            assert "idx_activities_date" in plan_text
+
+            # Malformed rows are skipped instead of crashing loaders
+            conn.execute("INSERT INTO activities VALUES ('bad_a', '2026-01-01', '{bad json')")
+            conn.execute("INSERT INTO wellness VALUES ('2026-01-02', '{bad json')")
+            conn.execute("INSERT INTO races VALUES ('bad_r', '{bad json')")
+            conn.commit()
+        finally:
+            conn.close()
+
+        d_old = date(2026, 1, 10)
+        d_new = date(2026, 5, 10)
+        save_activities([
+            ActivityIn(activity_id="ok_old", activity_date=d_old, sport_type="Run", duration_min=30.0, distance_km=5.0),
+            ActivityIn(activity_id="ok_new", activity_date=d_new, sport_type="Run", duration_min=45.0, distance_km=8.0),
+        ], db_path=db_path)
+        save_wellness([
+            WellnessDay(day=d_old, hrv_rmssd=55.0),
+            WellnessDay(day=d_new, hrv_rmssd=65.0),
+        ], db_path=db_path)
+        save_races([RaceGoal(race_id="ok_r", name="Good Race", race_date=d_new, distance_km=21.1)], db_path=db_path)
+
+        assert [a.activity_id for a in load_activities(db_path)] == ["ok_old", "ok_new"]
+        assert [a.activity_id for a in db_mod.load_activities_since(date(2026, 4, 1), db_path)] == ["ok_new"]
+        assert [w.day for w in load_wellness(db_path)] == [d_old, d_new]
+        assert [w.day for w in db_mod.load_wellness_since(date(2026, 4, 1), db_path)] == [d_new]
+        assert [r.race_id for r in load_races(db_path)] == ["ok_r"]
+
+
+def test_s8_date_shift_commute_doubles_and_concurrent_feedback_sync():
+    import threading
+    import backend.database as db_mod
+
+    with tempfile.TemporaryDirectory() as td:
+        db_path = os.path.join(td, "upsert.db")
+        init_db(db_path)
+
+        # W-11: Shifting an activity's date +1d preserves RPE, injury_flag, [niggle], and ambient weather
+        d0 = date(2026, 6, 1)
+        d1 = date(2026, 6, 2)
+        orig = ActivityIn(
+            activity_id="icu_shift_1", activity_date=d0, sport_type="Run", name="Easy Run [achilles]",
+            duration_min=45.0, distance_km=8.5, rpe=7.5, injury_flag=True,
+            temp_c=23.5, dew_point_c=16.2, start_hour=6,
+        )
+        save_activities([orig], db_path=db_path)
+        shifted_upstream = ActivityIn(
+            activity_id="icu_shift_1", activity_date=d1, sport_type="Run", name="Easy Run",
+            duration_min=45.0, distance_km=8.5,
+        )
+        save_activities([shifted_upstream], db_path=db_path)
+        acts = load_activities(db_path)
+        assert len(acts) == 1
+        got = acts[0]
+        assert got.activity_date == d1
+        assert got.rpe == 7.5
+        assert got.injury_flag is True
+        assert "[achilles]" in got.name
+        assert got.temp_c == 23.5 and got.dew_point_c == 16.2 and got.start_hour == 6
+
+        # W-12: Two same-day CSV commute doubles (7h, 17h) + one 7h Intervals run preserves 17h CSV row
+        d_dbl = date(2026, 6, 10)
+        csv_am = ActivityIn(
+            activity_id="csv_am_7", activity_date=d_dbl, sport_type="Run", name="AM Commute",
+            duration_min=40.0, distance_km=7.5, start_hour=7, rpe=4.0,
+        )
+        csv_pm = ActivityIn(
+            activity_id="csv_pm_17", activity_date=d_dbl, sport_type="Run", name="PM Commute",
+            duration_min=40.0, distance_km=7.5, start_hour=17, rpe=5.0,
+        )
+        save_activities([csv_am, csv_pm], db_path=db_path)
+        icu_am = ActivityIn(
+            activity_id="icu_am_7", activity_date=d_dbl, sport_type="Run", name="Morning Commute",
+            duration_min=40.2, distance_km=7.55, start_hour=7, raw_tss=42.0,
+        )
+        save_activities([icu_am], db_path=db_path)
+        by_id = {a.activity_id: a for a in load_activities(db_path) if a.activity_date == d_dbl}
+        assert set(by_id.keys()) == {"icu_am_7", "csv_pm_17"}
+        assert by_id["icu_am_7"].rpe == 4.0
+        assert by_id["csv_pm_17"].rpe == 5.0
+
+        # M-11: Concurrent feedback + sync retains RPE under BEGIN IMMEDIATE
+        d_conc = date(2026, 6, 20)
+        save_activities([
+            ActivityIn(activity_id="conc_run", activity_date=d_conc, sport_type="Run", name="Sync Run", duration_min=50.0, distance_km=9.5)
+        ], db_path=db_path)
+        errors = []
+        barrier = threading.Barrier(2)
+
+        def _do_feedback():
+            try:
+                barrier.wait(timeout=5)
+                log_post_run_feedback(d_conc, rpe=8.0, expected_rpe=6.0, niggle_notes="knee", db_path=db_path)
+            except Exception as exc:
+                errors.append(exc)
+
+        def _do_sync():
+            try:
+                barrier.wait(timeout=5)
+                for i in range(5):
+                    save_activities([
+                        ActivityIn(activity_id="conc_run", activity_date=d_conc, sport_type="Run", name="Sync Run", duration_min=50.0, distance_km=9.5, raw_tss=50.0 + i)
+                    ], db_path=db_path)
+            except Exception as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_do_feedback)
+        t2 = threading.Thread(target=_do_sync)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        assert not errors
+        conc_got = next(a for a in load_activities(db_path) if a.activity_id == "conc_run")
+        assert conc_got.rpe == 8.0 and "[knee]" in conc_got.name
+
+        # M-11: save_synced_races uses a single connection (verify BEGIN IMMEDIATE + goal retention)
+        r_date = date(2026, 10, 1)
+        conn_calls = []
+        orig_get_conn = db_mod.get_conn
+
+        def _spy_conn(p=None):
+            conn_calls.append(p)
+            return orig_get_conn(p)
+
+        db_mod.get_conn = _spy_conn
+        try:
+            db_mod.save_synced_races([RaceGoal(race_id="icu_race_s8", name="Initial", race_date=r_date, distance_km=42.2)], db_path=db_path)
+            assert len(conn_calls) == 1
+        finally:
+            db_mod.get_conn = orig_get_conn
+
+
+def test_s8_csv_parsing_race_distance_regex_and_empty_race_response():
+    from backend.intervals_client import IntervalsAPIError, guess_race_distance_km
+
+    # W-14 & W-15: 210.5 km ride stays 210.5 km; 6:30 parses start_hour=6; 5x1k sets is_interval_or_race=True;
+    # reused explicit ID on different dates keeps both rows namespaced as csv_*
+    csv_txt = (
+        "id,date,activity type,title,time,distance\n"
+        "csv_1,2026-06-01 6:30,Cycling,Long Gran Fondo,7:00:00,210.5\n"
+        "csv_1,2026-06-02 6:30,Running,5x1k Track Work,0:45:00,9.5\n"
+    )
+    parsed = parse_activities_csv(csv_txt)
+    assert len(parsed) == 2
+    assert parsed[0].distance_km == 210.5
+    assert parsed[0].start_hour == 6
+    assert parsed[1].start_hour == 6
+    assert parsed[1].is_interval_or_race is True
+    assert parsed[0].activity_id.startswith("csv_") and parsed[1].activity_id.startswith("csv_")
+    assert parsed[0].activity_id != parsed[1].activity_id
+
+    # W-15: missing duration uses > 500 meter heuristic
+    csv_nodur = "date,activity type,title,distance\n2026-06-03,Cycling,Ride 250,250\n2026-06-04,Running,Run 10k,10000\n"
+    p_nd = parse_activities_csv(csv_nodur)
+    assert p_nd[0].distance_km == 250.0
+    assert p_nd[1].distance_km == 10.0
+
+    # W-16: word-bounded race distance regexes; unknown -> None (never 10.0)
+    assert guess_race_distance_km("London Marathon 2021") == 42.2
+    assert guess_race_distance_km("Parkrun 5k #142") == 5.0
+    assert guess_race_distance_km("Trail 25k") == 25.0
+    assert guess_race_distance_km("City Half Marathon") == 21.1
+    assert guess_race_distance_km("42nd Annual Classic") is None
+    assert guess_race_distance_km("Autumn Mystery Race") is None
+
+    # W-17: empty/non-list race-events response raises IntervalsAPIError (no silent pruning)
+    client = IntervalsClient("0", "fake_key")
+    for bad_payload in ({}, None, "unexpected", {"error": "oops"}):
+        client._request = lambda m, p, body=None, _bp=bad_payload: _bp
+        try:
+            client.fetch_race_events(date(2026, 6, 1), date(2027, 6, 1))
+            assert False, f"Expected IntervalsAPIError for {bad_payload!r}"
+        except IntervalsAPIError:
+            pass
+
+    # M-22: fetch_multi_year returns partial results & records last_failed_chunks; push_schedule_horizon returns failed_days
+    calls = []
+    def _partial_req(method, path, body=None):
+        calls.append(path)
+        if "activities" in path:
+            return [{"id": "p1", "start_date_local": "2026-06-01T07:00:00", "type": "Run", "moving_time": 1800, "distance": 5000}]
+        raise IntervalsAPIError("Server 503", status_code=503)
+
+    client._request = _partial_req
+    p_acts, p_well = client.fetch_multi_year(date(2026, 6, 1), date(2026, 6, 5))
+    assert len(p_acts) == 1 and p_well == []
+    assert len(client.last_failed_chunks) == 1 and client.last_failed_chunks[0]["kind"] == "wellness"
+
+    def _partial_push(method, path, body=None):
+        if method == "GET":
+            return []
+        if body and "2026-06-02" in body.get("start_date_local", ""):
+            raise IntervalsAPIError("Temporary 502", status_code=502)
+        return {"id": 42}
+
+    client._request = _partial_push
+    push_res = client.push_schedule_horizon([
+        {"date": "2026-06-01", "workout_type": "EASY_AEROBIC", "title": "Easy", "intervals_icu_syntax": "- 30m Z2"},
+        {"date": "2026-06-02", "workout_type": "THRESHOLD", "title": "Tempo", "intervals_icu_syntax": "- 20m Z4"},
+    ])
+    assert push_res["created"] == 1
+    assert len(push_res["failed_days"]) == 1 and push_res["failed_days"][0]["date"] == "2026-06-02"
+
+
+def test_s8_t406_icu_race_rejects_non_goal_edits_with_409():
+    from fastapi.testclient import TestClient
+    import backend.database as db_mod
+    import backend.main as main_mod
+
+    with tempfile.TemporaryDirectory() as td:
+        db_path = os.path.join(td, "races.db")
+        orig_db = db_mod.DB_PATH
+        db_mod.DB_PATH = db_path
+        try:
+            init_db(db_path)
+            r_date = date(2027, 4, 18)
+            save_races([RaceGoal(
+                race_id="icu_race_999", name="Two Oceans", race_date=r_date,
+                distance_km=56.0, priority="A", elevation_gain_m=1200.0, elevation_loss_m=1200.0, terrain="ROAD",
+            )], db_path=db_path)
+
+            tc = TestClient(main_mod.app)
+            headers = {"Origin": "http://testserver"}
+            # Non-goal edit -> 409
+            r_bad = tc.put(
+                "/api/races/icu_race_999",
+                headers=headers,
+                json={"name": "Locally Renamed", "race_date": r_date.isoformat(), "distance_km": 56.0, "priority": "A", "elevation_gain_m": 1200.0, "elevation_loss_m": 1200.0, "terrain": "ROAD"},
+            )
+            assert r_bad.status_code == 409
+            assert "Intervals.icu" in r_bad.json()["detail"]
+
+            # Goal-only edit -> 200
+            r_ok = tc.put(
+                "/api/races/icu_race_999",
+                headers=headers,
+                json={
+                    "name": "Two Oceans", "race_date": r_date.isoformat(), "distance_km": 56.0,
+                    "priority": "A", "elevation_gain_m": 1200.0, "elevation_loss_m": 1200.0, "terrain": "ROAD",
+                    "target_peak_km": 95.0, "ambition": "TIME", "goal_time_min": 310.0, "is_qualifier": True,
+                },
+            )
+            assert r_ok.status_code == 200
+            assert r_ok.json()["race"]["target_peak_km"] == 95.0
+            assert r_ok.json()["race"]["ambition"] == "TIME"
+        finally:
+            db_mod.DB_PATH = orig_db

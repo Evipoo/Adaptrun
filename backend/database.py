@@ -1,4 +1,5 @@
 import json
+import logging
 import math
 import os
 import random
@@ -11,7 +12,10 @@ from typing import Dict, List, Optional, Tuple
 import re
 from .models import ActivityIn, WellnessDay, RaceGoal, PrescriptionRecord, VALID_RUN_SPORTS
 
+logger = logging.getLogger("adaptrun.database")
+
 DB_PATH = os.getenv("ADAPTRUN_DB_PATH", "adaptrun.db")
+SCHEMA_VERSION = 2
 
 
 def resolve_db_path(db_path: Optional[str] = None) -> str:
@@ -95,12 +99,6 @@ def init_db(db_path: Optional[str] = None) -> None:
                 activity_date TEXT
             )
         """)
-        # Safe additive migrations for existing DBs
-        pc_cols = {r[1] for r in cur.execute("PRAGMA table_info(pace_curves)").fetchall()}
-        if "activity_id" not in pc_cols:
-            cur.execute("ALTER TABLE pace_curves ADD COLUMN activity_id TEXT")
-        if "activity_date" not in pc_cols:
-            cur.execute("ALTER TABLE pace_curves ADD COLUMN activity_date TEXT")
         cur.execute("""
             CREATE TABLE IF NOT EXISTS hr_curves (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -118,7 +116,8 @@ def init_db(db_path: Optional[str] = None) -> None:
                 status TEXT NOT NULL,
                 sample_step_sec INTEGER NOT NULL DEFAULT 1,
                 payload TEXT NOT NULL,
-                fetched_date TEXT NOT NULL
+                fetched_date TEXT NOT NULL,
+                retry_count INTEGER NOT NULL DEFAULT 0
             )
         """)
         cur.execute("""
@@ -127,6 +126,35 @@ def init_db(db_path: Optional[str] = None) -> None:
                 payload TEXT NOT NULL
             )
         """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS daily_plans (
+                day TEXT PRIMARY KEY,
+                payload TEXT NOT NULL
+            )
+        """)
+
+        # Ordered PRAGMA user_version migrations (idempotent via PRAGMA table_info guards)
+        cur_ver = int(cur.execute("PRAGMA user_version").fetchone()[0] or 0)
+        if cur_ver < 1:
+            pc_cols = {r[1] for r in cur.execute("PRAGMA table_info(pace_curves)").fetchall()}
+            if "activity_id" not in pc_cols:
+                cur.execute("ALTER TABLE pace_curves ADD COLUMN activity_id TEXT")
+            if "activity_date" not in pc_cols:
+                cur.execute("ALTER TABLE pace_curves ADD COLUMN activity_date TEXT")
+            cur.execute("PRAGMA user_version = 1")
+            cur_ver = 1
+        if cur_ver < 2:
+            as_cols = {r[1] for r in cur.execute("PRAGMA table_info(activity_streams)").fetchall()}
+            if "retry_count" not in as_cols:
+                cur.execute("ALTER TABLE activity_streams ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
+            cur.execute("PRAGMA user_version = 2")
+
+        # Always ensure secondary indexes exist
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_activities_date ON activities(activity_date)")
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_activity_streams_status_date "
+            "ON activity_streams(status, activity_date)"
+        )
         conn.commit()
     except Exception:
         conn.rollback()
@@ -168,6 +196,8 @@ _PRESERVE_IF_OMITTED_FIELDS = _AMBIENT_FIELDS + ("pa_hr_decoupling",)
 # Activity stream cache horizon: 365d backfill window (SEASONAL_365D LT1 / 186-365d LT2 fallbacks) + 5d slack.
 STREAM_BACKFILL_WINDOW_DAYS = 365
 STREAM_RETENTION_DAYS = STREAM_BACKFILL_WINDOW_DAYS + 5
+STREAM_UNAVAILABLE_TTL_DAYS = 14
+STREAM_ERROR_MAX_RETRIES = 3
 
 def _merge_ambient(incoming: ActivityIn, existing: ActivityIn) -> ActivityIn:
     """Keeps stored ambient temp / dew point / local start hour and stream-computed Pa:Hr Decoupling when the
@@ -184,6 +214,12 @@ def _is_fuzzy_duplicate(a: ActivityIn, b: ActivityIn) -> bool:
     if a.activity_date != b.activity_date or a.sport_type != b.sport_type:
         return False
     if a.duration_min <= 0 or b.duration_min <= 0:
+        return False
+    if (
+        a.start_hour is not None
+        and b.start_hour is not None
+        and abs(int(a.start_hour) - int(b.start_hour)) >= 2
+    ):
         return False
     dur_tol = max(1.5, 0.05 * max(a.duration_min, b.duration_min))
     if abs(a.duration_min - b.duration_min) > dur_tol:
@@ -203,25 +239,37 @@ def _upsert_activities_cur(cur: sqlite3.Cursor, activities: List[ActivityIn], ov
         is_incoming_csv = to_save.activity_id.startswith("csv_")
         is_incoming_stub = to_save.activity_id.startswith("rpe_")
 
-        # Fetch all existing rows on the same date for exact ID, stub merge, and fuzzy cross-source dedup
+        # 1. Exact ID lookup across all dates BEFORE same-day scan so upstream date shifts preserve
+        # local feedback (RPE, injury_flag, [niggle]) and stored ambient weather / Pa:Hr decoupling.
+        exact_match = None
+        exact_row = cur.execute(
+            "SELECT payload FROM activities WHERE activity_id = ?", (to_save.activity_id,)
+        ).fetchone()
+        if exact_row is not None:
+            try:
+                exact_match = ActivityIn.model_validate_json(exact_row["payload"])
+            except Exception as exc:
+                logger.warning("Skipping malformed stored activity %s during upsert: %s", to_save.activity_id, exc)
+
+        # Fetch existing rows on the incoming date for stub merge and fuzzy cross-source dedup
         same_day_rows = cur.execute(
             "SELECT activity_id, payload FROM activities WHERE activity_date = ?", (day_iso,)
         ).fetchall()
         existing_same_day: List[ActivityIn] = []
-        exact_match = None
         stub_match = None
         for r in same_day_rows:
+            if r["activity_id"] == to_save.activity_id:
+                continue
             try:
                 ex = ActivityIn.model_validate_json(r["payload"])
-            except Exception:
+            except Exception as exc:
+                logger.warning("Skipping malformed same-day activity %s during upsert: %s", r["activity_id"], exc)
                 continue
             existing_same_day.append(ex)
-            if ex.activity_id == to_save.activity_id:
-                exact_match = ex
             if ex.activity_id == f"rpe_{day_iso}":
                 stub_match = ex
 
-        # 1. Exact ID match: preserve local feedback if overwrite_feedback=False
+        # 1a. Exact ID match: preserve local feedback if overwrite_feedback=False
         if exact_match is not None and not overwrite_feedback:
             to_save = _merge_feedback(to_save, exact_match)
         # 1b. Exact ID match: never erase stored ambient weather / start hour with an omitted incoming value
@@ -231,7 +279,20 @@ def _upsert_activities_cur(cur: sqlite3.Cursor, activities: List[ActivityIn], ov
         # 2. Cross-source fuzzy deduplication (only for non-stub real activities)
         skip_insert = False
         if not is_incoming_stub and to_save.duration_min > 0:
-            for ex in existing_same_day:
+            def _closeness(ex_act: ActivityIn) -> tuple:
+                hr_diff = (
+                    abs(int(to_save.start_hour) - int(ex_act.start_hour))
+                    if (to_save.start_hour is not None and ex_act.start_hour is not None)
+                    else 99
+                )
+                return (
+                    hr_diff,
+                    abs(to_save.duration_min - ex_act.duration_min),
+                    abs(to_save.distance_km - ex_act.distance_km),
+                    ex_act.activity_id,
+                )
+
+            for ex in sorted(existing_same_day, key=_closeness):
                 if ex.activity_id == to_save.activity_id or ex.activity_id.startswith("rpe_"):
                     continue
                 if _is_fuzzy_duplicate(to_save, ex):
@@ -241,19 +302,22 @@ def _upsert_activities_cur(cur: sqlite3.Cursor, activities: List[ActivityIn], ov
                         skip_insert = True
                         break
                     if not is_incoming_csv and ex_is_csv:
-                        # Incoming Intervals.icu native row supersedes csv_* row; merge local feedback & delete csv_*
+                        # Incoming Intervals.icu native row supersedes the single closest csv_* row;
+                        # merge local feedback & delete csv_*
                         if not overwrite_feedback:
                             to_save = _merge_feedback(to_save, ex)
                         to_save = _merge_ambient(to_save, ex)
                         cur.execute("DELETE FROM activities WHERE activity_id = ?", (ex.activity_id,))
+                        break
                     elif is_incoming_csv and ex_is_csv:
                         # Preserve distinct same-day doubles imported in the same batch (whether already processed or still pending in incoming_ids)
                         if ex.activity_id in batch_saved_ids or ex.activity_id in incoming_ids:
                             continue
-                        # Both csv_* (e.g. legacy hash before rename): merge feedback & replace old csv_* row
+                        # Both csv_* (e.g. legacy hash before rename): merge feedback & replace closest old csv_* row
                         if not overwrite_feedback:
                             to_save = _merge_feedback(to_save, ex)
                         cur.execute("DELETE FROM activities WHERE activity_id = ?", (ex.activity_id,))
+                        break
 
         if skip_insert:
             continue
@@ -288,6 +352,7 @@ def save_activities(activities: List[ActivityIn], db_path: Optional[str] = None,
     db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
+        conn.execute("BEGIN IMMEDIATE")
         cur = conn.cursor()
         saved_count = _upsert_activities_cur(cur, activities, overwrite_feedback=overwrite_feedback)
         conn.commit()
@@ -299,14 +364,36 @@ def save_activities(activities: List[ActivityIn], db_path: Optional[str] = None,
     _bump_db_version()
     return saved_count
 
+def _parse_activity_rows(rows) -> List[ActivityIn]:
+    out: List[ActivityIn] = []
+    for r in rows:
+        try:
+            out.append(ActivityIn.model_validate_json(r["payload"]))
+        except Exception as exc:
+            rid = r["activity_id"] if "activity_id" in r.keys() else "?"
+            logger.warning("Skipping malformed activity row %s: %s", rid, exc)
+    return out
+
 def load_activities(db_path: Optional[str] = None) -> List[ActivityIn]:
     db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
-        rows = conn.execute("SELECT payload FROM activities ORDER BY activity_date ASC").fetchall()
+        rows = conn.execute("SELECT activity_id, payload FROM activities ORDER BY activity_date ASC").fetchall()
     finally:
         conn.close()
-    return [ActivityIn.model_validate_json(r["payload"]) for r in rows]
+    return _parse_activity_rows(rows)
+
+def load_activities_since(oldest: date, db_path: Optional[str] = None) -> List[ActivityIn]:
+    db_path = resolve_db_path(db_path)
+    conn = get_conn(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT activity_id, payload FROM activities WHERE activity_date >= ? ORDER BY activity_date ASC",
+            (oldest.isoformat(),),
+        ).fetchall()
+    finally:
+        conn.close()
+    return _parse_activity_rows(rows)
 
 def _upsert_wellness_cur(cur: sqlite3.Cursor, days: List[WellnessDay], overwrite_tags: bool = False) -> int:
     for w in days:
@@ -348,6 +435,7 @@ def save_wellness(days: List[WellnessDay], db_path: Optional[str] = None, overwr
     db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
+        conn.execute("BEGIN IMMEDIATE")
         cur = conn.cursor()
         n = _upsert_wellness_cur(cur, days, overwrite_tags=overwrite_tags)
         conn.commit()
@@ -388,19 +476,42 @@ def set_state_tag_atomic(target_day: date, state_tag: str, notes: str = "", db_p
     _bump_db_version()
     return w
 
+def _parse_wellness_rows(rows) -> List[WellnessDay]:
+    out: List[WellnessDay] = []
+    for r in rows:
+        try:
+            out.append(WellnessDay.model_validate_json(r["payload"]))
+        except Exception as exc:
+            rid = r["day"] if "day" in r.keys() else "?"
+            logger.warning("Skipping malformed wellness row %s: %s", rid, exc)
+    return out
+
 def load_wellness(db_path: Optional[str] = None) -> List[WellnessDay]:
     db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
-        rows = conn.execute("SELECT payload FROM wellness ORDER BY day ASC").fetchall()
+        rows = conn.execute("SELECT day, payload FROM wellness ORDER BY day ASC").fetchall()
     finally:
         conn.close()
-    return [WellnessDay.model_validate_json(r["payload"]) for r in rows]
+    return _parse_wellness_rows(rows)
+
+def load_wellness_since(oldest: date, db_path: Optional[str] = None) -> List[WellnessDay]:
+    db_path = resolve_db_path(db_path)
+    conn = get_conn(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT day, payload FROM wellness WHERE day >= ? ORDER BY day ASC",
+            (oldest.isoformat(),),
+        ).fetchall()
+    finally:
+        conn.close()
+    return _parse_wellness_rows(rows)
 
 def save_races(races: List[RaceGoal], db_path: Optional[str] = None) -> None:
     db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
+        conn.execute("BEGIN IMMEDIATE")
         cur = conn.cursor()
         for r in races:
             cur.execute(
@@ -416,25 +527,53 @@ def save_races(races: List[RaceGoal], db_path: Optional[str] = None) -> None:
     _bump_db_version()
 
 def save_synced_races(races: List[RaceGoal], db_path: Optional[str] = None) -> None:
-    """Saves races from Intervals.icu, keeping the training goals the athlete set for them in AdaptRun."""
-    kept = {r.race_id: r for r in load_races(db_path)}
+    """Saves races from Intervals.icu on one BEGIN IMMEDIATE connection, keeping athlete-set training goals."""
+    db_path = resolve_db_path(db_path)
     goals = ("target_peak_km", "ambition", "goal_time_min", "is_qualifier")
-    save_races([
-        r.model_copy(update={g: getattr(kept[r.race_id], g) for g in goals}) if r.race_id in kept else r
-        for r in races
-    ], db_path)
-
-
-_DAILY_PLANS_TABLE = "CREATE TABLE IF NOT EXISTS daily_plans (day TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+    conn = get_conn(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.cursor()
+        rows = cur.execute("SELECT race_id, payload FROM races").fetchall()
+        kept: Dict[str, RaceGoal] = {}
+        for row in rows:
+            try:
+                rg = RaceGoal.model_validate_json(row["payload"])
+                kept[rg.race_id] = rg
+            except Exception as exc:
+                logger.warning("Skipping malformed race row %s during synced save: %s", row["race_id"], exc)
+        for r in races:
+            merged = (
+                r.model_copy(update={g: getattr(kept[r.race_id], g) for g in goals})
+                if r.race_id in kept
+                else r
+            )
+            cur.execute(
+                "INSERT OR REPLACE INTO races (race_id, payload) VALUES (?, ?)",
+                (merged.race_id, merged.model_dump_json()),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    _bump_db_version()
 
 
 def save_daily_plan(day: date, payload: dict, db_path: Optional[str] = None) -> None:
     """Stores one day's plan. Engine state is computed from training data alone, so its cache stays valid."""
     conn = get_conn(resolve_db_path(db_path))
     try:
-        conn.execute(_DAILY_PLANS_TABLE)
-        conn.execute("INSERT OR REPLACE INTO daily_plans (day, payload) VALUES (?, ?)", (day.isoformat(), json.dumps(payload)))
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT OR REPLACE INTO daily_plans (day, payload) VALUES (?, ?)",
+            (day.isoformat(), json.dumps(payload)),
+        )
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -443,11 +582,19 @@ def load_daily_plans(since: date, db_path: Optional[str] = None) -> List[dict]:
     """Stored daily plans from `since`, oldest first."""
     conn = get_conn(resolve_db_path(db_path))
     try:
-        conn.execute(_DAILY_PLANS_TABLE)
-        rows = conn.execute("SELECT payload FROM daily_plans WHERE day >= ? ORDER BY day", (since.isoformat(),)).fetchall()
+        rows = conn.execute(
+            "SELECT day, payload FROM daily_plans WHERE day >= ? ORDER BY day",
+            (since.isoformat(),),
+        ).fetchall()
     finally:
         conn.close()
-    return [json.loads(r["payload"]) for r in rows]
+    out: List[dict] = []
+    for r in rows:
+        try:
+            out.append(json.loads(r["payload"]))
+        except Exception as exc:
+            logger.warning("Skipping malformed daily_plan row %s: %s", r["day"], exc)
+    return out
 
 
 def prune_missing_icu_races(oldest_date: date, newest_date: date, kept_race_ids: set, db_path: Optional[str] = None) -> int:
@@ -456,6 +603,7 @@ def prune_missing_icu_races(oldest_date: date, newest_date: date, kept_race_ids:
     conn = get_conn(db_path)
     deleted = 0
     try:
+        conn.execute("BEGIN IMMEDIATE")
         rows = conn.execute("SELECT race_id, payload FROM races WHERE race_id LIKE 'icu_race_%'").fetchall()
         for r in rows:
             rid = str(r["race_id"])
@@ -463,17 +611,14 @@ def prune_missing_icu_races(oldest_date: date, newest_date: date, kept_race_ids:
                 continue
             try:
                 rg = RaceGoal.model_validate_json(r["payload"])
-            except Exception:
+            except Exception as exc:
+                logger.warning("Skipping malformed race row %s during prune: %s", rid, exc)
                 continue
             if oldest_date <= rg.race_date <= newest_date:
                 conn.execute("DELETE FROM races WHERE race_id = ?", (rid,))
-                try:
-                    conn.execute("DELETE FROM race_courses WHERE race_id = ?", (rid,))
-                except sqlite3.OperationalError:
-                    pass
+                conn.execute("DELETE FROM race_courses WHERE race_id = ?", (rid,))
                 deleted += 1
-        if deleted > 0:
-            conn.commit()
+        conn.commit()
     except Exception:
         conn.rollback()
         raise
@@ -487,10 +632,15 @@ def load_races(db_path: Optional[str] = None) -> List[RaceGoal]:
     db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
-        rows = conn.execute("SELECT payload FROM races").fetchall()
+        rows = conn.execute("SELECT race_id, payload FROM races").fetchall()
     finally:
         conn.close()
-    races = [RaceGoal.model_validate_json(r["payload"]) for r in rows]
+    races: List[RaceGoal] = []
+    for r in rows:
+        try:
+            races.append(RaceGoal.model_validate_json(r["payload"]))
+        except Exception as exc:
+            logger.warning("Skipping malformed race row %s: %s", r["race_id"], exc)
     races.sort(key=lambda r: r.race_date)
     return races
 
@@ -503,17 +653,19 @@ def get_race(race_id: str, db_path: Optional[str] = None) -> Optional[RaceGoal]:
         conn.close()
     if row is None:
         return None
-    return RaceGoal.model_validate_json(row["payload"])
+    try:
+        return RaceGoal.model_validate_json(row["payload"])
+    except Exception as exc:
+        logger.warning("Skipping malformed race row %s: %s", race_id, exc)
+        return None
 
 def delete_race(race_id: str, db_path: Optional[str] = None) -> None:
     db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute("DELETE FROM races WHERE race_id = ?", (race_id,))
-        try:
-            conn.execute("DELETE FROM race_courses WHERE race_id = ?", (race_id,))
-        except sqlite3.OperationalError:
-            pass
+        conn.execute("DELETE FROM race_courses WHERE race_id = ?", (race_id,))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -527,9 +679,7 @@ def save_race_course(race_id: str, course_payload: dict, db_path: Optional[str] 
     db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS race_courses (race_id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
-        )
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             "INSERT OR REPLACE INTO race_courses (race_id, payload) VALUES (?, ?)",
             (str(race_id), json.dumps(course_payload)),
@@ -564,10 +714,9 @@ def delete_race_course(race_id: str, db_path: Optional[str] = None) -> None:
     db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute("DELETE FROM race_courses WHERE race_id = ?", (str(race_id),))
         conn.commit()
-    except sqlite3.OperationalError:
-        pass
     except Exception:
         conn.rollback()
         raise
@@ -682,6 +831,7 @@ def save_prescriptions(prescriptions: List[PrescriptionRecord], db_path: Optiona
     db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
+        conn.execute("BEGIN IMMEDIATE")
         cur = conn.cursor()
         for p in prescriptions:
             cur.execute(
@@ -701,10 +851,16 @@ def load_prescriptions(db_path: Optional[str] = None) -> List[PrescriptionRecord
     db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
-        rows = conn.execute("SELECT payload FROM prescriptions ORDER BY day ASC").fetchall()
+        rows = conn.execute("SELECT day, payload FROM prescriptions ORDER BY day ASC").fetchall()
     finally:
         conn.close()
-    return [PrescriptionRecord.model_validate_json(r["payload"]) for r in rows]
+    out: List[PrescriptionRecord] = []
+    for r in rows:
+        try:
+            out.append(PrescriptionRecord.model_validate_json(r["payload"]))
+        except Exception as exc:
+            logger.warning("Skipping malformed prescription row %s: %s", r["day"], exc)
+    return out
 
 
 
@@ -714,12 +870,8 @@ def save_pace_curve_points(points: List[dict], db_path: Optional[str] = None) ->
     conn = get_conn(db_path)
     saved = 0
     try:
+        conn.execute("BEGIN IMMEDIATE")
         cur = conn.cursor()
-        pc_cols = {r[1] for r in cur.execute("PRAGMA table_info(pace_curves)").fetchall()}
-        if "activity_id" not in pc_cols:
-            cur.execute("ALTER TABLE pace_curves ADD COLUMN activity_id TEXT")
-        if "activity_date" not in pc_cols:
-            cur.execute("ALTER TABLE pace_curves ADD COLUMN activity_date TEXT")
         cur.execute("DELETE FROM pace_curves")
         for pt in points:
             try:
@@ -753,16 +905,9 @@ def load_pace_curve_points(db_path: Optional[str] = None) -> List[dict]:
     db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
-        try:
-            rows = conn.execute(
-                "SELECT window_days, duration_sec, distance_m, fetched_date, activity_id, activity_date FROM pace_curves ORDER BY window_days ASC, duration_sec ASC"
-            ).fetchall()
-            has_meta = True
-        except sqlite3.OperationalError:
-            rows = conn.execute(
-                "SELECT window_days, duration_sec, distance_m, fetched_date FROM pace_curves ORDER BY window_days ASC, duration_sec ASC"
-            ).fetchall()
-            has_meta = False
+        rows = conn.execute(
+            "SELECT window_days, duration_sec, distance_m, fetched_date, activity_id, activity_date FROM pace_curves ORDER BY window_days ASC, duration_sec ASC"
+        ).fetchall()
     except sqlite3.OperationalError:
         return []
     finally:
@@ -773,8 +918,8 @@ def load_pace_curve_points(db_path: Optional[str] = None) -> List[dict]:
             "duration_sec": float(r["duration_sec"]),
             "distance_m": float(r["distance_m"]),
             "fetched_date": str(r["fetched_date"]),
-            "activity_id": str(r["activity_id"]) if (has_meta and r["activity_id"] is not None) else None,
-            "activity_date": str(r["activity_date"])[:10] if (has_meta and r["activity_date"] is not None) else None,
+            "activity_id": str(r["activity_id"]) if r["activity_id"] is not None else None,
+            "activity_date": str(r["activity_date"])[:10] if r["activity_date"] is not None else None,
         }
         for r in rows
     ]
@@ -786,17 +931,8 @@ def save_hr_curve_points(points: List[dict], db_path: Optional[str] = None) -> i
     conn = get_conn(db_path)
     saved = 0
     try:
+        conn.execute("BEGIN IMMEDIATE")
         cur = conn.cursor()
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS hr_curves (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                window_days INTEGER NOT NULL,
-                duration_sec REAL NOT NULL,
-                bpm REAL NOT NULL,
-                activity_id TEXT,
-                fetched_date TEXT NOT NULL
-            )
-        """)
         cur.execute("DELETE FROM hr_curves")
         for pt in points:
             try:
@@ -849,7 +985,7 @@ def load_hr_curve_points(db_path: Optional[str] = None) -> List[dict]:
 
 def save_activity_streams(streams: List[dict], db_path: Optional[str] = None) -> int:
     """
-    Upserts cached per-activity telemetry streams (or UNAVAILABLE negative markers) in SQLite.
+    Upserts cached per-activity telemetry streams (or UNAVAILABLE / ERROR markers) in SQLite.
     Items carrying a numeric `pa_hr_decoupling` (stream-computed) also fill the stored activity row's missing
     `pa_hr_decoupling` in the same transaction; existing upstream values are never overwritten.
     """
@@ -859,26 +995,18 @@ def save_activity_streams(streams: List[dict], db_path: Optional[str] = None) ->
     conn = get_conn(db_path)
     saved = 0
     try:
+        conn.execute("BEGIN IMMEDIATE")
         cur = conn.cursor()
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS activity_streams (
-                activity_id TEXT PRIMARY KEY,
-                activity_date TEXT NOT NULL,
-                status TEXT NOT NULL,
-                sample_step_sec INTEGER NOT NULL DEFAULT 1,
-                payload TEXT NOT NULL,
-                fetched_date TEXT NOT NULL
-            )
-        """)
         for item in streams:
             act_id = str(item.get("activity_id") or "").strip()
             act_date = str(item.get("activity_date") or "")[:10]
             status = str(item.get("status") or "OK").strip().upper()
-            if status not in ("OK", "UNAVAILABLE"):
+            if status not in ("OK", "UNAVAILABLE", "ERROR"):
                 status = "OK"
             if not act_id or len(act_date) != 10:
                 continue
             step_sec = max(1, int(item.get("sample_step_sec") or 1))
+            retry_count = max(0, int(item.get("retry_count") or 0))
             raw_payload = item.get("payload")
             if isinstance(raw_payload, str):
                 payload_json = raw_payload
@@ -886,9 +1014,10 @@ def save_activity_streams(streams: List[dict], db_path: Optional[str] = None) ->
                 payload_json = json.dumps(raw_payload if raw_payload is not None else {}, separators=(",", ":"))
             f_date = str(item.get("fetched_date") or date.today().isoformat())[:10]
             cur.execute(
-                "INSERT OR REPLACE INTO activity_streams (activity_id, activity_date, status, sample_step_sec, payload, fetched_date) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (act_id, act_date, status, step_sec, payload_json, f_date),
+                "INSERT OR REPLACE INTO activity_streams "
+                "(activity_id, activity_date, status, sample_step_sec, payload, fetched_date, retry_count) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (act_id, act_date, status, step_sec, payload_json, f_date, retry_count),
             )
             if status == "OK" and item.get("pa_hr_decoupling") is not None:
                 _fill_missing_pahr_cur(cur, act_id, float(item["pa_hr_decoupling"]))
@@ -948,20 +1077,61 @@ def load_activity_streams(cutoff_date: Optional[date] = None, db_path: Optional[
     return out
 
 
-def load_cached_stream_ids(db_path: Optional[str] = None, include_unavailable: bool = True) -> set:
-    """Returns activity IDs already cached (optionally filtering out UNAVAILABLE negative markers)."""
+def load_cached_stream_ids(
+    db_path: Optional[str] = None,
+    include_unavailable: bool = True,
+    today_ref: Optional[date] = None,
+    unavailable_ttl_days: int = STREAM_UNAVAILABLE_TTL_DAYS,
+    error_max_retries: int = STREAM_ERROR_MAX_RETRIES,
+) -> set:
+    """Returns activity IDs already cached.
+
+    When `include_unavailable=True`:
+    - `OK` rows are always included.
+    - `UNAVAILABLE` markers expire after `unavailable_ttl_days` when `today_ref` is supplied.
+    - `ERROR` markers (5xx failures) are included only once `retry_count >= error_max_retries`.
+    """
     db_path = resolve_db_path(db_path)
     conn = get_conn(db_path)
     try:
-        if include_unavailable:
-            rows = conn.execute("SELECT activity_id FROM activity_streams").fetchall()
-        else:
+        if not include_unavailable:
             rows = conn.execute("SELECT activity_id FROM activity_streams WHERE status = 'OK'").fetchall()
+        elif today_ref is not None:
+            ttl_cutoff = (today_ref - timedelta(days=max(1, int(unavailable_ttl_days)))).isoformat()
+            rows = conn.execute(
+                "SELECT activity_id FROM activity_streams "
+                "WHERE status = 'OK' "
+                "   OR (status = 'UNAVAILABLE' AND fetched_date > ?) "
+                "   OR (status = 'ERROR' AND COALESCE(retry_count, 0) >= ?)",
+                (ttl_cutoff, max(1, int(error_max_retries))),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT activity_id FROM activity_streams "
+                "WHERE status IN ('OK', 'UNAVAILABLE') "
+                "   OR (status = 'ERROR' AND COALESCE(retry_count, 0) >= ?)",
+                (max(1, int(error_max_retries)),),
+            ).fetchall()
     except sqlite3.OperationalError:
         return set()
     finally:
         conn.close()
     return {str(r["activity_id"]) for r in rows if r["activity_id"]}
+
+
+def load_stream_retry_counts(db_path: Optional[str] = None) -> Dict[str, int]:
+    """Returns `{activity_id: retry_count}` for cached `status='ERROR'` stream rows."""
+    db_path = resolve_db_path(db_path)
+    conn = get_conn(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT activity_id, COALESCE(retry_count, 0) AS rc FROM activity_streams WHERE status = 'ERROR'"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    finally:
+        conn.close()
+    return {str(r["activity_id"]): int(r["rc"]) for r in rows if r["activity_id"]}
 
 
 def prune_old_activity_streams(keep_days: int = STREAM_RETENTION_DAYS, db_path: Optional[str] = None, today_ref: Optional[date] = None) -> int:
@@ -972,10 +1142,10 @@ def prune_old_activity_streams(keep_days: int = STREAM_RETENTION_DAYS, db_path: 
     conn = get_conn(db_path)
     deleted = 0
     try:
+        conn.execute("BEGIN IMMEDIATE")
         cur = conn.execute("DELETE FROM activity_streams WHERE activity_date < ?", (cutoff,))
         deleted = int(cur.rowcount or 0)
-        if deleted > 0:
-            conn.commit()
+        conn.commit()
     except sqlite3.OperationalError:
         return 0
     except Exception:
@@ -1240,11 +1410,9 @@ def replace_all_training_data(
         cur.execute("DELETE FROM activities")
         cur.execute("DELETE FROM wellness")
         cur.execute("DELETE FROM pace_curves")
-        for opt_tbl in ("hr_curves", "activity_streams", "daily_plans"):
-            try:
-                cur.execute(f"DELETE FROM {opt_tbl}")
-            except sqlite3.OperationalError:
-                pass
+        cur.execute("DELETE FROM hr_curves")
+        cur.execute("DELETE FROM activity_streams")
+        cur.execute("DELETE FROM daily_plans")
         if clear_seed_races:
             cur.execute("DELETE FROM races WHERE race_id IN ('r1', 'r2', 'r3')")
             cur.execute("DELETE FROM prescriptions")
