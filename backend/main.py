@@ -2355,13 +2355,21 @@ def cancel_or_dismiss_calibration_test(dismiss_type: Optional[str] = None):
         save_settings(cfg.export_persisted())
     return {"status": "UPDATED"}
 
+class _RevalidatingStaticFiles(StaticFiles):
+    async def get_response(self, path, scope):
+        resp = await super().get_response(path, scope)
+        if not path.startswith("vendor/"):
+            resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
 FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend")
 if os.path.isdir(FRONTEND_DIR):
-    app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
+    app.mount("/static", _RevalidatingStaticFiles(directory=FRONTEND_DIR), name="static")
 
     @app.get("/")
     def serve_index():
-        return FileResponse(os.path.join(FRONTEND_DIR, "index.html"))
+        return FileResponse(os.path.join(FRONTEND_DIR, "index.html"), headers={"Cache-Control": "no-cache"})
 
     @app.get("/manifest.json")
     def serve_manifest():
@@ -2369,4 +2377,8 @@ if os.path.isdir(FRONTEND_DIR):
 
     @app.get("/sw.js")
     def serve_sw():
-        return FileResponse(os.path.join(FRONTEND_DIR, "sw.js"), media_type="application/javascript")
+        return FileResponse(
+            os.path.join(FRONTEND_DIR, "sw.js"),
+            media_type="application/javascript",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )

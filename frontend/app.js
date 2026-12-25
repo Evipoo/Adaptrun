@@ -55,7 +55,7 @@ import {
 
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
+    navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" }).catch(() => {});
   });
 }
 
@@ -144,8 +144,13 @@ async function refreshDashboard() {
   }
   if (reqId !== dashReqSeq) return;
 
-  renderDailyPlan(data.daily_plan);
-  const l = data.latest;
+  try {
+    try {
+      renderDailyPlan(data.daily_plan);
+    } catch (err) {
+      console.error("Failed to render daily plan preferences:", err);
+    }
+    const l = data.latest;
   state.latestActual = l;
   state.lastPeriodization = data.periodization;
   state.lastDashboardData = data;
@@ -359,6 +364,11 @@ async function refreshDashboard() {
       <tr><th>Date</th><th>Sport</th><th>Activity</th><th>Raw &rarr; Sanitized TSS</th><th>Mech</th><th>Notes</th></tr>
       ${data.sanitizer_audit.map(a => `<tr><td class="mono">${escHtml(a.activity_date)}</td><td>${escHtml(a.sport_type)}</td><td>${escHtml(a.name)}</td><td class="mono">${a.raw_tss ?? "-"} &rarr; <strong>${a.sanitized_tss}</strong></td><td class="mono">${a.mechanical_load}</td><td class="kpi-sub">${escHtml((a.sanitizer_notes || []).join(" "))}</td></tr>`).join("")}
     ` : `<tr><td colspan="6"><div class="empty-state"><strong>No sanitizer flags</strong></div></td></tr>`;
+  }
+  } catch (err) {
+    console.error("Dashboard render failed:", err);
+    const heroEl = document.getElementById("heroTodayCard");
+    if (heroEl) heroEl.innerHTML = `<div class="sw-hero-left"><div class="empty-state"><strong>Unable to render Today&apos;s Plan</strong>${escHtml(err.message)}. Try a hard refresh (Ctrl+Shift+R) to clear cached assets.</div></div>`;
   }
 }
 

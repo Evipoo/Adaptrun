@@ -1,4 +1,4 @@
-const CACHE_NAME = "adaptrun-v5.13.0-swiss-broadsheet";
+const CACHE_NAME = "adaptrun-v5.13.0-swiss-broadsheet-r2";
 const STATIC_ASSETS = [
   "/",
   "/static/styles.css",
@@ -29,7 +29,11 @@ const STATIC_ASSETS = [
 ];
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS)).catch(() => {}));
+  event.waitUntil(
+    caches.open(CACHE_NAME)
+      .then((cache) => Promise.all(STATIC_ASSETS.map((u) => cache.add(new Request(u, { cache: "no-cache" })))))
+      .catch(() => {})
+  );
   self.skipWaiting();
 });
 
@@ -46,8 +50,11 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(fetch(event.request));
     return;
   }
+  const req = (event.request.method === "GET" && url.origin === self.location.origin)
+    ? new Request(event.request, { cache: "no-cache" })
+    : event.request;
   event.respondWith(
-    fetch(event.request)
+    fetch(req)
       .then((resp) => {
         if (resp && resp.status === 200 && event.request.method === "GET") {
           const clone = resp.clone();

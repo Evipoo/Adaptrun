@@ -378,3 +378,19 @@ def test_s10_cache_isolation_plan_writes_uploads_and_future_dates():
             with M.CFG_LOCK:
                 M.cfg.mobility_prefs = orig_prefs
             ES.invalidate_state_cache()
+
+
+def test_static_assets_and_sw_send_no_cache_revalidation_headers():
+    from pathlib import Path
+    from fastapi.testclient import TestClient
+    import backend.main as M
+
+    client = TestClient(M.app)
+    for url in ("/", "/sw.js", "/static/styles.css", "/static/js/daily_plan.js"):
+        r = client.get(url)
+        assert r.status_code == 200, url
+        assert "no-cache" in (r.headers.get("cache-control") or "").lower(), (url, r.headers.get("cache-control"))
+
+    sw_src = (Path(__file__).resolve().parent.parent / "frontend" / "sw.js").read_text(encoding="utf-8")
+    assert "adaptrun-v5.13.0-swiss-broadsheet-r2" in sw_src
+    assert 'cache: "no-cache"' in sw_src
