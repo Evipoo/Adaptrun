@@ -78,3 +78,37 @@ def test_hard_sessions_wait_fourteen_days(day_n, held):
     assert bool(reason) is held
     if held:
         assert adapted["adapted_type"] == "EASY_AEROBIC"
+
+
+def test_midweek_marathon_day3_is_easy_post_race_recovery_in_plan_and_adaptation():
+    from backend.daily_plan import _step, _Athlete, _daily_managed_schedule
+    from backend.allowance import Comeback, DayFacts, start
+    from tests.daily_plan_helpers import MONDAY, ZONES, bundle, history, run
+
+    wed = MONDAY + timedelta(days=2)
+    sat = wed + timedelta(days=3)
+    m_race = RaceGoal(race_id="m_mid", name="Midweek Marathon", race_date=wed, distance_km=42.2, priority="A")
+    acts = history(wed, weekly_km=60.0, days=84) + [run(wed, 42.2, hard=True)]
+    b = bundle(sat, acts, [m_race], EngineConfig(auto_schedule_assessments=False))
+    assert b["daily_plan"]["days"][0]["kind"] == "EASY"
+    assert b["daily_plan"]["days"][0]["code"] == "RACE_RECOVERY"
+    assert b["adaptation"]["adapted_type"] == "EASY_AEROBIC"
+    assert b["adaptation"]["status"] == "POST_RACE_RECOVERY"
+    # Day +1/+2 mandatory rest keeps RACE_RECOVERY (not REST_SAFETY).
+    b_d1 = bundle(wed + timedelta(days=1), acts, [m_race], EngineConfig(auto_schedule_assessments=False))
+    assert b_d1["daily_plan"]["days"][0]["kind"] == "REST"
+    assert b_d1["daily_plan"]["days"][0]["code"] == "RACE_RECOVERY"
+
+    # W-01: 10-day ILLNESS ending on the final post-race day retains Comeback(0.60, 21, easy_only=7).
+    post_race_end = wed + timedelta(days=18)
+    managed = set(_daily_managed_schedule([m_race], ()))
+    assert post_race_end in managed and post_race_end + timedelta(days=1) not in managed
+    ath = _Athlete(start(50.0, "NORMAL", 20.0))
+    for i in range(9, -1, -1):
+        d = post_race_end - timedelta(days=i)
+        _step(ath, [m_race], managed, d, 0.0, 0.0, 0.0, DayFacts(medical=True, race_managed=True), 60.0, 0.0)
+    assert ath.allowance.days_off == 10
+    assert ath.allowance.comeback is None
+    from backend.allowance import resume
+    resumed = resume(ath.allowance)
+    assert resumed.comeback == Comeback(0.60, 21, easy_only_days=7)

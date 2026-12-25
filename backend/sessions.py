@@ -12,9 +12,11 @@ from datetime import date, timedelta
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .config import EngineConfig, resolve_day_constraint
+from .daily_plan import HARD_PACE_MULT, MIN_HARD_MIN, MIN_RUN_KM, MIN_SINGLE_RUN_CAP_KM
+from .long_run import STEP_MULT
 from .models import RaceGoal
 from .planner import build_structured_workout, evaluate_daily_adaptation, normalize_phase, parse_workout_steps
-from .selector import effective_single_session_cap_km
+from .post_race import LONG_RACE_KM as POST_RACE_LONG_KM, LongRace, gate_days, hard_sessions_held
 from .weather import compute_heat_adjustment
 
 EASY, LONG, REST, RACE = "EASY_AEROBIC", "LONG_RUN", "REST", "RACE_EXECUTION"
@@ -22,7 +24,6 @@ HARD_TYPES = ("THRESHOLD", "TEMPO_Z3", "HILL_REPS", "VO2MAX", "SUSTAINED_CLIMB",
 TEST_TYPES = ("ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS", "CALIBRATION_LTHR_30M")
 INTERVAL_TYPES = ("THRESHOLD", "HILL_REPS", "VO2MAX", "EASY_STRIDES", *TEST_TYPES)  # half the heat penalty: rests cool you
 CALIBRATION_WORKOUTS = {"LTHR_30M": ("CALIBRATION_LTHR_30M", 55, 40), "AET_DRIFT_60M": ("CALIBRATION_AET_60M", 80, 60)}
-MIN_HARD_MIN = 25          # below this a hard session has no room for its main set
 MIN_TEST_MIN = 37
 STRIDES_EVERY_DAYS = 6
 STRIDES_MIN = 25
@@ -104,7 +105,8 @@ def choose_hard_session(ctx: SessionContext, day: date, minutes: int, recency: D
     """(workout type, why) for a hard day."""
     bucket = normalize_phase(ctx.phase(day))[0]
     race_near = any(r.priority.upper() in ("A", "B") and 0 <= (r.race_date - day).days <= 14 for r in ctx.races)
-    if ctx.test_due and minutes >= MIN_TEST_MIN and bucket not in ("TAPER", "RECOVERY") and not race_near:
+    min_test = 33 if ctx.test_due == "ASSESSMENT_6M_MAS" else MIN_TEST_MIN
+    if ctx.test_due and minutes >= min_test and bucket not in ("TAPER", "RECOVERY") and not race_near:
         return ctx.test_due, "A short test is due to keep your paces accurate."
     points = dict(_PREFERENCE[bucket])
     if ctx.race_km >= LONG_RACE_KM:
@@ -148,23 +150,45 @@ def advance_recency(recency: Dict[str, int], done: str) -> Dict[str, int]:
     return out
 
 
+def _in_post_race_hold(ctx: SessionContext, day: date) -> bool:
+    row = ctx.metrics[-1] if ctx.metrics else {}
+    if hard_sessions_held(LongRace.from_metrics(row, ctx.today), day):
+        return True
+    for r in ctx.races:
+        if float(r.distance_km) >= POST_RACE_LONG_KM and hard_sessions_held(
+            LongRace(r.race_date, gate_days(float(r.distance_km))), day
+        ):
+            return True
+    return False
+
+
+def _in_rtr_gate(ctx: SessionContext, day: date) -> bool:
+    row = ctx.metrics[-1] if ctx.metrics else {}
+    if not row.get("rtr_gate_active"):
+        return False
+    rtr_day = int(row.get("rtr_day") or 0)
+    rtr_total = int(row.get("rtr_total_days") or 0)
+    if rtr_total <= 0:
+        return day == ctx.today
+    offset = (day - ctx.today).days
+    return 0 <= offset <= (rtr_total - rtr_day)
+
+
 def _calibration_on(ctx: SessionContext, day: date, item: dict) -> Optional[str]:
     """The test the athlete booked for this day, unless the day is protected."""
     booked = ctx.cfg.scheduled_calibration_test
     if not isinstance(booked, dict) or booked.get("scheduled_date") != day.isoformat():
         return None
-    workout, _, min_valid_min = CALIBRATION_WORKOUTS.get(str(booked.get("test_type") or "").upper(), (None, 0, 0))
+    workout, full_min, min_valid_min = CALIBRATION_WORKOUTS.get(str(booked.get("test_type") or "").upper(), (None, 0, 0))
     rule = resolve_day_constraint(ctx.cfg, day)
     limit_km = item.get("limit_km")
-    exceeds_limit = (
-        limit_km is not None
-        and ctx.easy_pace > 0
-        and (min_valid_min * 60.0 / ctx.easy_pace) > float(limit_km) + 0.5
-    )
+    pace = ctx.easy_pace * (HARD_PACE_MULT if workout == "CALIBRATION_LTHR_30M" else 1.0)
+    limit_min = int(float(limit_km) * pace / 60.0) if (limit_km is not None and pace > 0) else full_min
+    effective_cap_min = min(int(rule["max_duration_min"]), limit_min)
     if (
-        workout is None or rule["role"] == "UNAVAILABLE" or int(rule["max_duration_min"]) < min_valid_min
-        or item["kind"] in ("RACE", "DONE") or item["code"] not in ("NORMAL", "ALLOWANCE", "DAY_LIMIT")
-        or exceeds_limit
+        workout is None or rule["role"] == "UNAVAILABLE" or effective_cap_min < min_valid_min
+        or item["kind"] in ("RACE", "DONE", "REST") or item["code"] not in ("NORMAL", "ALLOWANCE", "DAY_LIMIT")
+        or _in_post_race_hold(ctx, day) or _in_rtr_gate(ctx, day)
         or normalize_phase(ctx.phase(day))[0] in ("TAPER", "RECOVERY")
     ):
         return None
@@ -225,7 +249,10 @@ def build_workout(ctx: SessionContext, item: dict, kind: str) -> dict:
     elif kind.startswith("CALIBRATION"):
         full_min = next(m for w, m, _ in CALIBRATION_WORKOUTS.values() if w == kind)
         day_cap = int(resolve_day_constraint(ctx.cfg, day)["max_duration_min"]) or full_min
-        minutes, target = min(full_min, day_cap), None
+        limit_km = item.get("limit_km")
+        pace = ctx.easy_pace * (HARD_PACE_MULT if kind == "CALIBRATION_LTHR_30M" else 1.0)
+        limit_min = int(float(limit_km) * pace / 60.0) if (limit_km is not None and pace > 0) else full_min
+        minutes, target = min(full_min, day_cap, limit_min), None
     row = ctx.metrics[-1]
     out = build_structured_workout(
         kind, ctx.zones, modality="HR_ONLY" if by_hr else ctx.modality,
@@ -321,14 +348,20 @@ def today_adaptation(ctx: SessionContext, item: dict, recent: List[dict], chosen
         course_profile=ctx.season["target_race_course_profile"], indoor_treadmill=ctx.treadmill,
         heat_acclimation_pct=ctx.acclimation_pct, quality_tss_scale=ctx.hard_scale if kind in HARD_TYPES else 1.0,
         progression_memory=ctx.progression,
-        max_single_session_km=effective_single_session_cap_km(ctx.longest_30d_km, ctx.cfg) if chosen else None,
+        max_single_session_km=(
+            round(max(MIN_RUN_KM, ctx.longest_30d_km * STEP_MULT), 2)
+            if ctx.longest_30d_km > 0.0
+            else MIN_SINGLE_RUN_CAP_KM
+        ) if chosen else None,
         max_run_30d_km=ctx.longest_30d_km if chosen else None, **race_args,
     )
     reason = "You chose this session yourself." if chosen else item["reason"]
     sized_by_plan = not chosen and kind != RACE and not kind.startswith("CALIBRATION")
     if sized_by_plan:
         final = out["adapted_type"]
-        if kind == LONG and final == EASY:
+        gate_row = ctx.metrics[-1] if ctx.metrics else {}
+        protected_easy = bool(gate_row.get("post_race_recovery_active") or gate_row.get("rtr_gate_active"))
+        if kind == LONG and final == EASY and not protected_easy:
             # The plan already keeps a long run inside the risk limits, so caution does not remove it.
             final, out["status"] = LONG, "AS_PLANNED"
         elif kind.startswith("EASY") and final == EASY:
@@ -352,10 +385,11 @@ def today_adaptation(ctx: SessionContext, item: dict, recent: List[dict], chosen
 
 
 def _distance(ctx: SessionContext, day: date, kind: str, workout: dict) -> float:
-    """Distance of a session the plan did not size, at easy pace."""
+    """Distance of a session the plan did not size, using blended Z2/Z4 pace for hard workouts."""
     if kind == RACE:
         return round(next(float(r.distance_km) for r in ctx.races if r.race_date == day), 1)
-    return 0.0 if kind == REST else round(int(workout["duration_min"]) * 60.0 / ctx.easy_pace, 1)
+    pace = ctx.easy_pace * (HARD_PACE_MULT if kind in HARD_TYPES or kind == "CALIBRATION_LTHR_30M" else 1.0)
+    return 0.0 if kind == REST else round(int(workout["duration_min"]) * 60.0 / pace, 1)
 
 
 def plan_schedule(ctx: SessionContext, plan: dict, today_item: dict) -> List[dict]:

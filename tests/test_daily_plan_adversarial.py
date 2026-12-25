@@ -687,3 +687,116 @@ def test_weekday_easy_run_after_schedule_change_does_not_cancel_hard_sessions():
     tuesday = MONDAY + timedelta(days=1)
     tue_plan = plan(tuesday, monday_long, [race(42.2, 14)], cfg, outlook=False)["days"][0]
     assert tue_plan["kind"] == "EASY" and tue_plan["code"] in ("RISK", "ALLOWANCE"), tue_plan
+
+
+# --- S2 regression tests (W-04, W-05, W-06, W-22, M-08, R-06, plan_history fallback) ----------------------
+
+@pytest.mark.parametrize("hist_days", [14, 27])
+def test_s2_cold_start_80km_has_low_debt_and_full_brake(hist_days):
+    acts = history(MONDAY, weekly_km=80.0, days=hist_days)
+    well = [WellnessDay(day=MONDAY - timedelta(days=i), hrv_rmssd=60, rhr=50, sleep_hours=7.8) for i in range(hist_days + 1)]
+    metrics = compute_daily_metrics(well, acts, EngineConfig(), zones_info=ZONES, extend_to_today=True, today_ref=MONDAY)
+    ath = read_history(MONDAY, metrics, EngineConfig(), [], 6.0, 120.0)
+    assert ath.allowance.debt_ratio < 0.50, ath.allowance.debt_ratio
+    assert ath.allowance.brake == 1.0, ath.allowance.brake
+
+
+def test_s2_fixed_saturday_long_run_after_missed_friday_stays_under_45pct_and_comeback_rest_stays_rest():
+    sat = MONDAY + timedelta(days=5)
+    # Athlete runs Mon/Tue/Wed (6 km each = 18 km), misses Thu & Fri; Sat had fixed 20 km long run.
+    acts = history(MONDAY, weekly_km=50.0, days=84) + [run(MONDAY + timedelta(days=i), 6.0) for i in range(3)]
+    cfg = EngineConfig(
+        day_constraints={
+            "0": AUTO, "1": AUTO, "2": AUTO, "3": AUTO, "4": AUTO,
+            "5": {"role": "PIN_LONG_RUN", "max_duration_min": 180}, "6": OFF,
+        },
+        auto_schedule_assessments=False,
+    )
+    prev = {
+        "date": (sat - timedelta(days=1)).isoformat(),
+        "days": [
+            {"date": (sat - timedelta(days=1)).isoformat(), "kind": "EASY", "km": 7.0, "minutes": 36, "code": "NORMAL",
+             "day_rule": "AUTO 75", "risk_tolerance": "NORMAL"},
+            {"date": sat.isoformat(), "kind": "LONG", "km": 20.0, "minutes": 104, "code": "NORMAL",
+             "day_rule": "PIN_LONG_RUN 180", "risk_tolerance": "NORMAL"},
+        ],
+    }
+    res = plan(sat, acts, [race(42.2, 16)], cfg, previous=prev, outlook=False)
+    sat_day = res["days"][0]
+    assert sat_day["km"] <= (0.45 / 0.55) * 18.0 + 0.1, sat_day
+    assert sat_day["code"] in ("WEEK_SHARE", "SINGLE_RUN", "ALLOWANCE", "RISK"), sat_day
+
+    # Comeback REST stays REST (never falls back to old_km via `km or old_km`)
+    from backend.daily_plan import _Inputs, _Planner, DayFacts
+    from backend.long_run import LongRunSettings
+    from backend.allowance import Comeback, start
+    from backend.daily_plan import _Athlete
+
+    inp = _Inputs(
+        today=MONDAY, cfg=cfg, races=[], managed={}, managed_days=set(), load_per_km=6.0,
+        easy_pace=330.0, typical_runs=4, typical_other_km=7.0, build_other_km=7.0,
+        weekly_cap_km=80.0, maintain=True, long_day=LongRunSettings(cfg=cfg), signals=True,
+    )
+    from dataclasses import replace as dc_replace
+    comeback_state = dc_replace(start(50.0 / 7.0 * 6.0, "NORMAL", 20.0 / 7.0 * 6.0), comeback=Comeback(0.6, 21))
+    planner = _Planner(inp, _Athlete(comeback_state), None, {}, previous={
+        "date": (MONDAY - timedelta(days=1)).isoformat(),
+        "days": [{"date": MONDAY.isoformat(), "kind": "HARD", "km": 8.0, "code": "NORMAL",
+                  "day_rule": "AUTO 75", "risk_tolerance": "NORMAL"}],
+    })
+    kept_kind, kept_km, kept_code = planner._keep_previous(MONDAY, "REST", 0.0, "REST_DAY", DayFacts(), 20.0)
+    assert (kept_kind, kept_km, kept_code) == ("REST", 0.0, "COMEBACK")
+    # Overspent balance downgrading HARD to REST also stays REST.
+    overspent = dc_replace(start(50.0 / 7.0 * 6.0, "NORMAL", 20.0 / 7.0 * 6.0), balance=-50.0)
+    planner_over = _Planner(inp, _Athlete(overspent), None, {}, previous={
+        "date": (MONDAY - timedelta(days=1)).isoformat(),
+        "days": [{"date": MONDAY.isoformat(), "kind": "HARD", "km": 8.0, "code": "NORMAL",
+                  "day_rule": "AUTO 75", "risk_tolerance": "NORMAL"}],
+    })
+    assert planner_over._keep_previous(MONDAY, "REST", 0.0, "REST_DAY", DayFacts(), 0.0)[:2] == ("REST", 0.0)
+
+
+def test_s2_plan_risk_easy_streak_zero_and_freezes_usual_during_comeback():
+    acts = history(MONDAY, weekly_km=85.0, days=84)
+    cfg = EngineConfig()
+    well = [WellnessDay(day=MONDAY - timedelta(days=i), hrv_rmssd=60, rhr=50, sleep_hours=7.8) for i in range(85)]
+    metrics = compute_daily_metrics(well, acts, cfg, zones_info=ZONES, extend_to_today=True, today_ref=MONDAY)
+    pr = PlanRisk(MONDAY, metrics, cfg, {})
+    for _ in range(6):
+        pr.finish_day(12.5, 12.5 * 6.0, "EASY", 20.0, None)
+    assert pr.streak == 0
+
+    # W-22: _usual stays frozen across consecutive held days instead of compounding.
+    pr2 = PlanRisk(MONDAY, metrics, cfg, {})
+    expected_usual = sum(pr2.km_base[-21:]) / 21.0
+    for _ in range(10):
+        pr2.finish_day(0.0, 0.0, "EASY", 20.0, 0.90)
+    assert pr2.km_base[-1] == pytest.approx(expected_usual * 0.90, abs=0.05)
+
+
+def test_s2_sustained_strain_code_and_lighter_days_and_plan_history_fallback(client):  # noqa: F811
+    from backend.plan_history import planned_rest_days, save_missed_reason
+
+    # Day-0 REST/STRAIN must not zero out lighter_days when Days 1-6 are STRAIN_SUSTAINED/FATIGUE.
+    acts = history(MONDAY, weekly_km=50.0, days=84)
+    strained_well = {MONDAY - timedelta(days=i): {"hrv_rmssd": 32, "rhr": 62, "sleep_hours": 4.8} for i in range(7)}
+    res = plan(MONDAY, acts, [race(42.2, 16)], EngineConfig(), wellness=strained_well, outlook=False)
+    if res["strain_reasons"]:
+        assert any(d["code"] == "STRAIN_SUSTAINED" for d in res["days"][1:]), res["days"][:7]
+        assert res["lighter_days"] >= 1, res["days"][:7]
+
+    # plan_history fallback: day wasn't opened, falls back to prior stored plan's 14-day schedule.
+    start_day = MONDAY
+    missed_day = start_day + timedelta(days=3)
+    rest_day = start_day + timedelta(days=4)
+    stored = {
+        "date": start_day.isoformat(),
+        "days": [
+            {"date": (start_day + timedelta(days=i)).isoformat(), "kind": "REST" if i == 4 else "EASY",
+             "km": 0.0 if i == 4 else 8.0}
+            for i in range(14)
+        ],
+    }
+    remember_plan(stored)
+    assert rest_day in planned_rest_days(start_day + timedelta(days=7))
+    assert save_missed_reason(missed_day, "BUSY") is True

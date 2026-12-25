@@ -201,3 +201,63 @@ def test_hard_sessions_do_not_repeat_same_stimulus_within_week():
     vec_climb = compute_athlete_state_vector(MONDAY, [], acts_climb, ZONES, cfg)
     assert vec_climb["stimulus_recency"]["days_since_hills"] == 1
     assert vec_climb["stimulus_recency"]["days_since_threshold"] > 1
+
+
+def test_workouts_to_push_returns_full_window_starting_tomorrow_when_completed():
+    acts = history(MONDAY) + [run(MONDAY, 8.0)]
+    done_bundle = bundle(MONDAY, acts, [race(42.2, 16)], EngineConfig(auto_schedule_assessments=False))
+    assert done_bundle["adaptation"]["status"] == "COMPLETED_TODAY"
+    pushed = workouts_to_push(done_bundle, 7)
+    assert len(pushed) == 7
+    assert pushed == done_bundle["schedule"][1:8]
+
+
+def test_calibration_respects_limit_km_and_post_race_hold_across_14_days():
+    # limit_km is populated on all 14 days
+    base = bundle(MONDAY, history(MONDAY, 50.0), [race(42.2, 16)], EngineConfig(auto_schedule_assessments=False))
+    assert all(d["limit_km"] is not None for d in base["daily_plan"]["days"])
+
+    # Booking AET_DRIFT_60M on a future day (offset 3) where limit_km is too small rejects it.
+    short_acts = history(MONDAY, 25.0)  # longest ~6.75 km -> cap ~7.4 km (~38 min < 60 min valid)
+    target_day = MONDAY + timedelta(days=3)
+    cfg_short = EngineConfig(
+        scheduled_calibration_test=normalize_scheduled_calibration_test(
+            {"test_type": "AET_DRIFT_60M", "scheduled_date": target_day.isoformat()}
+        ),
+        auto_schedule_assessments=False,
+    )
+    b_short = bundle(MONDAY, short_acts, [race(42.2, 16)], cfg_short)
+    target_item = next(s for s in b_short["schedule"] if s["date"] == target_day.isoformat())
+    assert target_item["workout_type"] != "CALIBRATION_AET_60M"
+
+    # Booking LTHR_30M during ADR-0010 14-day hard hold (Day +10 after 42.2 km race) is blocked.
+    race_day = MONDAY - timedelta(days=10)
+    m_race = race(42.2, 0).model_copy(update={"race_id": "m_done", "race_date": race_day, "priority": "B"})
+    acts_post = history(race_day, 60.0) + [run(race_day, 42.2, hard=True)]
+    cfg_hold = EngineConfig(
+        scheduled_calibration_test=normalize_scheduled_calibration_test(
+            {"test_type": "LTHR_30M", "scheduled_date": MONDAY.isoformat()}
+        ),
+        auto_schedule_assessments=False,
+    )
+    b_hold = bundle(MONDAY, acts_post, [m_race], cfg_hold)
+    assert b_hold["adaptation"]["adapted_type"] != "CALIBRATION_LTHR_30M"
+    assert b_hold["schedule"][0]["workout_type"] != "CALIBRATION_LTHR_30M"
+
+
+def test_schedule_syncs_day0_and_season_week0_after_cancel_or_downgrade():
+    # Illness on Monday cancels today's run and keeps plan['days'][0] and season['weeks'][0] in sync.
+    cfg = EngineConfig(auto_schedule_assessments=False)
+    b_ok = bundle(MONDAY, history(MONDAY, 50.0), [race(42.2, 16)], cfg)
+    b_bad = bundle(MONDAY, history(MONDAY, 50.0), [race(42.2, 16)], cfg,
+                   wellness={MONDAY: {"hrv_rmssd": 35, "rhr": 62, "sleep_hours": 4.5}})
+    if b_bad["adaptation"]["adapted_type"] == "REST":
+        assert b_bad["daily_plan"]["days"][0]["kind"] == "REST"
+        assert b_bad["daily_plan"]["days"][0]["km"] == 0.0
+        assert b_bad["periodization"]["weeks"][0]["target_km"] <= b_ok["periodization"]["weeks"][0]["target_km"]
+    # Hand-picked session cap uses race-free longest_recent_km (ignores recent 42.2 km race)
+    race_day = MONDAY - timedelta(days=12)
+    m_race = race(42.2, 0).model_copy(update={"race_id": "m_r", "race_date": race_day, "priority": "B"})
+    acts_r = history(race_day, 50.0) + [run(race_day, 42.2, hard=True)]
+    b_hand = bundle(MONDAY, acts_r, [m_race], EngineConfig(risk_tolerance="VERY_HIGH"), planned_type="EASY_AEROBIC")
+    assert b_hand["adaptation"]["distance_km"] < 20.0

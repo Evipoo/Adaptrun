@@ -163,9 +163,25 @@ def test_new_athletes_get_a_small_plan():
     assert max(d["km"] for d in result["days"][:7]) <= 5.6
 
 
-def test_one_night_without_the_watch_still_counts_as_recorded():
+def test_one_night_without_the_watch_pauses_and_second_resets_recovered_days():
+    from backend.allowance import DayFacts, finish_day, start
+
     nights = [MONDAY - timedelta(days=n) for n in (6, 5, 3)]
     days = _signal_days([{"date": d.isoformat(), "hrv_rmssd": 55.0, "sleep_hours": 7.0} for d in nights]
                         + [{"date": (MONDAY - timedelta(days=4)).isoformat(), "hrv_rmssd": None, "sleep_hours": None}])
-    assert MONDAY - timedelta(days=4) in days
-    assert MONDAY - timedelta(days=1) not in days
+    assert MONDAY - timedelta(days=4) not in days
+    assert MONDAY - timedelta(days=5) in days
+
+    state = start(10.0, "NORMAL", 5.0)
+    state = finish_day(state, 10.0, DayFacts(signals=True))
+    state = finish_day(state, 10.0, DayFacts(signals=True))
+    assert state.recovered_days == 2 and state.missed_signal_days == 0
+    # One unrecorded night pauses (never increments) recovered_days.
+    paused = finish_day(state, 10.0, DayFacts(signals=False))
+    assert paused.recovered_days == 2 and paused.missed_signal_days == 1
+    # Recording again resumes incrementing.
+    resumed = finish_day(paused, 10.0, DayFacts(signals=True))
+    assert resumed.recovered_days == 3 and resumed.missed_signal_days == 0
+    # A second consecutive missed night resets recovered_days to 0.
+    reset = finish_day(paused, 10.0, DayFacts(signals=False))
+    assert reset.recovered_days == 0 and reset.missed_signal_days == 2

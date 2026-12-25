@@ -369,7 +369,7 @@ def assemble_adaptation_bundle(
         weather={d.isoformat(): weather_for_day(weather_info, d, fallback_top_level=d == today) for d in ahead},
         acclimation_pct=float((heat or {}).get("acclimation_pct") or 0.0),
         hard_scale=float(debrief["scale"]) if debrief else 1.0, progression=progression, easy_pace=plan["easy_pace"],
-        longest_30d_km=float(state["max_run_30d_km"]),
+        longest_30d_km=float(plan.get("longest_recent_km", state["max_run_30d_km"])),
     )
     if runs_today and chosen is None:
         adaptation = _build_completed_today_adaptation(
@@ -382,8 +382,49 @@ def assemble_adaptation_bundle(
         adapt_risk = (adaptation.get("injury_risk") or {}).get("risk_pct")
         if adapt_risk is not None:
             plan["days"][0]["risk_pct"] = round(float(adapt_risk), 1)
-        if chosen is None and adaptation["adapted_type"] == "REST" and plan["days"][0]["kind"] != "REST":
-            plan["days"][0].update(kind="REST", km=0.0, minutes=0, load=0.0, code="REST_SAFETY")
+        if chosen is None:
+            day0 = plan["days"][0]
+            old_km, old_load, old_kind = float(day0["km"]), float(day0["load"]), day0["kind"]
+            adapted_type = adaptation["adapted_type"]
+            if adapted_type == "REST" and old_kind != "REST":
+                day0.update(kind="REST", km=0.0, minutes=0, load=0.0, code="REST_SAFETY")
+            elif adapted_type in ("EASY_AEROBIC", "EASY_STRIDES") and old_kind in ("HARD", "LONG"):
+                new_km = float(adaptation.get("distance_km") if adaptation.get("distance_km") is not None else old_km)
+                new_min = int((adaptation.get("workout") or {}).get("duration_min") or day0["minutes"])
+                new_load = round(new_km * float(plan["allowance"]["load_per_km"]), 1)
+                new_code = "RACE_RECOVERY" if adaptation.get("status") == "POST_RACE_RECOVERY" else day0["code"]
+                day0.update(kind="EASY", km=round(new_km, 2), minutes=new_min, load=new_load, code=new_code)
+            elif (
+                not adapted_type.startswith("CALIBRATION")
+                and adapted_type != "RACE_EXECUTION"
+                and adaptation.get("distance_km") is not None
+                and abs(float(adaptation["distance_km"]) - old_km) > 0.15
+            ):
+                new_km = float(adaptation["distance_km"])
+                new_min = int((adaptation.get("workout") or {}).get("duration_min") or day0["minutes"])
+                new_load = (
+                    round(old_load * new_km / old_km, 1)
+                    if old_km > 0
+                    else round(new_km * float(plan["allowance"]["load_per_km"]), 1)
+                )
+                day0.update(km=round(new_km, 2), minutes=new_min, load=new_load)
+            if (float(day0["km"]) != old_km or float(day0["load"]) != old_load or day0["kind"] != old_kind) and plan.get("forecast"):
+                dkm = float(day0["km"]) - old_km
+                dload = float(day0["load"]) - old_load
+                wk0 = plan["forecast"][0]
+                wk0["high_km"] = round(max(0.0, float(wk0["high_km"]) + dkm))
+                if wk0.get("low_km") is not None:
+                    wk0["low_km"] = min(wk0["high_km"], wk0["low_km"])
+                wk0["load"] = round(max(0.0, float(wk0["load"]) + dload))
+                if old_kind == "LONG" and day0["kind"] != "LONG":
+                    monday = today - timedelta(days=today.weekday())
+                    wk_long = max(
+                        (d["km"] for d in plan["days"]
+                         if d["kind"] == "LONG" and monday <= date.fromisoformat(d["date"]) <= monday + timedelta(days=6)),
+                        default=0.0,
+                    )
+                    wk0["long_km"] = round(wk_long, 1) or None
+                add_volumes(season, plan, races)
         adaptation.update(week_progress=state["week_progress"], tid_7d=share)
         adaptation["selection_rationale"]["bottleneck_profile"] = limiter
         if adherence.get("coaching_cue"):
@@ -402,7 +443,8 @@ def assemble_adaptation_bundle(
 def workouts_to_push(bundle: dict, days: int) -> List[dict]:
     """Calendar entries for the watch: the next `days` days, without a day already run."""
     done = bundle["adaptation"]["status"] == "COMPLETED_TODAY"
-    return bundle["schedule"][1 if done else 0:days]
+    start = 1 if done else 0
+    return bundle["schedule"][start:start + days]
 
 
 # --- Calendar ----------------------------------------------------------------------------------------------

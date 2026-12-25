@@ -13,22 +13,42 @@ LOOKBACK_DAYS = 7
 PLANNED_REST_LOOKBACK_DAYS = 28
 
 
+def _fallback_planned_day(day: date, stored: Sequence[dict]) -> Optional[dict]:
+    """Most recent prior stored plan's 14-day schedule entry covering `day`."""
+    iso = day.isoformat()
+    for s in reversed(stored):
+        if s["day"] < iso:
+            match = next((d for d in (s.get("plan") or {}).get("days", []) if d.get("date") == iso), None)
+            if match is not None:
+                return match
+    return None
+
+
 def previous_plan(today: date, db_path: Optional[str] = None) -> Optional[dict]:
     """The last stored plan before today (never today's own earlier row)."""
     with _HISTORY_LOCK:
         stored = load_daily_plans(today - timedelta(days=LOOKBACK_DAYS), db_path)
-        return next((s["plan"] for s in reversed(stored) if s["day"] < today.isoformat()), None)
+        return next((s["plan"] for s in reversed(stored) if s["day"] < today.isoformat() and s.get("plan")), None)
 
 
 def planned_rest_days(today: date, db_path: Optional[str] = None) -> Set[date]:
     """Recent days before today where the plan itself prescribed rest."""
     with _HISTORY_LOCK:
-        stored = load_daily_plans(today - timedelta(days=PLANNED_REST_LOOKBACK_DAYS), db_path)
-        return {
-            date.fromisoformat(s["day"])
-            for s in stored
-            if s["day"] < today.isoformat() and not float(s.get("planned_km") or 0.0)
-        }
+        window_start = today - timedelta(days=PLANNED_REST_LOOKBACK_DAYS)
+        stored = load_daily_plans(window_start - timedelta(days=14), db_path)
+        by_day = {s["day"]: s for s in stored if s["day"] < today.isoformat()}
+        out: Set[date] = set()
+        for back in range(PLANNED_REST_LOOKBACK_DAYS, 0, -1):
+            d = today - timedelta(days=back)
+            iso = d.isoformat()
+            if iso in by_day:
+                if not float(by_day[iso].get("planned_km") or 0.0):
+                    out.add(d)
+            else:
+                fb = _fallback_planned_day(d, stored)
+                if fb is not None and not float(fb.get("km") or 0.0):
+                    out.add(d)
+        return out
 
 
 def remember_plan(plan: dict, db_path: Optional[str] = None) -> None:
@@ -59,10 +79,17 @@ def missed_days(today: date, metrics: Sequence[dict], db_path: Optional[str] = N
 
 
 def save_missed_reason(day: date, reason: str, db_path: Optional[str] = None) -> bool:
-    """Stores why a run was missed. False when no plan is stored for that day."""
+    """Stores why a run was missed. Falls back to the most recent prior stored plan's 14-day schedule."""
     with _HISTORY_LOCK:
-        entry = next((s for s in load_daily_plans(day, db_path) if s["day"] == day.isoformat()), None)
+        iso = day.isoformat()
+        stored = load_daily_plans(day - timedelta(days=14), db_path)
+        entry = next((s for s in stored if s["day"] == iso), None)
         if entry is None:
-            return False
+            fb = _fallback_planned_day(day, stored)
+            if fb is None:
+                return False
+            entry = {"day": iso, "plan": None, "planned_km": float(fb.get("km") or 0.0), "missed_reason": reason}
+            save_daily_plan(day, entry, db_path)
+            return True
         save_daily_plan(day, {**entry, "missed_reason": reason}, db_path)
         return True

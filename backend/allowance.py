@@ -82,6 +82,7 @@ class Allowance:
     comeback: Optional[Comeback] = None
     recent: Tuple[float, ...] = ()  # loads of the last 28 ordinary training days, newest last
     calendar: Tuple[float, ...] = ()  # loads of the last 28 days of any kind
+    missed_signal_days: int = 0   # consecutive days without both sleep and HRV recorded
 
     @property
     def on_break(self) -> bool:
@@ -206,9 +207,19 @@ def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need
         comeback = replace(comeback, day=comeback.day + 1, runs=comeback.runs + int(ran))
         if comeback.day >= comeback.length and not comeback.easy_only:
             comeback = None
-    normal = facts.signals and not facts.strained and not facts.medical and facts.refill_cap >= 1.0
+    if facts.strained or facts.medical or facts.refill_cap < 1.0:
+        recovered_days = 0
+        missed_signal_days = 0 if facts.signals else state.missed_signal_days + 1
+    elif facts.signals:
+        recovered_days = state.recovered_days + 1
+        missed_signal_days = 0
+    else:
+        # One unrecorded night pauses (never increments) `recovered_days`; a second consecutive resets it.
+        missed_signal_days = state.missed_signal_days + 1
+        recovered_days = state.recovered_days if missed_signal_days == 1 else 0
     return replace(
-        state, recovered_days=state.recovered_days + 1 if normal else 0, refill=refill, balance=balance, fatigue=fatigue, recent=recent, calendar=calendar, comeback=comeback,
+        state, recovered_days=recovered_days, missed_signal_days=missed_signal_days, refill=refill, balance=balance,
+        fatigue=fatigue, recent=recent, calendar=calendar, comeback=comeback,
         days_off=0 if ran else state.days_off + 1, repaying=0 if ran else repaying,
     )
 

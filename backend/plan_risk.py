@@ -86,7 +86,11 @@ class PlanRisk:
 
         self.km, self.tss, self.mech = column("run_km"), column("systemic_tss"), column("mechanical_load")
         self.held = [held.get(d) for d in past]
-        self.km_base, self.tss_base, self.mech_base = (self._baseline(x) for x in (self.km, self.tss, self.mech))
+        self._usual: Dict[str, float] = {}
+        self._in_held = bool(self.held and self.held[-1] is not None)
+        self.km_base, self.tss_base, self.mech_base = (
+            self._baseline(name, x) for name, x in (("km", self.km), ("tss", self.tss), ("mech", self.mech))
+        )
 
         run_km, run_mech = sum(self.km), sum(m for m, k in zip(self.mech, self.km) if k > 0)
         self.mech_per_km = min(8.0, max(2.0, run_mech / run_km)) if run_km > 0 else 4.5
@@ -102,7 +106,7 @@ class PlanRisk:
         self.rtr_type = self.today_row.get("rtr_break_type")
         self.recent_metrics: Optional[List[dict]] = list(metrics[-7:]) if metrics else None
 
-    def _baseline(self, actual: List[float]) -> List[float]:
+    def _baseline(self, name: str, actual: List[float]) -> List[float]:
         out, usual = [], 0.0
         for i, (value, kept) in enumerate(zip(actual, self.held)):
             if kept is None:
@@ -112,6 +116,8 @@ class PlanRisk:
                     before = out[-BASELINE_DAYS:]
                     usual = sum(before) / len(before) if before else 0.0
                 out.append(max(value, usual * kept))
+        if self.held and self.held[-1] is not None:
+            self._usual[name] = usual
         return out
 
     def _ewma(self, loads: Sequence[float], seed: float) -> float:
@@ -132,7 +138,8 @@ class PlanRisk:
         hard = km * INTENSE_SHARE.get(kind, 0.0)
         return {
             "ctl": self.ctl + k1 * (tss - self.ctl), "atl": self.atl + k2 * (tss - self.atl), "mech": mech,
-            "hard": hard, "streak": self.streak + 1 if (hard >= 2.0 or tss >= 75.0) else 0,
+            "hard": hard,
+            "streak": self.streak + 1 if (kind in ("HARD", "RACE") or tss >= max(75.0, 1.35 * self.ctl)) else 0,
         }
 
     def score(self, km: float, tss: float, kind: str, longest_km: float) -> dict:
@@ -173,11 +180,16 @@ class PlanRisk:
         a = self._after(km, tss, kind)
         self.prev_spike = km / longest_km if km > self.cfg.single_session_spike_min_km and longest_km > 0 else 0.0
         self.ctl, self.atl, self.streak = a["ctl"], a["atl"], a["streak"]
+        if held is not None and not self._in_held:
+            for name in ("km", "tss", "mech"):
+                base = getattr(self, f"{name}_base")
+                before = base[-BASELINE_DAYS:]
+                self._usual[name] = sum(before) / len(before) if before else 0.0
+        self._in_held = held is not None
         for name, value in (("km", km), ("tss", tss), ("mech", a["mech"])):
             actual, base = getattr(self, name), getattr(self, f"{name}_base")
-            usual = sum(base[-BASELINE_DAYS:]) / BASELINE_DAYS
             actual.append(value)
-            base.append(value if held is None else max(value, usual * held))
+            base.append(value if held is None else max(value, self._usual[name] * held))
         self.hard_km.append(a["hard"])
         self.peak_week = advance_sim_peak_week(self.peak_week, self.km)
         if self.rtr_day:
