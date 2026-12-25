@@ -7,6 +7,51 @@ from .injury_risk import evaluate_injury_risk
 from .models import PrescriptionRecord
 from .weather import compute_heat_adjustment
 
+HEAT_DEFERRED_ASSESSMENTS = {"ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS", "CALIBRATION_LTHR_30M"}
+_INTERMITTENT_DEFAULT_TYPES = {"VO2MAX", "HILL_REPS", "EASY_STRIDES", "DOWNHILL_CONDITIONING"}
+_REPEAT_HEADER_RE = re.compile(r"\b\d+x\s*$", re.IGNORECASE)
+_STEP_DUR_RE = re.compile(r"^\s*-\s*(\d+(?:\.\d+)?)\s*(s|m|h)\b", re.IGNORECASE)
+
+
+def _step_dur_sec(line: str) -> Optional[float]:
+    m = _STEP_DUR_RE.match(line or "")
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if unit == "h":
+        return val * 3600.0
+    if unit == "m":
+        return val * 60.0
+    return val
+
+
+def classify_intermittent_heat_scale(workout_type: str, intervals_syntax: str = "") -> float:
+    """
+    Returns 0.5 for intermittent interval workouts whose main work bouts are <= 5 min (300 s)
+    with recovery >= 50% of work-bout duration; otherwise returns 1.0 (continuous / long bouts
+    such as TEMPO_Z3, THRESHOLD 3x10-12m, LONG_RUN, RACE_PACE_LONG).
+    """
+    wtype = (workout_type or "").upper()
+    if intervals_syntax:
+        lines = intervals_syntax.splitlines()
+        for i, line in enumerate(lines):
+            if _REPEAT_HEADER_RE.search(line.strip()):
+                durs: List[float] = []
+                for j in range(i + 1, len(lines)):
+                    s = lines[j].strip()
+                    if not s:
+                        break
+                    d_sec = _step_dur_sec(s)
+                    if d_sec is not None:
+                        durs.append(d_sec)
+                if len(durs) >= 2:
+                    work_sec, rec_sec = durs[0], durs[1]
+                    if 0.0 < work_sec <= 300.0 and rec_sec >= 0.5 * work_sec:
+                        return 0.5
+                    return 1.0
+    return 0.5 if wtype in _INTERMITTENT_DEFAULT_TYPES else 1.0
+
 
 @dataclass(frozen=True)
 class CtlVolumeScale:
@@ -303,38 +348,53 @@ def evaluate_daily_adaptation(
     heat_adj = None
     cond_adv = None
     effective_heat_penalty = 0.0
-    interval_heat_scale = 0.5 if adapted_type in ("THRESHOLD", "VO2MAX", "HILL_REPS", "EASY_STRIDES", "ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS") else 1.0
+    interval_heat_scale = 1.0
+    heat_deferred_assessment = None
     if indoor_treadmill:
         triggers.append("Indoor / Treadmill mode active: outdoor heat/humidity pace adjustment skipped; hill grades mapped to treadmill incline.")
     elif weather_info:
         if weather_info.get("temp_c") is not None and weather_info.get("dew_point_c") is not None:
+            wind_ms = weather_info.get("wind_speed_ms")
+            if wind_ms is None and weather_info.get("wind_kph") is not None:
+                try:
+                    wind_ms = round(float(weather_info["wind_kph"]) / 3.6, 2)
+                except (TypeError, ValueError):
+                    wind_ms = None
             heat_adj = compute_heat_adjustment(
                 weather_info["temp_c"],
                 weather_info["dew_point_c"],
                 hr_fallback_threshold_c=cfg.heat_hr_fallback_threshold_c,
                 heat_acclimation_pct=heat_acclimation_pct,
                 max_dampening_pct=float(getattr(cfg, "max_heat_dampening_pct", 45.0)),
-                hr_fallback_wbgt_c=float(getattr(cfg, "heat_hr_fallback_wbgt_c", 25.6)),
+                hr_fallback_wbgt_c=float(getattr(cfg, "heat_hr_fallback_wbgt_c", 22.3)),
+                shortwave_radiation_wm2=weather_info.get("shortwave_radiation_wm2"),
+                wind_speed_ms=wind_ms,
+                indoor=False,
             )
             heat_adj["source"] = weather_info.get("source", "manual")
+            variant_lbl = f" {heat_adj['wbgt_variant']}" if heat_adj.get("wbgt_variant") else ""
+            if adapted_type in HEAT_DEFERRED_ASSESSMENTS and (
+                float(heat_adj.get("wbgt_c") or 0.0) >= 18.3
+                or float(heat_adj.get("pace_penalty_pct") or 0.0) > 1.0
+            ):
+                heat_deferred_assessment = adapted_type
+                adapted_type = "EASY_AEROBIC"
+                status = "DOWNGRADED"
+                triggers.append(
+                    f"Heat guard (WBGT {heat_adj.get('wbgt_c', '?')}°C{variant_lbl}, "
+                    f"+{heat_adj.get('pace_penalty_pct', 0.0)}% pace penalty): "
+                    f"deferred {heat_deferred_assessment} to EASY_AEROBIC to preserve calibration validity "
+                    f"(run indoors or below 18.3°C WBGT)."
+                )
+            interval_heat_scale = classify_intermittent_heat_scale(adapted_type)
             effective_heat_penalty = round(float(heat_adj["pace_penalty_pct"]) * interval_heat_scale, 2)
             if heat_adj["force_hr_fallback"] and effective_modality in ("HYBRID", "PACE_ONLY"):
                 prev_mod = effective_modality
                 effective_modality = "HR_ONLY"
                 triggers.append(
-                    f"Heat/humidity guard (Temp {heat_adj['temp_c']}°C + Dew {heat_adj['dew_point_c']}°C = "
-                    f"{heat_adj['heat_sum_c']}°C > {heat_adj['threshold_c']}°C; "
-                    f"WBGT {heat_adj.get('wbgt_c', '?')}°C ({heat_adj.get('level', '')})): "
+                    f"Heat/humidity guard (WBGT {heat_adj.get('wbgt_c', '?')}°C{variant_lbl} >= "
+                    f"{heat_adj.get('hr_fallback_wbgt_c', 22.3)}°C [{heat_adj.get('level', '')}]): "
                     f"auto-switched modality from {prev_mod} to HR_ONLY."
-                )
-            elif effective_heat_penalty > 0 and effective_modality in ("HYBRID", "PACE_ONLY"):
-                damp_note = ""
-                if float(heat_adj.get("raw_pace_penalty_pct", 0.0)) > float(heat_adj["pace_penalty_pct"]):
-                    damp_note = f", dampened from +{heat_adj['raw_pace_penalty_pct']}% via {heat_adj['acclimation_pct']:.0f}% Heat Acclimation"
-                interval_note = ", 50% interval heat factor" if interval_heat_scale < 1.0 else ""
-                triggers.append(
-                    f"Heat pace adjustment (+{effective_heat_penalty}% to Z4–Z5 targets for "
-                    f"{heat_adj['temp_c']}°C / Dew {heat_adj['dew_point_c']}°C{damp_note}{interval_note})."
                 )
         raw_adv = weather_info.get("condition_advisory")
         if isinstance(raw_adv, dict):
@@ -388,6 +448,49 @@ def evaluate_daily_adaptation(
         max_run_30d_km=eff_ref_30d_km,
         progression_memory=progression_memory,
     )
+    if (not indoor_treadmill) and heat_adj is not None:
+        actual_scale = classify_intermittent_heat_scale(adapted_type, workout.get("intervals_icu_syntax", ""))
+        if actual_scale != interval_heat_scale:
+            interval_heat_scale = actual_scale
+            effective_heat_penalty = round(float(heat_adj["pace_penalty_pct"]) * interval_heat_scale, 2)
+            workout = build_structured_workout(
+                workout_type=adapted_type,
+                zones_info=zones_info,
+                modality=effective_modality,
+                volume_scale=volume_scale,
+                current_ctl=current_ctl,
+                target_race_distance_km=target_race_distance_km,
+                macrocycle_phase=macrocycle_phase,
+                heat_pace_penalty_pct=effective_heat_penalty,
+                max_duration_cap_min=max_dur,
+                week_target_km=week_target_km,
+                target_minutes=target_minutes,
+                race_name=race_name,
+                race_priority=race_priority,
+                target_vert_m=target_vert_m,
+                target_race_terrain=target_race_terrain,
+                course_profile=course_profile,
+                enable_fueling_cues=cfg.enable_fueling_cues if enable_fueling_cues is None else bool(enable_fueling_cues),
+                race_elevation_gain_m=race_elevation_gain_m,
+                indoor_treadmill=indoor_treadmill,
+                quality_tss_scale=quality_tss_scale,
+                ctl_scale=CtlVolumeScale.from_config(cfg),
+                max_single_session_km=max_single_session_km,
+                max_run_30d_km=eff_ref_30d_km,
+                progression_memory=progression_memory,
+            )
+        if (not heat_adj["force_hr_fallback"]) and effective_heat_penalty > 0 and effective_modality in ("HYBRID", "PACE_ONLY"):
+            damp_note = ""
+            if float(heat_adj.get("raw_pace_penalty_pct", 0.0)) > float(heat_adj["pace_penalty_pct"]):
+                damp_note = f", dampened from +{heat_adj['raw_pace_penalty_pct']}% via {heat_adj['acclimation_pct']:.0f}% Heat Acclimation"
+            interval_note = ", 50% intermittent-bout heat factor" if interval_heat_scale < 1.0 else ""
+            target_scope = "pace targets" if effective_modality == "PACE_ONLY" else "pace-targeted zones"
+            variant_lbl = f" {heat_adj['wbgt_variant']}" if heat_adj.get("wbgt_variant") else ""
+            triggers.append(
+                f"Heat pace adjustment (+{effective_heat_penalty}% to {target_scope} for "
+                f"WBGT {heat_adj.get('wbgt_c', '?')}°C{variant_lbl}, "
+                f"{heat_adj['temp_c']}°C / Dew {heat_adj['dew_point_c']}°C{damp_note}{interval_note})."
+            )
     wo_scaling = workout.get("scaling") or {}
     if wo_scaling.get("quality_tss_applied"):
         pct_red = int(round((1.0 - float((wo_scaling.get("quality_tss_scale") or 1.0))) * 100.0))
@@ -686,7 +789,7 @@ def _build_structured_workout_core(
         use_hr = (modality == "HR_ONLY") or (modality == "HYBRID" and zi["hybrid_metric"] == "HR")
         if use_hr:
             return f"{zi['hr_min']}-{zi['hr_max']} bpm ({zone_key} HR)"
-        if zone_key in ("Z4", "Z5") and heat_mult > 1.0:
+        if heat_mult > 1.0:
             fast_s = zi.get("pace_fast_sec") or _parse_pace_sec(zi["pace_fast"])
             slow_s = zi.get("pace_slow_sec") or _parse_pace_sec(zi["pace_slow"])
             return f"{_fmt_pace(fast_s * heat_mult)}-{_fmt_pace(slow_s * heat_mult)} ({zone_key} Pace, Heat +{heat_pace_penalty_pct:.1f}%)"
@@ -697,7 +800,7 @@ def _build_structured_workout_core(
         use_hr = (modality == "HR_ONLY") or (modality == "HYBRID" and zi["hybrid_metric"] == "HR")
         if use_hr:
             return f"{zone_key} HR"
-        if zone_key in ("Z4", "Z5") and heat_mult > 1.0:
+        if heat_mult > 1.0:
             fast_s = zi.get("pace_fast_sec") or _parse_pace_sec(zi["pace_fast"])
             slow_s = zi.get("pace_slow_sec") or _parse_pace_sec(zi["pace_slow"])
             fast_lbl = _fmt_pace(fast_s * heat_mult).replace("/km", "")
@@ -1432,8 +1535,11 @@ def build_prescription_record(adaptation: dict, zones_info: dict) -> Prescriptio
 
     zi = z_map.get(target_z, {})
     target_pace = zi.get("pace_slow_sec")
+    use_hr = (adaptation["modality"] == "HR_ONLY") or (
+        adaptation["modality"] == "HYBRID" and zi.get("hybrid_metric") == "HR"
+    )
     heat_pen = float((wo.get("scaling") or {}).get("heat_pace_penalty_pct") or 0.0)
-    if target_pace is not None and target_z in ("Z4", "Z5") and heat_pen > 0.0:
+    if target_pace is not None and (not use_hr) and heat_pen > 0.0:
         target_pace = round(float(target_pace) * (1.0 + heat_pen / 100.0), 1)
 
     return PrescriptionRecord(

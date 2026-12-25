@@ -163,6 +163,9 @@ def test_32_adaptive_deload_ignores_acwr_and_sub_swc_noise():
 
 
 def test_41_to_45_heat_wbgt_unshifted_hadley_and_interval_half_penalty():
+    from backend.planner import build_prescription_record
+    from backend.weather import compute_wbgt_outdoor_c, compute_wbgt_pace_penalty_pct
+
     cfg = EngineConfig()
     # 4.1: Wrist average_temp ignored; missing weather stays None and _heat_adjust_ef leaves EF untouched
     act = parse_intervals_activity({
@@ -174,26 +177,84 @@ def test_41_to_45_heat_wbgt_unshifted_hadley_and_interval_half_penalty():
     ha_none = compute_heat_acclimation([sanitize_activity(act, cfg)], ref_day=date(2026, 7, 5))
     assert ha_none["acclimation_pct"] == 0.0
 
-    # 4.2 & 4.3: Unshifted Hadley at T+DP = 42.2 C (140 F) -> 3.0% unacclimated; 100% HA dampens by 45% -> 1.65%
+    # 4.2 & 4.3: Unified Ely/Mantzios piecewise-linear WBGT curve + 45% max HA dampening
+    assert compute_wbgt_pace_penalty_pct(15.0) == pytest.approx(0.0)
+    assert compute_wbgt_pace_penalty_pct(20.0) == pytest.approx(1.25)
+    assert compute_wbgt_pace_penalty_pct(25.0) == pytest.approx(3.50)
+    assert compute_wbgt_pace_penalty_pct(30.0) == pytest.approx(7.00)
+    assert compute_wbgt_pace_penalty_pct(40.0) == pytest.approx(10.0)
+
+    # T=26.2, DP=16.0 -> shade WBGT = 21.6 -> 1.25 + 1.6 * 0.45 = 1.97%; 100% HA -> 1.08%
     adj_0 = compute_heat_adjustment(26.2, 16.0, heat_acclimation_pct=0.0)
     adj_100 = compute_heat_adjustment(26.2, 16.0, heat_acclimation_pct=100.0)
-    assert adj_0["raw_pace_penalty_pct"] == pytest.approx(3.0, abs=0.05)
-    assert adj_100["pace_penalty_pct"] == pytest.approx(1.65, abs=0.05)
+    assert adj_0["wbgt_variant"] == "shade"
+    assert adj_0["raw_pace_penalty_pct"] == pytest.approx(1.97, abs=0.05)
+    assert adj_100["pace_penalty_pct"] == pytest.approx(1.97 * 0.55, abs=0.05)
     assert compute_wbgt_shade_c(26.2, 16.0) == adj_0["wbgt_c"]
+
+    # Solar outdoor WBGT > shade WBGT and labels 'solar'; night/indoor falls back to 'shade'
+    solar_adj = compute_heat_adjustment(26.2, 16.0, shortwave_radiation_wm2=800.0, wind_speed_ms=2.0)
+    night_adj = compute_heat_adjustment(26.2, 16.0, shortwave_radiation_wm2=0.0, wind_speed_ms=2.0)
+    indoor_adj = compute_heat_adjustment(26.2, 16.0, shortwave_radiation_wm2=800.0, wind_speed_ms=2.0, indoor=True)
+    assert solar_adj["wbgt_variant"] == "solar"
+    assert solar_adj["wbgt_c"] > adj_0["wbgt_c"]
+    assert solar_adj["wbgt_c"] == compute_wbgt_outdoor_c(26.2, 16.0, 800.0, 2.0)
+    assert night_adj["wbgt_variant"] == "shade" and night_adj["wbgt_c"] == adj_0["wbgt_c"]
+    assert indoor_adj["wbgt_variant"] == "shade" and indoor_adj["wbgt_c"] == adj_0["wbgt_c"]
+
+    # WBGT-only force_hr_fallback at default 22.3°C (no T+DP > threshold OR-rule)
+    assert cfg.heat_hr_fallback_wbgt_c == 22.3
+    assert compute_heat_adjustment(26.2, 16.0, hr_fallback_threshold_c=40.0)["force_hr_fallback"] is False
+    assert compute_heat_adjustment(27.0, 17.0)["force_hr_fallback"] is True
+
     assert classify_acsm_wbgt_band(17.5) == "GREEN"
     assert classify_acsm_wbgt_band(20.0) == "MODERATE"
     assert classify_acsm_wbgt_band(24.0) == "YELLOW"
     assert classify_acsm_wbgt_band(26.5) == "RED"
     assert classify_acsm_wbgt_band(29.0) == "BLACK"
 
-    # 4.5: Interval workout (VO2MAX) gets 50% continuous Hadley heat penalty while TEMPO_Z3 gets 100%
+    # 4.5: Short intermittent bouts (<=5m w/ rec >=50%) get 0.5x; THRESHOLD (long reps) & TEMPO_Z3 get 1.0x
     zones = estimate_lthr_and_zones([], [], cfg)
     green_m = {"date": "2026-02-01", "state_tag": "NORMAL", "hrv_z": 0.2, "hrv_cv": 3.0, "rhr_z": 0.0, "sys_acwr": 1.0, "mech_acwr": 1.0, "ctl": 50.0, "run_ctl": 50.0, "ctl_ramp_7d": 1.0, "ctl_ramp_exceeded": False, "vol_ramp_exceeded": False, "sleep_hours": 8.0}
     w_info = {"temp_c": 26.2, "dew_point_c": 16.0, "source": "open-meteo"}
-    ad_int = evaluate_daily_adaptation(green_m, [green_m], "VO2MAX", zones, cfg, weather_info=w_info)
+    ad_vo2 = evaluate_daily_adaptation(green_m, [green_m], "VO2MAX", zones, cfg, weather_info=w_info)
+    ad_hill = evaluate_daily_adaptation(green_m, [green_m], "HILL_REPS", zones, cfg, weather_info=w_info)
+    ad_thr = evaluate_daily_adaptation(green_m, [green_m], "THRESHOLD", zones, cfg, weather_info=w_info, target_race_distance_km=42.2, macrocycle_phase="Peak")
     ad_tmp = evaluate_daily_adaptation(green_m, [green_m], "TEMPO_Z3", zones, cfg, weather_info=w_info)
-    assert ad_int["workout"]["scaling"]["heat_pace_penalty_pct"] == pytest.approx(1.5, abs=0.05)
-    assert ad_tmp["workout"]["scaling"]["heat_pace_penalty_pct"] == pytest.approx(3.0, abs=0.05)
+    assert ad_vo2["workout"]["scaling"]["heat_pace_penalty_pct"] == pytest.approx(0.99, abs=0.05)
+    assert ad_hill["workout"]["scaling"]["heat_pace_penalty_pct"] == pytest.approx(0.99, abs=0.05)
+    assert ad_thr["workout"]["scaling"]["heat_pace_penalty_pct"] == pytest.approx(1.97, abs=0.05)
+    assert ad_tmp["workout"]["scaling"]["heat_pace_penalty_pct"] == pytest.approx(1.97, abs=0.05)
+
+    # PACE_ONLY applies full WBGT pace slowdown to Z2/Z3 zones (TEMPO_Z3, LONG_RUN, RACE_PACE_LONG)
+    for wtype in ("TEMPO_Z3", "LONG_RUN", "RACE_PACE_LONG"):
+        ad_po = evaluate_daily_adaptation(green_m, [green_m], wtype, zones, cfg, weather_info=w_info, modality_override="PACE_ONLY")
+        assert ad_po["modality"] == "PACE_ONLY"
+        assert ad_po["workout"]["scaling"]["heat_pace_penalty_pct"] == pytest.approx(1.97, abs=0.05)
+        assert "Heat +2.0%" in ad_po["workout"]["summary"]
+        rx = build_prescription_record(ad_po, zones)
+        z_base = next(z for z in zones["zones"] if z["zone"] == rx.target_zone)["pace_slow_sec"]
+        assert rx.target_pace_sec_km == pytest.approx(round(z_base * (1.0 + 1.97 / 100.0), 1), abs=0.2)
+
+    # Heat HR fallback trigger text is strictly mathematically true (never prints false heat_sum > threshold)
+    cfg_hr = EngineConfig(heat_hr_fallback_threshold_c=55.0, heat_hr_fallback_wbgt_c=22.3)
+    ad_fb = evaluate_daily_adaptation(green_m, [green_m], "TEMPO_Z3", zones, cfg_hr, weather_info={"temp_c": 31.0, "dew_point_c": 21.8, "source": "open-meteo"})
+    assert ad_fb["modality"] == "HR_ONLY"
+    fb_trig = next(t for t in ad_fb["triggers"] if "HR_ONLY" in t)
+    assert "52.8°C > 55.0°C" not in fb_trig
+    assert "WBGT" in fb_trig and ">= 22.3°C" in fb_trig
+
+    # Assessments/calibration tests are deferred to EASY_AEROBIC in heat (>=18.3°C WBGT)
+    for assess_type in ("ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS", "CALIBRATION_LTHR_30M"):
+        ad_def = evaluate_daily_adaptation(green_m, [green_m], assess_type, zones, cfg, weather_info=w_info)
+        assert ad_def["adapted_type"] == "EASY_AEROBIC"
+        assert ad_def["status"] == "DOWNGRADED"
+        assert any("deferred" in t.lower() for t in ad_def["triggers"])
+        # Cool weather or indoor treadmill keeps assessment
+        ad_in = evaluate_daily_adaptation(green_m, [green_m], assess_type, zones, cfg, weather_info=w_info, indoor_treadmill=True)
+        assert ad_in["adapted_type"] == assess_type
+        ad_cool = evaluate_daily_adaptation(green_m, [green_m], assess_type, zones, cfg, weather_info={"temp_c": 14.0, "dew_point_c": 8.0})
+        assert ad_cool["adapted_type"] == assess_type
 
 
 def test_51_52_strength_config_toggles():

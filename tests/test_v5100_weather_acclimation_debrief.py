@@ -293,6 +293,23 @@ def test_heat_acclimation_kinetics_dampening_and_race_warning():
     extreme_full = compute_heat_adjustment(30.0, 18.0, hr_fallback_threshold_c=45.0, heat_acclimation_pct=100.0)
     assert extreme_full["force_hr_fallback"] is True
 
+    # WBGT-only fallback: T+DP > hr_fallback_threshold_c with WBGT < 22.3 must NOT trigger HR fallback
+    wbgt_only = compute_heat_adjustment(26.2, 16.0, hr_fallback_threshold_c=40.0, hr_fallback_wbgt_c=22.3)
+    assert wbgt_only["heat_sum_c"] == 42.2
+    assert wbgt_only["wbgt_c"] < 22.3
+    assert wbgt_only["force_hr_fallback"] is False
+
+    # Mild 18.4°C WBGT runs (below 21.0°C floor) must NOT induce heat acclimation
+    mild_acts = [
+        sanitize_activity(
+            ActivityIn(activity_id=f"m_{i}", activity_date=today - timedelta(days=i), sport_type="Run", name="Mild Run", duration_min=60.0, distance_km=10.0, temp_c=22.0, dew_point_c=14.0),
+            cfg,
+        )
+        for i in range(5)
+    ]
+    ha_mild = compute_heat_acclimation(mild_acts, ref_day=today)
+    assert ha_mild["acclimation_pct"] == 0.0
+
     # build_race_pacing_plan surfaces warning <=21d before warm race when HA < 50%, leaves fueling unchanged
     zones = estimate_lthr_and_zones([], [], cfg)
     race_soon = RaceGoal(race_id="r_hot", name="Coastal Half", race_date=today + timedelta(days=14), distance_km=21.1, priority="A")

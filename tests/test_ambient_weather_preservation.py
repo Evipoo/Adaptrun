@@ -97,11 +97,74 @@ def test_backfill_queries_actual_run_hour_before_preferred_hour():
     payload = _archive_payload(day, {6: 4.0, 18: 21.0}, {6: 1.0, 18: 13.0})
     evening = ActivityIn(activity_id="pm", activity_date=day, name="Evening Run", duration_min=50.0, start_hour=18)
     legacy = ActivityIn(activity_id="leg", activity_date=day, name="Morning Run", duration_min=50.0)
-    with patch("backend.weather.urllib.request.urlopen", return_value=_FakeResp(payload)):
+    urls = []
+
+    def _fake_urlopen(req, timeout=10):
+        urls.append(getattr(req, "full_url", str(req)))
+        return _FakeResp(payload)
+
+    with patch("backend.weather.urllib.request.urlopen", side_effect=_fake_urlopen):
         n = backfill_activities_ambient_weather([evening, legacy], 45.0, -73.0, default_hour=6)
     assert n == 2
     assert (evening.temp_c, evening.dew_point_c) == (21.0, 13.0)
     assert (legacy.temp_c, legacy.dew_point_c) == (4.0, 1.0)
+    assert len(urls) == 1
+    assert "/v1/forecast" in urls[0] and "past_days=7" in urls[0]
+    assert "shortwave_radiation" in urls[0] and "wind_speed_10m" in urls[0]
+
+
+def test_backfill_splits_recent_vs_archive_uses_start_coords_and_duration_weights():
+    from types import SimpleNamespace
+    from backend.weather import compute_wbgt_outdoor_c, compute_window_wbgt_stats
+
+    today = date.today()
+    recent_day = today - timedelta(days=2)
+    old_day = today - timedelta(days=20)
+    urls = []
+
+    def _mk_payload(day, temps, dews, rads, winds_kph):
+        times = [f"{day.isoformat()}T{hr:02d}:00" for hr in range(24)]
+        return {
+            "hourly": {
+                "time": times,
+                "temperature_2m": [temps.get(hr, 18.0) for hr in range(24)],
+                "dew_point_2m": [dews.get(hr, 10.0) for hr in range(24)],
+                "shortwave_radiation": [rads.get(hr, 0.0) for hr in range(24)],
+                "wind_speed_10m": [winds_kph.get(hr, 7.2) for hr in range(24)],
+            }
+        }
+
+    def _fake_urlopen(req, timeout=10):
+        u = getattr(req, "full_url", str(req))
+        urls.append(u)
+        if "/v1/forecast" in u:
+            return _FakeResp(_mk_payload(recent_day, {10: 24.0, 11: 28.0}, {10: 14.0, 11: 16.0}, {10: 600.0, 11: 800.0}, {10: 7.2, 11: 7.2}))
+        return _FakeResp(_mk_payload(old_day, {6: 12.0}, {6: 6.0}, {6: 0.0}, {6: 10.8}))
+
+    recent_act = SimpleNamespace(
+        activity_id="r2d", activity_date=recent_day, sport_type="Run", name="Sunny Long",
+        start_hour=10, duration_min=90.0, temp_c=None, dew_point_c=None,
+        start_lat=-34.1234, start_lon=18.5678,
+    )
+    old_act = SimpleNamespace(
+        activity_id="old20d", activity_date=old_day, sport_type="Run", name="Dawn Easy",
+        start_hour=6, duration_min=45.0, temp_c=None, dew_point_c=None,
+    )
+    with patch("backend.weather.urllib.request.urlopen", side_effect=_fake_urlopen):
+        n = backfill_activities_ambient_weather([recent_act, old_act], 45.0, -73.0, default_hour=6)
+
+    assert n == 2
+    assert any("/v1/forecast" in u and "latitude=-34.1234" in u and "past_days=7" in u for u in urls)
+    assert any("archive-api.open-meteo.com/v1/archive" in u and "latitude=45.0" in u for u in urls)
+    # 60m at 24°C + 30m at 28°C -> weighted mean 25.3°C
+    assert recent_act.temp_c == round((24.0 * 60 + 28.0 * 30) / 90.0, 1)
+    assert recent_act.wbgt_variant == "solar"
+    w10 = compute_wbgt_outdoor_c(24.0, 14.0, 600.0, 2.0)
+    w11 = compute_wbgt_outdoor_c(28.0, 16.0, 800.0, 2.0)
+    assert recent_act.wbgt_c == round((w10 * 60 + w11 * 30) / 90.0, 1)
+    assert recent_act.wbgt_max_c == max(w10, w11)
+    assert old_act.wbgt_variant == "shade"
+    assert compute_window_wbgt_stats({}, recent_day, 10, 60.0) is None
 
 
 # ---------------------------------------------------------------- focus-sync

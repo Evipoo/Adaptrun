@@ -2456,11 +2456,10 @@ def compute_heat_acclimation(
     Computes rolling Heat Acclimation (0-100%) over a 45-day window using empirical
     thermophysiology kinetics (Daanen et al. 2018; Tyler et al. 2016; Racinais et al. 2015):
       - Qualifying outdoor Heat Exposure: duration >= 30m (excludes VirtualRun/treadmill),
-        requires non-null `temp_c` & `dew_point_c`, anchored to ACSM WBGT_shade >= 18.3°C
-        (Moderate+ thermal stress band).
+        requires non-null `temp_c` & `dew_point_c`, anchored to genuine heat stress WBGT >= 21.0°C.
       - Heuristic induction parameterization matching the Racinais (2015) / Tyler (2016) /
         Daanen (2018) ~7–14 day acclimation timescale:
-        +10% * clamp(dur/60, 0.5, 1.25) * heat_factor (0.6 at >=18.3°C, 1.0 at >=20.0°C, 1.15 at >=22.3°C).
+        +10% * clamp(dur/60, 0.5, 1.25) * heat_factor (1.0 at >=21.0°C, 1.15 at >=22.3°C).
       - Decay: 3-day plasma-volume grace period after last exposure, then -2.5%/day thereafter.
       - Pace penalty dampening scales linearly up to `max_dampening_pct` (default 45.0%).
     """
@@ -2485,10 +2484,10 @@ def compute_heat_acclimation(
         if a.temp_c is None or a.dew_point_c is None:
             continue
         wbgt_c = compute_wbgt_shade_c(float(a.temp_c), float(a.dew_point_c))
-        if wbgt_c < 18.3:
+        if wbgt_c < 21.0:
             continue
         dur_factor = max(0.5, min(1.25, dur_m / 60.0))
-        heat_factor = 1.15 if wbgt_c >= 22.3 else (1.0 if wbgt_c >= 20.0 else 0.6)
+        heat_factor = 1.15 if wbgt_c >= 22.3 else 1.0
         gain = 10.0 * dur_factor * heat_factor
         by_day[a.activity_date] = min(15.0, by_day.get(a.activity_date, 0.0) + gain)
 

@@ -530,9 +530,9 @@ class EngineConfig:
     weather_enabled: bool = False
     weather_lat: float = 0.0
     weather_lon: float = 0.0
-    heat_hr_fallback_threshold_c: float = 45.0  # Temp + Dew Point (°C) threshold for auto HR_ONLY fallback
+    heat_hr_fallback_threshold_c: float = 45.0  # Legacy Temp + Dew Point (°C); retired from force_hr_fallback (WBGT-only)
     max_heat_dampening_pct: float = 45.0        # Configurable heuristic max heat-acclimation pace dampening (%)
-    heat_hr_fallback_wbgt_c: float = 25.6       # ACSM WBGT Red band threshold (°C) for auto HR_ONLY fallback
+    heat_hr_fallback_wbgt_c: float = 22.3       # ACSM WBGT Yellow band floor (°C, solar-aware) for auto HR_ONLY fallback
     preferred_run_hour: int = 6                 # Planned run hour (0-23) for Open-Meteo hourly forecast
 
     # Intervals.icu credentials & scheduler (defaults from env, overridable via SQLite settings UI)
