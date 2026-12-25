@@ -512,7 +512,7 @@ def test_v45_rolling_deque_strength_baseline_and_ui_xss_helpers():
 
 def test_v50_empirical_calibration_suggestions():
     from backend.physiology import compute_calibration_suggestions
-    cfg = EngineConfig(metabolic_chronic_floor=20.0, mechanical_chronic_floor=18.0, max_ctl_ramp_per_week=6.0)
+    cfg = EngineConfig(metabolic_chronic_floor=20.0, mechanical_chronic_floor=18.0)
 
     # Sparse (<90 healthy days) -> unavailable
     short_m = [{"date": f"2026-01-{i+1:02d}", "state_tag": "NORMAL", "negative_outcome": False, "ctl": 70.0, "mech_chronic_uncoupled": 65.0, "ctl_ramp_7d": 4.0} for i in range(25)]
@@ -542,7 +542,7 @@ def test_v50_empirical_calibration_suggestions():
     assert sug["sys_floor_deviates"] is True and sug["mech_floor_deviates"] is True
     # Build rate is never suggested, and past CTL rises alone do not offer an Apply button
     assert not any("ramp" in key for key in sug)
-    matched = EngineConfig(metabolic_chronic_floor=32.4, mechanical_chronic_floor=30.6, max_ctl_ramp_per_week=8.5)
+    matched = EngineConfig(metabolic_chronic_floor=32.4, mechanical_chronic_floor=30.6)
     assert compute_calibration_suggestions(high_m, matched)["has_suggestions"] is False
 
 

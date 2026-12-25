@@ -25,12 +25,13 @@ from .config import (
     normalize_risk_tolerance,
 )
 from .models import DailyOverride, BacktestRequest, WellnessDay, RaceGoal, VALID_STATE_TAGS
+from . import database
 from .database import (
-    DB_PATH, init_db, load_activities, load_wellness, load_races, load_prescriptions,
+    init_db, load_activities, load_wellness, load_races, load_prescriptions,
     save_wellness, save_activities, save_races, save_synced_races, prune_missing_icu_races, save_prescriptions, get_race, delete_race,
     save_race_course, load_race_course, delete_race_course,
     save_settings, load_settings, log_post_run_feedback, set_state_tag_atomic,
-    seed_realistic_dataset, clear_all_training_data, replace_all_training_data,
+    seed_realistic_dataset, replace_all_training_data,
     save_pace_curve_points, load_pace_curve_points, save_hr_curve_points, load_hr_curve_points,
     load_activity_streams, STREAM_RETENTION_DAYS, STREAM_BACKFILL_WINDOW_DAYS, get_db_version, _bump_db_version,
     create_sqlite_backup, create_rolling_backup, restore_sqlite_backup, restore_sqlite_from_path, has_only_seed_data
@@ -77,7 +78,7 @@ cfg = EngineConfig()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    os.makedirs(os.path.dirname(os.getenv("ADAPTRUN_DB_PATH", "./adaptrun.db")) or ".", exist_ok=True)
+    os.makedirs(os.path.dirname(database.resolve_db_path()) or ".", exist_ok=True)
     init_db()
     if not load_wellness() and not load_activities():
         seed_realistic_dataset()
@@ -390,8 +391,9 @@ def _get_engine_state(cfg_snap: Optional[EngineConfig] = None):
     prescriptions = load_prescriptions()
     races = load_races()
     pace_curves = load_pace_curve_points()
-    hr_curves = load_hr_curve_points(db_path=DB_PATH)
-    act_streams = load_activity_streams(cutoff_date=today - timedelta(days=STREAM_RETENTION_DAYS), db_path=DB_PATH)
+    db_path = database.resolve_db_path()
+    hr_curves = load_hr_curve_points(db_path=db_path)
+    act_streams = load_activity_streams(cutoff_date=today - timedelta(days=STREAM_RETENTION_DAYS), db_path=db_path)
     # Pre-fit CS pace from raw activities (no stream dependency), then sanitize each cached stream
     # exactly once with CS/GAP-aware cadence-lock scrubbing and reuse it for Pa:Hr, zones, and TIZ.
     prefit_pace = estimate_threshold_pace_prefit(raw_acts, snap, pace_curve_points=pace_curves)
@@ -734,7 +736,7 @@ def get_dashboard(
             "total_activities_count": len(sanitized),
             "rtr_cleared_date": cfg_snap.rtr_cleared_date,
             "has_only_seed_data": has_only_seed_data(),
-            "backup_status": get_backup_status(DB_PATH),
+            "backup_status": get_backup_status(database.resolve_db_path()),
         },
         "sanitizer_audit": list(reversed(flagged_acts)),
     }
@@ -1070,30 +1072,32 @@ def fetch_system_logs():
     return {
         "scheduler": get_scheduler_status(),
         "logs": get_system_logs(),
-        "backup_status": get_backup_status(DB_PATH),
+        "backup_status": get_backup_status(database.resolve_db_path()),
     }
 
 @app.post("/api/system/backup-now")
 def trigger_rolling_backup_now():
-    if not os.path.exists(DB_PATH):
+    db_path = database.resolve_db_path()
+    if not os.path.exists(db_path):
         raise HTTPException(status_code=404, detail="Database file not found.")
-    backup_dir = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)) or ".", "backups")
+    backup_dir = os.path.join(os.path.dirname(os.path.abspath(db_path)) or ".", "backups")
     try:
-        bak_path = create_rolling_backup(backup_dir, keep=4, prefix="adaptrun-weekly", db_path=DB_PATH)
+        bak_path = create_rolling_backup(backup_dir, keep=4, prefix="adaptrun-weekly", db_path=db_path)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Backup failed: {exc}")
     fname = os.path.basename(bak_path) if bak_path else None
     if fname:
         add_system_log("INFO", "backup", f"Created manual rolling SQLite backup: {fname}")
-    return {"status": "CREATED", "filename": fname, "backup_status": get_backup_status(DB_PATH)}
+    return {"status": "CREATED", "filename": fname, "backup_status": get_backup_status(db_path)}
 
 MAX_DB_UPLOAD_BYTES = 200 * 1024 * 1024
 _ALLOWED_DB_EXTENSIONS = (".db", ".sqlite", ".sqlite3")
 
 
 def _finalize_db_restore(res: dict, log_verb: str = "Restored") -> dict:
+    db_path = database.resolve_db_path()
     # Reload persisted settings into live EngineConfig (resetting stale keys first)
-    persisted = load_settings(DB_PATH)
+    persisted = load_settings(db_path)
     with CFG_LOCK:
         cfg.reset_to_defaults()
         if persisted:
@@ -1109,14 +1113,15 @@ def _finalize_db_restore(res: dict, log_verb: str = "Restored") -> dict:
         "INFO", "backup",
         f"{log_verb} SQLite database from '{res['restored_from']}' (safety snapshot: {res.get('safety_backup') or 'none'})."
     )
-    return {"status": "RESTORED", **res, "backup_status": get_backup_status(DB_PATH)}
+    return {"status": "RESTORED", **res, "backup_status": get_backup_status(db_path)}
 
 
 @app.post("/api/system/restore-backup")
 def restore_rolling_backup(req: RestoreBackupRequest):
-    backup_dir = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)) or ".", "backups")
+    db_path = database.resolve_db_path()
+    backup_dir = os.path.join(os.path.dirname(os.path.abspath(db_path)) or ".", "backups")
     try:
-        res = restore_sqlite_backup(req.filename, backup_dir=backup_dir, db_path=DB_PATH)
+        res = restore_sqlite_backup(req.filename, backup_dir=backup_dir, db_path=db_path)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
@@ -1150,11 +1155,12 @@ async def import_db_backup(file: UploadFile = File(...)):
                 out_fh.write(chunk)
         if total_bytes == 0:
             raise HTTPException(status_code=400, detail="Uploaded database file is empty.")
-        backup_dir = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)) or ".", "backups")
+        db_path = database.resolve_db_path()
+        backup_dir = os.path.join(os.path.dirname(os.path.abspath(db_path)) or ".", "backups")
         res = restore_sqlite_from_path(
             tmp_path,
             backup_dir=backup_dir,
-            db_path=DB_PATH,
+            db_path=db_path,
             source_label=clean_name,
         )
     except HTTPException:
@@ -1230,13 +1236,14 @@ def _cleanup_temp_file(path: str) -> None:
 
 @app.get("/api/system/backup")
 def download_db_backup():
-    if not os.path.exists(DB_PATH):
+    db_path = database.resolve_db_path()
+    if not os.path.exists(db_path):
         raise HTTPException(status_code=404, detail="Database file not found.")
     filename = f"adaptrun-backup-{date.today().isoformat()}.db"
     fd, tmp_path = tempfile.mkstemp(prefix="adaptrun-backup-", suffix=".db")
     os.close(fd)
     try:
-        create_sqlite_backup(tmp_path, db_path=DB_PATH)
+        create_sqlite_backup(tmp_path, db_path=db_path)
     except Exception as exc:
         _cleanup_temp_file(tmp_path)
         raise HTTPException(status_code=500, detail=f"Backup failed: {exc}")
@@ -1876,9 +1883,10 @@ def sync_from_intervals(req: IntervalsSyncRequest):
         # Seasonal (181-365d) runs need shade WBGT for the SEASONAL_365D LT1 drift gate
         wx_lookback = max(180, min(365, int(req.lookback_days)))
         maybe_backfill_activities_weather(acts, snapshot_config(cfg), lookback_days=wx_lookback)
+        db_path = database.resolve_db_path()
         if req.replace_existing and (acts or well):
-            backup_dir = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)) or ".", "backups")
-            bak_path = create_rolling_backup(backup_dir, keep=4, prefix="pre-wipe", db_path=DB_PATH)
+            backup_dir = os.path.join(os.path.dirname(os.path.abspath(db_path)) or ".", "backups")
+            bak_path = create_rolling_backup(backup_dir, keep=4, prefix="pre-wipe", db_path=db_path)
             if bak_path:
                 add_system_log("INFO", "backup", f"Created pre-wipe SQLite backup: {os.path.basename(bak_path)}")
             n_a, n_w = replace_all_training_data(acts, well, clear_seed_races=True)
@@ -1896,7 +1904,7 @@ def sync_from_intervals(req: IntervalsSyncRequest):
         try:
             hc_pts = fetch_hr_curves_logged(client, "intervals")
             if hc_pts:
-                n_hc = save_hr_curve_points(hc_pts, db_path=DB_PATH)
+                n_hc = save_hr_curve_points(hc_pts, db_path=db_path)
         except Exception as exc:
             add_system_log("WARN", "intervals", f"HR curve fetch failed: {exc}")
         stream_res = {
@@ -1912,7 +1920,7 @@ def sync_from_intervals(req: IntervalsSyncRequest):
             stream_res = backfill_activity_streams(
                 client,
                 all_stored_acts,
-                db_path=DB_PATH,
+                db_path=db_path,
                 max_per_sync=30,
                 window_days=STREAM_BACKFILL_WINDOW_DAYS,
                 sleep_sec=0.15,
@@ -1989,7 +1997,6 @@ def sync_from_intervals(req: IntervalsSyncRequest):
             "streams_remaining": stream_res["remaining_candidates"],
             "races_imported": n_races,
             "replaced_existing": req.replace_existing,
-            "synced_lthr": None,
             "synced_max_hr": cfg.max_hr_default,
         }
     except IntervalsAPIError as exc:

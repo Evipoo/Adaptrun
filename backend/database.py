@@ -1199,30 +1199,6 @@ def has_only_seed_data(db_path: Optional[str] = None) -> bool:
         return False
     return True
 
-def clear_all_training_data(db_path: Optional[str] = None, clear_seed_races: bool = False) -> None:
-    db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
-    try:
-        cur = conn.cursor()
-        cur.execute("DELETE FROM activities")
-        cur.execute("DELETE FROM wellness")
-        cur.execute("DELETE FROM pace_curves")
-        for opt_tbl in ("hr_curves", "activity_streams", "daily_plans"):
-            try:
-                cur.execute(f"DELETE FROM {opt_tbl}")
-            except sqlite3.OperationalError:
-                pass
-        if clear_seed_races:
-            cur.execute("DELETE FROM races WHERE race_id IN ('r1', 'r2', 'r3')")
-            cur.execute("DELETE FROM prescriptions")
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    _bump_db_version()
-
 def replace_all_training_data(
     activities: List[ActivityIn],
     wellness: List[WellnessDay],

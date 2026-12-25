@@ -152,7 +152,7 @@ class PlanRisk:
             "date": self.day.isoformat(),
             "sys_acwr": round(a["atl"] / max(a["ctl"], cfg.metabolic_chronic_floor), 2),
             "mech_acwr": round((sum(self.mech[-6:]) + a["mech"]) / 7.0 / mech_chronic, 2),
-            "ctl": round(a["ctl"], 1), "ctl_ramp_7d": 2.0, "ctl_ramp_exceeded": False, "vol_ramp_exceeded": False,
+            "ctl": round(a["ctl"], 1), "ctl_ramp_7d": 2.0, "vol_ramp_exceeded": False,
             "prior_30d_max_run_km": longest_km, "prior_365d_peak_wk_km": self.peak_week,
             "chronic_capacity_ratio": sim_chronic_capacity_ratio(km_base, self.peak_week),
             **features,

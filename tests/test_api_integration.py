@@ -27,11 +27,9 @@ def test_api_smoke_dashboard_cold_start_swaps_shoes_and_backup_restore():
     with tempfile.TemporaryDirectory() as td:
         test_db = os.path.join(td, "smoke.db")
         orig_db_path = DB.DB_PATH
-        orig_main_db = M.DB_PATH
         orig_token = os.environ.get("ADAPTRUN_AUTH_TOKEN")
         try:
             DB.DB_PATH = test_db
-            M.DB_PATH = test_db
             DB.init_db(test_db)
             os.environ["ADAPTRUN_AUTH_TOKEN"] = "smoke-secret-token"
 
@@ -151,7 +149,6 @@ def test_api_smoke_dashboard_cold_start_swaps_shoes_and_backup_restore():
             assert r_th.status_code == 200 and r_th.json()["thresholds"]["risk_tolerance"] == "LOW"
         finally:
             DB.DB_PATH = orig_db_path
-            M.DB_PATH = orig_main_db
             if orig_token is None:
                 os.environ.pop("ADAPTRUN_AUTH_TOKEN", None)
             else:

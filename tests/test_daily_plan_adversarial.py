@@ -213,7 +213,7 @@ def test_fault8_date_overrides_do_not_collapse_forecast():
 # --- Fault #9: Same-day plan_history does not lock stale pre-sync state -----------------------------------
 
 def test_fault9_same_day_previous_plan_updates_after_biometric_sync(client):  # noqa: F811
-    today = date.today()
+    today = MONDAY  # pinned runnable weekday (avoid Friday rest day)
     acts = history(today, weekly_km=50.0, days=84)
     cfg = EngineConfig(weather_enabled=False)
     first_b = bundle(today, acts, [], cfg, wellness={today: {"sleep_hours": 5.2, "hrv_rmssd": 40.0}})
@@ -628,7 +628,7 @@ def test_second_hard_session_transition_is_monotonic():
     inp = _Inputs(
         today=MONDAY, cfg=cfg, races=[], managed={}, managed_days=set(), load_per_km=6.0,
         easy_pace=330.0, typical_runs=5, typical_other_km=6.0, build_other_km=6.0,
-        weekly_cap_km=120.0, maintain=False, long_day=LongRunSettings(cfg=cfg, z2_sec_km=330.0), signals=True,
+        weekly_cap_km=120.0, maintain=False, long_day=LongRunSettings(cfg=cfg), signals=True,
     )
     planner = _Planner(inp, athlete, None, {})
     prev_km = 0.0

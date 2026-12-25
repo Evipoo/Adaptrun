@@ -321,11 +321,9 @@ def test_api_calibration_fields_and_csv_weather_backfill(monkeypatch):
     with tempfile.TemporaryDirectory() as td:
         test_db = os.path.join(td, "audit_api.db")
         orig_db = DB.DB_PATH
-        orig_main_db = M.DB_PATH
         orig_cfg_dump = M.cfg.export_persisted()
         try:
             DB.DB_PATH = test_db
-            M.DB_PATH = test_db
             DB.init_db(test_db)
             for fn_name in (
                 "load_activities",
@@ -412,7 +410,7 @@ def test_api_calibration_fields_and_csv_weather_backfill(monkeypatch):
             ))
 
             backfill_calls = []
-            def _fake_backfill(act_list, lat, lon, default_hour=6):
+            def _fake_backfill(act_list, lat, lon, default_hour=6, lookback_days=90):
                 backfill_calls.append((len(act_list), lat, lon, default_hour))
                 for a in act_list:
                     a.temp_c = 24.5
@@ -433,7 +431,6 @@ def test_api_calibration_fields_and_csv_weather_backfill(monkeypatch):
             assert saved_csv_act.dew_point_c == pytest.approx(15.0)
         finally:
             DB.DB_PATH = orig_db
-            M.DB_PATH = orig_main_db
             M.cfg.apply_persisted(orig_cfg_dump)
             with M._STATE_CACHE_LOCK:
                 M._STATE_CACHE["key"] = None

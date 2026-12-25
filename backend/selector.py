@@ -133,28 +133,6 @@ def _is_long_run_activity(act: SanitizedActivity, min_duration_min: float = 75.0
     return act.duration_min >= float(min_duration_min) or act.distance_km >= km_thresh
 
 
-def _is_mlr_activity(
-    act: SanitizedActivity,
-    long_run_threshold_min: float = 75.0,
-    zones_info: Optional[dict] = None,
-) -> bool:
-    """Identifies a midweek Medium-Long Run (60-80m steady aerobic Z2 or explicitly named MLR)."""
-    if act.sport_type not in VALID_RUN_SPORTS or act.duration_min < 55.0:
-        return False
-    name_clean = strip_phase_tag(act.name).lower()
-    if name_has(name_clean, "medium-long", "medium long", "mlr"):
-        return True
-    if 60.0 <= float(act.duration_min) <= 82.0:
-        if _is_long_run_activity(act, min_duration_min=long_run_threshold_min):
-            return False
-        if _is_high_intensity_activity(act, zones_info):
-            return False
-        if not name_has(name_clean, *STRICT_EASY_NAME_TOKENS) and name_has(name_clean, "tempo"):
-            return False
-        return True
-    return False
-
-
 def _compute_tid_window(
     activities: List[SanitizedActivity],
     ref_day: date,
@@ -263,7 +241,6 @@ def compute_athlete_state_vector(
 
     long_run_thresh_min = compute_dynamic_long_run_threshold(prior_runs, target_day)
     d_long = days_since(lambda a: _is_long_run_activity(a, min_duration_min=long_run_thresh_min))
-    d_mlr = days_since(lambda a: _is_mlr_activity(a, long_run_threshold_min=long_run_thresh_min, zones_info=zones_info))
     d_thr = days_since(
         lambda a: name_has(a.name, "threshold")
         or (
@@ -282,15 +259,7 @@ def compute_athlete_state_vector(
     d_high = min(days_since(lambda a: _is_high_intensity_activity(a, zones_info)), d_tempo)
     d_strides = days_since(lambda a: name_has(a.name, "stride"))
 
-    run_dates = {a.activity_date for a in prior_runs}
-    d_rest = 30
-    for back in range(1, 31):
-        if (target_day - timedelta(days=back)) not in run_dates:
-            d_rest = back
-            break
-
     tid_7d = _compute_tid_window(prior_runs, target_day, 7, zones_info)
-    tid_14d = _compute_tid_window(prior_runs, target_day, 14, zones_info)
 
     # Check if the most recent quality session (within last 10 days) failed compliance or had RPE excess >= 2
     last_quality_failed = False
@@ -324,16 +293,6 @@ def compute_athlete_state_vector(
         2,
     )
 
-    yesterday_date = target_day - timedelta(days=1)
-    yesterday_run_km = round(
-        sum(
-            float(a.distance_km or 0.0)
-            for a in sanitized_activities
-            if a.sport_type in VALID_RUN_SPORTS and a.activity_date == yesterday_date
-        ),
-        2,
-    )
-
     week_prog = compute_week_progress(
         target_day, sanitized_activities, cfg,
         week_target_km=week_target_km,
@@ -346,11 +305,9 @@ def compute_athlete_state_vector(
     return {
         "target_day": target_day.isoformat(),
         "max_run_30d_km": max_run_30d_km,
-        "yesterday_run_km": yesterday_run_km,
         "week_progress": week_prog,
         "stimulus_recency": {
             "days_since_long_run": d_long,
-            "days_since_mlr": d_mlr,
             "long_run_threshold_min": long_run_thresh_min,
             "days_since_high_intensity": d_high,
             "days_since_threshold": d_thr,
@@ -359,10 +316,8 @@ def compute_athlete_state_vector(
             "days_since_tempo": d_tempo,
             "days_since_strides": d_strides,
             "days_since_hard_or_long": min(d_long, d_high),
-            "days_since_rest": d_rest,
         },
         "tid_7d": tid_7d,
-        "tid_14d": tid_14d,
         "fatigue_context": {
             "hrv_z": latest_m.get("hrv_z", 0.0),
             "hrv_cv": latest_m.get("hrv_cv", 0.0),

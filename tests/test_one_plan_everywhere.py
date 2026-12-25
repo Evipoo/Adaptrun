@@ -2,14 +2,14 @@ from datetime import date, timedelta
 
 from fastapi.testclient import TestClient
 
-from backend import main as main_mod
+from backend import database as db_mod, main as main_mod
 from backend.database import init_db, save_activities, save_races, save_wellness
 from backend.models import RaceGoal, WellnessDay
 
 
 def test_api_dashboard_calendar_and_simulate_share_one_plan(tmp_path, monkeypatch):
     db_file = tmp_path / "adaptrun_test.db"
-    monkeypatch.setattr(main_mod, "DB_PATH", str(db_file))
+    monkeypatch.setattr(db_mod, "DB_PATH", str(db_file))
     init_db()
     today = date.today()
     save_wellness([

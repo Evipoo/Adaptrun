@@ -18,7 +18,6 @@ from .config import EngineConfig
 from .models import RaceGoal, SanitizedActivity, strip_phase_tag
 from .physiology import VALID_RUN_SPORTS, compute_rep_split_debrief
 
-ASSESSMENT_TYPES = {"ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS"}
 PROGRESSION_FAMILIES = ("THRESHOLD", "VO2MAX", "TEMPO_Z3", "HILL_REPS")
 
 

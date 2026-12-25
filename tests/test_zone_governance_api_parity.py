@@ -102,10 +102,9 @@ def test_test_anchor_max_hr_feeds_sustained_max_and_proposal():
 def api_env(monkeypatch):
     with tempfile.TemporaryDirectory() as tmpdir:
         test_db = os.path.join(tmpdir, "zones_parity.db")
-        orig_db, orig_main_db = DB.DB_PATH, M.DB_PATH
+        orig_db = DB.DB_PATH
         orig_cfg_dump = M.cfg.export_persisted()
         DB.DB_PATH = test_db
-        M.DB_PATH = test_db
         try:
             DB.init_db(test_db)
             for fn_name in (
@@ -130,7 +129,6 @@ def api_env(monkeypatch):
             yield test_db
         finally:
             DB.DB_PATH = orig_db
-            M.DB_PATH = orig_main_db
             M.cfg.reset_to_defaults()
             M.cfg.apply_persisted(orig_cfg_dump)
             M._invalidate_state_cache()

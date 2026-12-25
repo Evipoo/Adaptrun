@@ -890,8 +890,6 @@ class _Planner:
         if old.get("risk_tolerance") and old["risk_tolerance"] != normalize_risk_tolerance(self.inp.cfg.risk_tolerance):
             return kind, km, code  # the athlete changed risk tolerance
         if day <= self.fixed_until and self.inp.cfg.plan_keep_two_days_fixed:
-            if old["code"] == "STRAIN" and day < self.fixed_until:
-                return old_kind, old_km, "STRAIN"  # planned earlier today; do not shorten it twice
             state = self.athlete.allowance
             if state.on_break or (state.comeback is not None and state.comeback.easy_only and old_kind in ("HARD", "LONG")):
                 # Time off since that plan was made: keep the day, but as an easy run no longer than now allowed.
@@ -1067,7 +1065,7 @@ def build_daily_plan(
         today=today, cfg=cfg, races=list(races), managed=managed, managed_days=set(managed), load_per_km=load_per_km,
         easy_pace=pace, typical_runs=runs, typical_other_km=other_km, build_other_km=build_other or other_km,
         weekly_cap_km=weekly_cap_km, maintain=cfg.no_race_goal != "BUILD",
-        long_day=LongRunSettings(cfg=cfg, z2_sec_km=pace), signals=today in signal_days,
+        long_day=LongRunSettings(cfg=cfg), signals=today in signal_days,
     )
     medical = str(row.get("state_tag") or "").upper() in MEDICAL_BREAK_TAGS
     strained = bool(row) and not medical and _has_autonomic_or_medical_strain(row, metrics[-3:], cfg)

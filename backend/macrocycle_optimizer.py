@@ -14,14 +14,6 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 DEFAULT_PRIORS_PATH = Path(__file__).resolve().parent / "priors" / "busso_emig_priors.json"
 
-RISK_TOLERANCE_LEVELS = (
-    "ultra_conservative",
-    "conservative",
-    "balanced",
-    "assertive",
-    "aggressive",
-)
-
 _PRIORS_CACHE: Dict[str, dict] = {}
 
 

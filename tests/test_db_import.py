@@ -250,11 +250,9 @@ def test_api_import_backup_round_trip_auth_and_validation():
     with tempfile.TemporaryDirectory() as td:
         test_db = os.path.join(td, "api_import.db")
         orig_db_path = DB.DB_PATH
-        orig_main_db = M.DB_PATH
         orig_token = os.environ.get("ADAPTRUN_AUTH_TOKEN")
         try:
             DB.DB_PATH = test_db
-            M.DB_PATH = test_db
             DB.init_db(test_db)
             os.environ["ADAPTRUN_AUTH_TOKEN"] = "import-secret-token"
             headers = {"Authorization": "Bearer import-secret-token"}
@@ -372,7 +370,6 @@ def test_api_import_backup_round_trip_auth_and_validation():
             assert DB.load_settings(test_db).get("intervals_api_key") == "KEEP_THIS_API_KEY"
         finally:
             DB.DB_PATH = orig_db_path
-            M.DB_PATH = orig_main_db
             if orig_token is None:
                 os.environ.pop("ADAPTRUN_AUTH_TOKEN", None)
             else:
@@ -394,10 +391,8 @@ def test_fastapi_import_backup_endpoint_direct():
     with tempfile.TemporaryDirectory() as td:
         test_db = os.path.join(td, "direct_import.db")
         orig_db_path = DB.DB_PATH
-        orig_main_db = M.DB_PATH
         try:
             DB.DB_PATH = test_db
-            M.DB_PATH = test_db
             DB.init_db(test_db)
 
             # Configure initial state & export using download_db_backup()
@@ -493,7 +488,6 @@ def test_fastapi_import_backup_endpoint_direct():
             assert DB.load_settings(test_db).get("intervals_api_key") == "DIRECT_SECRET_KEY"
         finally:
             DB.DB_PATH = orig_db_path
-            M.DB_PATH = orig_main_db
 
 
 def test_frontend_db_import_ui_wiring():

@@ -81,11 +81,9 @@ def test_api_system_settings_validation_persistence_and_clear(tmp_path, monkeypa
     init_db(test_db)
 
     orig_db = DB.DB_PATH
-    orig_main_db = M.DB_PATH
     orig_cfg = M.cfg
     try:
         DB.DB_PATH = test_db
-        M.DB_PATH = test_db
         M.cfg = EngineConfig()
         monkeypatch.setattr(M, "save_settings", lambda d: save_settings(d, db_path=test_db))
         monkeypatch.setattr(M, "update_scheduler_hour", lambda h: None)
@@ -126,7 +124,6 @@ def test_api_system_settings_validation_persistence_and_clear(tmp_path, monkeypa
         assert load_settings(db_path=test_db)["max_weekly_run_hours"] is None
     finally:
         DB.DB_PATH = orig_db
-        M.DB_PATH = orig_main_db
         M.cfg = orig_cfg
 
 

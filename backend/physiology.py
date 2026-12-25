@@ -714,7 +714,6 @@ def compute_daily_metrics(
         # 3. Absolute Ramp Caps (2-week rolling volume ramp + low-volume floor + Frandsen 2025 single-session spike guard)
         ctl_7d_ago = ctl_history[idx - 7] if idx >= 7 else ctl_history[0]
         ctl_ramp_7d = round(ctl - ctl_7d_ago, 2)
-        ctl_ramp_exceeded = ctl_ramp_7d > cfg.max_ctl_ramp_per_week
 
         vol_this_7d = sum(run_km_history[max(0, idx - 6): idx + 1])
         vol_this_28d = sum(run_km_history[max(0, idx - 27): idx + 1])
@@ -1030,7 +1029,6 @@ def compute_daily_metrics(
             "mech_chronic_uncoupled": round(mech_chronic_uncoupled, 1),
             "mech_floor_active": mech_floor_active,
             "ctl_ramp_7d": ctl_ramp_7d,
-            "ctl_ramp_exceeded": ctl_ramp_exceeded,
             "vol_ramp_exceeded": vol_ramp_exceeded,
             "hrv_rmssd": w.hrv_rmssd,
             "hrv_7d_mean": round(mean7_hrv, 1) if mean7_hrv is not None else None,
@@ -1752,8 +1750,7 @@ def compute_calibration_suggestions(daily_metrics: List[dict], cfg: EngineConfig
     Analyzes >= 90 days of injury-free / non-negative-outcome history to estimate:
     - Athlete-scaled chronic ACWR floors (`0.45 * median_90d_ctl` and `0.45 * median_90d_mech_load`,
       clamped to `[12.0, 40.0]`), flagging meaningful deviations (>= 4.0 units).
-    Build rate is not suggested: `max_ctl_ramp_per_week` scales the weekly volume step and does not cap
-    CTL, so past CTL rises say nothing about its value.
+    Build rate is not suggested: past CTL rises do not identify a safe ramp target.
     """
     healthy = [
         m for m in daily_metrics

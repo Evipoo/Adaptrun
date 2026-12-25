@@ -137,7 +137,7 @@ def advance_recency(recency: Dict[str, int], done: str) -> Dict[str, int]:
         "THRESHOLD": ("threshold",), "CALIBRATION_LTHR_30M": ("threshold",), "ASSESSMENT_3K_CS": ("threshold",),
         "VO2MAX": ("vo2max",), "ASSESSMENT_6M_MAS": ("vo2max",), "TEMPO_Z3": ("tempo",),
         "HILL_REPS": ("hills",), "SUSTAINED_CLIMB": ("hills",), "DOWNHILL_CONDITIONING": ("hills",),
-        "EASY_STRIDES": ("strides",), REST: ("rest",), LONG: ("long_run",), "CALIBRATION_AET_60M": ("long_run",),
+        "EASY_STRIDES": ("strides",), LONG: ("long_run",), "CALIBRATION_AET_60M": ("long_run",),
         RACE: ("long_run", "high_intensity"),
     }.get(done, ())
     if done in HARD_TYPES + TEST_TYPES:

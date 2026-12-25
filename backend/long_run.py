@@ -22,10 +22,9 @@ MAX_KM = 35.0
 
 @dataclass(frozen=True)
 class LongRunSettings:
-    """Athlete limits the plan needs: which day the long run is on, how long it may be, and easy pace."""
+    """Athlete limits the plan needs: which day the long run is on and how long it may be."""
 
     cfg: Optional[EngineConfig] = None
-    z2_sec_km: float = 330.0
 
     def day_for_week(self, monday: date) -> tuple:
         """Returns `(long-run date, max minutes)`: the pinned day, else the longest free day, weekend first."""

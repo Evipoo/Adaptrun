@@ -452,7 +452,6 @@ class EngineConfig:
     # Heuristic chronic floors & load ramp caps (prevents low-volume return-to-run false positives)
     metabolic_chronic_floor: float = 20.0   # heuristic minimum rTSS/day denominator
     mechanical_chronic_floor: float = 18.0  # heuristic minimum mechanical load/day denominator
-    max_ctl_ramp_per_week: float = 6.0      # coaching convention max +CTL/week, used only for the ramp flag
     min_volume_ramp_km: float = 5.0         # minimum absolute km ramp floor
     vol_ramp_2w_pct: float = 0.25           # +25% 2-week running volume cap (Nielsen 2014: >30% over 2w raises risk)
     vol_ramp_low_vol_floor_km: float = 20.0 # exempt low-volume comebacks <= 20 km/wk from 2w volume ramp caution
@@ -556,7 +555,6 @@ class EngineConfig:
     notification_webhook_url: str = os.getenv("ADAPTRUN_WEBHOOK_URL", "")
     rtr_cleared_date: str = ""              # ISO YYYY-MM-DD when athlete manually ended an active Return-to-Run Gate early
     next_quality_tss_modifier: dict = None  # One-shot opt-in quality TSS scale from Rep-Split Debrief
-    database_url: str = os.getenv("DATABASE_URL", "sqlite:///./adaptrun.db")
 
     def __post_init__(self):
         if not self.weekly_schedule:

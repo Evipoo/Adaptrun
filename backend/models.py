@@ -21,7 +21,6 @@ def name_has(name: Optional[str], *tokens: str) -> bool:
         _NAME_TOKEN_CACHE[key] = pat
     return bool(pat.search((name or "").lower()))
 
-EASY_NAME_TOKENS = ("easy", "recovery", "shakeout", "base", "aerobic", "jog")
 STRICT_EASY_NAME_TOKENS = ("easy", "recovery", "shakeout", "jog")
 
 _PHASE_TAG_RE = re.compile(

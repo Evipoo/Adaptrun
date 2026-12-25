@@ -1,4 +1,4 @@
-"""Race and volume helpers shared by the plan: course profile, managed days around races, volume anchors,
+"""Race and volume helpers shared by the plan: course profile, volume anchors,
 race pacing and the race-day projection. The plan itself is built in `season.py` and `daily_plan.py`.
 """
 
@@ -8,7 +8,6 @@ from datetime import date, timedelta
 from typing import List, Optional
 from .config import EngineConfig, normalize_day_constraints
 from .models import RaceGoal
-from .long_run import post_race_recovery_weeks
 from .macrocycle_optimizer import compute_emig_endurance_factor, seed_busso_state_from_metrics, step_busso_day_state
 
 
@@ -1037,18 +1036,3 @@ def classify_course_profile(
     if gain_ratio >= 10.0 and gain_ratio >= loss_ratio * 1.25:
         return "UPHILL"
     return "UNDULATING"
-
-
-def _race_managed_days(races: List[RaceGoal]) -> set:
-    """Days whose volume is set by race rules (taper, race week, post-race), so recovery cannot start there."""
-    out = set()
-    for r in races:
-        prio, dist = r.priority.upper(), float(r.distance_km)
-        if prio not in ("A", "B"):
-            continue
-        race_monday = r.race_date - timedelta(days=r.race_date.weekday())
-        ultra = dist > 65.0
-        before = (3 if ultra else 2) if prio == "A" else 0
-        after = post_race_recovery_weeks(r)
-        out.update(race_monday + timedelta(days=i) for i in range(-7 * before, 7 * (after + 1)))
-    return out

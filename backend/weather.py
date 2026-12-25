@@ -1,4 +1,3 @@
-import inspect
 import json
 import math
 import threading
@@ -486,7 +485,7 @@ def fetch_open_meteo_weather(
                 "preferred_penalty_pct": pref_slot["pace_penalty_pct"],
                 "preferred_level": pref_slot["level"],
                 "warmest_hour": warmest["hour"],
-                "warmest_hour_fmt": warmest["warmest_hour"] if False else warmest["hour_fmt"],
+                "warmest_hour_fmt": warmest["hour_fmt"],
                 "warmest_temp_c": warmest["temp_c"],
                 "warmest_penalty_pct": warmest["pace_penalty_pct"],
                 "penalty_spread_pct": delta_pen,
@@ -678,15 +677,12 @@ def maybe_backfill_activities_weather(activities: list, cfg_snap, lookback_days:
     ):
         return 0
     try:
-        params = inspect.signature(backfill_activities_ambient_weather).parameters
-        kwargs = {"default_hour": cfg_snap.preferred_run_hour}
-        if "lookback_days" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            kwargs["lookback_days"] = lookback_days
         return backfill_activities_ambient_weather(
             activities,
             cfg_snap.weather_lat,
             cfg_snap.weather_lon,
-            **kwargs,
+            default_hour=cfg_snap.preferred_run_hour,
+            lookback_days=lookback_days,
         )
     except Exception:
         return 0

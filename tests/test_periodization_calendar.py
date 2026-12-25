@@ -142,7 +142,6 @@ def test_dashboard_race_day_projection_not_slower_with_gpx_and_zero_28d_volume(t
     orig_get_conn = db_mod.get_conn
     monkeypatch.setattr(db_mod, "DB_PATH", db_file)
     monkeypatch.setattr(db_mod, "get_conn", lambda db_path=db_file: orig_get_conn(db_file))
-    monkeypatch.setattr(main_mod, "DB_PATH", db_file, raising=False)
     monkeypatch.setattr(main_mod, "_get_cached_weather", lambda *a, **kw: None, raising=False)
     init_db(db_file)
 
@@ -242,7 +241,7 @@ def _season(races, metrics, cfg, zones, today):
 def test_v562_race_day_fitness_and_times_projection_85_vs_100_with_capped_cs():
     from backend.periodization import project_race_day_fitness_and_times, compute_durability_profile
 
-    cfg = EngineConfig(tau1_fitness=42.0, tau2_fatigue=7.0, max_ctl_ramp_per_week=6.0)
+    cfg = EngineConfig(tau1_fitness=42.0, tau2_fatigue=7.0)
     zones = estimate_lthr_and_zones([], [], cfg)
     today = date.today()
     comrades = RaceGoal(
@@ -309,7 +308,7 @@ def test_v562_race_day_fitness_and_times_projection_85_vs_100_with_capped_cs():
 def test_race_day_projection_forwards_gpx_course_and_never_slower_than_current():
     from backend.periodization import project_race_day_fitness_and_times, compute_durability_profile
 
-    cfg = EngineConfig(tau1_fitness=42.0, tau2_fatigue=7.0, max_ctl_ramp_per_week=6.0)
+    cfg = EngineConfig(tau1_fitness=42.0, tau2_fatigue=7.0)
     zones = estimate_lthr_and_zones([], [], cfg)
     today = date(2026, 3, 2)
     # Rolling 50 km road race (+1000m / -1000m): Minetti GPX equiv km (~51.7 km) is significantly

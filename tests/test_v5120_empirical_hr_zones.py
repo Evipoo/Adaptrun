@@ -472,11 +472,10 @@ def test_intervals_parsers_backfill_put_zones_and_sqlite_crud(tmp_path):
 def test_api_zone_governance_sync_preservation_and_frontend_wiring(monkeypatch):
     with tempfile.TemporaryDirectory() as tmpdir:
         test_db = os.path.join(tmpdir, "zones_api.db")
-        orig_db, orig_main_db = DB.DB_PATH, M.DB_PATH
+        orig_db = DB.DB_PATH
         orig_cfg_dump = M.cfg.export_persisted()
 
         DB.DB_PATH = test_db
-        M.DB_PATH = test_db
         try:
             DB.init_db(test_db)
             for fn_name in (
@@ -594,14 +593,13 @@ def test_api_zone_governance_sync_preservation_and_frontend_wiring(monkeypatch):
 
             monkeypatch.setattr(M, "IntervalsClient", _MockSyncClient)
             res_sync = M.sync_from_intervals(M.IntervalsSyncRequest(lookback_days=30, replace_existing=False))
-            assert res_sync["synced_lthr"] is None
+            assert "synced_lthr" not in res_sync
             assert M.cfg.lthr_override_bpm == 177
             # Issue #12: confirmed Max HR (set by apply above) is protected from Intervals.icu profile sync
             assert M.cfg.confirmed_max_hr_bpm > 0
             assert M.cfg.max_hr_default == 198
         finally:
             DB.DB_PATH = orig_db
-            M.DB_PATH = orig_main_db
             M.cfg.apply_persisted(orig_cfg_dump)
             M._invalidate_state_cache()
 
