@@ -54,7 +54,8 @@ from .physiology import (
     MEDICAL_BREAK_TAGS, compute_adherence_profile, compute_calibration_suggestions,
     compute_aerobic_efficiency_trend, compute_shoe_mileage,
     recommend_shoe_for_workout, compute_last_execution_summary,
-    compute_niggle_correlations, compute_long_run_durability_log, compute_weekly_review
+    compute_niggle_correlations, compute_long_run_durability_log, compute_weekly_review,
+    compute_vitals_distributions,
 )
 from .planner import build_prescription_record, validate_planned_type
 from .mobility import build_daily_mobility_plan, compute_mobility_streak, build_strength_prehab_plan, get_mobility_library
@@ -621,6 +622,7 @@ def get_dashboard(
 
     return {
         "latest": metrics[-1],
+        "vitals_distributions": compute_vitals_distributions(metrics, cfg_snap),
         "adaptation": adaptation,
         "calibration_prompt": calibration_prompt,
         "daily_mobility": daily_mobility,
@@ -684,8 +686,10 @@ def get_dashboard(
         "thresholds": {
             "risk_tolerance": cfg_snap.risk_tolerance,
             "hrv_z_downgrade": cfg_snap.hrv_z_downgrade,
+            "hrv_z_rest": cfg_snap.hrv_z_rest,
             "hrv_cv_alert": cfg_snap.hrv_cv_alert,
             "rhr_z_alert": cfg_snap.rhr_z_alert,
+            "sleep_rest_hours": cfg_snap.sleep_rest_hours,
             "acwr_caution": cfg_snap.acwr_caution,
         },
         "system": {

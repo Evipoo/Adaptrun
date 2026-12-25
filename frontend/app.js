@@ -8,7 +8,7 @@ import { apiFetch, copySyntax, downloadDbBackup } from "./js/api.js";
 import { initInfoTooltips } from "./js/glossary.js";
 import { renderLoadAndBioCharts, renderEfTrend } from "./js/charts.js";
 import {
-  renderHeroToday, renderTodaySpecMatrix, renderTodayInspector,
+  renderHeroToday, renderTodayVitals, renderTodaySpecMatrix, renderTodayInspector,
   renderOnboardingBanner, renderRaceWeekCountdown, openRpeForDate,
   pushTodayToIntervals, recordTodayRx, moveTodayToTomorrow, enableTreadmillQuick,
   applyQualityTssModifier, clearQualityTssModifier,
@@ -138,6 +138,8 @@ async function refreshDashboard() {
     if (reqId !== dashReqSeq) return;
     const heroEl = document.getElementById("heroTodayCard");
     if (heroEl) heroEl.innerHTML = `<div class="sw-hero-left"><div class="empty-state"><strong>Unable to load Today&apos;s Plan</strong>${escHtml(err.message)}. Check 06 System to sync your data.</div></div>`;
+    const vitalsEl = document.getElementById("todayVitalsRow");
+    if (vitalsEl) vitalsEl.innerHTML = "";
     setChartVisibility("loadChart", "loadChartEmpty", false, "<strong>Chart unavailable</strong>Waiting for backend data.");
     setChartVisibility("bioChart", "bioChartEmpty", false, "<strong>Chart unavailable</strong>Waiting for backend data.");
     return;
@@ -226,6 +228,7 @@ async function refreshDashboard() {
   renderRaceWeekCountdown(data.race_week_countdown);
   renderCalibrationPromptBanner(data.calibration_prompt);
   renderHeroToday(data.adaptation, data.scheduler, data.system, data.shoe_mileage, data.recommended_shoe, data.weather, data.heat_acclimation, data.active_quality_tss_modifier, l, data.races, data.daily_plan);
+  renderTodayVitals(data.vitals_distributions, l);
   renderTodaySpecMatrix(data);
   renderTodayInspector(data);
   renderWeatherForecastStrip((data.weather && Array.isArray(data.weather.forecast_5d)) ? data.weather.forecast_5d : []);

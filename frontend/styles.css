@@ -662,6 +662,54 @@ details.sw-drawer > .sw-drawer-body { padding: 18px 22px; background: var(--s-bg
 }
 .sw-right-spec-row { display: flex; justify-content: space-between; gap: 10px; }
 
+/* Row 1.5: 3-Column Vitals Personal Distribution Strip */
+.sw-vitals-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-bottom: 1px solid var(--s-line-strong);
+}
+.sw-vital-cell {
+  padding: 16px 24px 16px;
+  border-right: 1px solid var(--s-line);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sw-vital-cell:last-child { border-right: none; }
+.sw-vital-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sw-vital-val {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  font-size: 13px;
+}
+.sw-vital-val strong {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--s-ink);
+}
+.sw-vital-z {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+.sw-vital-svg { width: 100%; height: auto; display: block; }
+.sw-vital-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--s-muted);
+}
+
 /* Row 2: 3-Column Spec Matrix */
 .sw-row2 {
   display: grid;
@@ -1399,9 +1447,9 @@ details.sw-drawer > .sw-drawer-body { padding: 18px 22px; background: var(--s-bg
     border-right: none;
     border-bottom: 1px solid var(--s-line);
   }
-  .sw-row1, .sw-row2 { grid-template-columns: 1fr; }
-  .sw-hero-left, .sw-col { border-right: none; border-bottom: 1px solid var(--s-line); }
-  .sw-col:last-child { border-bottom: none; }
+  .sw-row1, .sw-vitals-row, .sw-row2 { grid-template-columns: 1fr; }
+  .sw-hero-left, .sw-vital-cell, .sw-col { border-right: none; border-bottom: 1px solid var(--s-line); }
+  .sw-vital-cell:last-child, .sw-col:last-child { border-bottom: none; }
   .p3-diag-grid, .picker-grid { grid-template-columns: 1fr 1fr; }
   .bt-grid, .sw-form-grid { grid-template-columns: 1fr 1fr; }
   .lc-spec-grid { grid-template-columns: 1fr; }
@@ -1412,7 +1460,7 @@ details.sw-drawer > .sw-drawer-body { padding: 18px 22px; background: var(--s-bg
   .sw-topbar { padding: 0 12px; }
   .sw-nav-item { border-left: none; padding: 10px 7px; font-size: 11px; }
   .sw-sync-btn { border-left: none; padding: 10px 0 10px 7px; font-size: 11px; }
-  .sw-pad, .sw-hero-left, .sw-hero-right, .sw-col, .la-hero-left, .la-hero-right, .mob-cmd-bar, .mob-focus-bar, .lc-top-summary, .lc-guided-drawer, .lc-spec-card, .stretch-card, .cal-cmd-bar, .sw-drawer-band, .lc-inrow-left, .lc-inrow-right, details.sw-drawer > summary, details.sw-drawer > .sw-drawer-body, .sw-tabpanel {
+  .sw-pad, .sw-hero-left, .sw-hero-right, .sw-vital-cell, .sw-col, .la-hero-left, .la-hero-right, .mob-cmd-bar, .mob-focus-bar, .lc-top-summary, .lc-guided-drawer, .lc-spec-card, .stretch-card, .cal-cmd-bar, .sw-drawer-band, .lc-inrow-left, .lc-inrow-right, details.sw-drawer > summary, details.sw-drawer > .sw-drawer-body, .sw-tabpanel {
     padding-left: 14px;
     padding-right: 14px;
   }

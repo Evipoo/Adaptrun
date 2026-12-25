@@ -2834,3 +2834,272 @@ def get_active_quality_tss_modifier(
             return None
 
     return dict(mod)
+
+
+def _normal_percentile(z: float) -> int:
+    """Cumulative normal percentile clamped to [1, 99]."""
+    return max(1, min(99, int(round(50.0 * (1.0 + math.erf(z / math.sqrt(2.0)))))))
+
+
+def _z_histogram_bins(
+    z_values: List[float],
+    n_bins: int = 12,
+    z_min: float = -3.0,
+    z_max: float = 3.0,
+) -> List[float]:
+    """Empirical density histogram normalized against standard normal peak height."""
+    if not z_values:
+        return []
+    counts = [0] * n_bins
+    bin_w = (z_max - z_min) / n_bins
+    for zv in z_values:
+        if z_min <= zv <= z_max:
+            bi = min(n_bins - 1, int((zv - z_min) / bin_w))
+            counts[bi] += 1
+    total = len(z_values)
+    std_peak = 0.3989422804  # 1 / sqrt(2 * pi)
+    return [
+        round(min(1.15, (c / (total * bin_w)) / std_peak), 3)
+        for c in counts
+    ]
+
+
+def compute_vitals_distributions(daily_metrics: List[dict], cfg: EngineConfig) -> dict:
+    """
+    Build personal normal-distribution summaries for Today's vitals (HRV, RHR, Sleep).
+    Read-only helper matching compute_daily_metrics windows and Z-score definitions.
+    """
+    def _empty(unit: str, direction: str, min_base: int, warn_z=None, rest_z=None, warn_val=None, rest_val=None) -> dict:
+        return {
+            "status": "NO_DATA",
+            "unit": unit,
+            "direction": direction,
+            "current": None,
+            "today": None,
+            "z": None,
+            "today_z": None,
+            "percentile": None,
+            "baseline_mean": None,
+            "baseline_sd": None,
+            "ticks": [],
+            "bins": [],
+            "baseline_n": 0,
+            "min_baseline_n": min_base,
+            "recent_n": 0,
+            "window_days": 60,
+            "warn_z": warn_z,
+            "rest_z": rest_z,
+            "warn_value": warn_val,
+            "rest_value": rest_val,
+        }
+
+    sleep_warn_val = round(float(cfg.sleep_downgrade_hours), 1)
+    sleep_rest_val = round(float(cfg.sleep_rest_hours), 1)
+
+    if not daily_metrics:
+        return {
+            "hrv": _empty("ms", "higher_better", 14, round(float(cfg.hrv_z_downgrade), 2), round(float(cfg.hrv_z_rest), 2)),
+            "rhr": _empty("bpm", "lower_better", 14, round(float(cfg.rhr_z_alert), 2), None),
+            "sleep": _empty("h", "higher_better", 7, None, None, sleep_warn_val, sleep_rest_val),
+        }
+
+    idx = len(daily_metrics) - 1
+    latest = daily_metrics[idx]
+    base_slice = daily_metrics[max(0, idx - 66):max(0, idx - 6)]
+    recent_slice = daily_metrics[max(0, idx - 6):idx + 1]
+
+    # --- HRV (normal in ln(RMSSD) space, uncoupled 60d baseline, 7d rolling average) ---
+    ln_base = [
+        math.log(float(m["hrv_rmssd"]))
+        for m in base_slice
+        if m.get("hrv_rmssd") is not None and float(m["hrv_rmssd"]) > 0
+    ]
+    hrv_7 = [
+        float(m["hrv_rmssd"])
+        for m in recent_slice
+        if m.get("hrv_rmssd") is not None and float(m["hrv_rmssd"]) > 0
+    ]
+    ln_7 = [math.log(v) for v in hrv_7]
+    hrv_today = (
+        round(float(latest["hrv_rmssd"]), 1)
+        if latest.get("hrv_rmssd") is not None and float(latest["hrv_rmssd"]) > 0
+        else None
+    )
+    hrv_current = round(statistics.mean(hrv_7), 1) if len(hrv_7) >= 3 else None
+    hrv_has_base = len(ln_base) >= 14
+    hrv_status = str(
+        latest.get("hrv_status")
+        or ("INSUFFICIENT_7D" if len(ln_7) < 3 else ("INSUFFICIENT_BASELINE" if not hrv_has_base else "OK"))
+    )
+    if hrv_has_base:
+        mu_ln = statistics.mean(ln_base)
+        sd_ln = max(statistics.stdev(ln_base), 0.05)
+        hrv_base_mean = round(math.exp(mu_ln), 1)
+        hrv_ticks = [round(math.exp(mu_ln + k * sd_ln)) for k in (-2, -1, 0, 1, 2)]
+        hrv_bins = _z_histogram_bins([(x - mu_ln) / sd_ln for x in ln_base])
+        hrv_z = round((statistics.mean(ln_7) - mu_ln) / sd_ln, 2) if (hrv_status == "OK" and len(ln_7) >= 3) else None
+        hrv_today_z = round((math.log(hrv_today) - mu_ln) / sd_ln, 2) if hrv_today is not None else None
+        hrv_pct = _normal_percentile(hrv_z) if hrv_z is not None else None
+    else:
+        hrv_base_mean = None
+        hrv_ticks = []
+        hrv_bins = []
+        hrv_z = None
+        hrv_today_z = None
+        hrv_pct = None
+
+    hrv_dist = {
+        "status": hrv_status,
+        "unit": "ms",
+        "direction": "higher_better",
+        "current": hrv_current,
+        "today": hrv_today,
+        "z": hrv_z,
+        "today_z": hrv_today_z,
+        "percentile": hrv_pct,
+        "baseline_mean": hrv_base_mean,
+        "baseline_sd": None,
+        "ticks": hrv_ticks,
+        "bins": hrv_bins,
+        "baseline_n": len(ln_base),
+        "min_baseline_n": 14,
+        "recent_n": len(ln_7),
+        "window_days": 60,
+        "warn_z": round(float(cfg.hrv_z_downgrade), 2),
+        "rest_z": round(float(cfg.hrv_z_rest), 2),
+        "warn_value": None,
+        "rest_value": None,
+    }
+
+    # --- RHR (normal in bpm space, uncoupled 60d baseline, 7d rolling average) ---
+    rhr_base = [
+        float(m["rhr"])
+        for m in base_slice
+        if m.get("rhr") is not None and float(m["rhr"]) > 0
+    ]
+    rhr_7 = [
+        float(m["rhr"])
+        for m in recent_slice
+        if m.get("rhr") is not None and float(m["rhr"]) > 0
+    ]
+    rhr_today = (
+        round(float(latest["rhr"]), 1)
+        if latest.get("rhr") is not None and float(latest["rhr"]) > 0
+        else None
+    )
+    rhr_current = round(statistics.mean(rhr_7), 1) if len(rhr_7) >= 3 else None
+    rhr_has_base = len(rhr_base) >= 14
+    rhr_status = str(
+        latest.get("rhr_status")
+        or ("INSUFFICIENT_7D" if len(rhr_7) < 3 else ("INSUFFICIENT_BASELINE" if not rhr_has_base else "OK"))
+    )
+    if rhr_has_base:
+        mu_rhr = statistics.mean(rhr_base)
+        sd_rhr = max(statistics.stdev(rhr_base), 1.0)
+        rhr_base_mean = round(mu_rhr, 1)
+        rhr_base_sd = round(sd_rhr, 1)
+        rhr_ticks = [int(round(mu_rhr + k * sd_rhr)) if sd_rhr >= 1.5 else round(mu_rhr + k * sd_rhr, 1) for k in (-2, -1, 0, 1, 2)]
+        rhr_bins = _z_histogram_bins([(x - mu_rhr) / sd_rhr for x in rhr_base])
+        rhr_z = round((statistics.mean(rhr_7) - mu_rhr) / sd_rhr, 2) if (rhr_status == "OK" and len(rhr_7) >= 3) else None
+        rhr_today_z = round((rhr_today - mu_rhr) / sd_rhr, 2) if rhr_today is not None else None
+        rhr_pct = _normal_percentile(rhr_z) if rhr_z is not None else None
+    else:
+        rhr_base_mean = None
+        rhr_base_sd = None
+        rhr_ticks = []
+        rhr_bins = []
+        rhr_z = None
+        rhr_today_z = None
+        rhr_pct = None
+
+    rhr_dist = {
+        "status": rhr_status,
+        "unit": "bpm",
+        "direction": "lower_better",
+        "current": rhr_current,
+        "today": rhr_today,
+        "z": rhr_z,
+        "today_z": rhr_today_z,
+        "percentile": rhr_pct,
+        "baseline_mean": rhr_base_mean,
+        "baseline_sd": rhr_base_sd,
+        "ticks": rhr_ticks,
+        "bins": rhr_bins,
+        "baseline_n": len(rhr_base),
+        "min_baseline_n": 14,
+        "recent_n": len(rhr_7),
+        "window_days": 60,
+        "warn_z": round(float(cfg.rhr_z_alert), 2),
+        "rest_z": None,
+        "warn_value": None,
+        "rest_value": None,
+    }
+
+    # --- Sleep (normal in hours space, last night vs prior 60 nights) ---
+    sleep_base = [
+        float(m["sleep_hours"])
+        for m in daily_metrics[max(0, idx - 60):idx]
+        if m.get("sleep_hours") is not None and float(m["sleep_hours"]) > 0
+    ]
+    sleep_today = (
+        round(float(latest["sleep_hours"]), 1)
+        if latest.get("sleep_hours") is not None and float(latest["sleep_hours"]) > 0
+        else None
+    )
+    sleep_has_base = len(sleep_base) >= 7
+    if sleep_today is None and not sleep_has_base:
+        sleep_status = "NO_DATA"
+    elif sleep_today is None and sleep_has_base:
+        sleep_status = "NO_TODAY"
+    elif not sleep_has_base:
+        sleep_status = "INSUFFICIENT_BASELINE"
+    else:
+        sleep_status = "OK"
+
+    if sleep_has_base:
+        mu_sl = statistics.mean(sleep_base)
+        sd_sl = max(statistics.stdev(sleep_base), 0.25)
+        sleep_base_mean = round(mu_sl, 1)
+        sleep_base_sd = round(sd_sl, 2)
+        sleep_ticks = [round(mu_sl + k * sd_sl, 1) for k in (-2, -1, 0, 1, 2)]
+        sleep_bins = _z_histogram_bins([(x - mu_sl) / sd_sl for x in sleep_base])
+        sleep_z = round((sleep_today - mu_sl) / sd_sl, 2) if sleep_today is not None else None
+        sleep_today_z = sleep_z
+        sleep_pct = _normal_percentile(sleep_z) if sleep_z is not None else None
+        sleep_warn_z = round((float(cfg.sleep_downgrade_hours) - mu_sl) / sd_sl, 2)
+        sleep_rest_z = round((float(cfg.sleep_rest_hours) - mu_sl) / sd_sl, 2)
+    else:
+        sleep_base_mean = None
+        sleep_base_sd = None
+        sleep_ticks = []
+        sleep_bins = []
+        sleep_z = None
+        sleep_today_z = None
+        sleep_pct = None
+        sleep_warn_z = None
+        sleep_rest_z = None
+
+    sleep_dist = {
+        "status": sleep_status,
+        "unit": "h",
+        "direction": "higher_better",
+        "current": sleep_today,
+        "today": sleep_today,
+        "z": sleep_z,
+        "today_z": sleep_today_z,
+        "percentile": sleep_pct,
+        "baseline_mean": sleep_base_mean,
+        "baseline_sd": sleep_base_sd,
+        "ticks": sleep_ticks,
+        "bins": sleep_bins,
+        "baseline_n": len(sleep_base),
+        "min_baseline_n": 7,
+        "recent_n": 1 if sleep_today is not None else 0,
+        "window_days": 60,
+        "warn_z": sleep_warn_z,
+        "rest_z": sleep_rest_z,
+        "warn_value": sleep_warn_val,
+        "rest_value": sleep_rest_val,
+    }
+
+    return {"hrv": hrv_dist, "rhr": rhr_dist, "sleep": sleep_dist}

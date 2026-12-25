@@ -323,6 +323,268 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
   }
 }
 
+function vitalStatusMeta(key, v) {
+  if (!v || v.z == null) {
+    if (key === "sleep" && v && v.today != null) {
+      if (v.rest_value != null && v.today < v.rest_value) return { color: "var(--s-accent)", tag: "CRITICAL" };
+      if (v.warn_value != null && v.today < v.warn_value) return { color: "var(--s-warn)", tag: "SHORT" };
+    }
+    const tag = v && v.status === "NO_TODAY"
+      ? "NO LOG"
+      : (v && v.status === "INSUFFICIENT_7D" ? "NEED 7D" : "BASELINE");
+    return { color: "var(--s-muted)", tag };
+  }
+  const z = Number(v.z);
+  if (key === "hrv") {
+    if (v.rest_z != null && z <= Number(v.rest_z)) return { color: "var(--s-accent)", tag: "REST TAIL" };
+    if (v.warn_z != null && z <= Number(v.warn_z)) return { color: "var(--s-warn)", tag: "LOW TAIL" };
+    return { color: z >= 0 ? "var(--s-done)" : "var(--s-ink)", tag: "IN RANGE" };
+  }
+  if (key === "rhr") {
+    if (v.warn_z != null && z >= Number(v.warn_z) + 0.75) return { color: "var(--s-accent)", tag: "HIGH TAIL" };
+    if (v.warn_z != null && z >= Number(v.warn_z)) return { color: "var(--s-warn)", tag: "ELEVATED" };
+    return { color: z <= 0 ? "var(--s-done)" : "var(--s-ink)", tag: "IN RANGE" };
+  }
+  // sleep
+  if (v.today != null && v.rest_value != null && Number(v.today) < Number(v.rest_value)) {
+    return { color: "var(--s-accent)", tag: "CRITICAL" };
+  }
+  if (v.today != null && v.warn_value != null && Number(v.today) < Number(v.warn_value)) {
+    return { color: "var(--s-warn)", tag: "SHORT" };
+  }
+  return { color: z >= 0 ? "var(--s-done)" : "var(--s-ink)", tag: "IN RANGE" };
+}
+
+function ordinalSuffix(n) {
+  const v = Math.abs(Math.round(Number(n)));
+  const mod100 = v % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${v}TH`;
+  switch (v % 10) {
+    case 1: return `${v}ST`;
+    case 2: return `${v}ND`;
+    case 3: return `${v}RD`;
+    default: return `${v}TH`;
+  }
+}
+
+function fmtVitalNum(val, key) {
+  if (val == null || !Number.isFinite(Number(val))) return "—";
+  const n = Number(val);
+  if (key === "sleep") return `${n.toFixed(1)}H`;
+  if (key === "hrv") return `${Math.round(n)} MS`;
+  return `${Number.isInteger(n) ? n : n.toFixed(1)} BPM`;
+}
+
+function renderVitalNormalSvg(key, title, v, statusColor) {
+  const w = 320, h = 82;
+  const zMin = -3.0, zMax = 3.0;
+  const padL = 14, padR = 14, plotW = w - padL - padR;
+  const topY = 12, baseY = 62, plotH = baseY - topY;
+  const xOf = (z) => padL + ((z - zMin) / (zMax - zMin)) * plotW;
+  const pdf = (z) => Math.exp(-0.5 * z * z);
+  const yOf = (z) => baseY - pdf(z) * plotH;
+
+  const curvePts = [];
+  for (let i = 0; i <= 60; i++) {
+    const z = zMin + (i / 60) * (zMax - zMin);
+    curvePts.push(`${xOf(z).toFixed(1)},${yOf(z).toFixed(1)}`);
+  }
+  const curvePoly = curvePts.join(" ");
+
+  const hasBaseline = !!(v && Array.isArray(v.ticks) && v.ticks.length === 5);
+  if (!hasBaseline) {
+    const bn = (v && v.baseline_n) || 0;
+    const minB = (v && v.min_baseline_n) || (key === "sleep" ? 7 : 14);
+    const label = `${title} personal baseline pending (${bn}/${minB} days)`;
+    return `<svg class="sw-vital-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="${escHtml(label)}">
+      <title>${escHtml(label)}</title>
+      <polyline points="${curvePoly}" fill="none" stroke="var(--s-muted)" stroke-width="1.2" stroke-dasharray="3 3" opacity="0.35" />
+      <line x1="${padL}" y1="${baseY}" x2="${w - padR}" y2="${baseY}" stroke="var(--s-line-strong)" stroke-width="1" />
+      <text x="${(w / 2).toFixed(1)}" y="${(baseY - 16).toFixed(1)}" text-anchor="middle" font-size="10" font-family="var(--font-mono)" fill="var(--s-muted)">BASELINE ${bn}/${minB}D</text>
+    </svg>`;
+  }
+
+  const areaPolygon = (zA, zB) => {
+    const a = Math.max(zMin, Math.min(zMax, Number(zA)));
+    const b = Math.max(zMin, Math.min(zMax, Number(zB)));
+    if (b - a < 0.02) return "";
+    const steps = Math.max(24, Math.ceil(((b - a) / (zMax - zMin)) * 60));
+    const pts = [`${xOf(a).toFixed(1)},${baseY}`];
+    for (let i = 0; i <= steps; i++) {
+      const z = a + (i / steps) * (b - a);
+      pts.push(`${xOf(z).toFixed(1)},${yOf(z).toFixed(1)}`);
+    }
+    pts.push(`${xOf(b).toFixed(1)},${baseY}`);
+    return pts.join(" ");
+  };
+
+  // 1. Subtle 12-bin empirical histogram behind the curve
+  const bins = Array.isArray(v.bins) ? v.bins : [];
+  const binW = (zMax - zMin) / 12;
+  const histSvg = bins.length === 12
+    ? bins.map((b, i) => {
+        const bh = Math.max(0, Math.min(1.05, Number(b || 0)) * plotH);
+        if (bh <= 0.5) return "";
+        const x1 = xOf(zMin + i * binW) + 0.8;
+        const bw = Math.max(1, xOf(zMin + (i + 1) * binW) - xOf(zMin + i * binW) - 1.6);
+        return `<rect x="${x1.toFixed(1)}" y="${(baseY - bh).toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" fill="var(--s-ink)" fill-opacity="0.08" />`;
+      }).join("")
+    : "";
+
+  // 2. Shaded curve regions
+  const warnZ = v.warn_z != null ? Number(v.warn_z) : null;
+  const restZ = v.rest_z != null ? Number(v.rest_z) : null;
+  const shadeParts = [];
+  if (v.direction === "lower_better") {
+    const normPts = areaPolygon(zMin, warnZ != null ? Math.min(zMax, warnZ) : zMax);
+    if (normPts) shadeParts.push(`<polygon points="${normPts}" fill="var(--s-seg-mid)" fill-opacity="0.14" />`);
+    if (warnZ != null) {
+      const warnPts = areaPolygon(warnZ, zMax);
+      if (warnPts) shadeParts.push(`<polygon points="${warnPts}" fill="var(--s-warn)" fill-opacity="0.24" />`);
+    }
+  } else {
+    const normPts = areaPolygon(warnZ != null ? Math.max(zMin, warnZ) : zMin, zMax);
+    if (normPts) shadeParts.push(`<polygon points="${normPts}" fill="var(--s-seg-mid)" fill-opacity="0.14" />`);
+    if (warnZ != null) {
+      const warnStart = restZ != null ? Math.max(zMin, restZ) : zMin;
+      const warnPts = areaPolygon(warnStart, warnZ);
+      if (warnPts) shadeParts.push(`<polygon points="${warnPts}" fill="var(--s-warn)" fill-opacity="0.22" />`);
+    }
+    if (restZ != null) {
+      const restPts = areaPolygon(zMin, restZ);
+      if (restPts) shadeParts.push(`<polygon points="${restPts}" fill="var(--s-accent)" fill-opacity="0.26" />`);
+    }
+  }
+
+  // 3. Dashed vertical threshold lines
+  const threshParts = [];
+  if (warnZ != null && warnZ >= -2.92 && warnZ <= 2.92) {
+    const tx = xOf(warnZ).toFixed(1);
+    threshParts.push(`<line x1="${tx}" y1="${topY}" x2="${tx}" y2="${baseY}" stroke="var(--s-warn)" stroke-width="1" stroke-dasharray="2.5 2.5" opacity="0.85" />`);
+  }
+  if (restZ != null && restZ >= -2.92 && restZ <= 2.92) {
+    const tx = xOf(restZ).toFixed(1);
+    threshParts.push(`<line x1="${tx}" y1="${topY}" x2="${tx}" y2="${baseY}" stroke="var(--s-accent)" stroke-width="1" stroke-dasharray="2.5 2.5" opacity="0.85" />`);
+  }
+
+  // 4. Mean guide & x-axis ticks
+  const meanX = xOf(0).toFixed(1);
+  const ticksSvg = [-2, -1, 0, 1, 2].map((k, idx) => {
+    const tx = xOf(k).toFixed(1);
+    const rawTick = v.ticks[idx];
+    const lbl = k === 0 ? `μ ${rawTick}` : `${rawTick}`;
+    const col = k === 0 ? "var(--s-ink-soft)" : "var(--s-muted)";
+    return `<line x1="${tx}" y1="${baseY}" x2="${tx}" y2="${baseY + 3}" stroke="var(--s-line-strong)" stroke-width="1" opacity="${k === 0 ? "1" : "0.55"}" />`
+      + `<text x="${tx}" y="76" text-anchor="middle" font-size="9.5" font-family="var(--font-mono)" fill="${col}">${escHtml(lbl)}</text>`;
+  }).join("");
+
+  // 5. Optional hollow secondary dot for today's single-day value (HRV / RHR)
+  let todayDotSvg = "";
+  if ((key === "hrv" || key === "rhr") && v.today_z != null && v.z != null && Math.abs(Number(v.today_z) - Number(v.z)) >= 0.08) {
+    const tzc = Math.max(-2.92, Math.min(2.92, Number(v.today_z)));
+    todayDotSvg = `<circle cx="${xOf(tzc).toFixed(1)}" cy="${yOf(tzc).toFixed(1)}" r="2.6" fill="var(--s-bg)" stroke="var(--s-ink-soft)" stroke-width="1.3" opacity="0.85" />`;
+  }
+
+  // 6. Primary position marker
+  let markerSvg = "";
+  if (v.z != null) {
+    const rawZ = Number(v.z);
+    const zc = Math.max(-2.92, Math.min(2.92, rawZ));
+    const mx = xOf(zc);
+    const my = yOf(zc);
+    let arrowSvg = "";
+    if (rawZ < -2.92) {
+      arrowSvg = `<text x="${(mx - 6).toFixed(1)}" y="${(my + 3.5).toFixed(1)}" text-anchor="end" font-size="11" font-family="var(--font-mono)" fill="${statusColor}">‹</text>`;
+    } else if (rawZ > 2.92) {
+      arrowSvg = `<text x="${(mx + 6).toFixed(1)}" y="${(my + 3.5).toFixed(1)}" text-anchor="start" font-size="11" font-family="var(--font-mono)" fill="${statusColor}">›</text>`;
+    }
+    markerSvg = `<line x1="${mx.toFixed(1)}" y1="${baseY}" x2="${mx.toFixed(1)}" y2="${my.toFixed(1)}" stroke="${statusColor}" stroke-width="1.8" />`
+      + `<circle cx="${mx.toFixed(1)}" cy="${my.toFixed(1)}" r="4.2" fill="${statusColor}" stroke="var(--s-bg)" stroke-width="1.5" />`
+      + arrowSvg;
+  }
+
+  const ariaZ = v.z != null ? `${Number(v.z) >= 0 ? "+" : ""}${Number(v.z).toFixed(1)} SD` : "no current Z-score";
+  const ariaPct = v.percentile != null ? `, ${ordinalSuffix(v.percentile).toLowerCase()} percentile` : "";
+  const ariaLbl = `${title} personal normal distribution: ${ariaZ}${ariaPct} versus 60-day mean ${v.baseline_mean ?? "—"} ${v.unit || ""}`;
+
+  return `<svg class="sw-vital-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="${escHtml(ariaLbl)}">
+    <title>${escHtml(ariaLbl)}</title>
+    ${histSvg}
+    ${shadeParts.join("")}
+    ${threshParts.join("")}
+    <line x1="${meanX}" y1="${topY}" x2="${meanX}" y2="${baseY}" stroke="var(--s-ink)" stroke-width="1" stroke-dasharray="2 3" opacity="0.28" />
+    <polyline points="${curvePoly}" fill="none" stroke="var(--s-ink-soft)" stroke-width="1.5" />
+    <line x1="${padL}" y1="${baseY}" x2="${w - padR}" y2="${baseY}" stroke="var(--s-line-strong)" stroke-width="1" />
+    ${ticksSvg}
+    ${todayDotSvg}
+    ${markerSvg}
+  </svg>`;
+}
+
+export function renderTodayVitals(vitalsDist, latestMetrics = null) {
+  const el = document.getElementById("todayVitalsRow");
+  if (!el) return;
+  const dist = vitalsDist || {};
+  const lm = latestMetrics || {};
+
+  const cards = [
+    { key: "hrv", title: "HRV", kicker: "HRV · 7D AVG", v: dist.hrv || null },
+    { key: "rhr", title: "Resting HR", kicker: "RESTING HR · 7D AVG", v: dist.rhr || null },
+    { key: "sleep", title: "Sleep", kicker: "SLEEP · LAST NIGHT", v: dist.sleep || null },
+  ];
+
+  el.innerHTML = cards.map(({ key, title, kicker, v }) => {
+    const sm = vitalStatusMeta(key, v);
+    const fallbackVal = key === "sleep" ? lm.sleep_hours : (key === "hrv" ? lm.hrv_7d_mean : lm.rhr);
+    const primaryVal = (v && v.current != null) ? v.current : (v && v.today != null ? v.today : fallbackVal);
+    const primaryTxt = fmtVitalNum(primaryVal, key);
+    const zTxt = (v && v.z != null)
+      ? `${Number(v.z) >= 0 ? "+" : ""}${Number(v.z).toFixed(1)}σ`
+      : sm.tag;
+
+    let footLeft = "";
+    if (key === "hrv" || key === "rhr") {
+      const todayBit = v && v.today != null ? `TODAY ${fmtVitalNum(v.today, key)}` : "NO LOG TODAY";
+      const muBit = v && v.baseline_mean != null ? ` · μ ${fmtVitalNum(v.baseline_mean, key)}` : "";
+      footLeft = `${todayBit}${muBit}`;
+    } else {
+      const minBit = v && v.warn_value != null ? `MIN ${Number(v.warn_value).toFixed(1)}H` : "SLEEP";
+      const muBit = v && v.baseline_mean != null
+        ? ` · μ ${Number(v.baseline_mean).toFixed(1)}H${v.baseline_sd != null ? ` ± ${Number(v.baseline_sd).toFixed(1)}H` : ""}`
+        : "";
+      footLeft = `${minBit}${muBit}`;
+    }
+
+    let footRight = "";
+    if (v && v.percentile != null) {
+      footRight = `${ordinalSuffix(v.percentile)} %ILE`;
+    } else if (v && v.status === "NO_TODAY") {
+      footRight = "NO LOG TODAY";
+    } else if (v && v.baseline_n != null && v.min_baseline_n != null && v.baseline_n < v.min_baseline_n) {
+      footRight = `NEED ${v.min_baseline_n}D`;
+    } else if (v && v.baseline_n) {
+      footRight = `N=${v.baseline_n}`;
+    }
+
+    return `
+      <div class="sw-vital-cell" data-vital="${escHtml(key)}">
+        <div class="sw-vital-head">
+          <span class="sw-kicker">${escHtml(kicker)}</span>
+          <span class="sw-vital-val mono">
+            <strong>${escHtml(primaryTxt)}</strong>
+            <span class="sw-vital-z" style="color:${sm.color};">${escHtml(zTxt)}</span>
+          </span>
+        </div>
+        ${renderVitalNormalSvg(key, title, v, sm.color)}
+        <div class="sw-vital-foot mono">
+          <span>${escHtml(footLeft)}</span>
+          <span>${escHtml(footRight)}</span>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
 function selectHeatSlots(weatherInfo) {
   const hw = weatherInfo && (weatherInfo.heat_window || weatherInfo.morning_window);
   if (!hw || !Array.isArray(hw.slots) || !hw.slots.length) return [];
