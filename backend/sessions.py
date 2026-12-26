@@ -196,7 +196,7 @@ def _calibration_on(ctx: SessionContext, day: date, item: dict) -> Optional[str]
     limit_min = int(float(limit_km) * pace / 60.0) if (limit_km is not None and pace > 0) else full_min
     effective_cap_min = min(int(rule["max_duration_min"]), limit_min)
     if (
-        workout is None or rule["role"] == "UNAVAILABLE" or effective_cap_min < min_valid_min
+        workout is None or rule["role"] == "UNAVAILABLE" or effective_cap_min < full_min
         or item["kind"] in ("RACE", "DONE", "REST") or item["code"] not in ("NORMAL", "ALLOWANCE", "DAY_LIMIT")
         or _in_post_race_hold(ctx, day) or _in_rtr_gate(ctx, day)
         or normalize_phase(ctx.phase(day)) in ("TAPER", "RECOVERY")
@@ -350,6 +350,10 @@ def today_adaptation(ctx: SessionContext, item: dict, recent: List[dict], chosen
     race = next((r for r in ctx.races if r.race_date == day), None)
     kind, why = (chosen, "") if chosen else _day_type(ctx, item, ctx.recency)
     limit = int(resolve_day_constraint(ctx.cfg, day)["max_duration_min"]) or 180
+    if not chosen and kind.startswith("CALIBRATION") and item.get("limit_km") is not None:
+        pace_cal = ctx.easy_pace * (HARD_PACE_MULT if kind == "CALIBRATION_LTHR_30M" else 1.0)
+        if pace_cal > 0:
+            limit = min(limit, int(float(item["limit_km"]) * pace_cal / 60.0))
     race_args = {}
     if kind == RACE and race is not None:
         limit = 360

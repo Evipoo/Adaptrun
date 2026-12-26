@@ -60,10 +60,10 @@ def test_fatigue_and_strain_slow_the_refill():
     for _ in range(12):
         tired = finish_day(tired, 110.0)
     assert 0.70 <= tired.brake < 1.0
-    # Unified repaid offset (M-21): strain and repayment do not double-penalize.
+    # M-21: repayment offsets brake only and never weakens biometric STRAIN_REFILL.
+    assert todays_refill(tired, DayFacts(strained=True)) == pytest.approx(tired.refill * STRAIN_REFILL)
     repaid = max(0.0, -tired.balance) / (7.0 * tired.refill) * tired.refill
-    left = todays_refill(tired, DayFacts(strained=True)) - repaid
-    assert left == pytest.approx(min(tired.refill * STRAIN_REFILL, tired.refill - repaid))
+    assert todays_refill(tired) - repaid == pytest.approx(min(tired.refill * tired.brake, tired.refill - repaid))
 
 
 @pytest.mark.parametrize("days_off, share, weeks", [(2, 1.0, 0), (3, 0.85, 1), (7, 0.60, 3), (14, 0.45, 5)])
@@ -198,3 +198,33 @@ def test_brake_onset_is_identical_with_or_without_signals_and_scales_growth():
     heavy_recovered = replace(base, fatigue=replace(base.fatigue, debt=1.60 * debt_limit("NORMAL")), recovered_days=3)
     assert heavy_unknown.brake == pytest.approx(0.70)
     assert heavy_recovered.brake == pytest.approx(0.70)
+
+
+def test_m21_medical_break_with_planned_or_negative_balance_uses_full_days_off():
+    # 20-day medical break flagged planned=True AND starting on negative balance must return on 14+ day tier (0.45, 35d).
+    for planned_flag, start_bal in ((True, 10.0), (False, -5.0), (True, -5.0)):
+        state = replace(start(60.0 / 7.0, "NORMAL", 10.0 / 7.0, cold_floor=20.0 / 7.0), balance=start_bal)
+        for _ in range(20):
+            state = finish_day(state, 0.0, DayFacts(medical=True, planned=planned_flag))
+        assert state.on_break
+        assert state.days_off == 20
+        assert state.repaying == 0
+        back = resume(state)
+        assert back.comeback.first == pytest.approx(0.45)
+        assert back.comeback.length == 35
+        assert back.refill < 60.0 / 7.0
+
+
+def test_m21_repayment_never_weakens_strain_or_sustained_caps():
+    state = replace(start(50.0, "NORMAL", FLOOR), balance=-50.0)
+    assert todays_refill(state, DayFacts(strained=True)) == pytest.approx(50.0 * 0.60)
+    assert todays_refill(state, DayFacts(refill_cap=0.78)) == pytest.approx(50.0 * 0.78)
+
+
+def test_split2b_established_athlete_never_decays_below_cold_floor():
+    # Started at floor=10 km/wk equiv, grew to 35 km/wk equiv; 63d off must stop at cold_floor=20 km/wk, not 17.5.
+    state = replace(start(35.0, "NORMAL", 10.0, cold_floor=20.0), refill=35.0)
+    for _ in range(63):
+        state = finish_day(state, 0.0)
+    back = resume(state)
+    assert back.refill == pytest.approx(20.0)

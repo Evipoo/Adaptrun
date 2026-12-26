@@ -98,14 +98,28 @@ def race_need(race: RaceGoal) -> RaceNeed:
         ambition = min(AMBITIONS, key=lambda a: abs(levels[a][0] - peak))
     if race.target_peak_km:
         peak, source = float(race.target_peak_km), "ATHLETE"
+    long_target = levels[ambition][1]
+    if source in ("GOAL_TIME", "ATHLETE"):
+        peak_long_knots = tuple((levels[a][0], levels[a][1]) for a in AMBITIONS)
+        long_target = _interp_knots(peak, peak_long_knots)
     peak = round(peak, 1)
-    long_cap = min(MAX_KM, LONG_RACE_FRAC * distance, LONG_PEAK_FRAC * peak)
-    long_km = round(min(long_cap, levels[ambition][1]), 1)
-    if distance > 25.0:
-        protected = min(PROTECTED_LONG_KM, long_km)
-    elif distance > 12.0 and ambition == "TIME":
-        protected = long_km
+    # Apply 0.90 * distance cap only above half-marathon distance so 5K/10K keep physiological long runs (>= distance).
+    long_cap = min(MAX_KM, LONG_PEAK_FRAC * peak)
+    if distance > HALF_KM:
+        long_cap = min(long_cap, LONG_RACE_FRAC * distance)
+    long_km = round(min(long_cap, long_target), 1)
+    # Smoothly ramp protected_long_km across peak (STRONG->TIME) and distance (21.1->25 km) with no discrete cliffs.
+    if distance >= 25.0:
+        protected_raw = min(PROTECTED_LONG_KM, long_km)
     else:
-        protected = 0.0
-    protected = round(min(protected, long_km, LONG_PEAK_FRAC * peak), 1)
+        dist_ramp = max(0.0, min(1.0, (distance - HALF_KM) / (25.0 - HALF_KM)))
+        if source in ("GOAL_TIME", "ATHLETE"):
+            strong_p, time_p = levels["STRONG"][0], levels["TIME"][0]
+            time_frac = max(0.0, min(1.0, (peak - strong_p) / max(1.0, time_p - strong_p)))
+        else:
+            time_frac = 1.0 if ambition == "TIME" else 0.0
+        time_dist = max(0.0, min(1.0, (distance - 12.0) / 3.0))
+        eff_frac = max(dist_ramp, time_frac * time_dist)
+        protected_raw = min(PROTECTED_LONG_KM, long_km) * eff_frac
+    protected = round(min(protected_raw, long_km, LONG_PEAK_FRAC * peak), 1)
     return RaceNeed(peak, long_km, protected, source, confidence)

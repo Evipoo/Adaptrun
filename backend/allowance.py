@@ -82,6 +82,7 @@ class Allowance:
     recent: Tuple[float, ...] = ()  # loads of the last 28 ordinary training days, newest last
     calendar: Tuple[float, ...] = ()  # loads of the last 28 days of any kind
     missed_signal_days: int = 0   # consecutive days without both sleep and HRV recorded
+    cold_floor: Optional[float] = None  # established-athlete minimum keep floor (e.g. 20 km/wk equiv)
 
     @property
     def on_break(self) -> bool:
@@ -105,13 +106,14 @@ def comeback_after(days_off: int, current: Optional[Comeback] = None) -> Comebac
     return Comeback(first, length)
 
 
-def start(daily_load: float, tolerance: str, floor: float, break_days: int = BREAK_DAYS) -> Allowance:
+def start(daily_load: float, tolerance: str, floor: float, break_days: int = BREAK_DAYS,
+          cold_floor: Optional[float] = None) -> Allowance:
     """An athlete in steady training at `daily_load`."""
     load = max(float(daily_load), floor)
     return Allowance(
         refill=load, balance=load, fatigue=steady_state(load, floor), floor=floor,
         tolerance=normalize_risk_tolerance(tolerance), break_days=max(BREAK_DAYS, int(break_days)), recent=(load,) * RECENT_DAYS,
-        calendar=(load,) * RECENT_DAYS,
+        calendar=(load,) * RECENT_DAYS, cold_floor=cold_floor,
     )
 
 
@@ -119,12 +121,16 @@ def resume(state: Allowance) -> Allowance:
     """The state an athlete on a break returns to if they run today. Unchanged when not on a break."""
     if not state.on_break:
         return state
-    effective_off = max(0, state.days_off - state.repaying)
+    # Use full `state.days_off` for detraining and comeback tier (repaying only affects `on_break` detection).
+    days_off = state.days_off
     # Continuous detraining past day 13 down to DETRAINING_MIN_KEEP (0.50x) across days 14..63.
-    # Never collapses to stale floor < 20 km/wk for established athletes (Split 2 Option B).
-    kept = max(DETRAINING_MIN_KEEP, 1.0 - DETRAINING_PER_DAY * max(0, effective_off - DETRAINING_FREE_DAYS))
-    new_refill = max(state.floor, state.refill * kept)
-    fatigue = replace(state.fatigue, chronic=max(state.floor, state.fatigue.chronic * kept))
+    # Never collapses established athletes below cold_floor (e.g. 20 km/wk) even if stale `state.floor < cold_floor`.
+    kept = max(DETRAINING_MIN_KEEP, 1.0 - DETRAINING_PER_DAY * max(0, days_off - DETRAINING_FREE_DAYS))
+    keep_floor = state.floor
+    if state.cold_floor is not None and state.refill >= state.cold_floor:
+        keep_floor = max(keep_floor, state.cold_floor)
+    new_refill = max(keep_floor, state.refill * kept)
+    fatigue = replace(state.fatigue, chronic=max(keep_floor, state.fatigue.chronic * kept))
     recent = tuple(max(0.0, r * kept) for r in state.recent)
     return replace(
         state,
@@ -134,7 +140,7 @@ def resume(state: Allowance) -> Allowance:
         recent=recent,
         days_off=0,
         repaying=0,
-        comeback=comeback_after(effective_off, state.comeback),
+        comeback=comeback_after(days_off, state.comeback),
     )
 
 
@@ -142,11 +148,9 @@ def todays_refill(state: Allowance, facts: DayFacts = DayFacts()) -> float:
     """Load added to the balance at the start of a day. On a break, pass the state through `resume()` first."""
     if facts.medical:
         return 0.0
-    # Overspending repayment and the strictest reduction (brake / sustained strain / poor night)
-    # are unified so they do not double-penalize (M-21).
+    # Repayment offsets the fatigue brake only; it never weakens biometric STRAIN_REFILL or sustained refill_cap.
     repaid = max(0.0, -state.balance) / (REPAY_DAYS * state.refill)
-    base_share = min(state.brake, facts.refill_cap, STRAIN_REFILL if facts.strained else 1.0)
-    share = min(1.0, base_share + repaid)
+    share = min(min(1.0, state.brake + repaid), facts.refill_cap, STRAIN_REFILL if facts.strained else 1.0)
     return state.refill * share * (state.comeback.share if state.comeback else 1.0)
 
 
@@ -163,7 +167,7 @@ def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need
     ran = load > 0.0
     if ran:
         state = resume(state)
-    repaying = state.repaying + int(not ran and (state.balance < 0.0 or facts.planned))
+    repaying = state.repaying + int(not ran and not facts.medical and (state.balance < 0.0 or facts.planned))
     resting = not ran and (
         (state.days_off + 1 - repaying >= state.break_days)
         or (state.days_off + 1 >= max(MAX_PLANNED_GAP_DAYS, state.break_days))

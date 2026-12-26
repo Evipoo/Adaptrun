@@ -5,8 +5,10 @@ from __future__ import annotations
 from datetime import date, timedelta
 from typing import Dict, List, Optional, Sequence, Set
 
+from .allowance import DETRAINING_FREE_DAYS, DETRAINING_PER_DAY
 from .config import EngineConfig, resolve_day_constraint
 from .daily_plan import (
+    LONGEST_DECAY_MIN,
     MAX_WEEK_SHARE,
     MIN_RUN_KM,
     MIN_SINGLE_RUN_CAP_KM,
@@ -33,20 +35,29 @@ SAFETY_CODES = {
 
 
 def _recent_longest_km(runs: dict, day: date) -> float:
-    """Longest non-race run in the last 57 days, stopping at any 28+ day zero-km rebuild break."""
-    zero_streak = 0
-    longest = 0.0
-    for back in range(1, 58):
-        d = day - timedelta(days=back)
-        km = float(runs.get(d, 0.0))
+    """Longest non-race run across recent pre-break and active runs, decaying smoothly to LONGEST_DECAY_MIN (0.70x).
+
+    Mirrors `daily_plan.longest_recent_km()` (Split 2 Option B) — no 28-day hard reset to 0 km, and
+    comeback runs do not mask the decayed pre-break reference run.
+    """
+    longest = max((float(runs.get(day - timedelta(days=b), 0.0)) for b in range(1, 31)), default=0.0)
+    # Also scan up to 120 days back for any 7+ day break and include the decayed 30-day pre-break longest.
+    gap = 0
+    for back in range(1, 121):
+        km = float(runs.get(day - timedelta(days=back), 0.0))
         if km > 0.0:
-            zero_streak = 0
-            if km > longest:
-                longest = km
-        else:
-            zero_streak += 1
-            if zero_streak >= 28:
+            if gap >= 7:
+                pre_start = day - timedelta(days=back)
+                pre_longest = max(
+                    (float(runs.get(pre_start - timedelta(days=k), 0.0)) for k in range(0, 30)),
+                    default=km,
+                )
+                mult = max(LONGEST_DECAY_MIN, 1.0 - DETRAINING_PER_DAY * max(0, gap - DETRAINING_FREE_DAYS))
+                longest = max(longest, pre_longest * mult)
                 break
+            gap = 0
+        else:
+            gap += 1
     return longest
 
 

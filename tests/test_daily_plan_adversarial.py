@@ -62,6 +62,10 @@ def test_fault2_long_break_decays_longest_recent_km_smoothly(gap_days):
     assert result["allowance"]["weekly_km"] >= max(20.0, 0.50 * 65.0)
     pre_longest = max(a.distance_km for a in acts)
     assert 0.70 * pre_longest - 0.1 <= result["longest_recent_km"] < pre_longest
+    # Oracle (plan_checks.plan_problems) must agree with smooth break decay (no stale 28d hard reset)
+    from backend.physiology import compute_daily_metrics
+    metrics = compute_daily_metrics([], acts, EngineConfig(), zones_info=ZONES, extend_to_today=True, today_ref=MONDAY)
+    assert plan_problems(result, metrics, EngineConfig(), None, [race(42.2, 20)]) == []
     days = follow(EngineConfig(), [race(42.2, 20)], 4, initial_acts=acts)
     runs = {MONDAY + timedelta(days=i): d["ran_km"] for i, d in enumerate(days)}
     for i, d in enumerate(days):
@@ -809,3 +813,77 @@ def test_s2_sustained_strain_code_and_lighter_days_and_plan_history_fallback(cli
     remember_plan(stored)
     assert rest_day in planned_rest_days(start_day + timedelta(days=7))
     assert save_missed_reason(missed_day, "BUSY") is True
+
+
+def test_f2_w03_day0_calibration_respects_full_min_and_limit_km():
+    from backend.sessions import today_adaptation
+
+    sat = MONDAY + timedelta(days=5)  # Saturday, large default duration cap
+    acts = history(sat - timedelta(days=1), weekly_km=40.0, days=56)
+    metrics = compute_daily_metrics([], acts, EngineConfig(), zones_info=ZONES, extend_to_today=True, today_ref=sat)
+    cfg = EngineConfig(
+        scheduled_calibration_test={"test_type": "AET_DRIFT_60M", "scheduled_date": sat.isoformat()},
+        day_constraints={
+            **{str(i): AUTO for i in range(7)},
+            "5": {"role": "PIN_LONG_RUN", "max_duration_min": 180},
+        },
+    )
+    p = plan(sat, acts, [race(42.2, 20)], cfg, outlook=False)
+    item0 = p["days"][0]
+    ctx = SessionContext(
+        today=sat, cfg=cfg, zones=ZONES, metrics=metrics, races=[race(42.2, 20)],
+        season={"target_race_terrain": "ROAD", "target_race_course_profile": None,
+                "weeks": [{"start_date": MONDAY.isoformat(), "phase": "BUILD"}]},
+        race_km=42.2,
+        recency={"days_since_high_intensity": 3, "days_since_strides": 4, "days_since_long_run": 7},
+        nudges={}, last_hard_failed=False, intensity_high=False, test_due=None,
+        modality="HYBRID", treadmill=False, weather={}, acclimation_pct=0.0,
+        hard_scale=1.0, progression=None, easy_pace=330.0,
+        longest_30d_km=p["longest_recent_km"],
+    )
+    ad = today_adaptation(ctx, item0, [], None)
+    # Must either defer/downgrade (when full 80m doesn't fit limit_km) or never exceed limit_km + small rounding
+    assert ad["distance_km"] <= float(item0["limit_km"]) + 0.5, (ad["adapted_type"], ad["distance_km"], item0["limit_km"])
+
+    # LTHR_30M defers to EASY_AEROBIC when dur_cap < 45 (never shrinks to a 14m "30m test")
+    from backend.planner import evaluate_daily_gates
+    gate = evaluate_daily_gates(
+        metrics[-1], [], "CALIBRATION_LTHR_30M", cfg,
+        target_race_distance_km=42.2, max_duration_cap_min=30,
+    )
+    assert gate["adapted_type"] == "EASY_AEROBIC" and gate["status"] == "DOWNGRADED"
+
+
+def test_f2_w05_no_race_missed_fri_clamps_to_32_pct():
+    sat = MONDAY + timedelta(days=5)
+    acts = history(sat - timedelta(days=2), weekly_km=45.0, days=84)  # Thu last run, Fri missed
+    cfg = EngineConfig(
+        day_constraints={
+            **{str(i): AUTO for i in range(7)},
+            "5": {"role": "PIN_LONG_RUN", "max_duration_min": 180},
+        },
+    )
+    p = plan(sat, acts, [], cfg, outlook=False)
+    metrics = compute_daily_metrics([], acts, cfg, zones_info=ZONES, extend_to_today=True, today_ref=sat)
+    problems = plan_problems(p, metrics, cfg, None, [])
+    assert not any("above 32%" in prob for prob in problems), (p["days"][:3], problems)
+
+
+def test_f2_m01_hard_only_risk_downgrades_do_not_detrain(monkeypatch):
+    import backend.plan_risk as pr_mod
+    from unittest.mock import patch
+
+    orig_score = pr_mod.PlanRisk.score
+
+    def _hard_gated_score(self, km, load, kind, longest):
+        res = orig_score(self, km, load, kind, longest)
+        if kind == "HARD" and km > 0.0:
+            return {**res, "risk_pct": 60.0, "severity": 2}
+        return {**res, "risk_pct": min(res["risk_pct"], 8.0), "severity": 0}
+
+    acts = history(MONDAY - timedelta(days=1), weekly_km=50.0, days=84)
+    with patch.object(pr_mod.PlanRisk, "score", _hard_gated_score):
+        days = follow(EngineConfig(), [], 10, initial_acts=acts)
+    wks = weekly(days)
+    # 10-week all-easy athlete should maintain/grow, not collapse to ~41 km/wk (-16%)
+    assert wks[-1] >= 46.5, wks

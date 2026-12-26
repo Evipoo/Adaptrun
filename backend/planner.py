@@ -449,6 +449,13 @@ def evaluate_daily_gates(
         if (max_duration_cap_min is not None and max_duration_cap_min > 0)
         else default_max_cap
     )
+    if adapted_type == "CALIBRATION_LTHR_30M" and max_dur < 45:
+        adapted_type = "EASY_AEROBIC"
+        status = "DOWNGRADED"
+        triggers.append(
+            f"Duration guard ({max_dur}m cap < 45m minimum): "
+            "deferred CALIBRATION_LTHR_30M to EASY_AEROBIC rather than truncating the 30m test."
+        )
     current_ctl = float(today_metrics["run_ctl"]) if today_metrics.get("run_ctl") is not None else float(today_metrics.get("ctl", 50.0))
 
     return {
