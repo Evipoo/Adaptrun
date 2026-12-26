@@ -434,3 +434,61 @@ def test_static_assets_and_sw_send_no_cache_revalidation_headers():
     sw_src = (Path(__file__).resolve().parent.parent / "frontend" / "sw.js").read_text(encoding="utf-8")
     assert "adaptrun-v5.13.0-swiss-broadsheet-r3" in sw_src
     assert 'cache: "no-cache"' in sw_src
+
+
+def test_f6_csrf_scheme_mismatch_max_hr_source_and_dashboard_hold_scale(tmp_path):
+    """M-09, M-10, P3: cross-scheme Origin returns 403; unchanged max_hr_default preserves source; dashboard honors hold_scale."""
+    from fastapi.testclient import TestClient
+    import backend.database as DB
+    import backend.main as M
+    import backend.engine_service as ES
+
+    db_file = str(tmp_path / "f6_api.db")
+    orig_db = DB.DB_PATH
+    orig_cfg = M.cfg.export_persisted()
+    try:
+        DB.DB_PATH = db_file
+        DB.init_db(db_file)
+        ES.invalidate_state_cache()
+        client = TestClient(M.app, base_url="http://localhost:8000")
+
+        # Cross-scheme Origin on http://localhost:8000 must return 403
+        r_csrf = client.post(
+            "/api/mobility/prefs",
+            json={"hold_scale": 1.0},
+            headers={"Origin": "https://localhost:8000", "Host": "localhost:8000"},
+        )
+        assert r_csrf.status_code == 403
+
+        # Saving tau1_fitness with unchanged max_hr_default preserves non-MANUAL max_hr_source
+        with M.CFG_LOCK:
+            M.cfg.max_hr_default = 192
+            M.cfg.max_hr_source = "INTERVALS"
+        r_cal = client.post(
+            "/api/calibration",
+            json={"tau1_fitness": 40.0, "max_hr_default": 192},
+            headers={"Host": "localhost:8000"},
+        )
+        assert r_cal.status_code == 200
+        assert M.cfg.max_hr_source == "INTERVALS"
+
+        # GET /api/dashboard daily_mobility respects hold_scale
+        r_base = client.get("/api/dashboard", headers={"Host": "localhost:8000"})
+        assert r_base.status_code == 200
+        base_sec = r_base.json()["daily_mobility"]["estimated_total_sec"]
+        assert base_sec > 0
+        r_pref = client.post(
+            "/api/mobility/prefs",
+            json={"hold_scale": 1.5},
+            headers={"Host": "localhost:8000"},
+        )
+        assert r_pref.status_code == 200
+        r_scaled = client.get("/api/dashboard", headers={"Host": "localhost:8000"})
+        assert r_scaled.status_code == 200
+        scaled_sec = r_scaled.json()["daily_mobility"]["estimated_total_sec"]
+        assert scaled_sec > base_sec
+    finally:
+        DB.DB_PATH = orig_db
+        with M.CFG_LOCK:
+            M.cfg.apply_persisted(orig_cfg)
+        ES.invalidate_state_cache()

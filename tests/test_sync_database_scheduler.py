@@ -1048,7 +1048,7 @@ def test_s10_scheduler_rapid_stop_start_and_digest_dedup_and_focus_cooldown():
         save_activities([ActivityIn(
             activity_id="wx_cached", activity_date=today - timedelta(days=1),
             sport_type="Run", name="Cached Run", duration_min=45.0, distance_km=9.0,
-            raw_tss=50.0, temp_c=18.0, dew_point_c=11.0,
+            raw_tss=50.0, temp_c=18.0, dew_point_c=11.0, wbgt_c=16.0, wbgt_variant="shade",
         )], db_path=db_path)
         save_wellness([WellnessDay(day=today - timedelta(days=i), hrv_rmssd=62.0, rhr=49.0, sleep_hours=7.5) for i in range(1, 20)], db_path=db_path)
         try:
@@ -1080,7 +1080,9 @@ def test_s10_scheduler_rapid_stop_start_and_digest_dedup_and_focus_cooldown():
             res_throttled = sched_mod.run_focus_delta_sync(cfg_key, min_interval_sec=300, now=t0 + timedelta(seconds=30), db_path=db_path)
             assert res_throttled["status"] == "THROTTLED"
 
-            # Biometric retry sends only 1 morning digest when workout signature is unchanged
+            # Biometric retry sends only 1 morning digest when workout signature is unchanged (even CREATED -> UPDATED)
+            push_actions = iter(["CREATED", "UPDATED"])
+
             class _OkMorningClient:
                 def __init__(self, aid, key):
                     pass
@@ -1091,7 +1093,7 @@ def test_s10_scheduler_rapid_stop_start_and_digest_dedup_and_focus_cooldown():
                 def fetch_run_hr_curves(self):
                     return []
                 def push_daily_workout(self, *args, **kwargs):
-                    return {"action": "PUSHED"}
+                    return {"action": next(push_actions, "UPDATED")}
 
             sent_digests = []
             with patch.object(sched_mod, "IntervalsClient", _OkMorningClient), \
@@ -1154,3 +1156,44 @@ def test_strength_completed_dates_bumps_engine_version(tmp_path):
         assert db_mod.get_engine_version() > v0
     finally:
         db_mod.DB_PATH = orig_db
+
+
+def test_f6_webhook_ignores_proxy_and_fails_over_dual_stack(monkeypatch):
+    """M-22: _post_webhook_pinned passes ProxyHandler({}) and fails over to the next validated IP on connect OSError."""
+    import urllib.request
+    import backend.scheduler as sched_mod
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setattr(
+        sched_mod,
+        "validate_webhook_url_all",
+        lambda url: (urllib.parse.urlparse(url), "ntfy.example", ["93.184.216.34", "93.184.216.35"], 443),
+    )
+
+    seen_handlers = []
+    attempts = []
+
+    class _Resp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+
+    class _FakeOpener:
+        def __init__(self, handlers):
+            self.handlers = handlers
+        def open(self, req, timeout=8):
+            ip = next(h._pinned_ip for h in self.handlers if hasattr(h, "_pinned_ip"))
+            attempts.append(ip)
+            if len(attempts) == 1:
+                raise OSError("connect refused")
+            return _Resp()
+
+    def _fake_build_opener(*handlers):
+        seen_handlers.append(handlers)
+        return _FakeOpener(handlers)
+
+    monkeypatch.setattr(sched_mod.urllib.request, "build_opener", _fake_build_opener)
+    res = sched_mod._post_webhook_pinned("https://ntfy.example/topic", "hello", "Title", "tags")
+    assert res["status"] == "SENT"
+    assert attempts == ["93.184.216.34", "93.184.216.35"]
+    assert any(isinstance(h, urllib.request.ProxyHandler) and h.proxies == {} for h in seen_handlers[0])

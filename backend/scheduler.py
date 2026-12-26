@@ -229,9 +229,9 @@ def _is_blocked_webhook_ip(raw_ip: str, allow_lan: bool = False) -> bool:
     return False
 
 
-def validate_webhook_url(webhook_url: str) -> tuple:
+def validate_webhook_url_all(webhook_url: str) -> tuple:
     """Validates webhook URL scheme, hostname, and all resolved IPs against SSRF rules.
-    Returns `(parsed, hostname, pinned_ip, port)`."""
+    Returns `(parsed, hostname, ordered_ips, port)` with IPv4 addresses ordered first."""
     url = (webhook_url or "").strip()
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -255,7 +255,15 @@ def validate_webhook_url(webhook_url: str) -> tuple:
             raise ValueError("Webhook URL resolves to a blocked or non-public IP address.")
         if ip_str not in resolved_ips:
             resolved_ips.append(ip_str)
-    return parsed, hostname, resolved_ips[0], port
+    ordered_ips = [ip for ip in resolved_ips if ":" not in ip] + [ip for ip in resolved_ips if ":" in ip]
+    return parsed, hostname, ordered_ips, port
+
+
+def validate_webhook_url(webhook_url: str) -> tuple:
+    """Validates webhook URL scheme, hostname, and all resolved IPs against SSRF rules.
+    Returns `(parsed, hostname, pinned_ip, port)`."""
+    parsed, hostname, ordered_ips, port = validate_webhook_url_all(webhook_url)
+    return parsed, hostname, ordered_ips[0], port
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -334,17 +342,27 @@ def _format_webhook_payload(parsed: urllib.parse.ParseResult, hostname: str, bod
 
 
 def _post_webhook_pinned(url: str, body_text: str, title: str, tags: str, timeout: int = 8) -> dict:
-    parsed, hostname, pinned_ip, _port = validate_webhook_url(url)
+    parsed, hostname, resolved_ips, _port = validate_webhook_url_all(url)
     payload, headers = _format_webhook_payload(parsed, hostname, body_text, title, tags)
     req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-    opener = urllib.request.build_opener(
-        _NoRedirectHandler(),
-        _PinnedHTTPHandler(pinned_ip),
-        _PinnedHTTPSHandler(pinned_ip),
-    )
-    with opener.open(req, timeout=timeout) as resp:
-        code = int(getattr(resp, "status", 200))
-    return {"status": "SENT", "http_status": code, "message": body_text}
+    last_exc: Optional[Exception] = None
+    for pinned_ip in resolved_ips:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+            _PinnedHTTPHandler(pinned_ip),
+            _PinnedHTTPSHandler(pinned_ip),
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                code = int(getattr(resp, "status", 200))
+            return {"status": "SENT", "http_status": code, "message": body_text}
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, OSError) as exc:
+            last_exc = exc
+            continue
+    raise last_exc or OSError("Webhook delivery failed on all resolved addresses.")
 
 
 def _post_digest(url: str, body_text: str, title: str, tags: str, timeout: int = 8) -> dict:
@@ -352,7 +370,7 @@ def _post_digest(url: str, body_text: str, title: str, tags: str, timeout: int =
     return _post_webhook_pinned((url or "").strip(), body_text, title, tags, timeout=timeout)
 
 
-def _morning_digest_signature(adaptation: dict, push_action: str) -> str:
+def _morning_digest_signature(adaptation: dict, push_action: str = "") -> str:
     wo = adaptation.get("workout") or {}
     raw = json.dumps({
         "date": adaptation.get("date"),
@@ -360,7 +378,6 @@ def _morning_digest_signature(adaptation: dict, push_action: str) -> str:
         "adapted_type": adaptation.get("adapted_type"),
         "title": wo.get("title"),
         "duration_min": int(round(float(wo.get("duration_min") or 0))),
-        "push_action": push_action,
     }, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 

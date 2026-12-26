@@ -7,7 +7,6 @@ import os
 import re
 import sys
 import tempfile
-import threading
 import uuid
 from urllib.parse import unquote, urlparse
 from datetime import date, timedelta
@@ -200,6 +199,20 @@ def _parse_host_port(netloc: str, scheme: str) -> tuple:
     return host, port
 
 
+def _apply_mobility_hold_scale(plan: dict, prefs: dict) -> dict:
+    hold_scale = float(prefs.get("hold_scale", 1.0) or 1.0)
+    if abs(hold_scale - 1.0) > 1e-6:
+        total_sec = sum(
+            max(15, int(round((float(st.get("sec_per_side") or st.get("total_sec") or 30) * hold_scale) / 5.0) * 5))
+            * (2 if st.get("bilateral") else 1)
+            for st in plan.get("stretches", [])
+        )
+        plan["estimated_total_sec"] = total_sec
+        plan["estimated_total_min"] = round(total_sec / 60.0, 1)
+    plan["prefs"] = prefs
+    return plan
+
+
 def _is_cross_origin_request(request) -> bool:
     sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
     if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
@@ -215,8 +228,11 @@ def _is_cross_origin_request(request) -> bool:
     req_host_hdr = (request.headers.get("host") or "").strip()
     if not req_host_hdr:
         return True
+    req_scheme = (getattr(getattr(request, "url", None), "scheme", None) or "http").lower()
+    if op.scheme != req_scheme:
+        return True
     o_host, o_port = _parse_host_port(op.netloc, op.scheme)
-    r_host, r_port = _parse_host_port(req_host_hdr, op.scheme)
+    r_host, r_port = _parse_host_port(req_host_hdr, req_scheme)
     return (o_host != r_host) or (o_port != r_port)
 
 
@@ -653,7 +669,7 @@ def get_dashboard(
         completed_dates=cfg_snap.mobility_completed_dates,
         today=today,
     )
-    daily_mobility["prefs"] = normalize_mobility_prefs(cfg_snap.mobility_prefs)
+    _apply_mobility_hold_scale(daily_mobility, normalize_mobility_prefs(cfg_snap.mobility_prefs))
     strength_prehab = build_strength_prehab_plan(
         macrocycle_phase=active_phase,
         day_constraints=cfg_snap.day_constraints,
@@ -814,17 +830,7 @@ def get_daily_mobility(
         today=b["today"],
         focus_area=focus_area,
     )
-    hold_scale = float(prefs.get("hold_scale", 1.0) or 1.0)
-    if abs(hold_scale - 1.0) > 1e-6:
-        total_sec = sum(
-            max(15, int(round((float(st.get("sec_per_side") or st.get("total_sec") or 30) * hold_scale) / 5.0) * 5))
-            * (2 if st.get("bilateral") else 1)
-            for st in plan.get("stretches", [])
-        )
-        plan["estimated_total_sec"] = total_sec
-        plan["estimated_total_min"] = round(total_sec / 60.0, 1)
-    plan["prefs"] = prefs
-    return plan
+    return _apply_mobility_hold_scale(plan, prefs)
 
 @app.get("/api/mobility/library")
 def get_mobility_library_endpoint(mode: str = "post_run"):
@@ -1537,7 +1543,8 @@ def update_calibration(req: CalibrationRequest):
         cfg.tau2_fatigue = eff_tau2
         if "max_hr_default" in validated:
             cfg.max_hr_default = new_max_hr
-            cfg.max_hr_source = "MANUAL"
+            if max_hr_changed:
+                cfg.max_hr_source = "MANUAL"
         # An explicit Lab Calibration Max HR edit replaces the confirmed Max HR so lowering a bad optical
         # Max HR immediately updates active zones (confirmed Max HR otherwise wins via max(confirmed, default)).
         # The sustained peak above the new value is remembered as rejected so it cannot re-propose.
@@ -1713,7 +1720,7 @@ def update_race(race_id: str, req: RaceCreateRequest):
         existing_loss = float(
             existing.elevation_loss_m if existing.elevation_loss_m is not None else existing.elevation_gain_m or 0.0
         )
-        changed_upstream: List[str] = []
+        changed_upstream: list[str] = []
         if fields["name"] != existing.name:
             changed_upstream.append("name")
         if fields["race_date"] != existing.race_date:

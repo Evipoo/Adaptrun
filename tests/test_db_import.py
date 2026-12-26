@@ -578,3 +578,44 @@ def test_restore_rejects_triggers_views_invalid_json_drops_extra_tables_and_scru
         tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         c.close()
         assert "rogue_extra" not in tables
+
+
+def test_f6_restore_rejects_malformed_optional_allowlisted_tables(tmp_path):
+    """M-09: restore_sqlite_from_path validates schemas for all allowlisted tables and activity_streams JSON."""
+    import sqlite3
+    import backend.database as DB
+
+    live_db = str(tmp_path / "live.db")
+    bdir = str(tmp_path / "backups")
+    os.makedirs(bdir, exist_ok=True)
+    DB.init_db(live_db)
+
+    # 1. Crafted races(bogus INT) rejected before swap
+    bad_races = str(tmp_path / "bad_races.db")
+    DB.init_db(bad_races)
+    c = sqlite3.connect(bad_races)
+    c.execute("DROP TABLE races;")
+    c.execute("CREATE TABLE races (bogus INT);")
+    c.commit()
+    c.close()
+    try:
+        DB.restore_sqlite_from_path(bad_races, backup_dir=bdir, db_path=live_db)
+        assert False, "Expected ValueError for malformed races table"
+    except ValueError as exc:
+        assert "races" in str(exc).lower()
+
+    # 2. Malformed JSON in activity_streams rejected before swap
+    bad_stream = str(tmp_path / "bad_stream.db")
+    DB.init_db(bad_stream)
+    c = sqlite3.connect(bad_stream)
+    c.execute(
+        "INSERT INTO activity_streams (activity_id, activity_date, status, sample_step_sec, payload, fetched_date, retry_count) "
+        "VALUES ('a1', '2026-12-01', 'OK', 1, '{bad-json', '2026-12-01', 0);"
+    )
+    c.commit()
+    c.close()
+    try:
+        DB.restore_sqlite_from_path(bad_stream, backup_dir=bdir, db_path=live_db)
+        assert False, "Expected ValueError for invalid JSON in activity_streams"
+    except ValueError as exc:
+        assert "json" in str(exc).lower()

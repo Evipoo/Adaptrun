@@ -1365,6 +1365,15 @@ def restore_sqlite_from_path(
         "wellness": {"day", "payload"},
         "settings": {"key", "value"},
     }
+    optional_cols = {
+        "prescriptions": {"day", "payload"},
+        "races": {"race_id", "payload"},
+        "race_courses": {"race_id", "payload"},
+        "daily_plans": {"day", "payload"},
+        "pace_curves": {"window_days", "duration_sec", "distance_m", "fetched_date"},
+        "hr_curves": {"window_days", "duration_sec", "bpm", "fetched_date"},
+        "activity_streams": {"activity_id", "activity_date", "status", "payload", "fetched_date"},
+    }
     try:
         chk = sqlite3.connect(_sqlite_ro_uri(src_path), uri=True, timeout=10.0)
     except sqlite3.DatabaseError as exc:
@@ -1388,11 +1397,16 @@ def restore_sqlite_from_path(
             present = {str(r[1]) for r in chk.execute(f"PRAGMA table_info({tbl})").fetchall()}
             if not cols.issubset(present):
                 raise ValueError(f"Backup table '{tbl}' missing required columns: {sorted(cols - present)}")
+        for opt_tbl, cols in optional_cols.items():
+            if opt_tbl in tables:
+                present = {str(r[1]) for r in chk.execute(f"PRAGMA table_info({opt_tbl})").fetchall()}
+                if not cols.issubset(present):
+                    raise ValueError(f"Backup table '{opt_tbl}' missing required columns: {sorted(cols - present)}")
         # Validate JSON rows BEFORE swapping/backing up over the live DB
         _validate_json_column(chk, "activities", "payload", required_dict=True)
         _validate_json_column(chk, "wellness", "payload", required_dict=True)
         _validate_json_column(chk, "settings", "value", required_dict=False)
-        for opt_tbl in ("prescriptions", "races", "race_courses", "daily_plans"):
+        for opt_tbl in ("prescriptions", "races", "race_courses", "daily_plans", "activity_streams"):
             if opt_tbl in tables:
                 _validate_json_column(chk, opt_tbl, "payload", required_dict=True)
     except sqlite3.DatabaseError as exc:
@@ -1471,8 +1485,8 @@ def restore_sqlite_backup(
     clean_name = os.path.basename(str(backup_filename or "").strip())
     if not clean_name or clean_name != str(backup_filename or "").strip() or not clean_name.endswith(".db"):
         raise ValueError("Invalid backup filename.")
-    bdir_abs = os.path.abspath(backup_dir)
-    src_path = os.path.abspath(os.path.join(bdir_abs, clean_name))
+    bdir_abs = os.path.realpath(backup_dir)
+    src_path = os.path.realpath(os.path.join(bdir_abs, clean_name))
     if not src_path.startswith(bdir_abs + os.sep) or not os.path.isfile(src_path):
         raise FileNotFoundError(f"Backup file '{clean_name}' not found.")
     return restore_sqlite_from_path(src_path, backup_dir=bdir_abs, db_path=db_path, source_label=clean_name)

@@ -847,7 +847,7 @@ def build_strength_prehab_plan(
         today_timing_note = f"Avoid heavy legs today — tomorrow is pinned ({tomorrow_role.replace('PIN_', '')}). Keep core/prehab light."
         lift_safe_today = False
     elif high_eccentric_strain:
-        today_timing_note = "Downhill eccentric load is elevated (Loss ACWR >= 1.45) — skip heavy squats/lunges today and favor isometric tendon work."
+        today_timing_note = "Downhill eccentric load is elevated (recent descent overload) — skip heavy squats/lunges today and favor isometric tendon work."
         lift_safe_today = False
     elif target_sessions_wk == 0:
         today_timing_note = "Heavy lower-body strength paused during Race Week / medical recovery."
