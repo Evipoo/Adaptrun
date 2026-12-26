@@ -176,7 +176,8 @@ def build_season(races: Sequence[RaceGoal], today: date, metrics: Sequence[dict]
 
 
 def add_volumes(season: dict, plan: dict, races: Sequence[RaceGoal], today: Optional[date] = None) -> None:
-    """Writes the daily plan's weekly distances into the season, in place."""
+    """Writes the daily plan's weekly distances and daily loads (races included) into the season, in place."""
+    season["day_loads"] = {d["date"]: d["load"] for d in [*plan["days"], *plan.get("outline", [])]}
     by_week = {w["week_start"]: w for w in plan["forecast"]}
     for week in season["weeks"]:
         found = by_week[week["start_date"]]

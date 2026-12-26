@@ -21,8 +21,8 @@ const hero = {{ innerHTML: "" }};
 globalThis.document = {{ getElementById: id => id === "planRaceHero" ? hero : null, addEventListener() {{}} }};
 globalThis.window = globalThis;
 globalThis.localStorage = {{ getItem: () => null, setItem() {{}} }};
-const {{ renderRaceDayProjection }} = await import("./frontend/js/plan.js");
-renderRaceDayProjection({json.dumps(proj)});
+const {{ renderRaceHero }} = await import("./frontend/js/plan.js");
+renderRaceHero({json.dumps(proj)});
 console.log(hero.innerHTML);
 """
     res = subprocess.run(["node", "--input-type=module", "-e", script],

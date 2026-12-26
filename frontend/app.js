@@ -21,8 +21,8 @@ import {
 } from "./js/calendar.js";
 import {
   renderWeeklyConfig, onDowRoleChange, onDowMaxChange, saveWeeklySchedule,
-  renderSeasonSvg, inspectWeek, renderRacePredictions, renderRaceDayProjection,
-  renderRacePacingPlan, uploadRaceGpx, clearRaceGpx, printRacePaceBand,
+  renderSeasonSvg, inspectWeek, renderRacePredictions, renderRaceOutlooks,
+  selectRace, uploadRaceGpx, clearRaceGpx, printRacePaceBand,
   editRace, cancelEditRace, addRace, deleteRace,
 } from "./js/plan.js";
 import {
@@ -248,8 +248,7 @@ async function refreshDashboard() {
   renderSandboxAdaptation(data.adaptation);
   renderWeeklyConfig(data.weekly_config);
   renderRacePredictions(data.race_predictions);
-  renderRaceDayProjection(data.race_day_projection);
-  renderRacePacingPlan(data.race_pacing_plan, data.race_split_band);
+  renderRaceOutlooks(data.race_outlooks);
   renderShoeMileage(data.shoe_mileage);
   renderDurabilityLog(data.durability_log);
   renderNigglePatterns(data.niggle_patterns);
@@ -630,6 +629,15 @@ document.addEventListener("click", (ev) => {
     const key = planTab.getAttribute("data-plan-tab");
     document.querySelectorAll("[data-plan-tab]").forEach(b => b.classList.toggle("active", b === planTab));
     document.querySelectorAll(".plan-pane[data-plan-panel]").forEach(p => p.classList.toggle("active", p.getAttribute("data-plan-panel") === key));
+    const raceBar = document.getElementById("raceBar");
+    if (raceBar) raceBar.hidden = key !== "strategy" && key !== "fitness";
+    return;
+  }
+
+  const raceTab = ev.target.closest("[data-race-tab]");
+  if (raceTab) {
+    selectRace(raceTab.getAttribute("data-race-tab"));
+    document.querySelector("[data-race-tab].active")?.focus();  // the tabs were redrawn
     return;
   }
 

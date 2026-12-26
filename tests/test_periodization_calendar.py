@@ -186,7 +186,7 @@ def test_dashboard_race_day_projection_not_slower_with_gpx_and_zero_28d_volume(t
     )
 
     data = main_mod.get_dashboard(days=30)
-    proj = data.get("race_day_projection")
+    proj = data["race_outlooks"][0]["projection"]
     assert proj is not None
     for row in proj["comparison_rows"]:
         assert row["realistic_85_delta_sec"] <= 0, f"85% projected slower than current for {row['event']}: {row}"
