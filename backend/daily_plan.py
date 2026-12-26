@@ -143,6 +143,11 @@ def _need_race(races: Sequence[RaceGoal], day: date) -> Optional[RaceGoal]:
     return None
 
 
+def _is_train_through(race: RaceGoal) -> bool:
+    """A C race: no taper, race-week or post-race weeks of its own."""
+    return race.priority.upper() not in ("A", "B")
+
+
 def _total_hard_share(week_km: float, max_hard: int = 2) -> float:
     """Continuous total weekly share of hard running (zero flat spots at 19.9 or 39.9 km, T1-17)."""
     if max_hard <= 0 or week_km <= FIRST_HARD_RUN_KM:
@@ -340,6 +345,7 @@ def read_history(today: date, metrics: Sequence[dict], cfg: EngineConfig, races:
     managed_days = set(managed) if managed is not None else set(_daily_managed_schedule(races, ()))
     sustained = set(compute_strain_days(list(metrics), cfg, lookback_days=len(days)))
     race_days = {r.race_date for r in races}
+    train_through_days = {r.race_date for r in races if _is_train_through(r)}
     signal_days = _signal_days(metrics)
     for d in days:
         row = rows.get(d, {})
@@ -360,6 +366,7 @@ def read_history(today: date, metrics: Sequence[dict], cfg: EngineConfig, races:
             medical=medical,
             signals=d in signal_days,
             race_managed=d in managed_days or bool(row.get("post_race_recovery_active")),
+            train_through=d in train_through_days,
             planned=planned_rest,
             refill_cap=SUGGESTED_MULT if d in sustained else 1.0,
         )
@@ -627,9 +634,12 @@ class _Planner:
             or hard_sessions_held(long_race, day) or risk_gated
         )
         allowed_hard = 0 if hard_blocked else self._max_hard_days()
+        # Outside race weeks (C races), hard work withheld after a long race is dropped, not swapped for extra easy km.
+        dropped = mode is None and hard_sessions_held(long_race, day)
+        priced_hard = self._max_hard_days() if dropped else allowed_hard
         hold_km = self.weekly_km(self.athlete.allowance.refill, n_hard=allowed_hard) if hard_blocked else self.hold_km
         full = min(
-            self.weekly_km(state.refill, n_hard=allowed_hard),
+            self.weekly_km(state.refill, n_hard=priced_hard),
             max(target, min(hold_km, self.inp.weekly_cap_km)),
         )
         if mode is None:
@@ -892,12 +902,15 @@ class _Planner:
         mode, _ = inp.managed.get(day, (None, 1.0))
         rule = resolve_day_constraint(inp.cfg, day)
         scheduled_off = rule["role"] == "UNAVAILABLE" or int(rule["max_duration_min"]) < 20
-        facts = replace(facts, race_managed=mode is not None, planned=day > inp.today and not scheduled_off,
+        race = next((r for r in inp.races if r.race_date == day), None)
+        # As in read_history(): the post-race gate saves up no allowance, whatever the race's priority.
+        facts = replace(facts, race_managed=mode is not None or gate_active(self._long_race(day), day),
+                        train_through=race is not None and _is_train_through(race),
+                        planned=day > inp.today and not scheduled_off,
                         signals=facts.signals or day > inp.today and inp.signals)
         state = resume(self.athlete.allowance)
         longest = longest_recent_km(self.athlete, day)
         balance = available(state, facts)
-        race = next((r for r in inp.races if r.race_date == day), None)
         risk_pct, code, limit_km = 0.0, "NORMAL", None
 
         duration_min = 0.0
