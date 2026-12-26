@@ -28,6 +28,8 @@ export const state = {
   lastMobilityData: null,
   lastStrengthData: null,
   lastSplitBand: null,
+  raceOutlooks: [],
+  selectedRaceId: null,
   mobilityMode: "post_run",
   mobilityMinutes: 8,
   mobilityFocusArea: "auto",

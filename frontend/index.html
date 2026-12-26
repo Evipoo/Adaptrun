@@ -271,9 +271,14 @@
             <button type="button" class="la-tab" data-plan-tab="constraints">04 Weekly Constraints</button>
           </div>
 
+          <div id="raceBar">
+            <div id="raceTabs" class="race-tabs" role="tablist" aria-label="Race"></div>
+            <div id="raceSummary" class="race-summary sw-pad"></div>
+          </div>
+
           <div class="plan-pane active sw-pad" data-plan-panel="strategy">
             <div id="racePacingBadge" class="sw-kicker" style="margin-bottom:8px;"></div>
-            <div id="racePacingContent" class="empty-state"><strong>No upcoming &ge; 21.1 km A-Race</strong>Add an A-race under Race Goals to generate splits, HR caps, and fueling.</div>
+            <div id="racePacingContent" class="empty-state"><strong>No upcoming races</strong>Add one under Race Goals to get splits, heart-rate caps and fueling.</div>
           </div>
 
           <div class="plan-pane sw-pad" data-plan-panel="fitness">
@@ -284,13 +289,13 @@
             <div id="raceDayFitnessContent"></div>
             <hr class="sw-divider" />
             <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
-              <span class="sw-kicker">Projected Times (85% Realistic vs 100% Ceiling)</span>
+              <span class="sw-kicker">Projected Times on Race Day (85% Realistic vs 100% Ceiling)</span>
               <span id="raceDayTimesBadge" class="badge blue"></span>
             </div>
             <div id="raceDayTimesMeta" class="kpi-sub" style="margin-bottom:10px;"></div>
             <div class="sw-table-wrap"><table id="raceDayTimesTable" class="sw-table"></table></div>
             <hr class="sw-divider" />
-            <div class="sw-kicker" style="margin-bottom:8px;">Current Fitness Predictions (CS Anchored)</div>
+            <div class="sw-kicker" style="margin-bottom:8px;">Flat Courses at Today's Fitness (CS Anchored)</div>
             <div class="sw-table-wrap"><table id="racePredictionsTable" class="sw-table"></table></div>
           </div>
 
@@ -316,7 +321,7 @@
                   <select id="racePriority">
                     <option value="A">A (Goal)</option>
                     <option value="B">B (Tune-Up)</option>
-                    <option value="C">C (Train-Through)</option>
+                    <option value="C">C (Casual / Train-Through)</option>
                   </select>
                 </label>
                 <label class="sw-field">Ambition

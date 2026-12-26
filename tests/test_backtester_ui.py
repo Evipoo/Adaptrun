@@ -353,7 +353,7 @@ def test_v562_race_day_fitness_and_times_ui_wiring():
     assert 'id="raceDayFitnessContent"' in html
     assert 'id="raceDayTimesTable"' in html
     assert "function renderRaceDayProjection(" in js
-    assert "race_day_projection" in js and "realistic_85" in js and "ceiling_100" in js
+    assert "race_outlooks" in js and "realistic_85" in js and "ceiling_100" in js
     assert "adaptrun-v5." in sw
 
 
