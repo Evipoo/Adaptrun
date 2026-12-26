@@ -1,4 +1,4 @@
-const CACHE_NAME = "adaptrun-v5.13.0-swiss-broadsheet-r3";
+const CACHE_NAME = "adaptrun-v5.13.0-swiss-broadsheet-r4";
 const STATIC_ASSETS = [
   "/",
   "/static/styles.css",
@@ -22,6 +22,7 @@ const STATIC_ASSETS = [
   "/static/js/stretch_figure.js",
   "/static/js/lab.js",
   "/static/js/risk_settings.js",
+  "/static/js/hr_zones.js",
   "/static/js/daily_plan.js",
   "/static/js/system.js",
   "/static/icon.svg",

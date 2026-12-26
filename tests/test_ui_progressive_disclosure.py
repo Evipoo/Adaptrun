@@ -290,7 +290,9 @@ if pytest is not None:
                 tolerance.nth(4).check()
             assert resp.value.request.post_data_json["risk_tolerance"] == "VERY_HIGH"
             assert page.locator("#calSaveState").inner_text() == "Unsaved changes"
-            assert "40%" in page.locator("#calRiskToleranceHint").inner_text()
+            hint_txt = page.locator("#calRiskToleranceHint").inner_text()
+            assert "40/100 Overload Risk Index" in hint_txt
+            assert "% injury risk" not in hint_txt
             # Applying the N=1 floors must not save a risk level that is only being previewed
             with page.expect_request("**/api/calibration") as applied:
                 page.evaluate("""async () => {
@@ -314,5 +316,41 @@ if pytest is not None:
             page.locator('.lab-rail-btn[data-lab-pane="zones"]').click()
             page.locator('#phase3DiagnosticsCard .info-tip-btn[data-term="bottleneck_profile"]').first.click()
             assert pop.is_visible()
+            page.keyboard.press("Escape")
+
+            # Guard #4: dynamic rep-split debrief, RTR buttons, ACWR Overload preset, WBGT System input
+            deb_html = page.evaluate("""async () => {
+                const { renderRepDebriefBox } = await import('/static/js/today.js');
+                return renderRepDebriefBox({
+                    verdict: 'MODERATE_OVERREACH',
+                    label: 'Moderate rep fade',
+                    coaching_note: 'Final reps slowed 7%.',
+                    suggested_action: 'ADJUST_QUALITY_TSS',
+                    suggested_tss_scale: 0.82,
+                    suggested_pct_reduction: 18,
+                }, '2026-12-20');
+            }""")
+            assert "Final reps slowed 7%." in deb_html and "-18%" in deb_html and "0.82" in deb_html
+
+            rtr_html = page.evaluate("""async () => {
+                const { renderHeroToday } = await import('/static/js/today.js');
+                const baseAd = { status: 'GO', adapted_type: 'EASY_AEROBIC', distance_km: 8, workout: { title: 'Easy', summary: 'Easy' }, rtr_gate: { active: true } };
+                renderHeroToday(baseAd, null, { rtr_cleared_date: '' });
+                const clearBtn = document.getElementById('heroTodayCard').innerText;
+                renderHeroToday({ ...baseAd, rtr_gate: { active: false } }, null, { rtr_cleared_date: '2026-12-20' });
+                const restoreBtn = document.getElementById('heroTodayCard').innerText;
+                return { clearBtn, restoreBtn };
+            }""")
+            assert "Clear RTR Gate" in rtr_html["clearBtn"]
+            assert "Restore RTR" in rtr_html["restoreBtn"]
+
+            page.locator('.lab-rail-btn[data-lab-pane="sandbox"]').click()
+            page.locator("button:has-text('ACWR Overload')").click()
+            assert float(page.locator("#simSysAcwr").input_value()) >= 1.4
+            assert float(page.locator("#simMechAcwr").input_value()) >= 1.55
+
+            page.locator('.tab-btn[data-tab="system"]').click()
+            assert page.locator("#sysHeatThresh").get_attribute("min") == "18"
+            assert page.locator("#sysHeatThresh").get_attribute("max") == "35"
 
             browser.close()

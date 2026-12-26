@@ -194,17 +194,21 @@ export function renderOnboardingBanner(systemInfo, races) {
 }
 
 export function renderRepDebriefBox(d, sourceDate = "", activeQualityMod = null, { compact = false } = {}) {
-  if (!d || !d.available) return "";
-  const verdict = String(d.verdict || "STEADY").toUpperCase();
-  const isOver = verdict.includes("OVER") || verdict.includes("FADE");
+  if (!d || !d.verdict) return "";
+  const verdict = String(d.verdict).toUpperCase();
+  const note = d.coaching_note || d.label || verdict;
   const modActive = !!(activeQualityMod && activeQualityMod.active);
-  const applyBtn = (isOver && !modActive && !compact)
-    ? ` <button type="button" class="sw-text-act" onclick="applyQualityTssModifier(0.85, '${escHtml(sourceDate)}', 'Rep fade debrief')">Trim next quality -15%</button>`
+  const canAdjust = d.suggested_action === "ADJUST_QUALITY_TSS" && Number(d.suggested_tss_scale) > 0 && Number(d.suggested_tss_scale) < 1;
+  const scaleVal = canAdjust ? Number(d.suggested_tss_scale) : 0.85;
+  const pctRed = canAdjust ? Number(d.suggested_pct_reduction ?? Math.round((1 - scaleVal) * 100)) : 0;
+  const labelArg = escHtml(String(d.label || "Rep fade debrief").replace(/'/g, "\\'"));
+  const applyBtn = (canAdjust && !modActive && !compact)
+    ? ` <button type="button" class="sw-text-act" onclick="applyQualityTssModifier(${scaleVal}, '${escHtml(sourceDate)}', '${labelArg}')">Trim next quality -${escHtml(pctRed)}%</button>`
     : "";
   const clearBtn = (modActive && !compact)
     ? ` <button type="button" class="sw-text-act" onclick="clearQualityTssModifier()">Clear -${escHtml(activeQualityMod.pct_reduction)}% trim</button>`
     : "";
-  return `<div class="sw-debrief-strip mono"><strong>DEBRIEF:</strong> ${escHtml(d.summary || verdict)}${applyBtn}${clearBtn}</div>`;
+  return `<div class="sw-debrief-strip mono"><strong>DEBRIEF:</strong> ${escHtml(note)}${applyBtn}${clearBtn}</div>`;
 }
 
 export function renderLastExecutionStrip() {
@@ -218,7 +222,7 @@ export function openRpeForDate(dateIso) {
   if (tabBtn) tabBtn.click();
 }
 
-export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, shoeMileage = null, recommendedShoe = null, weatherInfo = null, heatAcclimation = null, activeQualityMod = null, latestMetrics = null, races = null, dailyPlan = null) {
+export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, shoeMileage = null, recommendedShoe = null, weatherInfo = null, heatAcclimation = null, activeQualityMod = null, latestMetrics = null, races = null, dailyPlan = null, gaps = null) {
   const heroEl = document.getElementById("heroTodayCard");
   if (!heroEl || !ad) return;
 
@@ -231,7 +235,8 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
   const distKm = ad.distance_km != null && Number(ad.distance_km) > 0 ? Number(ad.distance_km).toFixed(1) : "0.0";
   const todayDate = localIsoDate(0);
   const syncTxt = schedulerInfo && schedulerInfo.last_run_at ? `SYNCED ${String(schedulerInfo.last_run_at).slice(11, 16)}` : "LOCAL";
-  const gapCount = (systemInfo && Array.isArray(systemInfo.gaps)) ? systemInfo.gaps.length : 0;
+  const gapList = Array.isArray(gaps) ? gaps : ((systemInfo && Array.isArray(systemInfo.gaps)) ? systemInfo.gaps : []);
+  const gapCount = gapList.length;
 
   const steps = (!isDoneToday && ad.adapted_type !== "REST" && ad.workout && Array.isArray(ad.workout.steps) && ad.workout.steps.length)
     ? ad.workout.steps
@@ -277,9 +282,11 @@ export function renderHeroToday(ad, schedulerInfo = null, systemInfo = null, sho
     ? "Session logged today. Recovery metrics and tomorrow's allowance will refresh after sync."
     : ((ad.selection_rationale && ad.selection_rationale.summary) || ad.workout.summary || "");
 
-  const rtrClearBtn = (ad.rtr_gate_active && !isDoneToday)
+  const rtrActive = !!(ad.rtr_gate && ad.rtr_gate.active);
+  const rtrCleared = !!(systemInfo && systemInfo.rtr_cleared_date);
+  const rtrClearBtn = (rtrActive && !isDoneToday)
     ? `<button type="button" class="sw-text-act" onclick="clearRtrGateEarly()">Clear RTR Gate</button>`
-    : (ad.rtr_cleared_date ? `<button type="button" class="sw-text-act" onclick="restoreRtrGate()">Restore RTR</button>` : "");
+    : (rtrCleared ? `<button type="button" class="sw-text-act" onclick="restoreRtrGate()">Restore RTR</button>` : "");
 
   heroEl.innerHTML = `
     <div class="sw-hero-left">

@@ -8,9 +8,9 @@ Self-hosted, local-first $N=1$ adaptive running training platform built with **F
 - **Season & Race Projection (`backend/season.py`, `backend/race_need.py`, `backend/periodization.py`):** Sets phases, tapers and post-race recovery, works out the weekly peak and longest run a race asks for, and projects elevation-adjusted race times. Weeks beyond the next 14 days are a likely range.
 - **Physiology, Biometrics & Empirical N=1 Calibration (`backend/physiology.py`, `backend/sanitizer.py`):**
   - Banister EWMA Systemic Load (CTL/ATL/TSB) with dynamic seeding and multi-sport vs. running/lower-body-strength mechanical separation.
-  - Floored Systemic ACWR, uncoupled 7d/21d Mechanical ACWR, $O(N)$ rolling 90-day athlete-relative strength & long-run baselines, additive fatigue scoring with collinear load capping, subjective Intervals.icu wellness distress (`feel`, `soreness`, `fatigue`), and Progressive Return-to-Run Gates.
+  - Chronic/acute running load ratios (`CTL`/`ATL`/`TSB`) for the Overload Risk Index (`is_calibrated: false`), $O(N)$ rolling 90-day athlete-relative strength & long-run baselines, additive fatigue scoring with collinear load capping, subjective Intervals.icu wellness distress (`feel`, `soreness`, `fatigue`), and Progressive Return-to-Run Gates.
   - 2-Parameter Hyperbolic Critical Speed ($CS + D'$) fed by whole runs, embedded intervals/laps, and synced Intervals.icu `GET /pace-curves`.
-  - Complete 9-archetype automated compliance loop with 14-day adherence cue and non-destructive empirical N=1 floor/ramp suggestions.
+  - Complete 9-archetype automated compliance loop with 14-day adherence cue and non-destructive empirical N=1 floor suggestions.
 - **Intervals.icu Two-Way Sync, Solar WBGT Weather & Unified Backtester (`backend/intervals_client.py`, `backend/scheduler.py`, `backend/weather.py`, `backend/backtester.py`):**
   - Thread-safe FastAPI lifespan scheduler with exponential error backoff (`5m -> 15m -> 30m`), morning catch-up window (`[auto_sync_hour, 10:00)`), 30-minute late-biometrics retry until 09:00, optional multi-day (`1d / 3d / 7d`) idempotent watch sync (`GET/PUT/POST/DELETE`), and optional `RACE_A/B/C` calendar import.
   - Cross-source fuzzy deduplication across Intervals.icu and Garmin CSV exports with manual RPE/niggle and state-tag preservation.

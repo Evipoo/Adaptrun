@@ -613,15 +613,21 @@ def test_backtester_walk_forward_never_falls_back_to_insample_full_history():
         "hrv_z": 0.0, "hrv_cv": 5.0, "rhr_z": 0.0, "sleep_hours": 7.5,
         "sys_acwr": 1.0, "mech_acwr": 1.0, "ctl_ramp_exceeded": False, "vol_ramp_exceeded": False,
         "pa_hr_valid_pct": None, "soreness": None, "fatigue": None, "feel": None, "negative_outcome": False,
-    } for i in range(260)]
+    } for i in range(300)]
     for idx in (45, 55, 65, 75, 85, 95):
         rows[idx]["hrv_z"] = -1.1
         rows[idx + 1]["negative_outcome"] = True
     for idx in range(105, 185, 4):
         rows[idx]["hrv_z"] = -1.1
-    for idx in (190, 200):
+    for idx in (190, 200, 220, 240, 260, 270):
         rows[idx]["rhr_z"] = 1.6
         rows[idx + 1]["negative_outcome"] = True
-    req = BacktestRequest(hrv_z_downgrade=-1.0, hrv_cv_alert=10.0, rhr_z_alert=1.5, acwr_caution=1.35, train_window_days=120, test_window_days=50, step_days=60)
+    req = BacktestRequest(train_window_days=120, test_window_days=50, step_days=50)
     res = run_backtest(rows, req, cfg=EngineConfig())
-    assert res["recommended_ruleset"]["risk_tolerance"] == res["walk_forward"]["recommended_risk_tolerance"]
+    wf = res["walk_forward"]
+    assert wf["num_folds"] >= 2
+    assert res["recommended_ruleset"]["risk_tolerance"] == wf["recommended_risk_tolerance"]
+    in_sample_f1 = wf["in_sample_mean_f1"]
+    oos_f1 = wf["out_of_sample_f1"]
+    assert wf["overfitting_gap_f1"] == round(in_sample_f1 - oos_f1, 3)
+    assert res["recommended_ruleset"]["f1_score"] != in_sample_f1 or oos_f1 != in_sample_f1

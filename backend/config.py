@@ -539,12 +539,6 @@ class EngineConfig:
     compliance_min_score_pct: float = 75.0  # heuristic 14d adherence warning/throttle threshold
     compliance_max_easy_creep_pct: float = 15.0  # heuristic 14d easy-day Z3-Z5 creep threshold
 
-    # Heuristic CTL -> workout volume scaling bounds (Model 1.4)
-    ctl_scale_min: float = 20.0
-    ctl_scale_max: float = 95.0
-    ctl_factor_min: float = 0.72
-    ctl_factor_max: float = 1.32
-
     # Biometric readiness thresholds (ln(RMSSD) & 60d daily SD scale; persisted in SQLite & tunable via backtester)
     hrv_z_downgrade: float = -0.75          # Plews/Buchheit SWC-anchored (beyond -0.5 SD_daily)
     hrv_z_rest: float = -1.5
@@ -645,10 +639,6 @@ class EngineConfig:
         "adaptive_deload_streak_days": (2, 10, int),
         "compliance_min_score_pct": (40.0, 95.0, float),
         "compliance_max_easy_creep_pct": (5.0, 50.0, float),
-        "ctl_scale_min": (5.0, 80.0, float),
-        "ctl_scale_max": (30.0, 180.0, float),
-        "ctl_factor_min": (0.40, 1.00, float),
-        "ctl_factor_max": (1.00, 1.80, float),
         "hrv_z_downgrade": (-4.0, 0.0, float),
         "hrv_z_rest": (-5.0, -0.5, float),
         "hrv_cv_alert": (1.0, 30.0, float),
@@ -721,8 +711,6 @@ class EngineConfig:
             "vol_ramp_2w_pct": 0.25, "vol_ramp_low_vol_floor_km": 20.0,
             "single_session_spike_pct": 0.15, "adaptive_deload_streak_days": 4,
             "compliance_min_score_pct": 75.0, "compliance_max_easy_creep_pct": 15.0,
-            "ctl_scale_min": 20.0, "ctl_scale_max": 95.0,
-            "ctl_factor_min": 0.72, "ctl_factor_max": 1.32,
             "hrv_z_downgrade": -0.75, "hrv_z_rest": -1.5,
             "hrv_cv_alert": 6.0, "rhr_z_alert": 1.0,
             "acwr_caution": 1.35, "acwr_danger": 1.50,
@@ -742,10 +730,6 @@ class EngineConfig:
             self.tau1_fitness = min(65.0, self.tau2_fatigue + 5.0)
         if self.sleep_downgrade_hours < self.sleep_rest_hours + 0.5:
             self.sleep_downgrade_hours = min(8.0, self.sleep_rest_hours + 0.5)
-        if self.ctl_scale_max < self.ctl_scale_min + 10.0:
-            self.ctl_scale_max = min(180.0, self.ctl_scale_min + 10.0)
-        if self.ctl_factor_max < self.ctl_factor_min + 0.10:
-            self.ctl_factor_max = min(1.80, self.ctl_factor_min + 0.10)
         if self.push_horizon_days not in (1, 3, 7):
             self.push_horizon_days = 1
 

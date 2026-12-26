@@ -227,7 +227,7 @@ async function refreshDashboard() {
   renderOnboardingBanner(data.system, data.races);
   renderRaceWeekCountdown(data.race_week_countdown);
   renderCalibrationPromptBanner(data.calibration_prompt);
-  renderHeroToday(data.adaptation, data.scheduler, data.system, data.shoe_mileage, data.recommended_shoe, data.weather, data.heat_acclimation, data.active_quality_tss_modifier, l, data.races, data.daily_plan);
+  renderHeroToday(data.adaptation, data.scheduler, data.system, data.shoe_mileage, data.recommended_shoe, data.weather, data.heat_acclimation, data.active_quality_tss_modifier, l, data.races, data.daily_plan, data.gaps);
   renderTodayVitals(data.vitals_distributions, l);
   renderTodaySpecMatrix(data);
   renderTodayInspector(data);

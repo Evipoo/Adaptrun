@@ -432,8 +432,81 @@ def test_static_assets_and_sw_send_no_cache_revalidation_headers():
         assert "no-cache" in (r.headers.get("cache-control") or "").lower(), (url, r.headers.get("cache-control"))
 
     sw_src = (Path(__file__).resolve().parent.parent / "frontend" / "sw.js").read_text(encoding="utf-8")
-    assert "adaptrun-v5.13.0-swiss-broadsheet-r3" in sw_src
+    assert "adaptrun-v5.13.0-swiss-broadsheet-r4" in sw_src
+    assert '"/static/js/hr_zones.js"' in sw_src
     assert 'cache: "no-cache"' in sw_src
+
+
+def test_guard4_frontend_backend_api_contracts(tmp_path):
+    """Structural Guard #4: verify frontend readers match backend payload schemas and dead UI strings are gone."""
+    from datetime import date
+    from pathlib import Path
+    from fastapi.testclient import TestClient
+    import backend.database as DB
+    import backend.main as M
+    import backend.engine_service as ES
+    from backend.models import SanitizedActivity
+    from backend.physiology import compute_rep_split_debrief
+    from backend.planner import parse_workout_steps
+
+    root = Path(__file__).resolve().parent.parent
+    today_js = (root / "frontend" / "js" / "today.js").read_text(encoding="utf-8")
+    app_js = (root / "frontend" / "app.js").read_text(encoding="utf-8")
+    lab_js = (root / "frontend" / "js" / "lab.js").read_text(encoding="utf-8")
+    risk_js = (root / "frontend" / "js" / "risk_settings.js").read_text(encoding="utf-8")
+    system_js = (root / "frontend" / "js" / "system.js").read_text(encoding="utf-8")
+    index_html = (root / "frontend" / "index.html").read_text(encoding="utf-8")
+
+    # 1. Rep-split debrief shape matches renderRepDebriefBox readers
+    act = SanitizedActivity(
+        activity_id="deb1", activity_date=date.today(), sport_type="Run", name="Threshold 4x5m",
+        duration_min=45.0, distance_km=10.0, is_interval_or_race=True,
+        work_reps=[
+            {"duration_sec": 300.0, "gap_sec_km": 230.0, "avg_hr": 172.0},
+            {"duration_sec": 300.0, "gap_sec_km": 232.0, "avg_hr": 175.0},
+            {"duration_sec": 300.0, "gap_sec_km": 245.0, "avg_hr": 178.0},
+            {"duration_sec": 300.0, "gap_sec_km": 255.0, "avg_hr": 180.0},
+        ],
+    )
+    debrief = compute_rep_split_debrief(act)
+    assert debrief is not None
+    for k in ("verdict", "coaching_note", "label", "suggested_action", "suggested_tss_scale", "suggested_pct_reduction"):
+        assert k in debrief
+    assert "!d.available" not in today_js
+    assert "d.suggested_tss_scale" in today_js and "d.suggested_pct_reduction" in today_js
+
+    # 2. RTR gate, top-level gaps, heat_hr_fallback_wbgt_c dashboard contract
+    db_file = str(tmp_path / "g4.db")
+    orig_db = DB.DB_PATH
+    try:
+        DB.DB_PATH = db_file
+        DB.init_db(db_file)
+        ES.invalidate_state_cache()
+        client = TestClient(M.app, base_url="http://localhost:8000")
+        dash = client.get("/api/dashboard", headers={"Host": "localhost:8000"}).json()
+        assert "rtr_gate" in dash["adaptation"] and "active" in dash["adaptation"]["rtr_gate"]
+        assert "rtr_cleared_date" in dash["system"]
+        assert "gaps" in dash and isinstance(dash["gaps"], list)
+        assert "heat_hr_fallback_wbgt_c" in dash["system"]
+        assert "ad.rtr_gate" in today_js and "systemInfo.rtr_cleared_date" in today_js
+        assert "data.gaps" in app_js
+        assert "heat_hr_fallback_wbgt_c" in system_js
+    finally:
+        DB.DB_PATH = orig_db
+        ES.invalidate_state_cache()
+
+    # 3. Lab preset, Overload Risk Index copy, dead DOM/functions removed
+    assert 'name === "acwr_overload"' in lab_js
+    assert "% injury risk" not in risk_js
+    assert "Overload Risk Index" in risk_js
+    assert 'id="deloadBanner"' not in index_html
+    assert "function renderToday(" not in (root / "frontend" / "js" / "daily_plan.js").read_text(encoding="utf-8")
+
+    # 4. Bare Z5 assessment Pace lines tag Z5
+    mas_steps = parse_workout_steps("6m MAS Assessment\n- 6m 3:30-3:45/km Pace", 30)
+    cs_steps = parse_workout_steps("3.2 km CS Assessment\n- 3.2km 3:45-3:55/km Pace", 30)
+    assert mas_steps[0]["zone"] == "Z5"
+    assert cs_steps[0]["zone"] == "Z5"
 
 
 def test_f6_csrf_scheme_mismatch_max_hr_source_and_dashboard_hold_scale(tmp_path):

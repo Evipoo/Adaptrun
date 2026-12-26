@@ -98,15 +98,6 @@ class CtlVolumeScale:
     factor_min: float = 0.72
     factor_max: float = 1.32
 
-    @classmethod
-    def from_config(cls, cfg: EngineConfig) -> "CtlVolumeScale":
-        return cls(
-            scale_min=float(getattr(cfg, "ctl_scale_min", 20.0)),
-            scale_max=float(getattr(cfg, "ctl_scale_max", 95.0)),
-            factor_min=float(getattr(cfg, "ctl_factor_min", 0.72)),
-            factor_max=float(getattr(cfg, "ctl_factor_max", 1.32)),
-        )
-
     def clamp_ctl(self, current_ctl: float) -> float:
         return max(float(self.scale_min), min(float(self.scale_max), float(current_ctl)))
 
@@ -167,12 +158,13 @@ def parse_workout_steps(intervals_icu_syntax: str, total_duration_min: int = 0) 
                 dur_s = 0
             zm = _ZONE_TOKEN_RE.search(rest)
             rest_l = rest.lower()
+            lbl_l = block_label.lower()
             if zm:
                 zone = zm.group(1).upper()
             elif "all-out" in rest_l or "maximal" in rest_l or "lthr" in rest_l:
                 zone = "Z5" if "mas" in rest_l else "Z4"
             elif "pace" in rest_l:
-                zone = "Z4"
+                zone = "Z5" if ("mas" in lbl_l or "cs assessment" in lbl_l or "3.2 km" in lbl_l or "3k" in lbl_l) else "Z4"
             else:
                 zone = "Z2"
             parsed_sub.append({
@@ -629,7 +621,6 @@ def evaluate_daily_adaptation(
         race_elevation_gain_m=race_elevation_gain_m,
         indoor_treadmill=indoor_treadmill,
         quality_tss_scale=quality_tss_scale,
-        ctl_scale=CtlVolumeScale.from_config(cfg),
         max_single_session_km=max_single_session_km,
         max_run_30d_km=eff_ref_30d_km,
         progression_memory=progression_memory,
@@ -658,7 +649,6 @@ def evaluate_daily_adaptation(
                 race_elevation_gain_m=race_elevation_gain_m,
                 indoor_treadmill=indoor_treadmill,
                 quality_tss_scale=quality_tss_scale,
-                ctl_scale=CtlVolumeScale.from_config(cfg),
                 max_single_session_km=max_single_session_km,
                 max_run_30d_km=eff_ref_30d_km,
                 progression_memory=progression_memory,

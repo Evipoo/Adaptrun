@@ -223,7 +223,7 @@ export function applyPreset(name) {
       state.latestActual.foster_monotony_7d ?? 1.2
     );
   } else if (name === "hrv_crash") syncSliders(-2.1, 9.5, 1.9, 6.0, 1.10, 1.05, 4.0, 1.0, 1.2);
-  else if (name === "overload") syncSliders(-0.6, 4.5, 0.5, 7.2, 1.42, 1.58, 3.5, 1.6, 2.5);
+  else if (name === "acwr_overload" || name === "overload") syncSliders(-0.6, 4.5, 0.5, 7.2, 1.42, 1.58, 3.5, 1.6, 2.5);
   else if (name === "sleep_debt") syncSliders(-0.4, 4.0, 0.6, 4.0, 1.05, 1.00, 3.0, 1.0, 1.2);
   else if (name === "decoupling") syncSliders(0.1, 3.0, 0.2, 7.5, 1.05, 1.00, 6.8, 1.0, 1.2);
   runSimulation();
@@ -372,7 +372,7 @@ export function initLabListeners() {
           <div class="table-wrap" style="margin-top:12px;">
             <table>
               <tr><th>Risk Tolerance</th><th>Caution / Rest</th><th>ROC-AUC</th><th>Brier</th><th>F1</th><th>Precision / Recall</th><th>FPR</th><th>Allow Vol</th><th>km / Risk ${infoTip("volume_efficiency")}</th></tr>
-              ${sweep.map(s => `<tr><td><strong>${escHtml(s.risk_tolerance_label || s.risk_tolerance)}</strong>${s.risk_tolerance === r.risk_tolerance ? ' <span class="badge green">Rec</span>' : ""}</td><td class="mono">${Math.round(s.caution_threshold_pct)}% / ${Math.round(s.rest_threshold_pct)}%</td><td class="mono">${aucStr(s.roc_auc)}</td><td class="mono">${brierStr(s.brier_score)}</td><td class="mono"><strong>${s.f1_score}</strong></td><td class="mono">${s.precision} / ${s.recall}</td><td class="mono">${(s.false_positive_rate * 100).toFixed(1)}%</td><td class="mono">${s.unblocked_volume_pct != null ? Number(s.unblocked_volume_pct).toFixed(1) + "%" : "—"}</td><td class="mono">${s.km_per_risk_unit != null && Number(s.km_per_risk_unit) > 0 ? Number(s.km_per_risk_unit).toFixed(1) : "—"}</td></tr>`).join("")}
+              ${sweep.map(s => `<tr><td><strong>${escHtml(s.risk_tolerance_label || s.risk_tolerance)}</strong>${s.risk_tolerance === r.risk_tolerance ? ' <span class="badge green">Rec</span>' : ""}</td><td class="mono">${Math.round(s.caution_threshold_pct)} / ${Math.round(s.rest_threshold_pct)}</td><td class="mono">${aucStr(s.roc_auc)}</td><td class="mono">${brierStr(s.brier_score)}</td><td class="mono"><strong>${s.f1_score}</strong></td><td class="mono">${s.precision} / ${s.recall}</td><td class="mono">${(s.false_positive_rate * 100).toFixed(1)}%</td><td class="mono">${s.unblocked_volume_pct != null ? Number(s.unblocked_volume_pct).toFixed(1) + "%" : "—"}</td><td class="mono">${s.km_per_risk_unit != null && Number(s.km_per_risk_unit) > 0 ? Number(s.km_per_risk_unit).toFixed(1) : "—"}</td></tr>`).join("")}
             </table>
           </div>` : "";
         const foldRows = (wf && wf.folds && wf.folds.length) ? `
@@ -390,7 +390,7 @@ export function initLabListeners() {
             <div class="card">
               <div class="kpi-label">Recommended Tolerance</div>
               <div class="kpi-val" style="font-size:1.05rem;">${escHtml(r.risk_tolerance_label || r.risk_tolerance)}</div>
-              <div class="kpi-sub">Caution ${Math.round(r.caution_threshold_pct)}% / Rest ${Math.round(r.rest_threshold_pct)}%</div>
+              <div class="kpi-sub">Caution ${Math.round(r.caution_threshold_pct)} / Rest ${Math.round(r.rest_threshold_pct)}</div>
               <button type="button" class="sm" style="margin-top:6px;" onclick="applyRecommendedThresholds()">Apply Recommended Tolerance</button>
             </div>
           </div>

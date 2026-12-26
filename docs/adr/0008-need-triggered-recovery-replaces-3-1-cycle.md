@@ -115,7 +115,7 @@ Chosen values (`backend/recovery.py`, recalibrated 2026-12-25 for Split 1 Option
 
 The last two plans hit their volume cap early and then hold, so debt never reaches the `NORMAL` limit. Only strain or the plateau notice brings recovery there.
 
-**Plausibility check.** `research/replay_recovery_debt.py` replays logged history. On the owner's 2.9 years, `NORMAL` gives 15 recovery periods (5.2 a year), covering 15% of days. Injury outcomes were not examined. This is one athlete whose training did not follow the plan, so it shows the output is plausible, not that it prevents injury.
+**Plausibility check.** An archived recovery-debt replay script (no longer in the live repo; see `research/archive/`) replayed logged history. On the owner's 2.9 years, `NORMAL` gives 15 recovery periods (5.2 a year), covering 15% of days. Injury outcomes were not examined. This is one athlete whose training did not follow the plan, so it shows the output is plausible, not that it prevents injury.
 
 ## Acceptance criteria
 

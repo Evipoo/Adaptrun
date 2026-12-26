@@ -18,7 +18,7 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from .config import (
-    EngineConfig, CFG_LOCK, normalize_day_constraints, migrate_weekly_schedule_to_constraints,
+    EngineConfig, CFG_LOCK, normalize_day_constraints,
     snapshot_config, resolve_day_constraint, normalize_date_overrides, VALID_SHOE_ROLES,
     normalize_next_quality_tss_modifier, VALID_HR_ZONE_MODELS, VALID_HR_TEST_TYPES,
     VALID_CALIBRATION_TEST_TYPES, normalize_hr_test_anchors, normalize_dismissed_zone_proposal,
@@ -335,8 +335,6 @@ class PlanPreviewRequest(BaseModel):
 
 class WeeklyScheduleRequest(BaseModel):
     day_constraints: Optional[Dict[str, Dict[str, Any]]] = None
-    weekly_schedule: Optional[Dict[str, str]] = None
-    max_weekday_run_min: int = 75
 
 class ThresholdsRequest(BaseModel):
     risk_tolerance: Optional[str] = None
@@ -937,9 +935,6 @@ def update_weekly_schedule(req: WeeklyScheduleRequest):
     with CFG_LOCK:
         if req.day_constraints:
             cfg.day_constraints = normalize_day_constraints(req.day_constraints)
-        elif req.weekly_schedule:
-            legacy_cap = max(25, min(150, int(req.max_weekday_run_min)))
-            cfg.day_constraints = migrate_weekly_schedule_to_constraints(req.weekly_schedule, legacy_cap)
         save_settings(cfg.export_persisted())
         dc_out = {k: dict(v) for k, v in (cfg.day_constraints or {}).items()}
     add_system_log("INFO", "schedule", "Updated v4.0 flexible day constraints & per-day duration caps.")

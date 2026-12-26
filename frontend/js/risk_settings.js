@@ -29,7 +29,7 @@ function setRiskTolerance(value) {
 function updateLabels() {
   const [caution, rest] = DAILY_LIMITS[getRiskTolerance()];
   byId("calRiskToleranceHint").innerText =
-    `How fast your running can grow. Also sets daily warnings: caution at ${caution}% injury risk, rest at ${rest}%.`;
+    `How fast your running can grow. Also sets daily warnings: caution at ${caution}/100 Overload Risk Index, rest at ${rest}/100.`;
   const dirty = isDirty();
   byId("buildUndoBtn").disabled = !dirty;
   const badge = byId("calSaveState");
