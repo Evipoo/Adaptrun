@@ -2,7 +2,8 @@ param(
     [Parameter(Position = 0)][string]$Target = "",
     [string]$Branch = "main",
     [string]$RepoUrl = "",
-    [string]$ZipFile = ""
+    [string]$ZipFile = "",
+    [switch]$Silent
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,9 +17,9 @@ if (-not [string]::IsNullOrWhiteSpace($Target)) {
     }
 }
 
-# Resolve relative ZIP path before changing directory
+# Resolve relative ZIP path against PowerShell $PWD before changing directory
 if (-not [string]::IsNullOrWhiteSpace($ZipFile)) {
-    $ZipFile = [System.IO.Path]::GetFullPath($ZipFile)
+    $ZipFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ZipFile)
 }
 
 Set-Location $AppDir
@@ -120,6 +121,7 @@ $Host.UI.RawUI.WindowTitle = "AdaptRun Engine v$AppVersion - Updater"
 $GitCmd = Get-Command git -ErrorAction SilentlyContinue
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("adaptrun-update-" + [System.Guid]::NewGuid().ToString("N"))
 
+$updateExit = 0
 try {
     Stop-AdaptRunProcesses -InstallDir $AppDir
 
@@ -238,8 +240,16 @@ try {
 
     Write-Host ""
     Write-Host "Update complete! Double-click start-windows.bat or the Desktop shortcut to launch AdaptRun Engine." -ForegroundColor Green
+} catch {
+    $updateExit = 1
+    Write-Host ""
+    Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
 } finally {
     if (Test-Path -LiteralPath $TmpDir) {
         Remove-Item -LiteralPath $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
     }
+    if (-not $Silent) {
+        Read-Host "Press Enter to close" | Out-Null
+    }
 }
+if ($updateExit -ne 0) { exit $updateExit }

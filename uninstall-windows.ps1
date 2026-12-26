@@ -18,6 +18,8 @@ function Remove-SafeItem([string]$Path, [switch]$Recurse) {
     }
 }
 
+$uninstallExit = 0
+try {
 Write-Host "==========================================================" -ForegroundColor Yellow
 Write-Host "  AdaptRun Engine - Windows Uninstaller" -ForegroundColor Yellow
 Write-Host "==========================================================" -ForegroundColor Yellow
@@ -94,11 +96,9 @@ Get-ChildItem -LiteralPath $AppDir -Force | ForEach-Object {
 
 Write-Host ""
 if ($errors.Count -gt 0) {
+    $uninstallExit = 1
     Write-Host "Uninstall completed with $($errors.Count) error(s). Review the messages above." -ForegroundColor Red
-    exit 1
-}
-
-if ($keepData) {
+} elseif ($keepData) {
     Write-Host "AdaptRun Engine uninstalled. Your data\, backups\, and .env were preserved in: $AppDir" -ForegroundColor Green
 } else {
     # Schedule removal of the uninstaller scripts and $AppDir after this process exits
@@ -107,3 +107,13 @@ if ($keepData) {
     Start-Process -FilePath "cmd.exe" -ArgumentList @("/c", "ping -n 2 127.0.0.1 >nul & rmdir /s /q `"$safeDir`"") -WindowStyle Hidden
     Write-Host "AdaptRun Engine uninstalled cleanly (removing $safeDir)." -ForegroundColor Green
 }
+} catch {
+    $uninstallExit = 1
+    Write-Host ""
+    Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
+} finally {
+    if (-not $Silent) {
+        Read-Host "Press Enter to close" | Out-Null
+    }
+}
+if ($uninstallExit -ne 0) { exit $uninstallExit }

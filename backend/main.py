@@ -17,7 +17,6 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 from .config import (
     EngineConfig, CFG_LOCK, normalize_day_constraints, migrate_weekly_schedule_to_constraints,
@@ -109,12 +108,76 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="AdaptRun Engine v5.13.0", version="5.13.0", lifespan=lifespan)
 
-_allowed_hosts = ["localhost", "127.0.0.1", "[::1]", "::1"]
-_extra_hosts = [h.strip() for h in os.getenv("ADAPTRUN_ALLOWED_HOSTS", "").split(",") if h.strip()]
-_allowed_hosts.extend(_extra_hosts)
-if "pytest" in sys.modules:
-    _allowed_hosts.append("testserver")
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=_allowed_hosts)
+
+def _strip_host_port(host_hdr: str) -> str:
+    raw = (host_hdr or "").strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[: end + 1] if end != -1 else raw
+    if raw.count(":") == 1:
+        return raw.split(":", 1)[0].strip()
+    return raw
+
+
+def _is_host_allowed(host_hdr: str) -> bool:
+    """Dynamic per-request Host validation:
+    - If ADAPTRUN_ALLOWED_HOSTS is explicitly set (comma-separated, supports '*'), enforce localhost + allowlist.
+    - Else if ADAPTRUN_AUTH_TOKEN is non-empty, allow any Host (token defends against DNS rebinding on LAN/Tailscale).
+    - Else enforce strict localhost-only hosts.
+    """
+    extra_raw = os.getenv("ADAPTRUN_ALLOWED_HOSTS", "").strip()
+    token = os.getenv("ADAPTRUN_AUTH_TOKEN", "").strip()
+    if not extra_raw and token:
+        return True
+    base = {"localhost", "127.0.0.1", "[::1]", "::1"}
+    if "pytest" in sys.modules:
+        base.add("testserver")
+    allowed = set(base)
+    if extra_raw:
+        for entry in extra_raw.split(","):
+            tok = entry.strip().lower()
+            if not tok:
+                continue
+            if tok == "*":
+                return True
+            allowed.add(tok)
+    host = _strip_host_port(host_hdr)
+    if not host:
+        return False
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if host in allowed or bare in allowed:
+        return True
+    for pat in allowed:
+        if pat.startswith("*.") and bare.endswith(pat[1:]):
+            return True
+    return False
+
+
+class _DynamicHostMiddleware:
+    """Outermost ASGI middleware: rejects disallowed Host headers before body parsing."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            host_hdr = ""
+            for k, v in scope.get("headers") or ():
+                if k == b"host":
+                    host_hdr = v.decode("latin-1")
+                    break
+            if not _is_host_allowed(host_hdr):
+                body = b"Invalid host header"
+                await send({
+                    "type": "http.response.start",
+                    "status": 400,
+                    "headers": [(b"content-type", b"text/plain; charset=utf-8"), (b"content-length", str(len(body)).encode())],
+                })
+                await send({"type": "http.response.body", "body": body})
+                return
+        await self.app(scope, receive, send)
 
 
 def _extract_request_token(request) -> str:
@@ -209,6 +272,10 @@ async def api_token_guard(request, call_next):
                                 status_code=400,
                             )
     return await call_next(request)
+
+
+# Register AFTER api_token_guard so Starlette runs _DynamicHostMiddleware outermost (before body parsing).
+app.add_middleware(_DynamicHostMiddleware)
 
 class SimulationRequest(BaseModel):
     hrv_z: float

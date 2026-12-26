@@ -108,6 +108,8 @@ function Normalize-FullPath([string]$p) {
     return [System.IO.Path]::GetFullPath($p.Trim().Trim('"')).TrimEnd('\')
 }
 
+$installExit = 0
+try {
 Write-Banner
 
 # 1. Check / install Python 3.11+ (required for Starlette 1.10+)
@@ -164,6 +166,13 @@ if ($InstallNorm -ine $SourceNorm) {
 
 # 4. Create isolated .venv and install Python dependencies
 $VenvPython = Join-Path $InstallDir ".venv\Scripts\python.exe"
+if (Test-Path -LiteralPath $VenvPython) {
+    $venvVer = Invoke-NativeQuiet $VenvPython @("-c", "import sys; assert sys.version_info >= (3, 11)")
+    if ($venvVer.ExitCode -ne 0) {
+        Write-Host "[3/6] Existing .venv uses Python < 3.11; recreating with $PyExe..." -ForegroundColor Yellow
+        Remove-Item -LiteralPath (Join-Path $InstallDir ".venv") -Recurse -Force
+    }
+}
 if (-not (Test-Path -LiteralPath $VenvPython)) {
     Write-Host "[3/6] Creating isolated Python virtual environment (.venv)..."
     $venvRes = Invoke-NativeQuiet $PyExe @("-m", "venv", (Join-Path $InstallDir ".venv"))
@@ -240,3 +249,13 @@ if (-not $Silent -and -not $shouldLaunch) {
 if ($shouldLaunch) {
     Start-Process -FilePath (Join-Path $InstallDir "start-windows.bat") -WorkingDirectory $InstallDir
 }
+} catch {
+    $installExit = 1
+    Write-Host ""
+    Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
+} finally {
+    if ($installExit -ne 0 -and -not $Silent) {
+        Read-Host "Press Enter to close" | Out-Null
+    }
+}
+if ($installExit -ne 0) { exit $installExit }

@@ -195,14 +195,43 @@ def test_docker_packaging_files_present():
     termux = _read("install-termux.sh")
     assert "${PREFIX:-unset}" in termux
     assert "addon_download()" in termux
-    assert "index-v1.json" in termux
+    assert "index-v1.jar" in termux
+    assert "zipfile" in termux
+    assert "https://f-droid.org/repo/index-v1.json" not in termux
     assert "restore_sqlite_from_path" in termux
     assert "scripts/termux/" in termux
+    assert 'exec bash "$APP_DIR/scripts/termux/' in termux
+    # termux-fix-shebang must never rewrite git-tracked scripts/termux/*.sh
+    for rel_sh in ("install-termux.sh", "scripts/termux/update-adaptrun.sh"):
+        sh_txt = _read(rel_sh)
+        for ln in sh_txt.splitlines():
+            if "termux-fix-shebang" in ln:
+                assert "scripts/termux" not in ln, f"{rel_sh} mutates tracked scripts: {ln}"
+    # Verify fix_targets block in install-termux.sh excludes scripts/termux
+    if "fix_targets=(" in termux:
+        ft_block = termux.split("fix_targets=(", 1)[1].split(")", 1)[0]
+        assert "scripts/termux" not in ft_block
+    assert 'IMPORTED_RENAMED=""' in termux
     for s in ("run-adaptrun.sh", "stop-adaptrun.sh", "update-adaptrun.sh", "adaptrun-info.sh"):
         txt = _read(f"scripts/termux/{s}")
         assert "/proc/$pid/cmdline" in txt
     assert "kill -9" in _read("scripts/termux/stop-adaptrun.sh")
-    assert 'git reset --hard "$prev"' in _read("scripts/termux/update-adaptrun.sh")
+    upd_termux = _read("scripts/termux/update-adaptrun.sh")
+    assert 'git reset --hard "$prev"' in upd_termux
+    assert "git checkout -- scripts/termux/" in upd_termux
+
+    # Windows .ps1 checks (3.11+ venv check, EAP during pip, interactive pause, PS $PWD ZipFile)
+    start_ps1 = _read("start-windows.ps1")
+    inst_ps1 = _read("install-windows.ps1")
+    upd_ps1 = _read("update-windows.ps1")
+    uninst_ps1 = _read("uninstall-windows.ps1")
+    assert "sys.version_info >= (3, 11)" in start_ps1
+    assert "sys.version_info >= (3, 11)" in inst_ps1
+    assert '$ErrorActionPreference = "Continue"' in start_ps1.split("pip install -r", 1)[0].split("DepsOk", 1)[-1]
+    assert "Read-Host" in inst_ps1 and "catch" in inst_ps1
+    assert "Read-Host" in upd_ps1 and "catch" in upd_ps1
+    assert "Read-Host" in uninst_ps1 and "catch" in uninst_ps1
+    assert "GetUnresolvedProviderPathFromPSPath" in upd_ps1
 
     # Linux updaters & Docker hygiene
     upd = _read("update.sh")
@@ -217,14 +246,145 @@ def test_docker_packaging_files_present():
     assert "TZ=${TZ:-UTC}" in compose
     assert "command:" not in compose
 
-    # Dependencies & env example
+    # Dependencies, CI shell checks & env example
     req = _read("requirements.txt")
+    req_termux = _read("requirements-termux.txt")
     req_dev = _read("requirements-dev.txt")
     assert "pytest" not in req and "fastapi>=0.112.0" in req
+    assert "python-multipart>=0.0.13" in req
+    assert "python-multipart>=0.0.13" in req_termux
+    assert "python-multipart>=0.0.13" in termux
     assert "pytest>=8.0.0" in req_dev and "httpx2>=2.18" in req_dev and "Starlette" in req_dev
+    ci_yml = _read(".github/workflows/ci.yml")
+    assert "for f in " in ci_yml and 'bash -n "$f"' in ci_yml
+    assert "shellcheck -S warning" in ci_yml
     env_ex = _read(".env.example")
     for key in ("ADAPTRUN_DB_PATH", "ADAPTRUN_WEBHOOK_URL", "ADAPTRUN_ALLOW_LAN_WEBHOOKS", "ADAPTRUN_DEMO"):
         assert key in env_ex
+    assert "\nADAPTRUN_DB_PATH=" not in "\n" + env_ex, ".env.example must comment out ADAPTRUN_DB_PATH"
+    assert "ADAPTRUN_ALLOWED_HOSTS" in _read("ANDROID-SERVER.md")
+
+
+def test_packaging_behavioral_guards_in_tmp(tmp_path):
+    """Guard #3: behavioral subprocess tests for shell syntax, update.sh rsync, gui-update.sh, index-v1.jar & entrypoint."""
+    import importlib.util
+    import json
+    import shutil
+    import subprocess
+    import sys
+    import zipfile
+
+    root = os.path.dirname(os.path.dirname(__file__))
+
+    # 1. Per-file bash -n on every shell script
+    sh_files = [
+        "install-termux.sh",
+        "update.sh",
+        "gui-update.sh",
+        "install-shortcuts.sh",
+        "scripts/termux/run-adaptrun.sh",
+        "scripts/termux/stop-adaptrun.sh",
+        "scripts/termux/update-adaptrun.sh",
+        "scripts/termux/adaptrun-info.sh",
+    ]
+    for rel in sh_files:
+        res = subprocess.run(["bash", "-n", os.path.join(root, rel)], capture_output=True, text=True)
+        assert res.returncode == 0, f"bash -n failed for {rel}: {res.stderr}"
+
+    # 2. update.sh rsync excludes preserve .env, adaptrun.db*, backups/, data/
+    if shutil.which("rsync"):
+        src = tmp_path / "src"
+        dst = tmp_path / "dst"
+        (src / "backend").mkdir(parents=True)
+        (src / "backend" / "app.py").write_text("new", encoding="utf-8")
+        (dst / "backend").mkdir(parents=True)
+        (dst / "backend" / "app.py").write_text("old-content", encoding="utf-8")
+        (dst / "obsolete.txt").write_text("rm", encoding="utf-8")
+        (dst / ".env").write_text("TOKEN=1", encoding="utf-8")
+        (dst / "adaptrun.db").write_text("db", encoding="utf-8")
+        (dst / "adaptrun.db-wal").write_text("wal", encoding="utf-8")
+        (dst / "backups").mkdir()
+        (dst / "backups" / "b1.db").write_text("bk", encoding="utf-8")
+        (dst / "data").mkdir()
+        (dst / "data" / "d1.db").write_text("d1", encoding="utf-8")
+        res = subprocess.run(
+            [
+                "rsync", "-a", "--delete",
+                "--exclude=.git/", "--exclude=.venv/", "--exclude=.env",
+                "--exclude=data/", "--exclude=backups/", "--exclude=adaptrun.db*",
+                f"{src}/", f"{dst}/",
+            ],
+            capture_output=True, text=True,
+        )
+        assert res.returncode == 0, res.stderr
+        assert (dst / ".env").read_text() == "TOKEN=1"
+        assert (dst / "adaptrun.db").exists() and (dst / "adaptrun.db-wal").exists()
+        assert (dst / "backups" / "b1.db").exists() and (dst / "data" / "d1.db").exists()
+        assert (dst / "backend" / "app.py").read_text() == "new"
+        assert not (dst / "obsolete.txt").exists()
+
+    # 3. gui-update.sh captures non-zero PIPESTATUS[0], passes --no-markup, and cleans TMP_DIR
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    zen_log = tmp_path / "zenity.log"
+    zen = fake_bin / "zenity"
+    zen.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {zen_log}\n", encoding="utf-8")
+    zen.chmod(0o755)
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    upd_sh = app_dir / "update.sh"
+    upd_sh.write_text("#!/usr/bin/env bash\necho 'boom <tag> & err'\nexit 42\n", encoding="utf-8")
+    upd_sh.chmod(0o755)
+    gui_copy = app_dir / "gui-update.sh"
+    gui_copy.write_text(open(os.path.join(root, "gui-update.sh"), encoding="utf-8").read(), encoding="utf-8")
+    gui_copy.chmod(0o755)
+    tmp_home = tmp_path / "tmp_sub"
+    tmp_home.mkdir()
+    env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}", TMPDIR=str(tmp_home))
+    gui_res = subprocess.run(["bash", str(gui_copy)], env=env, capture_output=True, text=True)
+    assert gui_res.returncode == 42, f"Expected exit 42, got {gui_res.returncode}: {gui_res.stderr}"
+    assert list(tmp_home.iterdir()) == [], f"TMP_DIR leaked: {list(tmp_home.iterdir())}"
+    zlog = zen_log.read_text(encoding="utf-8")
+    assert "--error" in zlog and "--no-markup" in zlog and "42" in zlog
+
+    # 4. F-Droid index-v1.jar zipfile extraction snippet inside install-termux.sh works fail-closed
+    jar_path = tmp_path / "index-v1.jar"
+    sha_ok = "a" * 64
+    payload = {"packages": {"com.termux.boot": [{"apkName": "com.termux.boot_1000.apk", "hash": sha_ok, "hashType": "sha256"}]}}
+    with zipfile.ZipFile(jar_path, "w") as zf:
+        zf.writestr("index-v1.json", json.dumps(payload))
+    termux_txt = open(os.path.join(root, "install-termux.sh"), encoding="utf-8").read()
+    assert "index-v1.jar" in termux_txt and "zipfile.ZipFile" in termux_txt
+    py_block = termux_txt.split("zipfile.ZipFile", 1)[0].rsplit("python -c '", 1)[1] + "zipfile.ZipFile" + termux_txt.split("zipfile.ZipFile", 1)[1].split("'", 1)[0]
+    ok_res = subprocess.run(
+        [sys.executable, "-c", py_block, str(jar_path), "com.termux.boot", "com.termux.boot_1000.apk"],
+        capture_output=True, text=True,
+    )
+    assert ok_res.returncode == 0 and ok_res.stdout.strip() == sha_ok, ok_res.stderr
+    bad_res = subprocess.run(
+        [sys.executable, "-c", py_block, str(jar_path), "com.termux.boot", "com.termux.boot_9999.apk"],
+        capture_output=True, text=True,
+    )
+    assert bad_res.returncode != 0
+
+    # 5. entrypoint.py rejects PUID=0 and PGID=0 (never silently keeps root)
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ep_mod", os.path.join(root, "entrypoint.py"))
+    ep = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ep)
+    old_puid = os.environ.get("PUID")
+    try:
+        os.environ["PUID"] = "0"
+        assert ep._parse_id("PUID", 1000) == 1000
+        os.environ["PUID"] = "-5"
+        assert ep._parse_id("PUID", 1000) == 1000
+        os.environ["PUID"] = "1001"
+        assert ep._parse_id("PUID", 1000) == 1001
+    finally:
+        if old_puid is None:
+            os.environ.pop("PUID", None)
+        else:
+            os.environ["PUID"] = old_puid
 
 
 # 8. v5.6.6 Deep Audit Regression Tests (Phases 1-3) ---------------------------------------------------------

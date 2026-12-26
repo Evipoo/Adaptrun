@@ -157,7 +157,7 @@ def test_api_smoke_dashboard_cold_start_swaps_shoes_and_backup_restore():
                 os.environ["ADAPTRUN_AUTH_TOKEN"] = orig_token
 
 
-def test_s9_security_bounds_demo_seed_and_pruning():
+def test_s9_security_bounds_demo_seed_and_pruning(monkeypatch):
     from unittest.mock import patch
     from fastapi.testclient import TestClient
     import backend.main as M
@@ -194,8 +194,48 @@ def test_s9_security_bounds_demo_seed_and_pruning():
                 )
                 assert r_sfs.status_code == 403
 
-                # 3. TrustedHostMiddleware rejects rogue Host header
+                # 3. Dynamic host guard: rejects rogue/LAN Host without token, allows LAN/Tailscale with token,
+                #    and respects explicit ADAPTRUN_ALLOWED_HOSTS pinning.
                 assert client.get("/api/dashboard", headers={"Host": "evil.example"}).status_code == 400
+                assert client.get("/api/dashboard", headers={"Host": "100.101.102.103:8000"}).status_code == 400
+                assert client.get("/api/dashboard", headers={"Host": "192.168.1.20:8000"}).status_code == 400
+                # Invalid Host must reject BEFORE body parsing (even with invalid NaN JSON)
+                r_host_first = client.post(
+                    "/api/thresholds",
+                    content='{"risk_tolerance":NaN}',
+                    headers={"Host": "evil.example", "Content-Type": "application/json"},
+                )
+                assert r_host_first.status_code == 400
+                assert "host" in r_host_first.text.lower()
+                # With ADAPTRUN_AUTH_TOKEN and no ADAPTRUN_ALLOWED_HOSTS, Tailscale/LAN hosts are allowed (still auth-guarded)
+                monkeypatch.setenv("ADAPTRUN_AUTH_TOKEN", "secret-tok-123")
+                monkeypatch.delenv("ADAPTRUN_ALLOWED_HOSTS", raising=False)
+                assert client.get(
+                    "/api/dashboard",
+                    headers={"Host": "100.101.102.103:8000", "Authorization": "Bearer secret-tok-123"},
+                ).status_code == 200
+                assert client.get(
+                    "/api/dashboard",
+                    headers={"Host": "100.101.102.103:8000"},
+                ).status_code == 401
+                # With explicit ADAPTRUN_ALLOWED_HOSTS, non-listed hosts are rejected even with a valid token
+                monkeypatch.setenv("ADAPTRUN_ALLOWED_HOSTS", "home.local")
+                assert client.get(
+                    "/api/dashboard",
+                    headers={"Host": "100.101.102.103:8000", "Authorization": "Bearer secret-tok-123"},
+                ).status_code == 400
+                assert client.get(
+                    "/api/dashboard",
+                    headers={"Host": "home.local:8000", "Authorization": "Bearer secret-tok-123"},
+                ).status_code == 200
+                # Wildcard '*' allowed explicitly
+                monkeypatch.setenv("ADAPTRUN_ALLOWED_HOSTS", "*")
+                assert client.get(
+                    "/api/dashboard",
+                    headers={"Host": "100.101.102.103:8000", "Authorization": "Bearer secret-tok-123"},
+                ).status_code == 200
+                monkeypatch.delenv("ADAPTRUN_AUTH_TOKEN", raising=False)
+                monkeypatch.delenv("ADAPTRUN_ALLOWED_HOSTS", raising=False)
 
                 # 4. POST /api/thresholds with NaN returns 400; tolerance-only never resets thresholds
                 with M.CFG_LOCK:

@@ -159,11 +159,19 @@ sys.exit(1)
       code="$(curl -fsSL -m 30 "https://f-droid.org/api/v1/packages/$pkg" \
         | python -c 'import json,sys; print(json.load(sys.stdin)["suggestedVersionCode"])')" || return 1
       local apk_name="${pkg}_${code}.apk"
-      expected_sha="$(curl -fsSL -m 60 "https://f-droid.org/repo/index-v1.json" \
-        | python -c '
-import json, sys
-pkg, apk_name = sys.argv[1], sys.argv[2]
-data = json.load(sys.stdin)
+      local idx_jar
+      idx_jar="$(mktemp "${ADDON_DIR}/index-v1.XXXXXX.jar")"
+      if ! curl -fsSL -m 90 -o "$idx_jar" "https://f-droid.org/repo/index-v1.jar"; then
+        rm -f "$idx_jar"
+        err "Couldn't download F-Droid index-v1.jar for $apk_name"
+        return 1
+      fi
+      expected_sha="$(python -c '
+import json, sys, zipfile
+jar_path, pkg, apk_name = sys.argv[1], sys.argv[2], sys.argv[3]
+with zipfile.ZipFile(jar_path, "r") as zf:
+    with zf.open("index-v1.json") as fh:
+        data = json.load(fh)
 for entry in (data.get("packages") or {}).get(pkg) or []:
     if entry.get("apkName") == apk_name:
         h = (entry.get("hash") or "").lower()
@@ -172,7 +180,8 @@ for entry in (data.get("packages") or {}).get(pkg) or []:
             print(h)
             sys.exit(0)
 sys.exit(1)
-' "$pkg" "$apk_name")" || { err "Couldn't verify F-Droid SHA-256 hash for $apk_name"; return 1; }
+' "$idx_jar" "$pkg" "$apk_name")" || { rm -f "$idx_jar"; err "Couldn't verify F-Droid SHA-256 hash for $apk_name"; return 1; }
+      rm -f "$idx_jar"
       out="$ADDON_DIR/$apk_name"
       curl -fsSL -m 300 -o "$out" "https://f-droid.org/repo/$apk_name" || { rm -f "$out"; return 1; }
       actual_sha="$(sha256sum "$out" | cut -d' ' -f1 | tr 'A-F' 'a-f')"
@@ -335,7 +344,7 @@ VENV_PIP="$VENV_DIR/bin/pip"
 # Pure-Python runtime deps only: requirements.txt asks for uvicorn[standard],
 # whose uvloop/httptools/watchfiles have no Android wheels and fail to build.
 # Keep in sync with requirements-termux.txt (used when the clone predates it).
-TERMUX_FALLBACK_DEPS=("fastapi>=0.112.0" "uvicorn>=0.30.0" "pydantic>=2.7.0" "python-multipart>=0.0.9")
+TERMUX_FALLBACK_DEPS=("fastapi>=0.112.0" "uvicorn>=0.30.0" "pydantic>=2.7.0" "python-multipart>=0.0.13")
 PIP_CONSTRAINTS="$VENV_DIR/termux-constraints.txt"
 
 # $1 = "pin" to hold pydantic-core at the prebuilt TUR version (if installed),
@@ -419,6 +428,8 @@ PY
       IMPORTED_RENAMED="${NEWEST_DB}.imported-$(date +%Y%m%d-%H%M%S)"
       if mv "$NEWEST_DB" "$IMPORTED_RENAMED"; then
         log "Renamed imported file to $(basename "$IMPORTED_RENAMED") so it will not re-import."
+      else
+        IMPORTED_RENAMED=""
       fi
       if ask_yes_no "Delete $(basename "${IMPORTED_RENAMED:-$NEWEST_DB}") from your Downloads folder? [y/N]" "N"; then
         rm -f "${IMPORTED_RENAMED:-$NEWEST_DB}"
@@ -520,7 +531,7 @@ write_home_stub() {
     printf 'export PID_FILE=%q\n' "$PID_FILE"
     printf 'export LOG_FILE=%q\n' "$LOG_FILE"
     printf 'export SERVER_ENV=%q\n' "$SERVER_ENV"
-    printf 'exec "$APP_DIR/scripts/termux/%s" "$@"\n' "$name"
+    printf 'exec bash "$APP_DIR/scripts/termux/%s" "$@"\n' "$name"
   } >"$stub_path"
   chmod +x "$stub_path"
 }
@@ -563,7 +574,6 @@ chmod +x "$SHORTCUTS_DIR/AdaptRun" "$SHORTCUTS_DIR/Stop-AdaptRun" "$SHORTCUTS_DI
 
 if command -v termux-fix-shebang >/dev/null 2>&1; then
   fix_targets=(
-    "$APP_DIR"/scripts/termux/*.sh
     "$HOME/run-adaptrun.sh"
     "$HOME/stop-adaptrun.sh"
     "$HOME/update-adaptrun.sh"

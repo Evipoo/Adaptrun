@@ -47,15 +47,18 @@ if is_running; then was_running=1; fi
 # A home server should come back up after an update, even if the update fails part-way.
 restart_if_needed() {
   if [ "$was_running" -eq 1 ] || [ -f "$SERVER_ENV" ]; then
-    "$SCRIPT_DIR/run-adaptrun.sh" --no-open || true
+    bash "$SCRIPT_DIR/run-adaptrun.sh" --no-open || true
   fi
 }
 trap restart_if_needed EXIT
 
-"$SCRIPT_DIR/stop-adaptrun.sh" || true
+bash "$SCRIPT_DIR/stop-adaptrun.sh" || true
 
 cd "$APP_DIR"
 prev="$(git rev-parse HEAD)"
+
+# One-time cleanup for clones previously dirtied by termux-fix-shebang rewriting tracked scripts.
+git checkout -- scripts/termux/ 2>/dev/null || true
 
 git fetch --all --prune
 git pull --ff-only
@@ -86,8 +89,5 @@ if ! "$APP_DIR/.venv/bin/python" -c "import backend.main"; then
 fi
 
 chmod +x "$APP_DIR"/scripts/termux/*.sh 2>/dev/null || true
-if command -v termux-fix-shebang >/dev/null 2>&1; then
-  termux-fix-shebang "$APP_DIR"/scripts/termux/*.sh || true
-fi
 
 echo "AdaptRun updated cleanly (from ${prev:0:7} to $(git rev-parse --short HEAD))."

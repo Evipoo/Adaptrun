@@ -52,8 +52,8 @@ def _parse_id(env_name: str, default: int) -> int:
         return default
     try:
         val = int(raw)
-        if val < 0:
-            raise ValueError("negative")
+        if val <= 0:
+            raise ValueError("must be > 0")
         return val
     except ValueError:
         _log(f"warning: invalid {env_name}={raw!r}; using default {default}")
@@ -66,8 +66,11 @@ def main() -> None:
         pw = pwd.getpwnam("adaptrun")
         uid = _parse_id("PUID", pw.pw_uid)
         gid = _parse_id("PGID", pw.pw_gid)
-        os.makedirs(DATA_DIR, exist_ok=True)
-        _chown_tree(DATA_DIR, uid, gid)
+        if os.path.islink(DATA_DIR):
+            _log(f"warning: refusing to operate on symlink root {DATA_DIR}")
+        else:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            _chown_tree(DATA_DIR, uid, gid)
         if uid == pw.pw_uid:
             os.initgroups(pw.pw_name, gid)
         else:

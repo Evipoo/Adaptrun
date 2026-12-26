@@ -148,6 +148,7 @@ To get the widget buttons, long-press your home screen, choose **Widgets → Ter
   keep a copy somewhere else. Exported backups omit your Intervals.icu API key and webhook URL, so re-enter them in **System** after restoring onto a new device.
 - **Change the token** (e.g. a device was lost): edit `~/.adaptrun-server.env`, then run
   `~/stop-adaptrun.sh && ~/run-adaptrun.sh`. Every device asks for the new token.
+- **Host header allow-list (optional pinning):** when `ADAPTRUN_AUTH_TOKEN` is set (as in server mode), AdaptRun accepts requests from your LAN and Tailscale IP addresses automatically. If you want to restrict accepted `Host` headers explicitly, set comma-separated `ADAPTRUN_ALLOWED_HOSTS=100.x.x.x,192.168.1.23` in `~/.adaptrun-server.env` (or `*` to allow any host).
 - **Turn off server mode:** re-run `bash ~/adaptrun/install-termux.sh --local` (only after stopping any running instance if changing launch mode).
 
 ## Battery safety

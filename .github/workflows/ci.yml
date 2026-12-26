@@ -19,7 +19,13 @@ jobs:
             requirements-dev.txt
 
       - name: Check shell script syntax
-        run: bash -n install-termux.sh update.sh gui-update.sh install-shortcuts.sh scripts/termux/*.sh
+        run: |
+          for f in install-termux.sh update.sh gui-update.sh install-shortcuts.sh scripts/termux/*.sh; do
+            bash -n "$f" || exit 1
+          done
+
+      - name: Lint shell scripts with shellcheck
+        run: shellcheck -S warning install-termux.sh update.sh gui-update.sh install-shortcuts.sh scripts/termux/*.sh
 
       - name: Install dependencies
         run: |

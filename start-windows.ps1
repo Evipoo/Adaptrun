@@ -110,7 +110,14 @@ try {
 $VenvDir = Join-Path $AppDir ".venv"
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
 
-# 1. Locate Python 3.11+ (required by Starlette 1.10+)
+# 1. Locate Python 3.11+ (required by Starlette 1.10+); recreate stale pre-3.11 .venv if present
+if (Test-Path -LiteralPath $VenvPython) {
+    $venvVer = Invoke-NativeQuiet $VenvPython @("-c", "import sys; assert sys.version_info >= (3, 11)")
+    if ($venvVer.ExitCode -ne 0) {
+        Write-Host "[!] Existing .venv uses Python < 3.11 (Starlette 1.10+ requires 3.11+). Recreating .venv..." -ForegroundColor Yellow
+        Remove-Item -LiteralPath $VenvDir -Recurse -Force
+    }
+}
 if (-not (Test-Path -LiteralPath $VenvPython)) {
     $PyExe = Find-Python311Plus
     if (-not $PyExe) {
@@ -152,8 +159,15 @@ if (Test-Path -LiteralPath $SentinelPath) {
 if (-not $DepsOk) {
     Write-Host "[2/3] Installing Python dependencies (first run may take 30-60s)..."
     $null = Invoke-NativeQuiet $VenvPython @("-m", "pip", "install", "--upgrade", "pip")
-    & $VenvPython -m pip install -r $ReqPath
-    if ($LASTEXITCODE -ne 0) {
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $VenvPython -m pip install -r $ReqPath
+        $pipExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+    if ($pipExit -ne 0) {
         Write-Host "[ERROR] Dependency installation failed. Check your internet connection and retry." -ForegroundColor Red
         Read-Host "Press Enter to close" | Out-Null
         exit 1
