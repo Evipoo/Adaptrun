@@ -169,6 +169,8 @@ Replaying the owner's logged training exposed gaps in the rules above. Runners w
 | Run days | The athlete's recent number of runs. Missed runs move to days left in the week. Another run is added only when easy runs would grow by over 40% |
 | Runs too short to be worth it | Under 3 km becomes rest |
 | Around a race | At most 5 km the day before; easy only for 2 days after; mid-week A/B races omit `LONG` in race week |
+| A long C race raised the allowance for weeks | A C race still has no taper or race-week cut. Its load counts in full as fatigue, spending and a week absorbed, but as one normal day in the 28-day averages that can raise `R` |
+| Volume jumped back a week after a long C race | A C race of 40 km or more gets the same recovery weeks as an A or B race (ADR-0010, owner decision 2026-12-26); shorter C races get none. Days inside the post-race gate save up no allowance in the forecast, as already in logged history |
 
 "Tomorrow" becomes fixed on the morning it is first shown as tomorrow (`plan_history.remember_plan()`). The 1st hard session ramps continuously from `20 → 30 km/week`, and the 2nd from `40 → 50 km/week`.
 
