@@ -239,6 +239,14 @@ export function renderRacePredictions(preds) {
   `;
 }
 
+// The A-race's own row; flat standard-distance races have none, so use the closest distance.
+export function pickRaceRow(proj) {
+  const rows = proj?.comparison_rows || [];
+  const gap = r => Math.abs(Number(r.distance_km) - Number(proj.distance_km));
+  return rows.find(r => r.is_target_race)
+    || rows.reduce((best, r) => (!best || gap(r) < gap(best) ? r : best), null);
+}
+
 export function renderRaceDayProjection(proj) {
   const fitEl = document.getElementById("raceDayFitnessContent");
   const fitBadge = document.getElementById("raceDayFitnessBadge");
@@ -252,9 +260,9 @@ export function renderRaceDayProjection(proj) {
     } else {
       const hs85 = proj.realistic_85 || {};
       const hs100 = proj.ceiling_100 || {};
-      const marRow = (proj.comparison_rows || []).find(r => /marathon|ultra|race/i.test(r.event)) || (proj.comparison_rows || [])[0];
-      const ceilTime = marRow ? marRow.ceiling_100_time : `${proj.weeks_to_race}w`;
-      const realTime = marRow ? marRow.realistic_85_time : "—";
+      const raceRow = pickRaceRow(proj);
+      const ceilTime = raceRow ? raceRow.ceiling_100_time : `${proj.weeks_to_race}w`;
+      const realTime = raceRow ? raceRow.realistic_85_time : "—";
       const tsbTone = hs100.taper_status === "OPTIMAL_FRESH" ? "var(--green)" : (hs100.taper_status === "FATIGUED" ? "var(--accent)" : "var(--amber)");
       heroEl.innerHTML = `
         <div>
@@ -263,6 +271,7 @@ export function renderRaceDayProjection(proj) {
           <div class="mono" style="font-size:12px;color:var(--muted);margin-top:2px;">${escHtml(proj.race_date)} &middot; ${escHtml(proj.weeks_to_race)}w out</div>
           <div class="plan-race-hero-time">${escHtml(ceilTime)}</div>
           <div class="mono" style="font-size:12px;color:var(--text-soft);">100% CEILING &middot; 85% ${escHtml(realTime)}</div>
+          <div class="kpi-sub" style="margin-top:4px;">If you complete the planned training</div>
         </div>
         <div class="mono" style="border-top:1px solid var(--border);padding-top:12px;display:flex;flex-direction:column;gap:5px;font-size:12px;">
           <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">CTL BUILD</span><strong>${escHtml(proj.current_ctl)} &rarr; ${escHtml(hs100.peak_ctl)} &rarr; ${escHtml(hs100.race_day_ctl)}</strong></div>
@@ -415,7 +424,7 @@ export function renderRacePacingPlan(plan, splitBand = null) {
       <span class="badge green">${escHtml(mc.category || "Target")}: ${escHtml(mc.projected_band || plan.predicted_time)}</span>
     </div>
     <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;border-top:1px solid var(--s-line);border-bottom:1px solid var(--s-line);padding:14px 0;margin-bottom:14px;">
-      <div><div class="kpi-label">Projected Finish</div><div class="mono" style="font-size:22px;font-weight:800;margin:4px 0 2px;">${escHtml(plan.predicted_time)}</div><div class="kpi-sub mono">Avg ${escHtml(plan.avg_pace_fmt)}</div></div>
+      <div><div class="kpi-label">Finish at Today's Fitness</div><div class="mono" style="font-size:22px;font-weight:800;margin:4px 0 2px;">${escHtml(plan.predicted_time)}</div><div class="kpi-sub mono">Avg ${escHtml(plan.avg_pace_fmt)}</div></div>
       <div><div class="kpi-label">First Half Target</div><div class="mono" style="font-size:22px;font-weight:800;margin:4px 0 2px;">${escHtml(plan.first_half.target_pace_fmt)}</div><div class="kpi-sub">HR Ceiling &le; ${plan.first_half.hr_ceiling_bpm} bpm</div></div>
       <div><div class="kpi-label">Second Half Target</div><div class="mono" style="font-size:22px;font-weight:800;margin:4px 0 2px;">${escHtml(plan.second_half.target_pace_fmt)}</div><div class="kpi-sub">HR Ceiling &le; ${plan.second_half.hr_ceiling_bpm} bpm</div></div>
       <div><div class="kpi-label">${escHtml(mc.category || "Medal / Seeding")}</div><div class="mono" style="font-size:16px;font-weight:700;margin:6px 0 2px;">${escHtml(mc.projected_band || "-")}</div><div class="kpi-sub">${nextBandPart}${seedingPart}</div></div>
