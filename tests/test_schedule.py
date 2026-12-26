@@ -117,12 +117,77 @@ def test_heat_changes_paces_not_the_plan(normal):
     assert "Heat" not in inside["schedule"][run_day]["summary"]
 
 
+def test_f5_guard2b_day0_and_horizon_solar_wbgt_parity_and_ui_binding():
+    """Guard #2B: sunny Day-0 vs Days 1-13 WBGT, intermittent scaling, assessment deferral, and #sysHeatThresh binding."""
+    from pathlib import Path
+    from backend.planner import HEAT_DEFERRED_ASSESSMENTS, classify_intermittent_heat_scale
+    from backend.sessions import _heat
+    from backend.weather import compute_heat_adjustment
+
+    assert "CALIBRATION_AET_60M" in HEAT_DEFERRED_ASSESSMENTS
+    assert classify_intermittent_heat_scale("THRESHOLD") == 1.0
+    assert classify_intermittent_heat_scale("EASY_STRIDES") == 1.0
+    assert classify_intermittent_heat_scale("EASY_STRIDES", "Strides 6x\n- 20s Z5\n- 40s Z1") == 1.0
+    assert classify_intermittent_heat_scale("VO2MAX") == 0.5
+
+    # Solar sunny day: shade WBGT < 22.3, solar WBGT >= 22.3
+    sunny = {
+        "date": (MONDAY + timedelta(days=1)).isoformat(),
+        "temp_c": 24.5,
+        "dew_point_c": 14.5,
+        "shortwave_radiation_wm2": 850.0,
+        "wind_speed_ms": 1.0,
+        "wind_kph": 3.6,
+    }
+    days = [
+        {"date": (MONDAY + timedelta(days=i)).isoformat(), **{k: v for k, v in sunny.items() if k != "date"}}
+        for i in range(5)
+    ]
+    w_info = {**sunny, "forecast_5d": days, "forecast_7d": days}
+    cfg = EngineConfig(
+        scheduled_calibration_test=normalize_scheduled_calibration_test(
+            {"test_type": "AET_DRIFT_60M", "scheduled_date": TUESDAY.isoformat()}
+        )
+    )
+    found = bundle(MONDAY, history(MONDAY), [race(42.2, 16)], cfg, weather_info=w_info, modality="PACE_ONLY")
+    tue = next(s for s in found["schedule"] if s["date"] == TUESDAY.isoformat())
+    # Hot sunny forecast must defer CALIBRATION_AET_60M to EASY_AEROBIC on Days 1-13
+    assert tue["workout_type"] == "EASY_AEROBIC"
+
+    # Direct Day-0 vs horizon _heat check on sunny forecast
+    expected = compute_heat_adjustment(
+        24.5, 14.5, hr_fallback_wbgt_c=22.3, shortwave_radiation_wm2=850.0, wind_speed_ms=1.0, indoor=False
+    )
+    assert expected["force_hr_fallback"] is True
+    assert expected["wbgt_c"] >= 22.3
+    assert "HR" in tue["summary"] or "Z2" in tue["intervals_icu_syntax"]
+    # Direct _heat parity check with shortwave_radiation_wm2 + wind_speed_ms
+    from types import SimpleNamespace
+    fake_ctx = SimpleNamespace(treadmill=False, weather={sunny["date"]: sunny}, cfg=cfg, acclimation_pct=0.0)
+    pct_th, hr_th = _heat(fake_ctx, MONDAY + timedelta(days=1), "THRESHOLD")
+    pct_vo2, hr_vo2 = _heat(fake_ctx, MONDAY + timedelta(days=1), "VO2MAX")
+    pct_str, _ = _heat(fake_ctx, MONDAY + timedelta(days=1), "EASY_STRIDES")
+    assert hr_th is True and hr_vo2 is True
+    assert pct_th == pytest.approx(expected["pace_penalty_pct"])
+    assert pct_str == pytest.approx(expected["pace_penalty_pct"])
+    assert pct_vo2 == pytest.approx(expected["pace_penalty_pct"] * 0.5)
+
+    # Verify frontend binds #sysHeatThresh to heat_hr_fallback_wbgt_c
+    root = Path(__file__).resolve().parent.parent
+    assert "heat_hr_fallback_wbgt_c" in (root / "frontend" / "app.js").read_text(encoding="utf-8")
+    assert "heat_hr_fallback_wbgt_c" in (root / "frontend" / "js" / "system.js").read_text(encoding="utf-8")
+    html = (root / "frontend" / "index.html").read_text(encoding="utf-8")
+    assert "WBGT" in html and 'id="sysHeatThresh"' in html
+
+
 @pytest.mark.parametrize("test_type,zone,quality", [("LTHR_30M", "Z4", 30.0), ("AET_DRIFT_60M", "Z2", 0.0)])
 def test_a_booked_calibration_test_replaces_the_day_and_can_be_scored(test_type, zone, quality):
-    booked = TUESDAY  # a day that takes a hard run
+    # Pick a day with enough cap for full_min (LTHR_30M: 55m, AET_DRIFT_60M: 80m) under F2's strict limit_km rule.
+    booked = TUESDAY if test_type == "LTHR_30M" else (MONDAY + timedelta(days=5))
+    acts = history(booked, 60.0 if test_type == "AET_DRIFT_60M" else 50.0)
     cfg = EngineConfig(scheduled_calibration_test=normalize_scheduled_calibration_test(
         {"test_type": test_type, "scheduled_date": booked.isoformat()}))
-    found = bundle(booked, history(booked), [race(42.2, 16)], cfg)
+    found = bundle(booked, acts, [race(42.2, 16)], cfg)
     kind = CALIBRATION_WORKOUTS[test_type][0]
     assert found["adaptation"]["adapted_type"] == kind
     record = build_prescription_record(found["adaptation"], ZONES)

@@ -23,7 +23,7 @@ from .models import (
     ActivityIn, PrescriptionRecord, SanitizedActivity, VALID_RUN_SPORTS, WellnessDay,
     is_aet_calibration_name, is_lthr_calibration_name,
 )
-from .weather import classify_acsm_wbgt_band, compute_wbgt_shade_c
+from .weather import activity_ambient_wbgt_c, classify_acsm_wbgt_band
 
 
 def _is_hr_unreliable_gps(act) -> bool:
@@ -1520,9 +1520,11 @@ def estimate_candidate_lt1(
         is_indoor = (a.sport_type == "VirtualRun") or any(tok in name_l for tok in ("treadmill", "indoor", "zwift"))
         wbgt_c: Optional[float] = None
         wbgt_band = "INDOOR" if is_indoor else "UNKNOWN"
-        if not is_indoor and a.temp_c is not None and a.dew_point_c is not None:
-            wbgt_c = compute_wbgt_shade_c(float(a.temp_c), float(a.dew_point_c))
-            wbgt_band = classify_acsm_wbgt_band(wbgt_c)
+        if not is_indoor:
+            est_wbgt = activity_ambient_wbgt_c(a)
+            if est_wbgt is not None:
+                wbgt_c = est_wbgt
+                wbgt_band = classify_acsm_wbgt_band(wbgt_c)
 
         pa_hr: Optional[float] = None
         steady_hr: Optional[float] = None

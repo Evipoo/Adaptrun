@@ -187,7 +187,7 @@ async function refreshDashboard() {
     setIfIdle("sysWeatherEnabled", data.system.weather_enabled, true);
     setIfIdle("sysLat", data.system.weather_lat ?? 0);
     setIfIdle("sysLon", data.system.weather_lon ?? 0);
-    setIfIdle("sysHeatThresh", data.system.heat_hr_fallback_threshold_c ?? 45);
+    setIfIdle("sysHeatThresh", data.system.heat_hr_fallback_wbgt_c ?? 22.3);
     setIfIdle("sysRunHour", data.system.preferred_run_hour ?? 6);
     setIfIdle("sysPushHorizon", String(data.system.push_horizon_days ?? 1));
     setIfIdle("sysSyncRaces", data.system.sync_intervals_races, true);

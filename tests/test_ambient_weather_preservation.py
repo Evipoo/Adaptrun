@@ -6,11 +6,14 @@ import tempfile
 from datetime import date, datetime, timedelta
 from unittest.mock import patch
 
+import pytest
+
 from backend.config import EngineConfig
 from backend.database import init_db, load_activities, save_activities
 from backend.hr_zones import estimate_candidate_lt1
 from backend.intervals_client import parse_activities_csv, parse_intervals_activity
 from backend.models import ActivityIn, SanitizedActivity
+from backend import weather
 from backend.weather import backfill_activities_ambient_weather
 
 
@@ -266,3 +269,102 @@ def test_lt1_stable_runs_without_weather_still_support_lower_bound():
     res = estimate_candidate_lt1(stable_unknown, {}, lt2_bpm=178, cfg=cfg, ref_date=today, heat_acclimation_pct=0.0)
     assert res["status"] == "LOWER_BOUND"
     assert res["filter_diagnostics"]["excluded_unknown_weather_drift"] == 0
+
+
+def test_f5_activity_in_solar_wbgt_fields_preserved_and_90d_backfilled(tmp_path, monkeypatch):
+    """Split 4a: ActivityIn stores solar WBGT/coords, _merge_ambient preserves them, 90d backfill picks up wbgt_c=None."""
+    from backend.database import init_db, load_activities, save_activities
+    from backend.intervals_client import parse_intervals_activity
+    from backend.scheduler import filter_activities_needing_weather
+
+    today = date.today()
+    parsed = parse_intervals_activity({
+        "id": "geo1",
+        "type": "Run",
+        "name": "Sunny Run",
+        "start_date_local": f"{(today - timedelta(days=10)).isoformat()}T11:00:00",
+        "moving_time": 3000,
+        "distance": 10000,
+        "start_latlng": [31.25, 34.79],
+    })
+    assert parsed.start_lat == pytest.approx(31.25)
+    assert parsed.start_lon == pytest.approx(34.79)
+
+    db = str(tmp_path / "wbgt.db")
+    init_db(db)
+    recent_shade = ActivityIn(
+        activity_id="r_recent", activity_date=today - timedelta(days=15), sport_type="Run", name="Recent Sunny",
+        duration_min=60.0, distance_km=10.0, temp_c=24.0, dew_point_c=14.0, start_hour=11,
+        wbgt_c=23.5, wbgt_max_c=24.2, wbgt_variant="solar", start_lat=32.0, start_lon=34.8,
+    )
+    save_activities([recent_shade], db_path=db)
+    # Re-sync omitting WBGT & coords must preserve stored values
+    resync = ActivityIn(
+        activity_id="r_recent", activity_date=today - timedelta(days=15), sport_type="Run", name="Recent Sunny",
+        duration_min=60.0, distance_km=10.0,
+    )
+    save_activities([resync], db_path=db)
+    stored = load_activities(db_path=db)[0]
+    assert stored.wbgt_c == 23.5
+    assert stored.wbgt_max_c == 24.2
+    assert stored.wbgt_variant == "solar"
+    assert stored.start_lat == 32.0
+    assert stored.start_lon == 34.8
+
+    # 90d run with temp/dew but wbgt_c=None MUST be selected; >90d run with temp/dew untouched
+    need_solar = ActivityIn(
+        activity_id="need_solar", activity_date=today - timedelta(days=20), sport_type="Run", name="Midday",
+        duration_min=60.0, distance_km=10.0, temp_c=25.0, dew_point_c=15.0, start_hour=12,
+    )
+    old_ok = ActivityIn(
+        activity_id="old_ok", activity_date=today - timedelta(days=120), sport_type="Run", name="Old Run",
+        duration_min=60.0, distance_km=10.0, temp_c=20.0, dew_point_c=10.0, start_hour=7,
+    )
+    save_activities([need_solar, old_ok], db_path=db)
+    filtered = filter_activities_needing_weather([need_solar, old_ok], db_path=db)
+    assert [a.activity_id for a in filtered] == ["need_solar"]
+
+    # Backfill sets wbgt_c on need_solar (even though temp_c/dew_point_c exist) and leaves old_ok alone
+    def _fake_urlopen(req, timeout=10):
+        d = need_solar.activity_date.isoformat()
+        payload = {
+            "hourly": {
+                "time": [f"{d}T12:00", f"{d}T13:00"],
+                "temperature_2m": [25.0, 25.0],
+                "dew_point_2m": [15.0, 15.0],
+                "shortwave_radiation": [850.0, 850.0],
+                "wind_speed_10m": [3.6, 3.6],
+            }
+        }
+        import json as _j
+        class _R:
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def read(self): return _j.dumps(payload).encode("utf-8")
+        return _R()
+
+    monkeypatch.setattr(weather.urllib.request, "urlopen", _fake_urlopen)
+    n_upd = weather.backfill_activities_ambient_weather([need_solar, old_ok], lat=32.0, lon=34.8, lookback_days=180)
+    assert n_upd == 1
+    assert need_solar.wbgt_variant == "solar"
+    assert need_solar.wbgt_c > weather.compute_wbgt_shade_c(25.0, 15.0)
+    assert old_ok.wbgt_c is None
+
+
+def test_f5_hr_zones_uses_stored_solar_wbgt_over_shade():
+    """Split 4a: LT1 WBGT gating must prefer stored solar wbgt_c via activity_ambient_wbgt_c."""
+    today = date(2026, 7, 1)
+    cfg = EngineConfig(max_hr_default=195, resting_hr_default=48)
+    # Temp=24, DP=14 -> shade WBGT < 22.3 (COOL), but stored solar wbgt_c=23.5 (YELLOW)
+    warm_solar_drift = _run("wsd", today - timedelta(days=5), 156.0, 6.5, temp_c=24.0, dew_point_c=14.0).model_copy(
+        update={"wbgt_c": 23.5, "wbgt_variant": "solar"}
+    )
+    warm_solar_stable = _run("wss", today - timedelta(days=7), 148.0, 2.5, temp_c=24.0, dew_point_c=14.0).model_copy(
+        update={"wbgt_c": 23.5, "wbgt_variant": "solar"}
+    )
+    cool = [_run(f"c{i}", today - timedelta(days=10 + i * 5), 145.0, 2.0, temp_c=14.0, dew_point_c=8.0) for i in range(3)]
+    res = estimate_candidate_lt1(cool + [warm_solar_drift, warm_solar_stable], {}, lt2_bpm=180, cfg=cfg, ref_date=today, heat_acclimation_pct=0.0)
+    assert res["filter_diagnostics"]["excluded_hot_drift"] == 1
+    assert all(r["date"] != warm_solar_drift.activity_date.isoformat() for r in res["supporting_runs"])
+    ws_rows = [r for r in res["supporting_runs"] if r["date"] == warm_solar_stable.activity_date.isoformat()]
+    assert len(ws_rows) == 1 and ws_rows[0]["inclusion_tag"] == "WARM_STABLE" and ws_rows[0]["wbgt_c"] == 23.5

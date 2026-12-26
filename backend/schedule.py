@@ -69,13 +69,24 @@ def weather_for_day(
     dew_c = float(cur["dew_point_c"])
     cur_sum = float(cur.get("heat_sum_c") if cur.get("heat_sum_c") is not None else (temp_c + dew_c))
 
+    cur_rad = cur.get("shortwave_radiation_wm2")
+    cur_wind_ms = cur.get("wind_speed_ms")
+    if cur_wind_ms is None and cur.get("wind_kph") is not None:
+        cur_wind_ms = float(cur["wind_kph"]) / 3.6
+
     if cur.get("wbgt_c") is not None and cur.get("wbgt_band"):
         wbgt_c = float(cur["wbgt_c"])
         wbgt_band = str(cur["wbgt_band"]).upper()
         pace_pen = float(cur.get("pace_penalty_pct") or 0.0)
         force_hr = bool(cur.get("force_hr_fallback", False))
     else:
-        adj = compute_heat_adjustment(temp_c, dew_c)
+        adj = compute_heat_adjustment(
+            temp_c,
+            dew_c,
+            shortwave_radiation_wm2=cur_rad,
+            wind_speed_ms=cur_wind_ms,
+            indoor=False,
+        )
         wbgt_c = float(adj.get("wbgt_c") or 0.0)
         wbgt_band = str(adj.get("wbgt_band") or adj.get("level") or "GREEN").upper()
         pace_pen = float(adj.get("pace_penalty_pct") or 0.0)
@@ -97,7 +108,17 @@ def weather_for_day(
             nxt_wbgt = float(nxt["wbgt_c"])
             nxt_band = str(nxt["wbgt_band"]).upper()
         else:
-            nxt_adj = compute_heat_adjustment(nxt_temp, nxt_dew)
+            nxt_rad = nxt.get("shortwave_radiation_wm2")
+            nxt_wind_ms = nxt.get("wind_speed_ms")
+            if nxt_wind_ms is None and nxt.get("wind_kph") is not None:
+                nxt_wind_ms = float(nxt["wind_kph"]) / 3.6
+            nxt_adj = compute_heat_adjustment(
+                nxt_temp,
+                nxt_dew,
+                shortwave_radiation_wm2=nxt_rad,
+                wind_speed_ms=nxt_wind_ms,
+                indoor=False,
+            )
             nxt_wbgt = float(nxt_adj.get("wbgt_c") or 0.0)
             nxt_band = str(nxt_adj.get("wbgt_band") or nxt_adj.get("level") or "GREEN").upper()
         cur_lvl_u = raw_lvl or wbgt_band
@@ -136,6 +157,8 @@ def weather_for_day(
         "precip_mm": float(c_adv["precip_mm"]),
         "precip_prob": float(c_adv["precip_prob"]),
         "wind_kph": float(c_adv["wind_kph"]),
+        "wind_speed_ms": float(cur_wind_ms) if cur_wind_ms is not None else round(float(c_adv["wind_kph"]) / 3.6, 2),
+        "shortwave_radiation_wm2": float(cur_rad) if cur_rad is not None else None,
         "wind_gust_kph": float(c_adv["wind_gust_kph"]),
         "weather_code": int(c_adv["weather_code"]),
         "is_rainy": is_rainy,

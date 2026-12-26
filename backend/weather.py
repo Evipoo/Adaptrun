@@ -115,6 +115,23 @@ def compute_wbgt_shade_c(temp_c: float, dew_point_c: float) -> float:
     return round(0.7 * tw + 0.3 * t, 1)
 
 
+def activity_ambient_wbgt_c(act) -> Optional[float]:
+    """Returns stored solar/shade WBGT for an activity, falling back to shade WBGT from temp/dew point."""
+    stored = getattr(act, "wbgt_c", None)
+    if stored is not None:
+        try:
+            val = float(stored)
+            if math.isfinite(val):
+                return round(val, 1)
+        except (TypeError, ValueError):
+            pass
+    t = getattr(act, "temp_c", None)
+    dp = getattr(act, "dew_point_c", None)
+    if t is not None and dp is not None:
+        return compute_wbgt_shade_c(float(t), float(dp))
+    return None
+
+
 def compute_wbgt_outdoor_c(
     temp_c: float,
     dew_point_c: float,
@@ -918,6 +935,7 @@ def backfill_activities_ambient_weather(
 
     today = date.today()
     cutoff = today - timedelta(days=max(1, int(lookback_days)))
+    solar_cutoff = today - timedelta(days=90)
     recent_cutoff = today - timedelta(days=5)
     candidates = []
     for act in activities or []:
@@ -929,7 +947,9 @@ def backfill_activities_ambient_weather(
         act_date = getattr(act, "activity_date", None)
         if not isinstance(act_date, date) or act_date < cutoff or act_date > today:
             continue
-        if getattr(act, "temp_c", None) is None or getattr(act, "dew_point_c", None) is None:
+        missing_td = getattr(act, "temp_c", None) is None or getattr(act, "dew_point_c", None) is None
+        recent_missing_wbgt = act_date >= solar_cutoff and getattr(act, "wbgt_c", None) is None
+        if missing_td or recent_missing_wbgt:
             candidates.append(act)
 
     if not candidates:
@@ -1005,6 +1025,8 @@ def backfill_activities_ambient_weather(
                 act.dew_point_c = stats["dew_point_c"]
                 changed = True
             if stats["wbgt_c"] is not None and _can_set_attr(act, "wbgt_c"):
+                if getattr(act, "wbgt_c", None) is None:
+                    changed = True
                 setattr(act, "wbgt_c", stats["wbgt_c"])
             if stats["wbgt_max_c"] is not None and _can_set_attr(act, "wbgt_max_c"):
                 setattr(act, "wbgt_max_c", stats["wbgt_max_c"])

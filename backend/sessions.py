@@ -17,6 +17,7 @@ from .long_run import STEP_MULT
 from .models import RaceGoal
 from .physiology import is_loss_ramp_exceeded, is_vert_ramp_exceeded
 from .planner import (
+    HEAT_DEFERRED_ASSESSMENTS,
     append_workout_scaling_triggers,
     build_structured_workout,
     classify_intermittent_heat_scale,
@@ -32,7 +33,6 @@ from .weather import compute_heat_adjustment
 EASY, LONG, REST, RACE = "EASY_AEROBIC", "LONG_RUN", "REST", "RACE_EXECUTION"
 HARD_TYPES = ("THRESHOLD", "TEMPO_Z3", "HILL_REPS", "VO2MAX", "SUSTAINED_CLIMB", "DOWNHILL_CONDITIONING")
 TEST_TYPES = ("ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS", "CALIBRATION_LTHR_30M")
-INTERVAL_TYPES = ("THRESHOLD", "HILL_REPS", "VO2MAX", "EASY_STRIDES", *TEST_TYPES)  # half the heat penalty: rests cool you
 CALIBRATION_WORKOUTS = {"LTHR_30M": ("CALIBRATION_LTHR_30M", 55, 40), "AET_DRIFT_60M": ("CALIBRATION_AET_60M", 80, 60)}
 MIN_TEST_MIN = 37
 STRIDES_EVERY_DAYS = 6
@@ -210,6 +210,8 @@ def _day_type(ctx: SessionContext, item: dict, recency: Dict[str, int]) -> Tuple
     day, kind, minutes = date.fromisoformat(item["date"]), item["kind"], int(item["minutes"])
     booked = _calibration_on(ctx, day, item)
     if booked:
+        if _is_heat_deferred(ctx, day, booked):
+            return EASY, "Heat guard: deferred calibration test to easy running to preserve validity."
         return booked, "The test you booked for this day."
     if kind in ("REST", "RACE", "LONG"):
         return {"REST": REST, "RACE": RACE, "LONG": LONG}[kind], ""
@@ -218,23 +220,54 @@ def _day_type(ctx: SessionContext, item: dict, recency: Dict[str, int]) -> Tuple
             return EASY, "Easy instead of hard: you ran hard yesterday."
         if minutes < MIN_HARD_MIN:
             return ("EASY_STRIDES", "Too short for a hard session, so strides keep some speed.") if minutes >= 20 else (EASY, "")
-        return choose_hard_session(ctx, day, minutes, recency)
+        hard_kind, why = choose_hard_session(ctx, day, minutes, recency)
+        if _is_heat_deferred(ctx, day, hard_kind):
+            return EASY, "Heat guard: deferred assessment to easy running to preserve validity."
+        return hard_kind, why
     if item["code"] == "NORMAL" and minutes >= STRIDES_MIN and recency["days_since_strides"] >= STRIDES_EVERY_DAYS:
         return "EASY_STRIDES", "Short strides at the end keep your legs quick."
     return EASY, ""
 
 
-def _heat(ctx: SessionContext, day: date, kind: str) -> Tuple[float, bool]:
-    """(pace penalty %, run by heart rate instead of pace) from the forecast."""
+def _heat_raw(ctx: SessionContext, day: date) -> Optional[dict]:
     weather = None if ctx.treadmill else ctx.weather.get(day.isoformat())
     if not weather or weather.get("temp_c") is None or weather.get("dew_point_c") is None:
-        return 0.0, False
-    found = compute_heat_adjustment(
-        weather["temp_c"], weather["dew_point_c"], hr_fallback_threshold_c=ctx.cfg.heat_hr_fallback_threshold_c,
-        heat_acclimation_pct=ctx.acclimation_pct, max_dampening_pct=ctx.cfg.max_heat_dampening_pct,
+        return None
+    wind_ms = weather.get("wind_speed_ms")
+    if wind_ms is None and weather.get("wind_kph") is not None:
+        wind_ms = float(weather["wind_kph"]) / 3.6
+    return compute_heat_adjustment(
+        weather["temp_c"],
+        weather["dew_point_c"],
+        hr_fallback_threshold_c=ctx.cfg.heat_hr_fallback_threshold_c,
+        heat_acclimation_pct=ctx.acclimation_pct,
+        max_dampening_pct=ctx.cfg.max_heat_dampening_pct,
         hr_fallback_wbgt_c=ctx.cfg.heat_hr_fallback_wbgt_c,
+        shortwave_radiation_wm2=weather.get("shortwave_radiation_wm2"),
+        wind_speed_ms=wind_ms,
+        indoor=False,
     )
-    return float(found["pace_penalty_pct"]) * (0.5 if kind in INTERVAL_TYPES else 1.0), bool(found["force_hr_fallback"])
+
+
+def _is_heat_deferred(ctx: SessionContext, day: date, kind: str) -> bool:
+    if kind not in HEAT_DEFERRED_ASSESSMENTS:
+        return False
+    found = _heat_raw(ctx, day)
+    return bool(
+        found
+        and (
+            float(found.get("wbgt_c") or 0.0) >= 18.3
+            or float(found.get("pace_penalty_pct") or 0.0) > 1.0
+        )
+    )
+
+
+def _heat(ctx: SessionContext, day: date, kind: str) -> Tuple[float, bool]:
+    """(pace penalty %, run by heart rate instead of pace) from the forecast."""
+    found = _heat_raw(ctx, day)
+    if not found:
+        return 0.0, False
+    return float(found["pace_penalty_pct"]) * classify_intermittent_heat_scale(kind), bool(found["force_hr_fallback"])
 
 
 def _trimmed_km(item: dict, workout: dict) -> float:

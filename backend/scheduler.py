@@ -51,20 +51,32 @@ LAST_MORNING_DIGEST_SIG_KEY = "last_morning_digest_sig"
 
 
 def filter_activities_needing_weather(activities: list, db_path: Optional[str] = None) -> list:
-    """Returns only activities missing ambient temp/dew point both inline and in SQLite."""
+    """Returns activities missing ambient temp/dew point, or outdoor runs from the last 90d missing solar WBGT."""
     if not activities:
         return []
     resolved = resolve_db_path(db_path)
     stored_by_id = {a.activity_id: a for a in load_activities(resolved)}
-    return [
-        a for a in activities
-        if (a.temp_c is None or a.dew_point_c is None)
-        and (
-            (st := stored_by_id.get(a.activity_id)) is None
-            or st.temp_c is None
-            or st.dew_point_c is None
+    solar_cutoff = date.today() - timedelta(days=90)
+    out = []
+    for a in activities:
+        st = stored_by_id.get(a.activity_id)
+        missing_td = (a.temp_c is None or a.dew_point_c is None) and (
+            st is None or st.temp_c is None or st.dew_point_c is None
         )
-    ]
+        is_outdoor_run = (
+            a.sport_type in ("Run", "TrailRun")
+            and not any(tok in (a.name or "").lower() for tok in ("treadmill", "indoor", "zwift"))
+        )
+        recent_missing_wbgt = (
+            is_outdoor_run
+            and isinstance(a.activity_date, date)
+            and a.activity_date >= solar_cutoff
+            and getattr(a, "wbgt_c", None) is None
+            and (st is None or getattr(st, "wbgt_c", None) is None)
+        )
+        if missing_td or recent_missing_wbgt:
+            out.append(a)
+    return out
 _scheduler_state = {
     "running": False,
     "auto_sync_hour": 5,

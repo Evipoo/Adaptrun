@@ -307,6 +307,22 @@ def parse_intervals_activity(a: dict) -> Optional[ActivityIn]:
         if gname_top:
             gear_name = gname_top
 
+    raw_latlng = a.get("start_latlng")
+    start_lat: Optional[float] = None
+    start_lon: Optional[float] = None
+    if isinstance(raw_latlng, (list, tuple)) and len(raw_latlng) >= 2:
+        la = _safe_float(raw_latlng[0])
+        lo = _safe_float(raw_latlng[1])
+        if (
+            la is not None
+            and lo is not None
+            and -90.0 <= la <= 90.0
+            and -180.0 <= lo <= 180.0
+            and (la != 0.0 or lo != 0.0)
+        ):
+            start_lat = round(la, 5)
+            start_lon = round(lo, 5)
+
     return ActivityIn(
         activity_id=act_id,
         activity_date=d,
@@ -346,6 +362,8 @@ def parse_intervals_activity(a: dict) -> Optional[ActivityIn]:
             and -30.0 <= dp_raw <= 35.0
             else None
         ),
+        start_lat=start_lat,
+        start_lon=start_lon,
         start_hour=start_hour,
         gear_id=gear_id,
         gear_name=gear_name,

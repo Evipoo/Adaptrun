@@ -185,7 +185,7 @@ export async function saveSystemSettings() {
       weather_enabled: document.getElementById("sysWeatherEnabled").checked,
       weather_lat: parseFloatOr(document.getElementById("sysLat").value, 0),
       weather_lon: parseFloatOr(document.getElementById("sysLon").value, 0),
-      heat_hr_fallback_threshold_c: parseFloatOr(document.getElementById("sysHeatThresh").value, 45),
+      heat_hr_fallback_wbgt_c: parseFloatOr(document.getElementById("sysHeatThresh").value, 22.3),
       preferred_run_hour: parseHourOr((document.getElementById("sysRunHour") || {}).value, 6),
       push_horizon_days: parseHourOr((document.getElementById("sysPushHorizon") || {}).value, 1),
       sync_intervals_races: !!((document.getElementById("sysSyncRaces") || {}).checked),

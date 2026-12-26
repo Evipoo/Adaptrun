@@ -7,8 +7,8 @@ from .injury_risk import evaluate_injury_risk
 from .models import PrescriptionRecord, RaceGoal, format_pace
 from .weather import compute_heat_adjustment
 
-HEAT_DEFERRED_ASSESSMENTS = {"ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS", "CALIBRATION_LTHR_30M"}
-_INTERMITTENT_DEFAULT_TYPES = {"VO2MAX", "HILL_REPS", "EASY_STRIDES", "DOWNHILL_CONDITIONING"}
+HEAT_DEFERRED_ASSESSMENTS = {"ASSESSMENT_6M_MAS", "ASSESSMENT_3K_CS", "CALIBRATION_LTHR_30M", "CALIBRATION_AET_60M"}
+_INTERMITTENT_DEFAULT_TYPES = {"VO2MAX", "HILL_REPS", "DOWNHILL_CONDITIONING"}
 _PLANNED_TYPE_ALIASES = {"EASY": "EASY_AEROBIC"}
 VALID_PLANNED_TYPES = frozenset({
     "AUTO",
@@ -71,6 +71,8 @@ def classify_intermittent_heat_scale(workout_type: str, intervals_syntax: str = 
         lines = intervals_syntax.splitlines()
         for i, line in enumerate(lines):
             if _REPEAT_HEADER_RE.search(line.strip()):
+                if "strides" in line.lower():
+                    continue
                 durs: List[float] = []
                 for j in range(i + 1, len(lines)):
                     s = lines[j].strip()
@@ -117,7 +119,7 @@ class CtlVolumeScale:
 
 
 _STEP_LINE_RE = re.compile(r"^-\s*(\d+(?:\.\d+)?)\s*(m|min|s|sec|km)\s+(.*)$", re.IGNORECASE)
-_REPEAT_HEADER_RE = re.compile(r"^(.*?)\s+(\d+)x\s*$", re.IGNORECASE)
+_PARSE_REPEAT_HEADER_RE = re.compile(r"^(.*?)\s+(\d+)x\s*$", re.IGNORECASE)
 _ZONE_TOKEN_RE = re.compile(r"\b(Z[1-5])\b", re.IGNORECASE)
 
 
@@ -142,7 +144,7 @@ def parse_workout_steps(intervals_icu_syntax: str, total_duration_min: int = 0) 
             continue
         reps = 1
         block_label = header if not header.startswith("-") else "Main"
-        m_rep = _REPEAT_HEADER_RE.match(block_label)
+        m_rep = _PARSE_REPEAT_HEADER_RE.match(block_label)
         if m_rep:
             block_label = m_rep.group(1).strip() or "Intervals"
             reps = max(1, min(30, int(m_rep.group(2))))

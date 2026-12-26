@@ -203,7 +203,7 @@ def _merge_feedback(incoming: ActivityIn, existing: ActivityIn) -> ActivityIn:
         updates["name"] = f"{incoming.name} {niggle}".strip()
     return incoming.model_copy(update=updates) if updates else incoming
 
-_AMBIENT_FIELDS = ("temp_c", "dew_point_c", "start_hour")
+_AMBIENT_FIELDS = ("temp_c", "dew_point_c", "wbgt_c", "wbgt_max_c", "wbgt_variant", "start_lat", "start_lon", "start_hour")
 # Stream-derived values persisted locally (Intervals.icu often returns `decoupling: null`); an omitted
 # incoming value must never erase them on a later sync, while a fresh upstream value still wins.
 _PRESERVE_IF_OMITTED_FIELDS = _AMBIENT_FIELDS + ("pa_hr_decoupling",)
