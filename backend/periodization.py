@@ -5,7 +5,7 @@ race pacing and the race-day projection. The plan itself is built in `season.py`
 import math
 import statistics
 from datetime import date, timedelta
-from typing import List, Optional
+from typing import Dict, List, Optional
 from .config import EngineConfig, normalize_day_constraints
 from .models import RaceGoal
 
@@ -125,6 +125,10 @@ def compute_durability_profile(daily_metrics: Optional[List[dict]]) -> dict:
     }
 
 
+RACE_LABELS = {"A": "A-Race", "B": "B-Race", "C": "Casual"}
+FORECAST_DAYS = 7
+
+
 def predict_race_times(
     cs_pace_sec_km: float,
     d_prime_m: float = 180.0,
@@ -140,7 +144,7 @@ def predict_race_times(
     - Half Marathon (21.1 km): standard Riegel 1.06 scaling from 10 km.
     - Marathon (42.2 km): Vickers & Vertosick (2016, 10.1186/s13102-016-0052-y, Additional File 1)
       1-race + weekly mileage velocity equation.
-    - Upcoming A-race: uses Minetti et al. (2002) integrated GPX equivalent distance when a GPX course
+    - Upcoming race (any priority or distance): uses Minetti et al. (2002) integrated GPX equivalent distance when a GPX course
       is supplied, or Scarf (2007) 0.8 km/100m equivalence otherwise, plus coaching heuristics for
       asymmetric road descents, trail penalty, and ultra exponent scaling.
     """
@@ -188,6 +192,7 @@ def predict_race_times(
             "event": label,
             "distance_km": round(dist_km, 2),
             "elevation_gain_m": round(elev_m, 0),
+            "total_sec": total_sec,
             "predicted_time": _fmt_duration(total_sec),
             "predicted_pace": f"{_fmt_duration(pace_s)}/km",
             "pace_sec_km": round(pace_s, 1),
@@ -202,67 +207,61 @@ def predict_race_times(
         loss_m = max(0.0, float(raw_loss)) if raw_loss is not None else elev_m
         terrain = str(getattr(upcoming_a_race, "terrain", "ROAD") or "ROAD").upper()
         course_prof = classify_course_profile(d_km, elev_m, loss_m, terrain)
-        is_nonstandard = (
-            elev_m >= 100.0
-            or loss_m >= 100.0
-            or terrain == "TRAIL"
-            or all(abs(d_km - std) > 1.5 for std in (5.0, 10.0, 21.1, 42.2))
-        )
-        if is_nonstandard:
-            use_gpx_minetti = False
-            if gpx_course is not None:
-                from .gpx_pacing import compute_gpx_course_difficulty
-                gpx_diff = compute_gpx_course_difficulty(gpx_course)
-                if gpx_diff.get("minetti_equiv_km", 0.0) > 0:
-                    use_gpx_minetti = True
-                    gpx_dist = float(gpx_course.get("distance_km") or d_km)
-                    minetti_scaled = float(gpx_diff["minetti_equiv_km"]) * (d_km / max(0.5, gpx_dist))
-                    # Unvalidated coaching heuristic: eccentric quad-fade penalty (0.35 km/100m > 600m loss) for long road descents
-                    eccentric_km = ((loss_m - 600.0) / 100.0) * 0.35 if (terrain == "ROAD" and d_km >= 45.0 and loss_m >= 800.0) else 0.0
-                    d_eff = max(d_km * 0.96, minetti_scaled + eccentric_km)
-            if not use_gpx_minetti:
-                if terrain == "ROAD" and (abs(loss_m - elev_m) >= 50.0 or (d_km >= 45.0 and loss_m >= 800.0)):
-                    # Scarf (2007) 0.8 km/100m uphill equivalence + unvalidated coaching heuristics for
-                    # net-downhill credit (0.25 km/100m) and eccentric quad-fade penalty (0.35 km/100m > 600m loss)
-                    net_excess_down = max(0.0, loss_m - elev_m)
-                    down_credit_km = (net_excess_down / 100.0) * 0.25
-                    eccentric_km = ((loss_m - 600.0) / 100.0) * 0.35 if (d_km >= 45.0 and loss_m >= 800.0) else 0.0
-                    d_eff = max(d_km * 0.96, d_km + (elev_m / 100.0) * 0.8 - down_credit_km + eccentric_km)
-                else:
-                    # Scarf (2007) uphill equivalence (0.8 km per 100 m gain)
-                    d_eff = d_km + (elev_m / 100.0) * 0.8
-
-            # Unvalidated coaching heuristic: flat 1.04x trail surface/technicality multiplier
-            terrain_pen = 1.04 if terrain == "TRAIL" else 1.0
-            if d_eff <= 10.0:
-                total_sec = _hyperbolic_pace_s(d_eff) * d_eff * terrain_pen
-            elif d_eff <= 21.0975:
-                total_sec = t_10k * ((d_eff / 10.0) ** 1.06) * terrain_pen
-            elif d_eff <= 42.195:
-                frac = (d_eff - 21.0975) / (42.195 - 21.0975)
-                exp_i = 1.06 + frac * (k_vv - 1.06)
-                total_sec = t_10k * ((d_eff / 10.0) ** exp_i) * terrain_pen
+        use_gpx_minetti = False
+        if gpx_course is not None:
+            from .gpx_pacing import compute_gpx_course_difficulty
+            gpx_diff = compute_gpx_course_difficulty(gpx_course)
+            if gpx_diff.get("minetti_equiv_km", 0.0) > 0:
+                use_gpx_minetti = True
+                gpx_dist = float(gpx_course.get("distance_km") or d_km)
+                minetti_scaled = float(gpx_diff["minetti_equiv_km"]) * (d_km / max(0.5, gpx_dist))
+                # Unvalidated coaching heuristic: eccentric quad-fade penalty (0.35 km/100m > 600m loss) for long road descents
+                eccentric_km = ((loss_m - 600.0) / 100.0) * 0.35 if (terrain == "ROAD" and d_km >= 45.0 and loss_m >= 800.0) else 0.0
+                d_eff = max(d_km * 0.96, minetti_scaled + eccentric_km)
+        if not use_gpx_minetti:
+            if terrain == "ROAD" and (abs(loss_m - elev_m) >= 50.0 or (d_km >= 45.0 and loss_m >= 800.0)):
+                # Scarf (2007) 0.8 km/100m uphill equivalence + unvalidated coaching heuristics for
+                # net-downhill credit (0.25 km/100m) and eccentric quad-fade penalty (0.35 km/100m > 600m loss)
+                net_excess_down = max(0.0, loss_m - elev_m)
+                down_credit_km = (net_excess_down / 100.0) * 0.25
+                eccentric_km = ((loss_m - 600.0) / 100.0) * 0.35 if (d_km >= 45.0 and loss_m >= 800.0) else 0.0
+                d_eff = max(d_km * 0.96, d_km + (elev_m / 100.0) * 0.8 - down_credit_km + eccentric_km)
             else:
-                # Unvalidated coaching heuristic: progressive ultra exponent beyond marathon distance
-                ultra_exp = max(k_vv, 1.12) + min(0.075, ((d_eff - 42.195) / 50.0) * 0.045)
-                total_sec = t_vv_m * ((d_eff / 42.195) ** ultra_exp) * terrain_pen
+                # Scarf (2007) uphill equivalence (0.8 km per 100 m gain)
+                d_eff = d_km + (elev_m / 100.0) * 0.8
 
-            actual_pace_s = total_sec / d_km
-            vert_lbl = f", +{int(round(elev_m))}m/-{int(round(loss_m))}m" if (abs(loss_m - elev_m) >= 50.0 and (elev_m > 0 or loss_m > 0)) else (f", +{int(round(elev_m))}m" if elev_m > 0 else "")
-            preds.append({
-                "event": f"A-Race: {upcoming_a_race.name} ({d_km:g} km{vert_lbl})",
-                "distance_km": round(d_km, 2),
-                "effective_gap_km": round(d_eff, 2),
-                "elevation_gain_m": round(elev_m, 0),
-                "elevation_loss_m": round(loss_m, 0),
-                "course_profile": course_prof,
-                "terrain": terrain,
-                "predicted_time": _fmt_duration(total_sec),
-                "predicted_pace": f"{_fmt_duration(actual_pace_s)}/km",
-                "pace_sec_km": round(actual_pace_s, 1),
-                "durability_adj_exp": round(k_vv - 1.06, 4) if d_eff > 25.0 else 0.0,
-                "is_target_race": True,
-            })
+        # Unvalidated coaching heuristic: flat 1.04x trail surface/technicality multiplier
+        terrain_pen = 1.04 if terrain == "TRAIL" else 1.0
+        if d_eff <= 10.0:
+            total_sec = _hyperbolic_pace_s(d_eff) * d_eff * terrain_pen
+        elif d_eff <= 21.0975:
+            total_sec = t_10k * ((d_eff / 10.0) ** 1.06) * terrain_pen
+        elif d_eff <= 42.195:
+            frac = (d_eff - 21.0975) / (42.195 - 21.0975)
+            exp_i = 1.06 + frac * (k_vv - 1.06)
+            total_sec = t_10k * ((d_eff / 10.0) ** exp_i) * terrain_pen
+        else:
+            # Unvalidated coaching heuristic: progressive ultra exponent beyond marathon distance
+            ultra_exp = max(k_vv, 1.12) + min(0.075, ((d_eff - 42.195) / 50.0) * 0.045)
+            total_sec = t_vv_m * ((d_eff / 42.195) ** ultra_exp) * terrain_pen
+
+        actual_pace_s = total_sec / d_km
+        vert_lbl = f", +{int(round(elev_m))}m/-{int(round(loss_m))}m" if (abs(loss_m - elev_m) >= 50.0 and (elev_m > 0 or loss_m > 0)) else (f", +{int(round(elev_m))}m" if elev_m > 0 else "")
+        preds.append({
+            "event": f"{RACE_LABELS.get(upcoming_a_race.priority.upper(), 'Race')}: {upcoming_a_race.name} ({d_km:g} km{vert_lbl})",
+            "distance_km": round(d_km, 2),
+            "effective_gap_km": round(d_eff, 2),
+            "elevation_gain_m": round(elev_m, 0),
+            "elevation_loss_m": round(loss_m, 0),
+            "course_profile": course_prof,
+            "terrain": terrain,
+            "total_sec": total_sec,
+            "predicted_time": _fmt_duration(total_sec),
+            "predicted_pace": f"{_fmt_duration(actual_pace_s)}/km",
+            "pace_sec_km": round(actual_pace_s, 1),
+            "durability_adj_exp": round(k_vv - 1.06, 4) if d_eff > 25.0 else 0.0,
+            "is_target_race": True,
+        })
 
     return preds
 
@@ -298,7 +297,9 @@ def build_race_pacing_plan(
     z4_min = int(round(float(z_map["Z4"]["hr_min"]))) if "Z4" in z_map else (z3_max + 1)
 
     cs_s = float((zones_info or {}).get("cs_pace_sec_km") or 255.0)
-    if prediction and prediction.get("pace_sec_km"):
+    if prediction and prediction.get("total_sec"):
+        avg_pace_s = float(prediction["total_sec"]) / d_km  # unrounded, so the finish matches the prediction
+    elif prediction and prediction.get("pace_sec_km"):
         avg_pace_s = float(prediction["pace_sec_km"])
     else:
         mult = 1.07 if d_km < 30.0 else (1.14 if d_km <= 45.0 else (1.24 if d_km <= 65.0 else 1.34))
@@ -716,10 +717,11 @@ def project_race_day_fitness_and_times(
     today: Optional[date] = None,
 ) -> Optional[dict]:
     """
-    Forward-simulates daily Coggan PMC EWMA (CTL/ATL/TSB) to the morning of the primary upcoming A-race
+    Forward-simulates daily Coggan PMC EWMA (CTL/ATL/TSB) to the morning of one upcoming race of any priority
     and projects Race-Day finish times under both 100% Compliance (Upper-Bound Ceiling) and
     85% Realistic Compliance scenarios (v5.6.2).
     - Carries forward 28-day average daily cross-training TSS (scaled 50% in Taper, 25% in Race Week).
+    - Follows the daily plan's own loads, including races on the way (run in full in both scenarios).
     - Uses pre-taper Peak CTL and Peak 4-week rolling running volume so tapering sheds fatigue without
       falsely penalizing endurance durability.
     - Holds Critical Speed and Pa:Hr at current baseline (no speculative CTL -> CS/Pa:Hr gain projections).
@@ -776,6 +778,13 @@ def project_race_day_fitness_and_times(
                 return wk
         return parsed_weeks[-1][2]
 
+    day_loads = periodization.get("day_loads") or {}
+    race_days = {str(r.get("date")) for _, _, wk in parsed_weeks for r in wk.get("races") or []}
+    # This race's own taper and race week. An earlier race's taper is part of the build.
+    own_block_start = upcoming_a_race.race_date - timedelta(days=upcoming_a_race.race_date.weekday())
+    while "taper" in str(_week_for_day(own_block_start - timedelta(days=7)).get("phase") or "").lower() and own_block_start > ref_day:
+        own_block_start -= timedelta(days=7)
+
     alpha_ctl = 1.0 - math.exp(-1.0 / max(10.0, float(cfg.tau1_fitness)))
     alpha_atl = 1.0 - math.exp(-1.0 / max(2.0, float(cfg.tau2_fatigue)))
     cur_emig = compute_emig_endurance_factor(
@@ -793,49 +802,33 @@ def project_race_day_fitness_and_times(
         pre_taper_week_kms: List[float] = []
         seen_pre_taper_wks = set()
 
-        for step in range(1, days_to_race + 1):
+        for step in range(1, days_to_race):
             d = ref_day + timedelta(days=step)
-            if d >= upcoming_a_race.race_date:
-                break
             wk = _week_for_day(d)
-            phase = str(wk.get("phase") or "Build")
-            wk_tss = float(wk.get("target_tss", 0.0) or 0.0)
-            wk_km = float(wk.get("target_km", 0.0) or 0.0)
-            wk_low = wk.get("low_km")
-            wk_num = int(wk.get("week_num", 0))
-            is_taper = "taper" in phase.lower()
-            is_race_wk = "race week" in phase.lower()
-
-            if is_race_wk:
-                # Race-week target_tss already reflects the halved pre-race load (no extra 0.45 cut);
-                # spread across pre-race shakeout days and keep the day before the race as rest.
-                if d == (upcoming_a_race.race_date - timedelta(days=1)):
-                    daily_run_tss = 0.0
-                    daily_xt = 0.0
-                else:
-                    ws_rw = d - timedelta(days=d.weekday())
-                    n_pre = max(1, (upcoming_a_race.race_date - ws_rw).days - 1)
-                    daily_run_tss = (wk_tss / n_pre) * compliance_ratio
-                    daily_xt = avg_xt_tss * 0.25 * compliance_ratio
-            elif is_taper:
-                daily_run_tss = (wk_tss / 7.0) * compliance_ratio
-                daily_xt = avg_xt_tss * 0.50 * compliance_ratio
+            phase = str(wk.get("phase") or "Build").lower()
+            planned = day_loads.get(d.isoformat())
+            run_tss = float(planned) if planned is not None else float(wk.get("target_tss") or 0.0) / 7.0
+            if d.isoformat() not in race_days:
+                run_tss *= compliance_ratio
+            if d == upcoming_a_race.race_date - timedelta(days=1):
+                xt_share = 0.0
             else:
-                daily_run_tss = (wk_tss / 7.0) * compliance_ratio
-                daily_xt = avg_xt_tss * compliance_ratio
-                if wk_num not in seen_pre_taper_wks:
-                    seen_pre_taper_wks.add(wk_num)
-                    eff_wk_km = (
-                        0.5 * (float(wk_low) + wk_km)
-                        if compliance_ratio < 0.99 and wk_low is not None
-                        else wk_km * compliance_ratio
-                    )
-                    pre_taper_week_kms.append(eff_wk_km)
+                xt_share = 0.25 if "race week" in phase else 0.50 if "taper" in phase else 1.0
+            day_tss = run_tss + avg_xt_tss * xt_share * compliance_ratio
 
-            day_tss = daily_run_tss + daily_xt
+            wk_num = int(wk.get("week_num", 0))
+            if d < own_block_start and wk_num not in seen_pre_taper_wks:
+                seen_pre_taper_wks.add(wk_num)
+                wk_km, wk_low = float(wk.get("target_km") or 0.0), wk.get("low_km")
+                pre_taper_week_kms.append(
+                    0.5 * (float(wk_low) + wk_km)
+                    if compliance_ratio < 0.99 and wk_low is not None
+                    else wk_km * compliance_ratio
+                )
+
             sim_ctl = sim_ctl + alpha_ctl * (day_tss - sim_ctl)
             sim_atl = sim_atl + alpha_atl * (day_tss - sim_atl)
-            if not is_taper and not is_race_wk:
+            if d < own_block_start:
                 peak_ctl = max(peak_ctl, sim_ctl)
 
         race_ctl = round(sim_ctl, 1)
@@ -912,12 +905,8 @@ def project_race_day_fitness_and_times(
     for idx_r, cur_p in enumerate(base_preds):
         p85 = scen_85["predictions"][idx_r] if idx_r < len(scen_85["predictions"]) else cur_p
         p100 = scen_100["predictions"][idx_r] if idx_r < len(scen_100["predictions"]) else cur_p
-        d_km = float(cur_p["distance_km"])
-        cur_tot = float(cur_p["pace_sec_km"]) * d_km
-        tot_85 = float(p85["pace_sec_km"]) * d_km
-        tot_100 = float(p100["pace_sec_km"]) * d_km
-        d85 = round(tot_85 - cur_tot)
-        d100 = round(tot_100 - cur_tot)
+        d85 = round(p85["total_sec"] - cur_p["total_sec"])
+        d100 = round(p100["total_sec"] - cur_p["total_sec"])
         comparison_rows.append({
             "event": cur_p["event"],
             "distance_km": cur_p["distance_km"],
@@ -953,6 +942,62 @@ def project_race_day_fitness_and_times(
         "ceiling_100": scen_100,
         "comparison_rows": comparison_rows,
     }
+
+def build_race_outlooks(
+    races: List[RaceGoal],
+    courses: Dict[str, Optional[dict]],
+    periodization: Optional[dict],
+    daily_metrics: List[dict],
+    zones_info: dict,
+    cfg: EngineConfig,
+    durability_profile: Optional[dict] = None,
+    weather_info: Optional[dict] = None,
+    heat_acclimation: Optional[dict] = None,
+    today: Optional[date] = None,
+) -> List[dict]:
+    """One entry per upcoming race, soonest first: its course, race-day projection, pacing plan and splits.
+
+    Pacing uses the 85% projection for that race's date. An uploaded GPX replaces the race's typed climb and descent.
+    """
+    from .gpx_pacing import build_race_split_band
+    ref_day = today or date.today()
+    out = []
+    for race in sorted((r for r in races if r.race_date >= ref_day), key=lambda r: r.race_date):
+        gpx = courses.get(race.race_id)
+        gain, loss, source = float(race.elevation_gain_m or 0.0), race.effective_elevation_loss_m(), "RACE"
+        if gpx and gpx.get("km_segments"):
+            source = "GPX"
+            scale = float(race.distance_km) / max(0.5, float(gpx.get("distance_km") or race.distance_km))
+            gain = scale * sum(float(s.get("gain_m") or 0.0) for s in gpx["km_segments"])
+            loss = scale * sum(float(s.get("loss_m") or 0.0) for s in gpx["km_segments"])
+            race = race.model_copy(update={"elevation_gain_m": gain, "elevation_loss_m": loss})
+        elif gain <= 0.0 and loss <= 0.0:
+            source = "NONE"
+        projection = project_race_day_fitness_and_times(
+            race, periodization, daily_metrics, zones_info, cfg,
+            durability_profile=durability_profile, gpx_course=gpx, today=ref_day,
+        )
+        target = next((p for p in projection["realistic_85"]["predictions"] if p["is_target_race"]), None) if projection else None
+        pacing = build_race_pacing_plan(
+            race, target, zones_info, durability_profile,
+            # Today's weather says nothing about a race beyond the forecast.
+            weather_info=weather_info if (race.race_date - ref_day).days <= FORECAST_DAYS else None,
+            gpx_course=gpx, heat_acclimation=heat_acclimation, today=ref_day,
+        )
+        out.append({
+            "race_id": race.race_id, "race_name": race.name, "race_date": race.race_date.isoformat(),
+            "priority": race.priority.upper(), "distance_km": round(float(race.distance_km), 2),
+            "days_to_race": (race.race_date - ref_day).days,
+            "course": {
+                "source": source, "gain_m": round(gain), "loss_m": round(loss), "terrain": race.terrain,
+                "profile": classify_course_profile(float(race.distance_km), gain, loss, race.terrain),
+                "gpx_filename": gpx.get("filename") if source == "GPX" else None,
+            },
+            "projection": projection,
+            "pacing_plan": pacing,
+            "split_band": build_race_split_band(pacing, gpx_course=gpx),
+        })
+    return out
 
 def estimate_current_weekly_km(daily_metrics: Optional[List[dict]], fallback_km: float = 25.0) -> float:
     """

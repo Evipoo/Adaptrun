@@ -57,9 +57,9 @@ from .physiology import (
 )
 from .planner import build_prescription_record, validate_planned_type
 from .mobility import build_daily_mobility_plan, compute_mobility_streak, build_strength_prehab_plan, get_mobility_library
-from .gpx_pacing import parse_gpx_course, build_race_split_band
+from .gpx_pacing import parse_gpx_course
 from .periodization import (
-    build_race_pacing_plan, build_race_week_countdown, project_race_day_fitness_and_times,
+    build_race_outlooks, build_race_week_countdown,
     predict_race_times, compute_durability_profile
 )
 from .daily_plan import build_daily_plan
@@ -617,7 +617,6 @@ def get_dashboard(
     series = metrics[-days:] if (days > 0 and days < len(metrics)) else metrics
     dur_prof = compute_durability_profile(metrics)
     upcoming_a = next((r for r in races if r.race_date >= today and r.priority.upper() == "A"), None)
-    race_gpx = load_race_course(upcoming_a.race_id) if upcoming_a is not None else None
     baseline_wk_km = dur_prof["weekly_km_28d"] or periodization["current_weekly_km"]
     race_predictions = predict_race_times(
         cs_pace_sec_km=zones.get("cs_pace_sec_km", 255.0),
@@ -625,32 +624,14 @@ def get_dashboard(
         ctl=current_ctl,
         median_pahr_90d=dur_prof["median_pahr_90d"],
         weekly_km_28d=baseline_wk_km,
-        upcoming_a_race=upcoming_a,
-        gpx_course=race_gpx,
     )
-    target_pred = next((p for p in race_predictions if p.get("is_target_race")), None)
-    if target_pred is None and upcoming_a is not None:
-        target_pred = min(
-            race_predictions,
-            key=lambda p: abs(float(p.get("distance_km", 0.0)) - float(upcoming_a.distance_km)),
-            default=None,
-        )
-    race_pacing_plan = build_race_pacing_plan(
-        upcoming_a, target_pred, zones, dur_prof,
-        weather_info=weather_info, gpx_course=race_gpx,
-        heat_acclimation=heat_acc, today=today,
+    upcoming_races = [r for r in races if r.race_date >= today]
+    race_outlooks = build_race_outlooks(
+        upcoming_races, {r.race_id: load_race_course(r.race_id) for r in upcoming_races},
+        periodization, metrics, zones, cfg_snap, durability_profile=dur_prof,
+        weather_info=weather_info, heat_acclimation=heat_acc, today=today,
     )
-    race_day_projection = project_race_day_fitness_and_times(
-        upcoming_a_race=upcoming_a,
-        periodization=periodization,
-        daily_metrics=metrics,
-        zones_info=zones,
-        cfg=cfg_snap,
-        durability_profile=dur_prof,
-        current_predictions=race_predictions,
-        gpx_course=race_gpx,
-        today=today,
-    )
+    next_a = next((o for o in race_outlooks if upcoming_a is not None and o["race_id"] == upcoming_a.race_id), None)
     shoe_mileage = compute_shoe_mileage(sanitized, alert_km=cfg_snap.shoe_alert_km, shoe_roles=cfg_snap.shoe_roles)
     recommended_shoe = recommend_shoe_for_workout(
         shoe_mileage,
@@ -679,10 +660,9 @@ def get_dashboard(
         date_overrides=cfg_snap.date_overrides,
         adaptation=adaptation,
     )
-    race_split_band = build_race_split_band(race_pacing_plan, gpx_course=race_gpx)
     race_week_countdown = build_race_week_countdown(
         upcoming_a,
-        pacing_plan=race_pacing_plan,
+        pacing_plan=next_a["pacing_plan"] if next_a else None,
         today=today,
         body_weight_kg=cfg_snap.body_weight_kg,
     )
@@ -709,7 +689,6 @@ def get_dashboard(
         "daily_mobility": daily_mobility,
         "strength_prehab": strength_prehab,
         "race_week_countdown": race_week_countdown,
-        "race_split_band": race_split_band,
         "niggle_patterns": niggle_patterns,
         "durability_log": durability_log,
         "last_execution": last_execution,
@@ -731,8 +710,7 @@ def get_dashboard(
         "bottleneck_profile": b.get("bottleneck_profile"),
         "assessment_readiness": b.get("assessment_readiness"),
         "race_predictions": race_predictions,
-        "race_day_projection": race_day_projection,
-        "race_pacing_plan": race_pacing_plan,
+        "race_outlooks": race_outlooks,
         "shoe_mileage": shoe_mileage,
         "weekly_config": {
             "day_constraints": cfg_snap.day_constraints,
@@ -740,7 +718,7 @@ def get_dashboard(
         },
         "scheduler": get_scheduler_status(),
         "schedule_14d": schedule_14d,
-        "periodization": periodization,
+        "periodization": {k: v for k, v in periodization.items() if k != "day_loads"},
         "zones": zones,
         "gaps": gaps,
         "races": [r.model_dump() for r in races],

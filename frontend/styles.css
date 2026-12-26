@@ -1154,6 +1154,37 @@ details.sw-drawer > .sw-drawer-body { padding: 18px 22px; background: var(--s-bg
 }
 .la-tab:hover { color: var(--s-ink); border-right-color: var(--s-line); }
 .la-tab.active { background: var(--s-bg); color: var(--s-ink); font-weight: 700; box-shadow: inset 0 2px 0 var(--s-accent); }
+.race-tabs { display: flex; flex-wrap: wrap; border-bottom: 1px solid var(--s-line); }
+.race-tab {
+  appearance: none;
+  background: none;
+  border: none;
+  border-right: 1px solid var(--s-line);
+  padding: 12px 18px;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 3px 8px;
+  align-items: baseline;
+  text-align: left;
+  color: var(--s-muted);
+  cursor: pointer;
+}
+.race-tab:hover { color: var(--s-ink); }
+.race-tab.active { color: var(--s-ink); box-shadow: inset 0 -2px 0 var(--s-accent); }
+.race-tab-pri, .race-tab-date { font-family: var(--font-mono); font-size: 11px; }
+.race-tab-pri { border: 1px solid currentColor; padding: 1px 5px; color: var(--s-muted); }
+.race-tab-pri.pri-a { color: var(--s-accent); }
+.race-tab-pri.pri-b { color: var(--s-ink); }
+.race-tab-name { font-size: 13px; font-weight: 700; }
+.race-tab-date { grid-column: 1 / -1; }
+.race-summary { border-bottom: 1px solid var(--s-line); }
+.race-summary:empty { display: none; }
+.race-summary-times { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
+.race-summary-time { font-size: 26px; font-weight: 800; margin: 4px 0 2px; }
+.race-summary-times > div:first-child .race-summary-time { color: var(--s-accent); }
+.race-summary-course { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+.race-summary-gpx { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.race-summary-gpx input { max-width: 220px; }
 .plan-pane { display: none; }
 .plan-pane.active { display: block; }
 
@@ -1467,6 +1498,8 @@ details.sw-drawer > .sw-drawer-body { padding: 18px 22px; background: var(--s-bg
   .sw-giant-km { font-size: 48px; }
   .sw-readiness-num { font-size: 56px; }
   .sw-tab-btn, .la-tab { border-right: none; padding: 10px 12px; font-size: 11px; }
+  .race-tab { flex: 1 1 100%; border-right: none; padding: 10px 14px; }
+  .race-summary-time { font-size: 21px; }
   .sw-grid-2, .sw-grid-3, .p3-diag-grid, .picker-grid, .bt-grid, .sw-form-grid, .fueling-grid, .stage-pose-split {
     grid-template-columns: 1fr;
   }

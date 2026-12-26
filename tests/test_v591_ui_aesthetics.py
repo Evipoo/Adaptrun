@@ -48,6 +48,6 @@ def test_v591_js_markup_and_version_bump():
     assert "<span>LT1: ${escHtml(lt1Bpm)} bpm &middot; LT2 (LTHR): ${escHtml(lt2Bpm)} bpm</span>" in hr_zones_js
     assert 'display:inline-flex;gap:6px;flex-wrap:wrap' in hr_zones_js
     assert "lc-week-sheet" in cal_js
-    assert 'id="raceGpxInput" accept=".gpx,application/gpx+xml" style="max-width:220px;"' in plan_js
+    assert 'id="raceGpxInput" accept=".gpx,application/gpx+xml"' in plan_js
     assert "v5." in html
     assert "adaptrun-v5." in sw

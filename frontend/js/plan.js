@@ -247,46 +247,117 @@ export function pickRaceRow(proj) {
     || rows.reduce((best, r) => (!best || gap(r) < gap(best) ? r : best), null);
 }
 
+const PRIORITY_LABELS = { A: "A race", B: "B race", C: "Casual" };
+
+export function renderRaceOutlooks(outlooks) {
+  state.raceOutlooks = outlooks || [];
+  const nextA = state.raceOutlooks.find(o => o.priority === "A");
+  renderRaceHero(nextA ? nextA.projection : null);
+  const keep = state.raceOutlooks.find(o => o.race_id === state.selectedRaceId);
+  selectRace((keep || nextA || state.raceOutlooks[0] || {}).race_id ?? null);
+}
+
+export function selectRace(raceId) {
+  const outlook = state.raceOutlooks.find(o => o.race_id === raceId) || null;
+  state.selectedRaceId = outlook ? outlook.race_id : null;
+  const tabsEl = document.getElementById("raceTabs");
+  if (tabsEl) {
+    tabsEl.innerHTML = state.raceOutlooks.map(o => {
+      const on = o === outlook;
+      return `<button type="button" role="tab" class="race-tab${on ? " active" : ""}" aria-selected="${on}" data-race-tab="${escHtml(o.race_id)}">
+        <span class="race-tab-pri pri-${escHtml(o.priority.toLowerCase())}">${escHtml(PRIORITY_LABELS[o.priority] || o.priority)}</span>
+        <span class="race-tab-name">${escHtml(o.race_name)}</span>
+        <span class="race-tab-date">${escHtml(o.race_date)}</span>
+      </button>`;
+    }).join("");
+  }
+  renderRaceSummary(outlook);
+  renderRaceDayProjection(outlook ? outlook.projection : null);
+  renderRacePacingPlan(outlook ? outlook.pacing_plan : null, outlook ? outlook.split_band : null, outlook);
+}
+
+function courseText(o) {
+  const c = o.course;
+  const surface = String(c.terrain).toLowerCase();
+  if (c.source === "NONE") {
+    return `<span style="color:var(--amber);">No climb entered, so this assumes a flat ${escHtml(surface)} course.</span> Add the climb under Race Goals or upload a GPX.`;
+  }
+  const from = c.source === "GPX" ? `from ${escHtml(c.gpx_filename || "GPX")}` : "from race settings; a GPX is more accurate";
+  return `${escHtml(String(c.profile).toLowerCase())} ${escHtml(surface)}, +${c.gain_m} m / -${c.loss_m} m (${from})`;
+}
+
+function renderRaceSummary(o) {
+  const el = document.getElementById("raceSummary");
+  if (!el) return;
+  if (!o) { el.innerHTML = ""; return; }
+  const row = pickRaceRow(o.projection);
+  const stat = (label, time, sub) => `<div><div class="kpi-label">${label}</div><div class="mono race-summary-time">${escHtml(time)}</div><div class="kpi-sub">${sub}</div></div>`;
+  const times = row ? `
+    <div class="race-summary-times">
+      ${stat("Likely finish", row.realistic_85_time, `${escHtml(row.realistic_85_pace)}, 85% of the plan done`)}
+      ${stat("Best case", row.ceiling_100_time, `${escHtml(row.ceiling_100_pace)}, all of it done`)}
+      ${stat("If raced today", row.current_time, escHtml(row.current_pace))}
+    </div>` : `<div class="kpi-sub">No projection yet. Sync some training first.</div>`;
+  const notes = [];
+  if (row && row.current_time === row.ceiling_100_time) {
+    notes.push("Same time today and on race day: the model only credits extra weekly distance beyond the half marathon, and does not guess at speed gains.");
+  }
+  if (o.priority === "C") notes.push("Times assume a full race effort. The plan does not taper for casual races.");
+  el.innerHTML = `
+    ${times}
+    <div class="race-summary-course">
+      <div class="kpi-sub"><strong>${o.distance_km} km</strong> &middot; ${o.days_to_race === 0 ? "today" : `in ${o.days_to_race} days`} &middot; ${courseText(o)}</div>
+      <div class="race-summary-gpx">
+        <input type="file" id="raceGpxInput" accept=".gpx,application/gpx+xml" aria-label="GPX file for ${escHtml(o.race_name)}" />
+        <button type="button" class="secondary sm" data-upload-gpx="${escHtml(o.race_id)}">Upload GPX</button>
+        ${o.course.source === "GPX" ? `<button type="button" class="danger sm" data-clear-gpx="${escHtml(o.race_id)}">Clear GPX</button>` : ""}
+      </div>
+    </div>
+    ${notes.map(n => `<div class="kpi-sub" style="margin-top:6px;">${n}</div>`).join("")}
+  `;
+}
+
+export function renderRaceHero(proj) {
+  const heroEl = document.getElementById("planRaceHero");
+  if (!heroEl) return;
+  if (!proj) {
+    heroEl.innerHTML = `<div><div class="kpi-label">Next A-Race Target</div><div class="kpi-sub" style="margin-top:8px;">Add an A-Race in Race Goals to project finish time, CTL build, and taper form.</div></div>`;
+  } else {
+    const hs85 = proj.realistic_85 || {};
+    const hs100 = proj.ceiling_100 || {};
+    const raceRow = pickRaceRow(proj);
+    const ceilTime = raceRow ? raceRow.ceiling_100_time : `${proj.weeks_to_race}w`;
+    const realTime = raceRow ? raceRow.realistic_85_time : "—";
+    const tsbTone = hs100.taper_status === "OPTIMAL_FRESH" ? "var(--green)" : (hs100.taper_status === "FATIGUED" ? "var(--accent)" : "var(--amber)");
+    heroEl.innerHTML = `
+      <div>
+        <div class="kpi-label">Next A-Race &middot; D-${escHtml(proj.days_to_race)}</div>
+        <div style="font-size:22px;font-weight:800;text-transform:uppercase;letter-spacing:-0.015em;margin-top:6px;">${escHtml(proj.race_name)}</div>
+        <div class="mono" style="font-size:12px;color:var(--muted);margin-top:2px;">${escHtml(proj.race_date)} &middot; ${escHtml(proj.weeks_to_race)}w out</div>
+        <div class="plan-race-hero-time">${escHtml(realTime)}</div>
+        <div class="mono" style="font-size:12px;color:var(--text-soft);">LIKELY, 85% OF PLAN DONE &middot; BEST CASE ${escHtml(ceilTime)}</div>
+      </div>
+      <div class="mono" style="border-top:1px solid var(--border);padding-top:12px;display:flex;flex-direction:column;gap:5px;font-size:12px;">
+        <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">CTL BUILD</span><strong>${escHtml(proj.current_ctl)} &rarr; ${escHtml(hs100.peak_ctl)} &rarr; ${escHtml(hs100.race_day_ctl)}</strong></div>
+        <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">TAPER FORM</span><strong style="color:${tsbTone};">${hs100.race_day_tsb >= 0 ? "+" : ""}${escHtml(hs100.race_day_tsb)} TSB</strong></div>
+        <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">PEAK 4WK</span><strong>${escHtml(hs85.peak_4wk_km)}/${escHtml(hs100.peak_4wk_km)} KM/WK</strong></div>
+      </div>
+    `;
+  }
+}
+
 export function renderRaceDayProjection(proj) {
   const fitEl = document.getElementById("raceDayFitnessContent");
   const fitBadge = document.getElementById("raceDayFitnessBadge");
   const timesTbl = document.getElementById("raceDayTimesTable");
   const timesMeta = document.getElementById("raceDayTimesMeta");
   const timesBadge = document.getElementById("raceDayTimesBadge");
-  const heroEl = document.getElementById("planRaceHero");
-  if (heroEl) {
-    if (!proj) {
-      heroEl.innerHTML = `<div><div class="kpi-label">Next A-Race Target</div><div class="kpi-sub" style="margin-top:8px;">Add an A-Race in Race Goals to project finish time, CTL build, and taper form.</div></div>`;
-    } else {
-      const hs85 = proj.realistic_85 || {};
-      const hs100 = proj.ceiling_100 || {};
-      const raceRow = pickRaceRow(proj);
-      const ceilTime = raceRow ? raceRow.ceiling_100_time : `${proj.weeks_to_race}w`;
-      const realTime = raceRow ? raceRow.realistic_85_time : "—";
-      const tsbTone = hs100.taper_status === "OPTIMAL_FRESH" ? "var(--green)" : (hs100.taper_status === "FATIGUED" ? "var(--accent)" : "var(--amber)");
-      heroEl.innerHTML = `
-        <div>
-          <div class="kpi-label">Next A-Race &middot; D-${escHtml(proj.days_to_race)}</div>
-          <div style="font-size:22px;font-weight:800;text-transform:uppercase;letter-spacing:-0.015em;margin-top:6px;">${escHtml(proj.race_name)}</div>
-          <div class="mono" style="font-size:12px;color:var(--muted);margin-top:2px;">${escHtml(proj.race_date)} &middot; ${escHtml(proj.weeks_to_race)}w out</div>
-          <div class="plan-race-hero-time">${escHtml(ceilTime)}</div>
-          <div class="mono" style="font-size:12px;color:var(--text-soft);">100% CEILING &middot; 85% ${escHtml(realTime)}</div>
-          <div class="kpi-sub" style="margin-top:4px;">If you complete the planned training</div>
-        </div>
-        <div class="mono" style="border-top:1px solid var(--border);padding-top:12px;display:flex;flex-direction:column;gap:5px;font-size:12px;">
-          <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">CTL BUILD</span><strong>${escHtml(proj.current_ctl)} &rarr; ${escHtml(hs100.peak_ctl)} &rarr; ${escHtml(hs100.race_day_ctl)}</strong></div>
-          <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">TAPER FORM</span><strong style="color:${tsbTone};">${hs100.race_day_tsb >= 0 ? "+" : ""}${escHtml(hs100.race_day_tsb)} TSB</strong></div>
-          <div style="display:flex;justify-content:space-between;"><span style="color:var(--muted);">PEAK 4WK</span><strong>${escHtml(hs85.peak_4wk_km)}/${escHtml(hs100.peak_4wk_km)} KM/WK</strong></div>
-        </div>
-      `;
-    }
-  }
   if (!fitEl || !timesTbl) return;
   if (!proj) {
-    if (fitBadge) { fitBadge.className = "badge blue"; fitBadge.innerText = "No Upcoming A-Race"; }
+    if (fitBadge) { fitBadge.className = "badge blue"; fitBadge.innerText = "No upcoming race"; }
     fitEl.className = "empty-state";
-    fitEl.innerHTML = "<strong>No upcoming A-Race</strong>Add an A-race below to simulate race-day CTL, ATL, and Taper Form (TSB).";
-    timesTbl.innerHTML = `<tr><td><div class="empty-state"><strong>No A-race projection yet</strong>Add an upcoming A-race to project race-day times at 85% and 100% compliance.</div></td></tr>`;
+    fitEl.innerHTML = "<strong>No upcoming races</strong>Add one under Race Goals to simulate race-day CTL, ATL, and Taper Form (TSB).";
+    timesTbl.innerHTML = `<tr><td><div class="empty-state"><strong>No projection yet</strong>Add an upcoming race to project times at 85% and 100% compliance.</div></td></tr>`;
     return;
   }
   const s85 = proj.realistic_85 || {};
@@ -309,7 +380,7 @@ export function renderRaceDayProjection(proj) {
   ` : "";
   fitEl.className = "";
   fitEl.innerHTML = `
-    <div class="kpi-sub" style="margin-bottom:10px;">Forward Coggan PMC EWMA simulation to <strong>${escHtml(proj.race_date)}</strong> (${proj.days_to_race}d)${xtNote}. Pre-taper Peak CTL &amp; Peak 4-week volume drive race-day time projections.</div>
+    <div class="kpi-sub" style="margin-bottom:10px;">Forward Coggan PMC EWMA simulation to <strong>${escHtml(proj.race_date)}</strong> (${proj.days_to_race}d)${xtNote}. Peak 4-week volume drives the race-day times.</div>
     <div class="sw-grid-3" style="margin-bottom:0;gap:14px;">
       <div><div class="kpi-label">Current CTL ${infoTip("ctl")} / Form ${infoTip("tsb")}</div><div class="mono" style="font-size:20px;font-weight:800;margin:4px 0 2px;">${proj.current_ctl} / ${proj.current_tsb >= 0 ? "+" : ""}${proj.current_tsb}</div><div class="kpi-sub">Today's baseline fitness &amp; TSB</div></div>
       <div><div class="kpi-label">85% Realistic Peak &rarr; Race CTL</div><div class="mono" style="font-size:20px;font-weight:800;margin:4px 0 2px;">${s85.peak_ctl} &rarr; ${s85.race_day_ctl}</div><div class="kpi-sub">Build ${s85.ctl_build_delta >= 0 ? "+" : ""}${s85.ctl_build_delta} CTL &bull; Race TSB ${s85.race_day_tsb >= 0 ? "+" : ""}${s85.race_day_tsb}</div></div>
@@ -337,15 +408,17 @@ export function renderRaceDayProjection(proj) {
   `;
 }
 
-export function renderRacePacingPlan(plan, splitBand = null) {
+export function renderRacePacingPlan(plan, splitBand = null, outlook = null) {
   const contentEl = document.getElementById("racePacingContent");
   const badgeEl = document.getElementById("racePacingBadge");
   if (!contentEl) return;
   if (!plan) {
     state.lastSplitBand = null;
-    if (badgeEl) { badgeEl.className = "badge blue"; badgeEl.innerText = "No >= 21.1 km A-Race"; }
+    if (badgeEl) { badgeEl.className = "badge blue"; badgeEl.innerText = ""; }
     contentEl.className = "empty-state";
-    contentEl.innerHTML = "<strong>No upcoming &ge; 21.1 km A-Race</strong>Add an A-race below to generate asymmetric split pacing, HR ceilings, fueling plan, GPX splits, and medal/seeding bands.";
+    contentEl.innerHTML = outlook
+      ? "<strong>No split plan for this race</strong>Splits, heart-rate caps and fueling are only built for races of a half marathon or longer."
+      : "<strong>No upcoming races</strong>Add one under Race Goals to get splits, heart-rate caps and fueling.";
     return;
   }
   state.lastSplitBand = splitBand;
@@ -389,9 +462,6 @@ export function renderRacePacingPlan(plan, splitBand = null) {
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
         <strong>Race Pace &amp; Fueling Split Band <span class="badge ${hasGpx ? "green" : "blue"}">${hasGpx ? "GPX GAP Splits" : "Course-Profile Splits"}</span></strong>
         <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-          <input type="file" id="raceGpxInput" accept=".gpx,application/gpx+xml" style="max-width:220px;" />
-          <button type="button" class="secondary sm" data-upload-gpx="${escHtml(plan.race_id)}">Upload GPX</button>
-          ${hasGpx ? `<button type="button" class="danger sm" data-clear-gpx="${escHtml(plan.race_id)}">Clear GPX</button>` : ""}
           <button type="button" class="sm" onclick="printRacePaceBand()">Print / Save Wristband</button>
         </div>
       </div>
@@ -424,7 +494,7 @@ export function renderRacePacingPlan(plan, splitBand = null) {
       <span class="badge green">${escHtml(mc.category || "Target")}: ${escHtml(mc.projected_band || plan.predicted_time)}</span>
     </div>
     <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;border-top:1px solid var(--s-line);border-bottom:1px solid var(--s-line);padding:14px 0;margin-bottom:14px;">
-      <div><div class="kpi-label">Finish at Today's Fitness</div><div class="mono" style="font-size:22px;font-weight:800;margin:4px 0 2px;">${escHtml(plan.predicted_time)}</div><div class="kpi-sub mono">Avg ${escHtml(plan.avg_pace_fmt)}</div></div>
+      <div><div class="kpi-label">Likely Race-Day Finish</div><div class="mono" style="font-size:22px;font-weight:800;margin:4px 0 2px;">${escHtml(plan.predicted_time)}</div><div class="kpi-sub mono">Avg ${escHtml(plan.avg_pace_fmt)}</div></div>
       <div><div class="kpi-label">First Half Target</div><div class="mono" style="font-size:22px;font-weight:800;margin:4px 0 2px;">${escHtml(plan.first_half.target_pace_fmt)}</div><div class="kpi-sub">HR Ceiling &le; ${plan.first_half.hr_ceiling_bpm} bpm</div></div>
       <div><div class="kpi-label">Second Half Target</div><div class="mono" style="font-size:22px;font-weight:800;margin:4px 0 2px;">${escHtml(plan.second_half.target_pace_fmt)}</div><div class="kpi-sub">HR Ceiling &le; ${plan.second_half.hr_ceiling_bpm} bpm</div></div>
       <div><div class="kpi-label">${escHtml(mc.category || "Medal / Seeding")}</div><div class="mono" style="font-size:16px;font-weight:700;margin:6px 0 2px;">${escHtml(mc.projected_band || "-")}</div><div class="kpi-sub">${nextBandPart}${seedingPart}</div></div>

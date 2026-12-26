@@ -1332,7 +1332,7 @@ def build_daily_plan(
         "need": None,
         "forecast": [],      # every week of the season; only the first `forecast_weeks` have a range
         "forecast_weeks": 0,
-        "outline": [],       # the likely kind of each day after the 14 exact ones
+        "outline": [],       # the likely kind and load of each day after the 14 exact ones
     }
     shown = 0
     if outlook:
@@ -1343,7 +1343,7 @@ def build_daily_plan(
                             long_race=long_race, growth_share=0.5, easy_done=0.85)
         result["forecast"] = _forecast(inp, athlete, days, full, cautious)
         result["forecast_weeks"] = shown
-        result["outline"] = [{"date": d["date"], "kind": d["kind"]} for d in full[PLAN_DAYS:]]
+        result["outline"] = [{"date": d["date"], "kind": d["kind"], "load": d["load"]} for d in full[PLAN_DAYS:]]
     if race is not None:
         need = race_need(race)
         result["need"] = {
