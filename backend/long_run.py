@@ -11,6 +11,7 @@ from typing import Optional
 
 from .config import EngineConfig, resolve_day_constraint
 from .models import RaceGoal
+from .post_race import LONG_RACE_KM
 
 # Beyond this the plan is still building general base, and an early climb would only have to be held.
 MAX_WEEKS_OUT = 24
@@ -45,11 +46,12 @@ class LongRunSettings:
 
 
 def post_race_recovery_weeks(race: RaceGoal) -> int:
-    """Full weeks of post-race recovery the plan schedules after the race week (unified across A/B races)."""
-    if race.priority.upper() not in ("A", "B"):
-        return 0
+    """Full weeks of post-race recovery the plan schedules after the race week.
+
+    The same for every priority, except that a C race under 40 km is trained straight through.
+    """
     dist = float(race.distance_km)
-    if dist < 15.0:
+    if dist < (15.0 if race.priority.upper() in ("A", "B") else LONG_RACE_KM):
         return 0
     if dist < 30.0:
         return 1

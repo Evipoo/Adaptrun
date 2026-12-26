@@ -1,6 +1,6 @@
 # ADR-0010: Shared Post-Race Recovery Rules and a 14-Day Hold on Hard Sessions
 
-- **Status:** Accepted (amended 2026-12-25). Implemented in `backend/post_race.py`, `backend/long_run.py`, and `backend/season.py`.
+- **Status:** Accepted (amended 2026-12-26). Implemented in `backend/post_race.py`, `backend/long_run.py`, and `backend/season.py`.
 - **Date:** 2026-12-22
 - **Related:** ADR-0005 (Rolling Horizon), ADR-0009 (Long-Run-First Progression, section 4)
 
@@ -25,5 +25,6 @@ This is a safety margin. In [seven Boston Marathon runners](https://doi.org/10.1
 
 - Recovery follows race distance, not effort. A race run easily gets the same hold.
 - **Amendment (2026-12-25 — distance-scaled recovery & strict enforcement):** Full recovery weeks after A/B races are unified by distance in `backend/long_run.py:post_race_recovery_weeks()` and `backend/season.py:POST_RACE_SHARES_BY_WEEKS` (`<15 km`: 0w; `15–29.9 km`: 1w at `70%`; `30–65 km`: 2w at `45% → 68%`; `>65 km`: 3w at `35% → 55% → 72%`). `daily_plan.py` and `sessions.py` strictly enforce `EASY`/`RACE_RECOVERY` across both gate and 14-day hard-session hold days (never upgrading back to `LONG`, never bypassed by calibration tests), mid-week races omit `LONG` in race week, and `_project()` preserves pre-today gates.
+- **Amendment (2026-12-26 — recovery weeks after long C races):** A C race of 40 km or more now gets the same recovery weeks as an A or B race of that distance (owner decision). Recovery follows distance, not priority; before this, weekly volume could triple once the gate ended. Still true of every C race: no taper and no race-week cut. C races under 40 km have no recovery weeks. The cost is a lower peak before a later A race.
 - Weekly volume steps still start on Mondays, so volume recovery still depends on the race weekday.
 - In the owner's forecast, 23 February changes from threshold to easy. The first race-pace long run stays on 27 February, day 15.

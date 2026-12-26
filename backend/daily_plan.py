@@ -143,6 +143,11 @@ def _need_race(races: Sequence[RaceGoal], day: date) -> Optional[RaceGoal]:
     return None
 
 
+def _is_train_through(race: RaceGoal) -> bool:
+    """A C race: no taper or race-week cut. Only from 40 km does it get recovery weeks."""
+    return race.priority.upper() not in ("A", "B")
+
+
 def _total_hard_share(week_km: float, max_hard: int = 2) -> float:
     """Continuous total weekly share of hard running (zero flat spots at 19.9 or 39.9 km, T1-17)."""
     if max_hard <= 0 or week_km <= FIRST_HARD_RUN_KM:
@@ -340,6 +345,7 @@ def read_history(today: date, metrics: Sequence[dict], cfg: EngineConfig, races:
     managed_days = set(managed) if managed is not None else set(_daily_managed_schedule(races, ()))
     sustained = set(compute_strain_days(list(metrics), cfg, lookback_days=len(days)))
     race_days = {r.race_date for r in races}
+    train_through_days = {r.race_date for r in races if _is_train_through(r)}
     signal_days = _signal_days(metrics)
     for d in days:
         row = rows.get(d, {})
@@ -360,6 +366,7 @@ def read_history(today: date, metrics: Sequence[dict], cfg: EngineConfig, races:
             medical=medical,
             signals=d in signal_days,
             race_managed=d in managed_days or bool(row.get("post_race_recovery_active")),
+            train_through=d in train_through_days,
             planned=planned_rest,
             refill_cap=SUGGESTED_MULT if d in sustained else 1.0,
         )
@@ -808,7 +815,12 @@ class _Planner:
             return low
 
         # Easy runs give way first. For marathons/ultras, hard runs give way before the long run; otherwise reverse.
-        near_managed = any((day + timedelta(days=i)) in self.inp.managed for i in range(1, 7))
+        ahead = [day + timedelta(days=i) for i in range(1, 7)]
+        c_race = min((r.race_date for r in self.inp.races if _is_train_through(r) and r.race_date in ahead
+                      and post_race_recovery_weeks(r) > 0), default=date.max)
+        # Recovery weeks after a C race must not lighten the days before it: that would be a taper.
+        near_managed = any(d in self.inp.managed for d in ahead
+                           if d < c_race or self.inp.managed.get(d, ("", 1.0))[0] != "post_race")
         easy_high = 1.0 if (self.inp.typical_runs <= 2 or near_managed) else 1.15
         if fits(MIN_SHARE, 1.0, 1.0):
             easy, hard, long_s = largest(lambda x: fits(x, 1.0, 1.0), easy_high), 1.0, 1.0
@@ -892,12 +904,15 @@ class _Planner:
         mode, _ = inp.managed.get(day, (None, 1.0))
         rule = resolve_day_constraint(inp.cfg, day)
         scheduled_off = rule["role"] == "UNAVAILABLE" or int(rule["max_duration_min"]) < 20
-        facts = replace(facts, race_managed=mode is not None, planned=day > inp.today and not scheduled_off,
+        race = next((r for r in inp.races if r.race_date == day), None)
+        # As in read_history(): the post-race gate saves up no allowance, whatever the race's priority.
+        facts = replace(facts, race_managed=mode is not None or gate_active(self._long_race(day), day),
+                        train_through=race is not None and _is_train_through(race),
+                        planned=day > inp.today and not scheduled_off,
                         signals=facts.signals or day > inp.today and inp.signals)
         state = resume(self.athlete.allowance)
         longest = longest_recent_km(self.athlete, day)
         balance = available(state, facts)
-        race = next((r for r in inp.races if r.race_date == day), None)
         risk_pct, code, limit_km = 0.0, "NORMAL", None
 
         duration_min = 0.0
@@ -1127,7 +1142,8 @@ def _daily_managed_schedule(races: Sequence[RaceGoal], weeks: Sequence[dict]) ->
     """Shared taper, race and post-race days for both history replay and future planning.
 
     Uses the unified static taper and distance-scaled post-race recovery tables from `season.py`
-    (Split 3A, M-17) so A and B races follow identical distance-based recovery schedules.
+    (Split 3A, M-17) so races follow identical distance-based recovery schedules.
+    A C race under 40 km has none, and no C race cuts the days before it.
     """
     out = _managed_weeks(weeks)
     for r in races:
@@ -1148,11 +1164,11 @@ def _daily_managed_schedule(races: Sequence[RaceGoal], weeks: Sequence[dict]) ->
                 wk = race_monday + timedelta(weeks=w)
                 if wk not in out:
                     out.update({wk + timedelta(days=i): ("post_race", post_shares[w - 1]) for i in range(7)})
-        elif prio == "B":
+        else:
             after = post_race_recovery_weeks(r)
             if after > 0:
                 post_shares = POST_RACE_SHARES_BY_WEEKS[after]
-                if dist >= LONG_RACE_KM and race_monday not in out:
+                if prio == "B" and dist >= LONG_RACE_KM and race_monday not in out:
                     out.update({race_monday + timedelta(days=i): ("race", RACE_WEEK_SHARE) for i in range(7)})
                 for w in range(1, after + 1):
                     wk = race_monday + timedelta(weeks=w)

@@ -25,7 +25,7 @@ TAPER_SHARES = {
     2: (0.78, 0.63),
     3: (0.80, 0.68, 0.57),
 }
-# Post-race recovery volume shares keyed by recovery-week count (M-17, unified across A/B races).
+# Post-race recovery volume shares keyed by recovery-week count (M-17, unified across race priorities).
 POST_RACE_SHARES_BY_WEEKS = {
     0: (),
     1: (0.70,),
@@ -75,7 +75,7 @@ def _course(race: Optional[RaceGoal]) -> dict:
 def _week_rules(monday: date, today: date, races: Sequence[RaceGoal]) -> dict:
     """Phase, mode and share of normal volume for one week."""
     a_races = [r for r in races if r.priority.upper() == "A"]
-    b_races = [r for r in races if r.priority.upper() == "B"]
+    other_races = [r for r in races if r.priority.upper() != "A"]
     this_week = [r for r in races if _monday(r.race_date) == monday]
 
     if any(r.priority.upper() == "A" and r.race_date >= today for r in this_week):
@@ -119,14 +119,14 @@ def _week_rules(monday: date, today: date, races: Sequence[RaceGoal]) -> dict:
         phase, focus, sessions = next(
             (row[1:] for row in _BUILD_PHASES if weeks_out <= length + row[0]), _FOUNDATION)
 
-    # B races keep their place in the build phase; recovery weeks follow distance-based post_race_recovery_weeks().
-    after_b = next(
-        (r for r in b_races if post_race_recovery_weeks(r) > 0 and r.race_date < monday
+    # B and C races keep their place in the build phase; recovery weeks follow post_race_recovery_weeks().
+    after = next(
+        (r for r in other_races if post_race_recovery_weeks(r) > 0 and r.race_date < monday
          and 1 <= _weeks_between(r.race_date, monday) <= post_race_recovery_weeks(r)),
         None,
     )
-    if after_b is not None:
-        phase, focus, sessions = "Post-B-Race Recovery", f"Recovery from {after_b.name}.", "Easy runs only"
+    if after is not None:
+        phase, focus, sessions = f"Post-{after.priority.upper()}-Race Recovery", f"Recovery from {after.name}.", "Easy runs only"
     elif any(r.priority.upper() == "B" for r in this_week):
         phase, focus, sessions = "B-Race Week", "Easy days before and after the race.", "Easy runs | Race"
     return {"phase": phase, "plan_mode": "build", "volume_multiplier": None, "focus": focus,

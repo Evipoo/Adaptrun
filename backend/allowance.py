@@ -62,6 +62,7 @@ class DayFacts:
     strained: bool = False        # poor sleep, HRV or another recovery signal
     medical: bool = False         # tagged ill or injured
     race_managed: bool = False    # taper, race and post-race days follow their own rules
+    train_through: bool = False   # C-race day: its load must not lift the refill's 28-day averages
     signals: bool = False         # sleep and HRV were both recorded, so `strained` can be trusted
     planned: bool = False         # a future day: rest chosen by the plan is not time off
     refill_cap: float = 1.0       # e.g. a sustained-strain reduction
@@ -80,7 +81,8 @@ class Allowance:
     repaying: int = 0             # days of this gap that are not part of a break: repaying overspending, or planned rest
     comeback: Optional[Comeback] = None
     recent: Tuple[float, ...] = ()  # loads of the last 28 ordinary training days, newest last
-    calendar: Tuple[float, ...] = ()  # loads of the last 28 days of any kind
+    calendar: Tuple[float, ...] = ()  # loads of the last 28 days of any kind, a C race counted as one normal day
+    race_extra: Tuple[float, ...] = ()  # the part of `recent` that is C-race load beyond one normal day
     missed_signal_days: int = 0   # consecutive days without both sleep and HRV recorded
     cold_floor: Optional[float] = None  # established-athlete minimum keep floor (e.g. 20 km/wk equiv)
 
@@ -132,12 +134,14 @@ def resume(state: Allowance) -> Allowance:
     new_refill = max(keep_floor, state.refill * kept)
     fatigue = replace(state.fatigue, chronic=max(keep_floor, state.fatigue.chronic * kept))
     recent = tuple(max(0.0, r * kept) for r in state.recent)
+    race_extra = tuple(x * kept for x in state.race_extra)
     return replace(
         state,
         refill=new_refill,
         balance=min(state.balance, new_refill),
         fatigue=fatigue,
         recent=recent,
+        race_extra=race_extra,
         days_off=0,
         repaying=0,
         comeback=comeback_after(days_off, state.comeback),
@@ -190,10 +194,14 @@ def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need
     fatigue = absorb_load(state.fatigue, load)
     if not ordinary and fatigue.chronic < state.fatigue.chronic:
         fatigue = absorb_load(state.fatigue, load, hold_chronic=True)  # held: it may rise but not fall
-    recent = state.recent
+    # A C race has no race rules, but one race is not the level the athlete trains at: the averages that can
+    # raise the refill count it as one normal day. It still counts in full as fatigue, spending and a week absorbed.
+    extra = max(0.0, load - refill) if facts.train_through else 0.0
+    recent, race_extra = state.recent, state.race_extra
     if ordinary:
         # Plain 7-day means: a decaying average ripples through the week and would ratchet the refill upward.
         recent = (recent + (load,))[-RECENT_DAYS:]
+        race_extra = (race_extra + (extra,))[-RECENT_DAYS:]
         weeks = [sum(recent[i:i + 7]) / 7.0 for i in range(RECENT_DAYS - 6)]
         # Proportional growth scaling replaces the binary `brake >= 1.0` cliff (Split 1 Option B).
         brake_factor = max(0.0, (state.brake - (1.0 - BRAKE_DEPTH)) / BRAKE_DEPTH)
@@ -210,8 +218,8 @@ def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need
             refill = refill if need is None else min(refill, need)
         # Follow real training in both directions, so a deliberately lighter spell lowers the allowance.
         refill = min(refill, MAX_REFILL_OVER_ABSORBED * max(weeks))
-        refill = max(refill, sum(recent) / RECENT_DAYS, state.floor)
-    calendar = (state.calendar + (load,))[-RECENT_DAYS:]
+        refill = max(refill, (sum(recent) - sum(race_extra)) / RECENT_DAYS, state.floor)
+    calendar = (state.calendar + (load - extra,))[-RECENT_DAYS:]
     if not facts.race_managed:
         refill = max(refill, sum(calendar) / RECENT_DAYS)  # what is actually being run, comeback or not
 
@@ -231,7 +239,7 @@ def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need
         recovered_days = state.recovered_days if missed_signal_days == 1 else 0
     return replace(
         state, recovered_days=recovered_days, missed_signal_days=missed_signal_days, refill=refill, balance=balance,
-        fatigue=fatigue, recent=recent, calendar=calendar, comeback=comeback,
+        fatigue=fatigue, recent=recent, race_extra=race_extra, calendar=calendar, comeback=comeback,
         days_off=0 if ran else state.days_off + 1, repaying=0 if ran else repaying,
     )
 
