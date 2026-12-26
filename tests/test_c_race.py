@@ -1,4 +1,4 @@
-"""C (train-through) races: no taper, and no lift to the training planned after them."""
+"""C (train-through) races: no taper, no lift to later training, and recovery weeks only from 40 km."""
 
 from datetime import date, timedelta
 
@@ -6,7 +6,9 @@ import pytest
 
 from backend.allowance import RECENT_DAYS, DayFacts, finish_day, start
 from backend.config import EngineConfig
+from backend.long_run import post_race_recovery_weeks
 from backend.models import RaceGoal
+from backend.season import build_season
 from tests.daily_plan_helpers import MONDAY, follow, history, plan, race, run, weekly
 
 TODAY = date(2026, 12, 26)
@@ -64,6 +66,31 @@ def test_a_c_race_has_no_taper():
 
     assert before(with_c) == before(without)
     assert race_week_km(with_c) > 1.5 * race_week_km(with_b)
+
+
+@pytest.mark.parametrize("km, weeks", [(10.0, 0), (30.0, 0), (39.9, 0), (40.0, 2), (56.0, 2), (89.0, 3)])
+def test_c_races_get_recovery_weeks_only_from_40_km(km, weeks):
+    assert post_race_recovery_weeks(_other(FRIDAY, km)) == weeks
+    phases = [w["phase"] for w in build_season([_other(FRIDAY, km), A_RACE], TODAY, [], EngineConfig())["weeks"]]
+    assert phases.count("Post-C-Race Recovery") == weeks
+
+
+@pytest.mark.parametrize("day", [FRIDAY, SUNDAY])
+def test_volume_steps_back_up_after_a_long_c_race(day):
+    monday = day - timedelta(days=day.weekday())
+    by_week = {w["week_start"]: w["high_km"] for w in _season([_other(day)], "VERY_HIGH")["forecast"]}
+    before, *after = [by_week[(monday + timedelta(weeks=i)).isoformat()] for i in (-1, 1, 2, 3)]
+    assert after[0] < 0.6 * before and after[0] < after[1] < 0.9 * before
+    assert after[1] < after[2] <= 1.05 * before
+
+
+def test_recovery_after_a_c_race_does_not_shorten_the_days_before_it():
+    def days(km):
+        # A 39 km race has no recovery weeks, so any difference beforehand comes from them.
+        today = SUNDAY - timedelta(days=6)
+        return [(d["kind"], d["km"]) for d in _season([_other(SUNDAY, km)], today=today)["days"][:6]]
+
+    assert days(43.0) == days(39.0)
 
 
 def test_racing_short_every_week_is_not_mistaken_for_less_training():
