@@ -677,6 +677,7 @@ def compute_daily_metrics(
         )
 
         # Coggan PMC convention: TSB (pre-workout freshness) is computed BEFORE applying today's load
+        ctl_before = max(ctl, run_ctl)
         tsb = ctl - atl
         ctl = ctl + alpha_ctl * (systemic_tss - ctl)
         atl = atl + alpha_atl * (systemic_tss - atl)
@@ -694,7 +695,9 @@ def compute_daily_metrics(
         max_run_km_history.append(today_max_run_km)
         hrv_history.append(w.hrv_rmssd)
         ln_hrv_history.append(
-            math.log(w.hrv_rmssd) if (w.hrv_rmssd is not None and w.hrv_rmssd > 0) else None
+            math.log(w.hrv_rmssd)
+            if (w.hrv_rmssd is not None and math.isfinite(float(w.hrv_rmssd)) and float(w.hrv_rmssd) > 0)
+            else None
         )
         rhr_history.append(w.rhr)
 
@@ -813,7 +816,7 @@ def compute_daily_metrics(
                 continue
             if a.is_interval_or_race:
                 has_interval_run = True
-            low_m, mod_m, high_m = classify_run_zones(a, zones_info=None)
+            low_m, mod_m, high_m = classify_run_zones(a, zones_info=zones_info)
             tot_m = low_m + mod_m + high_m
             hi_frac = max(0.0, min(1.0, high_m / tot_m)) if tot_m > 0.0 else 0.0
             hi_km_today += float(a.distance_km or 0.0) * hi_frac
@@ -828,7 +831,7 @@ def compute_daily_metrics(
         is_hard_day_today = (
             hi_km_today >= 2.0
             or has_interval_run
-            or run_tss >= 75.0
+            or run_tss >= max(75.0, 1.35 * ctl_before)
             or today_max_run_km >= max(16.0, 0.28 * max(vol_this_7d, 20.0))
         )
         consecutive_hard_days = (consecutive_hard_days + 1) if is_hard_day_today else 0
@@ -1132,16 +1135,16 @@ def fit_critical_speed_model(
     """
     2-Parameter Hyperbolic Critical Speed (CS & D') model:
         D(t) = CS * t + D'
-    Evaluates two consistent recency pools across 6 narrow duration bands
-    (short: 2.5–4m, 4–6.5m; medium: 6.5–10m, 10–15m; long: 15–22m, 22–35m):
+    Evaluates two consistent recency pools across 6 narrow duration bands (<= 20 min)
+    (short: 2.5–4m, 4–6.5m; medium: 6.5–10m, 10–15m; long: 15–18m, 18–20m):
       1. Pool 90d (recent <=90d activities with uniform 1.0x weight + <=90d pace-curve anchors)
       2. Pool 365d (all activities within max_lookback_days + >90d pace-curve anchors)
     Numerical fitting guardrails (heuristics):
-      - Recency decay beyond 90d: `0.0003/d` floored at `0.88`
-      - Plausible short/long speed drop-off ratio <= `1.28x`
-      - 2-point D' cap `260m`, general D' bounds `[30m, 500m]`, fallback `D'=180m`
-      - >=3-point OLS goodness-of-fit gate `R^2 >= 0.98`
-      - Sparse long-effort fallback CS = `max(0.98 * best_long, 0.85 * best_short)`
+      - Recency decay beyond 90d: `0.0003/d` floored at `0.88` (applied to both CS and D')
+      - Plausible short/long speed drop-off ratio <= `1.55x` (consistent with D' <= 320m over 2.5–20m)
+      - Unified D' bounds `[30m, 320m]`, fallback `D'=180m`
+      - >=3-point inverse-time OLS gate: `SE(CS) <= 3%`, `SE(D') <= 15%`, `r2_vt >= 0.90` (no silent 2pt fallback)
+      - Sparse long-effort fallback CS = `0.98 * best_long` (LOW confidence, `se_passed=False`)
     """
     default_cs_pace = 255.0
     default_cs_ms = round(1000.0 / default_cs_pace, 3)
@@ -1337,11 +1340,11 @@ def fit_critical_speed_model(
         if len(pts) < 2:
             return None
         pts_s = sorted(pts, key=lambda p: p["t_sec"])
-        # Heuristic: strictly decreasing speed & plausible physiological drop-off (<= 1.28x)
+        # Heuristic: strictly decreasing speed & plausible physiological drop-off (<= 1.55x, matching D'<=320m over 2.5–20m)
         for j in range(len(pts_s) - 1):
             if pts_s[j]["eff_speed_ms"] <= pts_s[j + 1]["eff_speed_ms"]:
                 return None
-        if pts_s[-1]["eff_speed_ms"] <= 0 or (pts_s[0]["eff_speed_ms"] / pts_s[-1]["eff_speed_ms"]) > 1.28:
+        if pts_s[-1]["eff_speed_ms"] <= 0 or (pts_s[0]["eff_speed_ms"] / pts_s[-1]["eff_speed_ms"]) > 1.55:
             return None
         has_s = any(p["bucket"] == "short" for p in pts_s)
         has_l = any(p["bucket"] == "long" for p in pts_s)
@@ -1477,11 +1480,7 @@ def fit_critical_speed_model(
     if all_long_pts:
         best_l = max(all_long_pts, key=lambda p: p["raw_speed_ms"] * p["age_decay"])
         best_l_eff = best_l["raw_speed_ms"] * best_l["age_decay"]
-        short_floor_ms = 0.0
-        if all_short_pts:
-            best_short_ms = max(p["raw_speed_ms"] * p["age_decay"] for p in all_short_pts)
-            short_floor_ms = best_short_ms * 0.85
-        cs_ms = max(2.2, min(6.5, max(best_l_eff * 0.98, short_floor_ms)))
+        cs_ms = max(2.2, min(6.5, best_l_eff * 0.98))
         cs_pace = round(1000.0 / cs_ms, 1)
         return {
             "cs_speed_ms": round(cs_ms, 3),
@@ -2908,23 +2907,26 @@ def compute_vitals_distributions(daily_metrics: List[dict], cfg: EngineConfig) -
     base_slice = daily_metrics[max(0, idx - 66):max(0, idx - 6)]
     recent_slice = daily_metrics[max(0, idx - 6):idx + 1]
 
+    def _pos_finite(v):
+        if v is None:
+            return None
+        fv = float(v)
+        return fv if (math.isfinite(fv) and fv > 0.0) else None
+
     # --- HRV (normal in ln(RMSSD) space, uncoupled 60d baseline, 7d rolling average) ---
     ln_base = [
-        math.log(float(m["hrv_rmssd"]))
+        math.log(fv)
         for m in base_slice
-        if m.get("hrv_rmssd") is not None and float(m["hrv_rmssd"]) > 0
+        if (fv := _pos_finite(m.get("hrv_rmssd"))) is not None
     ]
     hrv_7 = [
-        float(m["hrv_rmssd"])
+        fv
         for m in recent_slice
-        if m.get("hrv_rmssd") is not None and float(m["hrv_rmssd"]) > 0
+        if (fv := _pos_finite(m.get("hrv_rmssd"))) is not None
     ]
     ln_7 = [math.log(v) for v in hrv_7]
-    hrv_today = (
-        round(float(latest["hrv_rmssd"]), 1)
-        if latest.get("hrv_rmssd") is not None and float(latest["hrv_rmssd"]) > 0
-        else None
-    )
+    _hrv_t = _pos_finite(latest.get("hrv_rmssd"))
+    hrv_today = round(_hrv_t, 1) if _hrv_t is not None else None
     hrv_current = round(statistics.mean(hrv_7), 1) if len(hrv_7) >= 3 else None
     hrv_has_base = len(ln_base) >= 14
     hrv_status = str(
@@ -2973,20 +2975,17 @@ def compute_vitals_distributions(daily_metrics: List[dict], cfg: EngineConfig) -
 
     # --- RHR (normal in bpm space, uncoupled 60d baseline, 7d rolling average) ---
     rhr_base = [
-        float(m["rhr"])
+        fv
         for m in base_slice
-        if m.get("rhr") is not None and float(m["rhr"]) > 0
+        if (fv := _pos_finite(m.get("rhr"))) is not None
     ]
     rhr_7 = [
-        float(m["rhr"])
+        fv
         for m in recent_slice
-        if m.get("rhr") is not None and float(m["rhr"]) > 0
+        if (fv := _pos_finite(m.get("rhr"))) is not None
     ]
-    rhr_today = (
-        round(float(latest["rhr"]), 1)
-        if latest.get("rhr") is not None and float(latest["rhr"]) > 0
-        else None
-    )
+    _rhr_t = _pos_finite(latest.get("rhr"))
+    rhr_today = round(_rhr_t, 1) if _rhr_t is not None else None
     rhr_current = round(statistics.mean(rhr_7), 1) if len(rhr_7) >= 3 else None
     rhr_has_base = len(rhr_base) >= 14
     rhr_status = str(
@@ -3037,15 +3036,12 @@ def compute_vitals_distributions(daily_metrics: List[dict], cfg: EngineConfig) -
 
     # --- Sleep (normal in hours space, last night vs prior 60 nights) ---
     sleep_base = [
-        float(m["sleep_hours"])
+        fv
         for m in daily_metrics[max(0, idx - 60):idx]
-        if m.get("sleep_hours") is not None and float(m["sleep_hours"]) > 0
+        if (fv := _pos_finite(m.get("sleep_hours"))) is not None
     ]
-    sleep_today = (
-        round(float(latest["sleep_hours"]), 1)
-        if latest.get("sleep_hours") is not None and float(latest["sleep_hours"]) > 0
-        else None
-    )
+    _sleep_t = _pos_finite(latest.get("sleep_hours"))
+    sleep_today = round(_sleep_t, 1) if _sleep_t is not None else None
     sleep_has_base = len(sleep_base) >= 7
     if sleep_today is None and not sleep_has_base:
         sleep_status = "NO_DATA"

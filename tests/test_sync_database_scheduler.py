@@ -1104,3 +1104,53 @@ def test_s10_scheduler_rapid_stop_start_and_digest_dedup_and_focus_cooldown():
             with sched_mod._SCHEDULER_LOCK:
                 sched_mod._last_focus_sync_ts = None
                 sched_mod._focus_sync_in_progress = False
+
+
+def test_guard1_engine_cfg_reads_covered_by_engine_keys():
+    """Structural Guard #1: every PERSISTED_KEYS field read in engine modules must be in ENGINE_KEYS or allowlisted."""
+    import ast
+    from pathlib import Path
+    from backend.config import ENGINE_KEYS, PERSISTED_KEYS
+
+    # Keys read in daily_plan.py AFTER engine_service.get_engine_state() (computed live per request, never cached inside state).
+    non_engine_live_keys = {
+        "day_constraints",
+        "max_weekly_run_hours",
+        "no_race_goal",
+    }
+    assert "strength_completed_dates" in ENGINE_KEYS
+
+    for rel in ("backend/engine_service.py", "backend/physiology.py", "backend/daily_plan.py"):
+        tree = ast.parse(Path(rel).read_text(encoding="utf-8"))
+        reads = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in ("cfg", "config"):
+                reads.add(node.attr)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in ("cfg", "config")
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+            ):
+                reads.add(node.args[1].value)
+        uncovered = sorted((reads & set(PERSISTED_KEYS)) - set(ENGINE_KEYS) - non_engine_live_keys)
+        assert uncovered == [], f"{rel} reads persisted config keys missing from ENGINE_KEYS: {uncovered}"
+
+
+def test_strength_completed_dates_bumps_engine_version(tmp_path):
+    import backend.database as db_mod
+
+    db_file = str(tmp_path / "eng_ver.db")
+    orig_db = db_mod.DB_PATH
+    try:
+        db_mod.DB_PATH = db_file
+        db_mod.init_db(db_file)
+        v0 = db_mod.get_engine_version()
+        db_mod.save_setting_key("strength_completed_dates", ["2026-12-25"])
+        assert db_mod.get_engine_version() > v0
+    finally:
+        db_mod.DB_PATH = orig_db

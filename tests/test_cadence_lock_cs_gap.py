@@ -254,3 +254,70 @@ def test_engine_state_and_morning_sync_sanitize_each_stream_once(monkeypatch):
         S._scheduler_state.update(state_backup)
     assert calls["n"] == len(streams)
     assert all(t is not None and t > 0 for t in calls["thresholds"])
+
+
+def test_f3_m08_streak_parity_and_m14_cs_high_dprime_and_fallback():
+    from backend.config import EngineConfig
+    from backend.models import ActivityIn, WellnessDay
+    from backend.physiology import compute_daily_metrics, fit_critical_speed_model
+    from backend.plan_risk import PlanRisk
+    from backend.sanitizer import sanitize_activity
+
+    cfg = EngineConfig()
+    base = date(2026, 1, 1)
+    # 1. M-08 parity: 75-85 km/wk runner doing 6 consecutive 12.5 km easy runs (~78-80 TSS, CTL ~67-80)
+    well = [WellnessDay(day=base + timedelta(days=i), hrv_rmssd=65.0, rhr=48.0, sleep_hours=7.5) for i in range(60)]
+    acts = []
+    for i in range(60):
+        if i >= 54 or i % 7 != 6:
+            acts.append(sanitize_activity(ActivityIn(
+                activity_id=f"e_{i}", activity_date=base + timedelta(days=i), sport_type="Run",
+                name="Easy Run", duration_min=72.0, distance_km=12.5, avg_hr=140.0,
+                gap_sec_km=345.0, raw_tss=78.0,
+                time_in_zones_min={"Z1": 10.0, "Z2": 62.0},
+            ), cfg))
+    metrics = compute_daily_metrics(well, acts, cfg)
+    assert metrics[-1]["consecutive_hard_days"] == 0, metrics[-1]
+    pr = PlanRisk(base + timedelta(days=59), metrics, cfg, {})
+    assert pr.streak == 0
+
+    # 2. M-06: compute_daily_metrics passes athlete zones_info to classify_run_zones (4:10/km easy not flagged HI)
+    easy_zones = {
+        "active": True,
+        "lt1_bpm": 158,
+        "lt2_bpm": 178,
+        "max_hr_used": 195,
+        "zones": [
+            {"zone": "Z2", "hr_min": 136, "hr_max": 158},
+            {"zone": "Z3", "hr_min": 159, "hr_max": 170},
+            {"zone": "Z4", "hr_min": 171, "hr_max": 182},
+        ],
+    }
+    fast_easy = [sanitize_activity(ActivityIn(
+        activity_id="fe_1", activity_date=base + timedelta(days=1), sport_type="Run",
+        name="Easy aerobic", duration_min=41.7, distance_km=10.0, avg_hr=148.0,
+        gap_sec_km=250.0, avg_pace_sec_km=250.0, raw_tss=48.0,
+    ), cfg)]
+    m_fe = compute_daily_metrics(well[:2], fast_easy, cfg, zones_info=easy_zones)
+    assert m_fe[-1]["high_intensity_share_7d"] == 0.0
+
+    # 3. M-14: clean fresh CS=4.0 / D'=250 curve fits HYPERBOLIC_2P cleanly (not rejected by old 1.28x cap)
+    fresh_day = (date.today() - timedelta(days=10)).isoformat()
+    pts = [
+        {"duration_sec": t, "distance_m": 4.0 * t + 250.0, "activity_date": fresh_day}
+        for t in (180, 480, 1200)
+    ]
+    fit = fit_critical_speed_model([], pace_curve_points=pts, max_lookback_days=365)
+    assert fit["cs_model"] == "HYPERBOLIC_2P", fit
+    assert abs(fit["cs_speed_ms"] - 4.0) < 0.05
+    assert abs(fit["d_prime_m"] - 250.0) < 5.0
+
+    # 4. M-14 fallback: noisy points falling back to FALLBACK_LONG_EFFORT do NOT inflate CS via 0.85 * best_short
+    noisy_pts = [
+        {"duration_sec": 180, "distance_m": 180 * 5.8, "activity_date": fresh_day},
+        {"duration_sec": 480, "distance_m": 480 * 4.5, "activity_date": fresh_day},
+        {"duration_sec": 1200, "distance_m": 1200 * 3.9, "activity_date": fresh_day},
+    ]
+    fb = fit_critical_speed_model([], pace_curve_points=noisy_pts, max_lookback_days=365)
+    if fb["cs_model"] == "FALLBACK_LONG_EFFORT":
+        assert fb["cs_speed_ms"] <= 3.9 * 0.99, fb

@@ -149,6 +149,7 @@ ENGINE_KEYS = frozenset({
     "enable_heavy_strength_guard",
     "strength_nm_fallback_threshold",
     "assume_generic_strength_is_lower_body",
+    "strength_completed_dates",
     "max_heat_dampening_pct",
     "heat_hr_fallback_wbgt_c",
     "heat_hr_fallback_threshold_c",

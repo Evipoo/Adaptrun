@@ -1,7 +1,8 @@
+import math
 import re
 from datetime import date
 from typing import Any, Dict, Optional, List
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 VALID_RUN_SPORTS = {"Run", "TrailRun", "VirtualRun"}
 VALID_STRENGTH_SPORTS = {"WeightTraining", "StrengthTraining", "Crossfit"}
@@ -127,6 +128,13 @@ class WellnessDay(BaseModel):
     sleep_quality: Optional[int] = None # 1-4 scale
     state_tag: str = "NORMAL"           # NORMAL, SYNC_GAP, INJURY, ILLNESS, OFF_SEASON, TRAVEL
     notes: str = ""
+
+    @field_validator("hrv_rmssd", "rhr", "sleep_hours")
+    @classmethod
+    def _reject_non_finite_vitals(cls, v: Optional[float]) -> Optional[float]:
+        if v is not None and not math.isfinite(float(v)):
+            raise ValueError("Vital metric must be a finite number.")
+        return v
 
 class PrescriptionRecord(BaseModel):
     day: date

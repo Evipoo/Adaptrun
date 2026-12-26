@@ -289,3 +289,33 @@ def test_browser_today_vitals_charts_desktop_and_mobile(_vitals_server):
         assert page_errors == [], f"Uncaught page errors: {page_errors}"
         assert console_errors == [], f"Console errors: {console_errors}"
         browser.close()
+
+
+def test_f3_wellness_rejects_non_finite_and_vitals_survive_inf():
+    from pydantic import ValidationError
+
+    # WellnessDay rejects NaN and inf
+    for bad in (float("inf"), float("-inf"), float("nan")):
+        with pytest.raises(ValidationError):
+            WellnessDay(day=date(2026, 6, 1), hrv_rmssd=bad)
+        with pytest.raises(ValidationError):
+            WellnessDay(day=date(2026, 6, 1), rhr=bad)
+        with pytest.raises(ValidationError):
+            WellnessDay(day=date(2026, 6, 1), sleep_hours=bad)
+
+    # Even if a raw metric dict contains inf, compute_vitals_distributions ignores it without crashing
+    cfg = EngineConfig()
+    well = _make_wellness(
+        80,
+        hrv_fn=lambda i: 60.0 + (i % 7) * 2.0,
+        rhr_fn=lambda i: 48.0 + (i % 5) * 1.0,
+        sleep_fn=lambda i: 7.5 + (i % 3) * 0.25,
+    )
+    metrics = compute_daily_metrics(well, [], cfg)
+    metrics[20]["hrv_rmssd"] = float("inf")
+    metrics[21]["rhr"] = float("inf")
+    metrics[22]["sleep_hours"] = float("inf")
+    dist = compute_vitals_distributions(metrics, cfg)
+    assert dist["hrv"]["status"] == "OK"
+    assert dist["rhr"]["status"] == "OK"
+    assert dist["sleep"]["status"] == "OK"
