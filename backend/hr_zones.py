@@ -12,6 +12,7 @@ telemetry streams:
   - Confidence-triggered opt-in 30m LTHR & 60m AeT calibration test prompts.
 """
 import math
+import re
 import statistics
 from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
@@ -749,7 +750,9 @@ def compute_stream_pa_hr_decoupling(
         method = "CONSTANT_PACE_DIFF"
     else:
         b1_val = (s_tt * s_gy - s_gt * s_ty) / det
-        b2_val = (s_gg * s_ty - s_gt * s_gy) / det
+        # Scale full-run OLS slope to half-split equivalent so OLS_REGRESSION matches
+        # CONSTANT_PACE_DIFF, Intervals Pa:Hr, and Friel's 5% threshold.
+        b2_val = 0.5 * ((s_gg * s_ty - s_gt * s_gy) / det)
         method = "OLS_REGRESSION"
 
     steady_avg_hr = (h1_hr + h2_hr) / total_dt
@@ -1143,11 +1146,16 @@ def estimate_candidate_lt2(
             return False
         if act is not None:
             name_l = (act.name or "").lower()
-            if (
-                bool(act.is_interval_or_race)
-                or is_lthr_calibration_name(act.name)
-                or any(tok in name_l for tok in ("race", "time trial", "parkrun", "marathon", "half marathon", "10k", "5k", " tt "))
-            ):
+            is_race_tag = (
+                bool(re.search(r"\b(race|time\s*trial|parkrun|marathon|half\s*marathon|10k|5k|tt)\b", name_l))
+                and not bool(
+                    re.search(
+                        r"\b(easy|strides|intervals?|tempo|build|workout|pace|progression|fartlek|warm\s*up|cool\s*down|warmup|cooldown)\b",
+                        name_l,
+                    )
+                )
+            )
+            if peak_hr >= hard_floor_85 and (is_lthr_calibration_name(act.name) or is_race_tag):
                 return True
             if cs_se_ok and cs_ms > 0.0 and dur_sec > 0.0:
                 eff_pace = act.gap_sec_km or act.avg_pace_sec_km
@@ -1678,13 +1686,14 @@ def estimate_candidate_lt1(
     else:
         upper_drift_hrs = sorted(r["steady_hr"] for r in drift)
 
-    # Cool (or climate-controlled indoor) non-outlier drift runs eligible to lower active LT1
+    # Cool (or climate-controlled indoor) streamed non-outlier drift runs eligible to lower active LT1
     cool_drift_hrs = sorted(
         r["steady_hr"]
         for r in drift
-        if r.get("inclusion_tag") in ("COOL", "SEASONAL_365D") or r.get("wbgt_band") == "INDOOR"
+        if r.get("source") == "STREAM"
+        and (r.get("inclusion_tag") in ("COOL", "SEASONAL_365D") or r.get("wbgt_band") == "INDOOR")
     )
-    has_stream_evidence = any(r.get("source") == "STREAM" for r in (edge_stable + drift))
+    edge_stream_ok = False
 
     is_lower_bound = False
     if stable_hrs and upper_drift_hrs:
@@ -1695,6 +1704,18 @@ def estimate_candidate_lt1(
         )
         clean_below = sorted(h for h in stable_hrs if h < drift_floor)
         if clean_below:
+            edge_stable_below = sorted(
+                (r for r in edge_stable if r["steady_hr"] < drift_floor),
+                key=lambda r: r["steady_hr"],
+            )
+            upper_drift_runs = sorted(
+                (r for r in drift if (not stable_hrs or r["steady_hr"] >= med_stable)),
+                key=lambda r: r["steady_hr"],
+            )
+            edge_stream_ok = (
+                any(r.get("source") == "STREAM" for r in edge_stable_below[-2:])
+                and any(r.get("source") == "STREAM" for r in upper_drift_runs[:2])
+            )
             # Bracket-edge estimator: midpoint of top robust stable HR below drift floor and drift floor.
             top_stable = (clean_below[-1] + clean_below[-2]) / 2.0 if len(clean_below) >= 2 else clean_below[-1]
             raw_lt1 = (top_stable + drift_floor) / 2.0
@@ -1715,8 +1736,8 @@ def estimate_candidate_lt1(
         status = "UPPER_BOUND_ONLY"
         conf = "LOW"
 
-    # Cap Intervals.icu-supplied decoupling (no stream) at MEDIUM LT1 weight.
-    if not has_stream_evidence and conf == "HIGH":
+    # Cap Intervals.icu-supplied decoupling (no stream evidence on qualifying edge runs) at MEDIUM LT1 weight.
+    if not edge_stream_ok and conf == "HIGH":
         conf = "MEDIUM"
     if tier_used in ("HEAT_ACCLIMATED_180D", "SEASONAL_365D") and conf == "HIGH":
         conf = "MEDIUM"
@@ -2033,7 +2054,7 @@ def evaluate_hr_zones_full(
     # near-maximal 365d peaks below prior (never proposes lowering to submaximal easy-run HRs or below LT2 + 5).
     rejected_max = int(getattr(cfg, "rejected_max_hr_bpm", 0) or 0)
     max_up_delta = int(sustained_max_hr) - int(active_max_hr)
-    max_up_qualifies = max_up_delta >= 2 and int(sustained_max_hr) > rejected_max
+    max_up_qualifies = max_up_delta >= 2 and int(sustained_max_hr) > rejected_max and max_hr_source != "CONFIG_DEFAULT"
     lower_max_cand: Optional[int] = None
     max_down_floor = max(140, int(active_lt2) + 5, int(round(0.85 * float(active_max_hr))))
     robust_high_peaks = [p for p in robust_365_peaks if p >= max_down_floor]

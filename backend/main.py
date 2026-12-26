@@ -2250,11 +2250,11 @@ def apply_zone_proposal(req: Optional[ZoneProposalApplyRequest] = None):
         cfg.confirmed_lt1_bpm = lt1_val
         cfg.confirmed_lt2_bpm = lt2_val
         if max_val is not None:
-            cfg.confirmed_max_hr_bpm = max(cfg.max_hr_default, min(225, max_val))
+            cfg.confirmed_max_hr_bpm = max(120, min(225, max_val))
         elif int(cfg.confirmed_max_hr_bpm or 0) == 0:
             # First confirmation: freeze the Max HR the active zones already use
             frozen = int(cur_zones.get("max_hr_used") or cfg.max_hr_default)
-            cfg.confirmed_max_hr_bpm = max(cfg.max_hr_default, min(225, frozen))
+            cfg.confirmed_max_hr_bpm = max(120, min(225, frozen))
         cfg.confirmed_zones_updated_at = date.today().isoformat()
         if lt1_ov == 0:
             cfg.lt1_source = "CONFIRMED"
@@ -2397,6 +2397,12 @@ def schedule_calibration_test(req: CalibrationTestScheduleRequest):
         raise HTTPException(status_code=400, detail=f"Invalid calibration test_type '{t_type}'.")
     if req.scheduled_date < date.today():
         raise HTTPException(status_code=400, detail="Scheduled calibration test date cannot be in the past.")
+    for r in load_races():
+        if r.priority in ("A", "B") and 0 <= (r.race_date - req.scheduled_date).days <= 14:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot schedule calibration test within 14 days before {r.priority}-race '{r.name}' ({r.race_date.isoformat()}).",
+            )
     norm = normalize_scheduled_calibration_test({
         "test_type": t_type,
         "scheduled_date": req.scheduled_date.isoformat(),

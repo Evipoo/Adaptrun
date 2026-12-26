@@ -488,3 +488,42 @@ def test_gap_constant_is_shared():
     from backend import config, hr_zones
     assert M.MIN_LT1_LT2_GAP_BPM is config.MIN_LT1_LT2_GAP_BPM
     assert hr_zones.MIN_LT1_LT2_GAP_BPM == 7
+
+
+def test_f4_downward_max_hr_proposal_persists_without_config_default_reproposal(api_env):
+    """T3-14: Confirming a lower Max HR persists below max_hr_default and does not immediately re-propose CONFIG_DEFAULT."""
+    with M.CFG_LOCK:
+        M.cfg.max_hr_default = 198
+        M.cfg.confirmed_max_hr_bpm = 0
+        M.cfg.confirmed_lt1_bpm = 0
+        M.cfg.confirmed_lt2_bpm = 0
+    M._invalidate_state_cache()
+    M.apply_zone_proposal(M.ZoneProposalApplyRequest(lt1_bpm=150, lt2_bpm=175, max_hr_bpm=184))
+    assert M.cfg.confirmed_max_hr_bpm == 184
+    zones = _zones()
+    assert zones["max_hr_used"] == 184
+    prop = zones["pending_proposal"]
+    if prop.get("has_proposal"):
+        assert prop.get("proposed_max_hr_bpm", 184) != 198
+
+
+def test_f4_schedule_calibration_test_blocks_14d_before_ab_race(api_env):
+    """P2: POST /api/zones/calibration-test/schedule rejects dates within 14d before an A/B race."""
+    from backend.database import save_races
+    from backend.models import RaceGoal
+    race_d = date.today() + timedelta(days=10)
+    save_races([RaceGoal(race_id="ab_block", name="Target HM", race_date=race_d, distance_km=21.1, priority="A")])
+    with pytest.raises(HTTPException) as exc:
+        M.schedule_calibration_test(
+            M.CalibrationTestScheduleRequest(test_type="LTHR_30M", scheduled_date=date.today() + timedelta(days=2))
+        )
+    assert exc.value.status_code == 400
+    # C race within 14d is allowed
+    save_races([
+        RaceGoal(race_id="ab_block", name="Target HM", race_date=race_d, distance_km=21.1, priority="A"),
+        RaceGoal(race_id="c_ok", name="Fun Run", race_date=date.today() + timedelta(days=12), distance_km=5.0, priority="C"),
+    ])
+    res = M.schedule_calibration_test(
+        M.CalibrationTestScheduleRequest(test_type="LTHR_30M", scheduled_date=date.today() + timedelta(days=20))
+    )
+    assert res["status"] == "SCHEDULED"

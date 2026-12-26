@@ -1078,3 +1078,96 @@ def test_s6_lt1_bracket_edge_lt2_maximality_regression_pahr_and_edge_peaks():
     ]
     fit_bad_ib = fit_critical_speed_model([], reference_date=today, pace_curve_points=bad_inband)
     assert fit_bad_ib["cs_model"] != "HYPERBOLIC_2P"
+
+
+def test_f4_ols_pahr_half_split_scale_matches_constant_pace():
+    """Split 5B: identical linear HR drift must agree within +-0.2% between OLS_REGRESSION and CONSTANT_PACE_DIFF."""
+    import math as _m
+    t_s = list(range(0, 3600, 5))
+    n = len(t_s)
+    wu_idx = 600 // 5
+    steady_n = n - wu_idx
+    total_drift_bpm = 16.0  # +8.0 bpm half-split diff over ~150 bpm -> ~5.33%
+
+    vel_const = [3.0] * n
+    hr_const = [
+        142.0 if i < wu_idx else (142.0 + total_drift_bpm * ((i - wu_idx) / max(1, steady_n - 1)))
+        for i in range(n)
+    ]
+    res_const = compute_stream_pa_hr_decoupling(
+        {"time": t_s, "heartrate": hr_const, "velocity_smooth": vel_const, "grade_smooth": [0.0] * n}
+    )
+    assert res_const is not None and res_const["method"] == "CONSTANT_PACE_DIFF"
+
+    vel_var = [3.0 if i < wu_idx else (3.0 + 0.12 * _m.sin(2.0 * _m.pi * (i - wu_idx) / 40.0)) for i in range(n)]
+    hr_var = [
+        142.0 if i < wu_idx else (142.0 + 15.0 * (vel_var[i] - 3.0) + total_drift_bpm * ((i - wu_idx) / max(1, steady_n - 1)))
+        for i in range(n)
+    ]
+    res_ols = compute_stream_pa_hr_decoupling(
+        {"time": t_s, "heartrate": hr_var, "velocity_smooth": vel_var, "grade_smooth": [0.0] * n}
+    )
+    assert res_ols is not None and res_ols["method"] == "OLS_REGRESSION"
+    assert abs(res_ols["pa_hr_pct"] - res_const["pa_hr_pct"]) <= 0.2
+
+
+def test_f4_lt2_maximality_rejects_intervals_and_easy_10k_at_submax_hr():
+    """M-03: 2 interval runs at 82% HRmax and 'Easy 10k' at 81% HRmax must not propose downward LT2."""
+    today = date(2026, 7, 1)
+    cfg = EngineConfig(
+        max_hr_default=200,
+        resting_hr_default=48,
+        confirmed_lt1_bpm=155,
+        confirmed_lt2_bpm=180,
+        lt1_source="CONFIRMED",
+        lthr_source="CONFIRMED",
+    )
+    well = [WellnessDay(day=today, rhr=48.0, hrv_rmssd=65.0, sleep_hours=7.5)]
+    int1 = _san_run("int1", today - timedelta(days=5), duration_min=25.0, is_interval=True, name="Threshold Intervals")
+    int2 = _san_run("int2", today - timedelta(days=12), duration_min=25.0, is_interval=True, name="VO2max Repeats")
+    easy10 = _san_run("easy10", today - timedelta(days=18), duration_min=55.0, is_interval=False, name="Easy 10k")
+    streams = {
+        "int1": {"time": list(range(0, 1500, 10)), "heartrate": [164.0] * 150},   # 82% HRmax
+        "int2": {"time": list(range(0, 1500, 10)), "heartrate": [164.0] * 150},   # 82% HRmax
+        "easy10": {"time": list(range(0, 3300, 10)), "heartrate": [162.0] * 330}, # 81% HRmax
+    }
+    res = evaluate_hr_zones_full([int1, int2, easy10], well, cfg, activity_streams=streams, reference_date=today)
+    assert res["pending_proposal"]["has_proposal"] is False
+
+
+def test_f4_lt1_stream_only_cool_drift_and_edge_stream_confidence_cap():
+    """M-02: Intervals-only drift runs cannot passively lower LT1, and 1 unrelated streamed run cannot lift MEDIUM cap."""
+    today = date(2026, 7, 1)
+    cfg = EngineConfig(
+        max_hr_default=195,
+        resting_hr_default=48,
+        confirmed_lt1_bpm=158,
+        confirmed_lt2_bpm=182,
+        lt1_source="CONFIRMED",
+        lthr_source="CONFIRMED",
+    )
+    runs_no_stream = (
+        [_san_run(f"s{i}", today - timedelta(days=i * 4 + 1), avg_hr=146.0 + i, pa_hr=2.0) for i in range(4)]
+        + [_san_run(f"d{i}", today - timedelta(days=i * 5 + 3), avg_hr=152.0 + i, pa_hr=6.5) for i in range(2)]
+    )
+    well = [WellnessDay(day=today, rhr=48.0, hrv_rmssd=65.0, sleep_hours=7.5)]
+    cand = estimate_candidate_lt1(runs_no_stream, {}, lt2_bpm=182, cfg=cfg, ref_date=today, heat_acclimation_pct=0.0)
+    assert cand["cool_drift_hrs"] == []
+    full = evaluate_hr_zones_full(runs_no_stream, well, cfg, activity_streams={}, reference_date=today, heat_acclimation_pct=0.0)
+    assert full["pending_proposal"]["has_proposal"] is False
+
+    # Add ONE unrelated streamed run far below the bracket edge (135 bpm, flat pace) — must NOT lift MEDIUM cap
+    unrelated = _san_run("u_stream", today - timedelta(days=2), duration_min=55.0, avg_hr=135.0, pa_hr=1.5)
+    t_s = list(range(0, 3300, 10))
+    streams = {
+        "u_stream": {
+            "time": t_s,
+            "heartrate": [135.0] * len(t_s),
+            "velocity_smooth": [3.0] * len(t_s),
+            "grade_smooth": [0.0] * len(t_s),
+        }
+    }
+    cand_one_stream = estimate_candidate_lt1(
+        runs_no_stream + [unrelated], streams, lt2_bpm=182, cfg=cfg, ref_date=today, heat_acclimation_pct=0.0
+    )
+    assert cand_one_stream["confidence"] == "MEDIUM"
