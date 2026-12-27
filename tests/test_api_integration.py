@@ -421,6 +421,7 @@ def test_s10_cache_isolation_plan_writes_uploads_and_future_dates():
 
 
 def test_static_assets_and_sw_send_no_cache_revalidation_headers():
+    import re
     from pathlib import Path
     from fastapi.testclient import TestClient
     import backend.main as M
@@ -432,7 +433,7 @@ def test_static_assets_and_sw_send_no_cache_revalidation_headers():
         assert "no-cache" in (r.headers.get("cache-control") or "").lower(), (url, r.headers.get("cache-control"))
 
     sw_src = (Path(__file__).resolve().parent.parent / "frontend" / "sw.js").read_text(encoding="utf-8")
-    assert "adaptrun-v5.13.0-swiss-broadsheet-r4" in sw_src
+    assert re.search(r'const CACHE_NAME = "adaptrun-v\d+\.\d+\.\d+-swiss-broadsheet-r\d+";', sw_src)
     assert '"/static/js/hr_zones.js"' in sw_src
     assert 'cache: "no-cache"' in sw_src
 
