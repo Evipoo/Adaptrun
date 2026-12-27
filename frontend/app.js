@@ -643,7 +643,14 @@ document.addEventListener("click", (ev) => {
 
   if (ev.target.closest('[data-action="toggle-race-form"]')) {
     const fw = document.getElementById("planRaceFormWrap");
-    if (fw) fw.style.display = fw.style.display === "none" ? "block" : "none";
+    if (fw) {
+      if (state.editingRaceId) {
+        cancelEditRace();
+        fw.style.display = "block";
+      } else {
+        fw.style.display = fw.style.display === "none" ? "block" : "none";
+      }
+    }
     return;
   }
 

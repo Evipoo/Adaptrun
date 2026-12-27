@@ -354,3 +354,58 @@ if pytest is not None:
             assert page.locator("#sysHeatThresh").get_attribute("max") == "35"
 
             browser.close()
+
+    @pytest.mark.browser
+    def test_browser_plan_race_goals_edit(_ui_server):
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            page_errors = []
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.goto(_ui_server, wait_until="networkidle")
+            page.wait_for_selector("#todaySpecMatrix .sw-col")
+
+            page.locator('.tab-btn[data-tab="plan"]').click()
+            page.locator('[data-plan-tab="goals"]').click()
+            page.wait_for_selector("#racesTable [data-edit-race]")
+
+            form_wrap = page.locator("#planRaceFormWrap")
+            assert not form_wrap.is_visible()
+
+            edit_btn = page.locator("#racesTable [data-edit-race]").first
+            original_name = page.locator("#racesTable tr").nth(1).locator("td").nth(1).inner_text()
+            edit_btn.click()
+
+            assert form_wrap.is_visible()
+            assert page.locator("#raceName").input_value() == original_name
+            assert page.locator("#raceSubmitBtn").text_content().strip() == "Save Race Changes"
+            assert page.locator("#raceCancelBtn").is_visible()
+
+            # Cancel Edit hides the form and clears edit state
+            page.locator("#raceCancelBtn").click()
+            assert not form_wrap.is_visible()
+            assert page.locator("#raceSubmitBtn").text_content().strip() == "Add Race"
+
+            # Clicking + Add Race while editing exits edit mode and keeps form open
+            edit_btn.click()
+            assert form_wrap.is_visible()
+            page.locator('[data-action="toggle-race-form"]').click()
+            assert form_wrap.is_visible()
+            assert page.locator("#raceSubmitBtn").text_content().strip() == "Add Race"
+            assert not page.locator("#raceCancelBtn").is_visible()
+
+            # Saving an edit persists the updated race name
+            edit_btn.click()
+            updated_name = f"{original_name} Edited"
+            page.locator("#raceName").fill(updated_name)
+            page.locator("#raceSubmitBtn").click()
+            page.wait_for_function(
+                "name => document.getElementById('racesTable').innerText.includes(name)",
+                arg=updated_name,
+            )
+            assert page.locator("#raceSubmitBtn").text_content().strip() == "Add Race"
+            assert not page_errors, f"Uncaught page errors: {page_errors}"
+
+            browser.close()

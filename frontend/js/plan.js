@@ -575,10 +575,16 @@ export function printRacePaceBand() {
 }
 
 export function editRace(id) {
-  const r = state.lastRaces.find(item => item.race_id === id);
+  const r = state.lastRaces.find(item => String(item.race_id) === String(id));
   if (!r) return;
-  state.editingRaceId = id;
-  document.getElementById("raceName").value = r.name || "";
+  state.editingRaceId = r.race_id;
+  const formWrap = document.getElementById("planRaceFormWrap");
+  if (formWrap) {
+    formWrap.style.display = "block";
+    formWrap.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+  const nameEl = document.getElementById("raceName");
+  if (nameEl) nameEl.value = r.name || "";
   document.getElementById("raceDate").value = r.race_date || "";
   document.getElementById("raceDist").value = r.distance_km ?? 42.2;
   const elevEl = document.getElementById("raceElev"); if (elevEl) elevEl.value = r.elevation_gain_m ?? 0;
@@ -592,9 +598,10 @@ export function editRace(id) {
   const canBtn = document.getElementById("raceCancelBtn"); if (canBtn) canBtn.style.display = "inline-flex";
   const statusEl = document.getElementById("raceStatus");
   if (statusEl) statusEl.innerText = `Editing race: ${r.name} (${r.race_date}).`;
+  if (nameEl) nameEl.focus();
 }
 
-export function cancelEditRace() {
+export function cancelEditRace(closeForm = false) {
   state.editingRaceId = null;
   document.getElementById("raceName").value = "";
   const lossEl = document.getElementById("raceElevLoss"); if (lossEl) lossEl.value = "";
@@ -605,6 +612,10 @@ export function cancelEditRace() {
   const canBtn = document.getElementById("raceCancelBtn"); if (canBtn) canBtn.style.display = "none";
   const statusEl = document.getElementById("raceStatus");
   if (statusEl) statusEl.innerText = "Add A, B, or C races to automatically generate macrocycles and tapers.";
+  if (closeForm) {
+    const formWrap = document.getElementById("planRaceFormWrap");
+    if (formWrap) formWrap.style.display = "none";
+  }
 }
 
 export async function addRace() {
