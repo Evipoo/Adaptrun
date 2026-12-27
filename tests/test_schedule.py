@@ -6,6 +6,7 @@ from datetime import timedelta
 import pytest
 
 from backend.config import EngineConfig, normalize_scheduled_calibration_test
+from backend.hr_zones import evaluate_calibration_test_prompt
 from backend.models import PrescriptionRecord
 from backend.physiology import evaluate_workout_compliance
 from backend.planner import build_prescription_record
@@ -326,3 +327,138 @@ def test_schedule_syncs_day0_and_season_week0_after_cancel_or_downgrade():
     acts_r = history(race_day, 50.0) + [run(race_day, 42.2, hard=True)]
     b_hand = bundle(MONDAY, acts_r, [m_race], EngineConfig(risk_tolerance="VERY_HIGH"), planned_type="EASY_AEROBIC")
     assert b_hand["adaptation"]["distance_km"] < 20.0
+
+
+def _five_day_history(today, weekly_km=55.0):
+    return [a for a in history(today, weekly_km) if a.activity_date.weekday() != 6]
+
+
+def test_calibration_prompt_never_suggests_rest_day_and_accepting_schedules_test():
+    # A 5-day runner whose AUTO weekday (Sun) is planned as REST by daily_plan.
+    cfg = EngineConfig(
+        auto_schedule_assessments=False,
+        day_constraints={
+            "0": {"role": "AUTO", "max_duration_min": 100},
+            "1": {"role": "AUTO", "max_duration_min": 100},
+            "2": {"role": "AUTO", "max_duration_min": 100},
+            "3": {"role": "AUTO", "max_duration_min": 60},
+            "4": {"role": "UNAVAILABLE", "max_duration_min": 0},
+            "5": {"role": "PIN_LONG_RUN", "max_duration_min": 240},
+            "6": {"role": "AUTO", "max_duration_min": 200},
+        },
+    )
+    races = [race(42.2, 16)]
+    base = bundle(MONDAY, _five_day_history(MONDAY), races, cfg)
+    rest_idx = next(
+        i for i, d in enumerate(base["daily_plan"]["days"][:7])
+        if d["kind"] == "REST" and cfg.day_constraints[str((MONDAY + timedelta(days=i)).weekday())]["role"] == "AUTO"
+    )
+    rest_d = MONDAY + timedelta(days=rest_idx)
+    acts_on_rest = _five_day_history(rest_d)
+    b_rest = bundle(rest_d, acts_on_rest, races, cfg)
+    assert b_rest["daily_plan"]["days"][0]["kind"] == "REST"
+
+    stale_zones = {**ZONES, "lt2_is_stale": True, "lt2_anchor_age_days": 110, "lt1_is_lower_bound": False}
+    prompt = evaluate_calibration_test_prompt(
+        stale_zones, b_rest["metrics"][-1], b_rest["adaptation"], b_rest["periodization"],
+        races, cfg, acts_on_rest, today=rest_d, calibration_slots=b_rest["calibration_slots"],
+    )
+    assert prompt["available"] is True and prompt["status"] == "PROMPT"
+    # Must NOT suggest today's planned REST day (even though its weekday constraint is AUTO with 200m cap).
+    assert prompt["suggested_date"] != rest_d.isoformat()
+
+    # Accepting the exact suggested date must actually schedule CALIBRATION_LTHR_30M (never REST).
+    cfg_booked = replace(
+        cfg,
+        scheduled_calibration_test=normalize_scheduled_calibration_test(
+            {"test_type": "LTHR_30M", "scheduled_date": prompt["suggested_date"]}
+        ),
+    )
+    b_booked = bundle(rest_d, acts_on_rest, races, cfg_booked)
+    booked_day = next(s for s in b_booked["schedule"] if s["date"] == prompt["suggested_date"])
+    assert booked_day["workout_type"] == "CALIBRATION_LTHR_30M"
+    prompt_booked = evaluate_calibration_test_prompt(
+        stale_zones, b_booked["metrics"][-1], b_booked["adaptation"], b_booked["periodization"],
+        races, cfg_booked, acts_on_rest, today=rest_d, calibration_slots=b_booked["calibration_slots"],
+    )
+    assert prompt_booked["status"] == "SCHEDULED" and prompt_booked["deferred"] is False
+
+
+def test_calibration_prompt_flags_deferred_booking_on_rest_day_with_reschedule():
+    cfg = EngineConfig(
+        auto_schedule_assessments=False,
+        day_constraints={
+            "0": {"role": "AUTO", "max_duration_min": 100},
+            "1": {"role": "AUTO", "max_duration_min": 100},
+            "2": {"role": "AUTO", "max_duration_min": 100},
+            "3": {"role": "AUTO", "max_duration_min": 60},
+            "4": {"role": "UNAVAILABLE", "max_duration_min": 0},
+            "5": {"role": "PIN_LONG_RUN", "max_duration_min": 240},
+            "6": {"role": "AUTO", "max_duration_min": 200},
+        },
+    )
+    races = [race(42.2, 16)]
+    base = bundle(MONDAY, _five_day_history(MONDAY), races, cfg)
+    rest_idx = next(
+        i for i, d in enumerate(base["daily_plan"]["days"][:7])
+        if d["kind"] == "REST" and cfg.day_constraints[str((MONDAY + timedelta(days=i)).weekday())]["role"] == "AUTO"
+    )
+    rest_d = MONDAY + timedelta(days=rest_idx)
+    acts = _five_day_history(rest_d)
+    cfg_bad = replace(
+        cfg,
+        scheduled_calibration_test=normalize_scheduled_calibration_test(
+            {"test_type": "LTHR_30M", "scheduled_date": rest_d.isoformat()}
+        ),
+    )
+    b_bad = bundle(rest_d, acts, races, cfg_bad)
+    assert b_bad["adaptation"]["adapted_type"] == "REST"
+    stale_zones = {**ZONES, "lt2_is_stale": True, "lt2_anchor_age_days": 110, "lt1_is_lower_bound": False}
+    prompt = evaluate_calibration_test_prompt(
+        stale_zones, b_bad["metrics"][-1], b_bad["adaptation"], b_bad["periodization"],
+        races, cfg_bad, acts, today=rest_d, calibration_slots=b_bad["calibration_slots"],
+    )
+    assert prompt["status"] == "SCHEDULED"
+    assert prompt["deferred"] is True
+    assert "rest" in prompt["deferred_reason"].lower()
+    assert prompt["reschedule_date"] is not None and prompt["reschedule_date"] != rest_d.isoformat()
+
+    # Moving to the suggested reschedule_date actually schedules CALIBRATION_LTHR_30M.
+    cfg_moved = replace(
+        cfg,
+        scheduled_calibration_test=normalize_scheduled_calibration_test(
+            {"test_type": "LTHR_30M", "scheduled_date": prompt["reschedule_date"]}
+        ),
+    )
+    b_moved = bundle(rest_d, acts, races, cfg_moved)
+    moved_day = next(s for s in b_moved["schedule"] if s["date"] == prompt["reschedule_date"])
+    assert moved_day["workout_type"] == "CALIBRATION_LTHR_30M"
+
+
+def test_calibration_prompt_returns_no_slot_when_caps_or_heat_block_all_days():
+    races = [race(42.2, 16)]
+    acts = history(MONDAY, 55.0)
+    stale_zones = {**ZONES, "lt2_is_stale": True, "lt2_anchor_age_days": 110, "lt1_is_lower_bound": False}
+
+    # Duration cap of 45m across the week is below LTHR_30M's 55m full protocol minimum -> NO_SLOT.
+    cfg_short = EngineConfig(
+        auto_schedule_assessments=False,
+        day_constraints={str(i): {"role": "AUTO", "max_duration_min": 45} for i in range(7)},
+    )
+    b_short = bundle(MONDAY, acts, races, cfg_short)
+    p_short = evaluate_calibration_test_prompt(
+        stale_zones, b_short["metrics"][-1], b_short["adaptation"], b_short["periodization"],
+        races, cfg_short, acts, today=MONDAY, calibration_slots=b_short["calibration_slots"],
+    )
+    assert p_short == {"available": False, "status": "NO_SLOT"}
+
+    # Hot forecast across all 7 days defers calibration tests -> NO_SLOT.
+    hot_days = [{"date": (MONDAY + timedelta(days=i)).isoformat(), **WARM} for i in range(8)]
+    w_hot = {**WARM, "forecast_7d": hot_days, "forecast_5d": hot_days[:5]}
+    cfg_ok = EngineConfig(auto_schedule_assessments=False)
+    b_hot = bundle(MONDAY, acts, races, cfg_ok, weather_info=w_hot)
+    p_hot = evaluate_calibration_test_prompt(
+        stale_zones, b_hot["metrics"][-1], b_hot["adaptation"], b_hot["periodization"],
+        races, cfg_ok, acts, today=MONDAY, calibration_slots=b_hot["calibration_slots"],
+    )
+    assert p_hot == {"available": False, "status": "NO_SLOT"}

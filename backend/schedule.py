@@ -21,7 +21,7 @@ from .planner import normalize_phase, validate_planned_type
 from .progression import compute_assessment_readiness, compute_bottleneck_profile, compute_progression_memory
 from .season import add_volumes, build_season
 from .selector import compute_athlete_state_vector
-from .sessions import SessionContext, plan_schedule, today_adaptation
+from .sessions import SessionContext, evaluate_calibration_slots, plan_schedule, today_adaptation
 from .weather import compute_heat_adjustment, evaluate_condition_advisory
 
 MAX_CALENDAR_WEEKS = 12
@@ -451,11 +451,13 @@ def assemble_adaptation_bundle(
         adaptation["selection_rationale"]["bottleneck_profile"] = limiter
         if adherence.get("coaching_cue"):
             adaptation["triggers"].append(adherence["coaching_cue"])
+    schedule = plan_schedule(ctx, plan, adaptation)
+    calibration_slots = evaluate_calibration_slots(ctx, plan, schedule, metrics[-7:])
     return {
         "today": today, "cfg": cfg_snap, "sanitized": sanitized, "metrics": metrics, "zones": zones, "races": races,
         "prescriptions": prescriptions or [], "weather_info": weather_info,
         "periodization": season, "daily_plan": plan, "adaptation": adaptation,
-        "schedule": plan_schedule(ctx, plan, adaptation),
+        "schedule": schedule, "calibration_slots": calibration_slots,
         "target_dist": race_km, "active_phase": phase, "state_vec": state,
         "heat_acclimation": heat, "active_quality_tss_modifier": debrief,
         "progression_memory": progression, "bottleneck_profile": limiter, "assessment_readiness": tests,

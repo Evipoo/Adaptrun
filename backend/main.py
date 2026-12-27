@@ -679,6 +679,7 @@ def get_dashboard(
         cfg=cfg_snap,
         activities=sanitized,
         today=today,
+        calibration_slots=b.get("calibration_slots"),
     )
 
     return {
