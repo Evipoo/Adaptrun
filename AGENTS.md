@@ -5,6 +5,7 @@ FastAPI + SQLite + vanilla ES-module running coach (`Evipoo/Adaptrun`) synced wi
 ## Run & test
 
 - Local server: `uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 1`
+- Live Docker container: `docker compose up --build -d` (rebuilds `adaptrun-engine` on `127.0.0.1:8000`; `backend/` and `frontend/` are baked into the image, so rebuild after verified code changes so the live app updates immediately)
 - Scoped test run first: `pytest tests/test_<area>.py -q --tb=short`
 - Full suite (before finishing): `pytest -q --tb=short`
 
@@ -13,9 +14,9 @@ FastAPI + SQLite + vanilla ES-module running coach (`Evipoo/Adaptrun`) synced wi
 - `backend/` — Python engine & API:
   - `main.py` (~2.4k lines): FastAPI app, API routes, lifespan, manual sync, security/CSRF/TrustedHost guards
   - `engine_service.py` (~290 lines): shared 4-entry single-flight LRU engine-state service used by both `main.py` and `scheduler.py`
-  - Daily plan, the only engine (ADR-0012): `schedule.py` (~590 lines, `assemble_adaptation_bundle()`, the single result every route reads; calendar), `daily_plan.py` (~1.3k lines, plans 14 days), `allowance.py` (~260 lines, balance, proportional fatigue brake, smooth break decay/comeback), `race_need.py` (~110 lines), `plan_risk.py` (~200 lines), `season.py` (~200 lines, phases, unified static `TAPER_SHARES`, distance-scaled post-race weeks), `sessions.py` (~460 lines, plan days to workouts), `plan_history.py` (~110 lines, stored `daily_plans`, missed runs), `plan_checks.py` (~155 lines, shared `plan_problems()` oracle)
+  - Daily plan, the only engine (ADR-0012): `schedule.py` (~615 lines, `assemble_adaptation_bundle()`, the single result every route reads; calendar), `daily_plan.py` (~1.4k lines, plans 14 days), `allowance.py` (~400 lines, balance, proportional fatigue brake, smooth break decay/comeback), `race_need.py` (~110 lines), `plan_risk.py` (~200 lines), `season.py` (~240 lines, phases, unified static `TAPER_SHARES`, distance-scaled post-race weeks), `sessions.py` (~460 lines, plan days to workouts), `plan_history.py` (~110 lines, stored `daily_plans`, missed runs), `plan_checks.py` (~155 lines, shared `plan_problems()` oracle)
   - `periodization.py` (~1.1k lines): race and course helpers, volume estimates, pacing plan, race-day projection, `compute_emig_endurance_factor()`
-  - `physiology.py` (~2.8k lines): ACWR/weekly vert-loss caps, fatigue, inverse-time CS OLS, wellness & readiness metrics, heat acclimation
+  - `physiology.py` (~3.1k lines): ACWR/weekly vert-loss caps, fatigue, inverse-time CS OLS, wellness & readiness metrics, vitals distributions, heat acclimation
   - `injury_risk.py` (~510 lines): uncalibrated Overload Risk Index (`is_calibrated: false`), `chronic_capacity_ratio`, Frandsen spike knots (ADR-0004)
   - `progression.py` (~485 lines): 28d block progression memory, $D'$-profile rule-table sizing, bottleneck profile, assessment readiness (ADR-0006)
   - `hr_zones.py` (~2.3k lines): empirical LT1/LT2 HR zones (bracket-edge LT1, maximality LT2 gate), stream scrubbing, regression Pa:Hr decoupling
@@ -34,7 +35,7 @@ FastAPI + SQLite + vanilla ES-module running coach (`Evipoo/Adaptrun`) synced wi
   - `js/`: tab modules (`today.js`, `calendar.js`, `charts.js`, `hr_zones.js`, `plan.js`, `mobility.js`, `system.js`, `lab.js`, `risk_settings.js`, `daily_plan.js`, `stretch_figure.js`, `stretch_diagrams.js`, `glossary.js`), `state.js`, `api.js`
   - `vendor/`: third-party bundles (exclude from searches and reads)
 - `tests/` — pytest modules named by feature/version (e.g., `test_v5120_empirical_hr_zones.py`, `test_periodization_calendar.py`, `test_physiology_sanitizer.py`, `test_planner_selector.py`, `test_sync_database_scheduler.py`, `test_api_integration.py`)
-- `docs/` — design specs (`lthr-hr-zones-design.md`, `audit/physiology-evidence.md`), `adr/`, `agents/`; root `GLOSSARY.md` and `FEATURES.md` (46 KB). `docs/archive/` is finished history — don't read it as current behaviour.
+- `docs/` — live design specs (`daily-load-allowance-design.md`, `lthr-hr-zones-design.md`, `stretches-rework-design.md`, `ui-progressive-disclosure-spec.md`), `audit/physiology-evidence.md`, `adr/`, `agents/`; root `GLOSSARY.md` and `FEATURES.md`. `docs/archive/` is finished history — don't read it as current behaviour.
 
 ## Read before editing
 
