@@ -14,7 +14,7 @@ from typing import Iterable, Optional, Sequence, Tuple
 from .config import normalize_risk_tolerance
 from .recovery import RecoveryState, absorb_load, debt_limit, steady_state
 
-WEEKLY_GROWTH = {"VERY_LOW": 0.025, "LOW": 0.035, "NORMAL": 0.045, "HIGH": 0.055, "VERY_HIGH": 0.065}
+WEEKLY_GROWTH = {"VERY_LOW": 0.025, "LOW": 0.040, "NORMAL": 0.055, "HIGH": 0.070, "VERY_HIGH": 0.085}
 GROWTH_MIN_ABSORBED = 0.90        # refill only grows when the last 7 days averaged this share of it
 MAX_BALANCE_DAYS = 3.0
 MIN_BALANCE_DAYS = -1.0           # sustained overload is the fatigue brake's job; counting it here too would stop all running
@@ -247,8 +247,14 @@ def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need
     recent, race_extra = state.recent, state.race_extra
     if ordinary:
         # Plain 7-day means: a decaying average ripples through the week and would ratchet the refill upward.
-        recent = (recent + (load,))[-RECENT_DAYS:]
-        race_extra = (race_extra + (extra,))[-RECENT_DAYS:]
+        day_cap = min(facts.refill_cap, STRAIN_REFILL if facts.strained else 1.0)
+        if day_cap < 1.0:
+            recent_load = min(load / max(day_cap, 0.25), 6.0 * refill)
+            recent_extra = max(0.0, recent_load - (load - extra))
+        else:
+            recent_load, recent_extra = load, extra
+        recent = (recent + (recent_load,))[-RECENT_DAYS:]
+        race_extra = (race_extra + (recent_extra,))[-RECENT_DAYS:]
         weeks = [sum(recent[i:i + 7]) / 7.0 for i in range(RECENT_DAYS - 6)]
         # Proportional growth scaling replaces the binary `brake >= 1.0` cliff (Split 1 Option B).
         brake_factor = max(0.0, (state.brake - (1.0 - BRAKE_DEPTH)) / BRAKE_DEPTH)

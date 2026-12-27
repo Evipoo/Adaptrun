@@ -102,7 +102,7 @@ Chosen values (`backend/recovery.py`, recalibrated 2026-12-25 for Split 1 Option
 
 | Risk tolerance | VERY_LOW | LOW | NORMAL | HIGH | VERY_HIGH |
 |---|---|---|---|---|---|
-| Debt limit | 2.40 | 3.40 | 4.35 | 5.30 | 6.30 |
+| Debt limit | 2.40 | 3.85 | 5.25 | 6.65 | 8.10 |
 
 **How they were chosen.** The first values (`τ_debt = 21`, `NORMAL = 2.5`) recovered *more* than 3:1 did: a 30 km/week runner building for 89 km spent 30% of days recovering and peaked at 59 km/week instead of 92. The chosen values had to keep `NORMAL` below the old 25% of days, in roughly week-long blocks, and still let a faster ramp reach a higher peak.
 
