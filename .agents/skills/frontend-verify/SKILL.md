@@ -11,9 +11,10 @@ description: >-
 ## 1. Follow AdaptRun frontend conventions
 
 - **Vanilla ES modules, no build step**: keep imports browser-native and never edit `frontend/vendor/`.
+- **Service Worker cache bump**: bump the `CACHE_NAME` revision in `frontend/sw.js` (e.g., `-r5` → `-r6`) whenever editing `frontend/` files so browsers install the updated worker and purge stale cached assets.
 - **Progressive disclosure**: read `docs/ui-progressive-disclosure-spec.md` before adding/changing drawers, info tooltips, or glossary terms (`frontend/js/glossary.js`).
 - **Stretches / mobility UI**: read `docs/stretches-rework-design.md` before editing `frontend/js/mobility.js` or `stretch_*.js`.
-- Search `frontend/styles.css` (~2.7k lines) with `rg -n` before reading or adding selectors.
+- Search `frontend/styles.css` (~1.5k lines) with `grep -n` (or `rg -n` if installed) before reading or adding selectors.
 
 ## 2. Run browser tests
 

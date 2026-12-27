@@ -1,39 +1,32 @@
 ---
 name: physiology-change
 description: >-
-  Use when modifying AdaptRun physiology, training load, HR zones, heat/WBGT,
-  workout prescription, or periodization logic (physiology.py, hr_zones.py,
-  periodization.py, planner.py, selector.py, weather.py, backtester.py, sanitizer.py).
+  Use when modifying AdaptRun physiology, training load, daily plan, injury risk,
+  HR zones, heat/WBGT, workout prescription, or periodization logic.
 ---
 
 # Physiology & Model Change Workflow
 
 ## 1. Check domain invariants before editing
 
-Read only the relevant spec or ADR for the area being touched:
+Use the **"Read before editing"** table in `AGENTS.md` and read **only** the single ADR or spec matching the area you are touching (plus `GLOSSARY.md` for domain terms). Do not load unrelated ADRs.
 
-- **Heat / WBGT / acclimation**: `docs/adr/0003-true-hadley-wbgt-heat-model.md` (supersedes ADR-0001)
-- **HR zones / LT1 / LT2 / Pa:Hr**: `docs/lthr-hr-zones-design.md`
-- **CS, ACWR, load caps, sanitization**: `docs/audit/physiology-evidence.md`
-- **Rep-split debrief / TSS modifier**: `docs/adr/0002-rep-split-debrief-opt-in-tss-modifier.md`
-- **Terminology**: `GLOSSARY.md`
-
-Use `rg -n` to locate target symbols in large backend files before reading slices (<= 150 lines).
+Locate target symbols in large backend files with `grep -n` (or `rg -n` if installed) before reading slices (<= 150 lines).
 
 ## 2. Preserve parity across callers
 
-- Keep live prescription (`planner.py` / `selector.py` / `main.py`) and simulation (`backtester.py`) aligned when changing thresholds, zone rules, or load caps.
+- Keep live prescription (`daily_plan.py` / `sessions.py` / `planner.py` / `selector.py` / `main.py`) and simulation (`backtester.py` / `periodization.py`) aligned when changing thresholds, zone rules, or load caps.
 - Keep API response shapes consistent with `frontend/js/` consumers and `tests/test_zone_governance_api_parity.py`.
 
 ## 3. Update docs when an invariant changes
 
 - New or superseded physiological rule -> add/update an ADR in `docs/adr/`.
 - New domain term or changed formula meaning -> update `GLOSSARY.md`.
-- User-visible behavior change -> update the matching section of `FEATURES.md`.
+- User-visible behavior change -> update `FEATURES.md`.
 
 ## 4. Verify
 
-Run targeted tests first, then the full non-browser suite (~10s):
+Run targeted tests first, then the full non-browser suite (~75s):
 
 ```bash
 pytest tests/test_physiology_evidence_audit.py tests/test_zone_governance_api_parity.py -q --tb=short
