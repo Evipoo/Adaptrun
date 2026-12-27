@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Archived (remediated 2026-12-25 – 2026-12-26):** Findings from this audit were addressed in the `backend-audit-remediation` (`S1–S14`) and `backend-audit-followup` (`F1–F7`) passes. Do not read this report as current system state — consult `AGENTS.md`, `docs/adr/`, and the live design specs in `docs/` instead.
+
 # AdaptRun Dual-Model Backend Audit (`Claude Opus` vs. `Gemini Neon`)
 
 - **Date:** 2026-12-25

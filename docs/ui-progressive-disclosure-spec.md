@@ -1,5 +1,8 @@
 # Spec: UI Progressive Disclosure & Jargon Info Indicators — V1
 
+> [!NOTE]
+> **Status:** Shipped (updated 2026-12-27). The `<details class="section-drawer">` pattern and `frontend/js/glossary.js` singleton popover remain the canonical UI conventions across all 6 tabs. Several V1 cards listed below were later retired or evolved by ADR-0012 and `v5.13.0` (`#weeklyReviewCard`, `Low-Impact Substitute`, compliance throttle banner, and macrocycle tables were replaced by the Daily Plan, Likely Weeks, Risk Settings, Vitals Distributions, and per-race projection tabs).
+
 ## Objective
 
 Reduce default visual density across AdaptRun's daily/core tabs (`Today`, `Calendar`, `Plan`) by hiding secondary data behind collapsed-by-default dropdowns, and add accessible hover/tap info indicators (`ⓘ`) beside non-intuitive running physiology terms across all tabs.
@@ -49,16 +52,18 @@ frontend/
   styles.css              → .section-drawer, .info-tip-btn, and .info-popover styles (preserving palette tokens)
   app.js                  → KPI cards (#kpiGrid), global popover/tooltip init, Chart.js resize on drawer open
   js/
-    glossary.js           → [NEW] Single source of truth for jargon terms, infoTip(key) helper, and popover controller
-    today.js              → Today hero card, weekly review, execution strip (adds infoTip calls)
+    glossary.js           → Single source of truth for jargon terms, infoTip(key) helper, and popover controller
+    today.js              → Today hero card, execution strip, vitals distributions (adds infoTip calls)
     calendar.js           → Calendar view & weather strip drawer (adds infoTip calls)
-    plan.js               → Plan cards & tables (adds infoTip calls)
+    plan.js               → Race projection tabs, pacing & race manager drawers (adds infoTip calls)
+    daily_plan.js         → Daily plan, missed-run prompt & likely weeks (adds infoTip calls)
+    risk_settings.js      → Risk tolerance selector & plan preview
     hr_zones.js           → Empirical LT1/LT2 zones & CS/D' summary (adds infoTip calls)
     lab.js                → Aerobic efficiency, durability log, backtester, sandbox (adds infoTip calls)
     system.js             → Compliance audit & sanitizer logs (adds infoTip calls)
   sw.js                   → Service worker cache version bump if static assets are precached
 tests/
-  test_ui_progressive_disclosure.py → [NEW] Static + Playwright desktop/mobile tests for dropdowns and tooltips
+  test_ui_progressive_disclosure.py → Static + Playwright desktop/mobile tests for dropdowns and tooltips
 docs/
   ui-progressive-disclosure-spec.md → This specification
 ```
