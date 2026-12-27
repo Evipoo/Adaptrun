@@ -23,7 +23,8 @@ def _train(state, days, share=1.0, **kwargs):
 @pytest.mark.parametrize("tolerance", list(WEEKLY_GROWTH))
 def test_growth_never_doubles_in_eight_weeks(tolerance):
     state = _train(start(45.0, tolerance, FLOOR), 56)
-    assert 45.0 * 1.10 < state.refill < 45.0 * 1.75
+    assert 45.0 * 1.10 < state.refill < 45.0 * 2.00
+    assert state.brake == 1.0
 
 
 def test_growth_stops_at_the_need_and_when_training_is_not_absorbed():
@@ -314,3 +315,35 @@ def test_post_comeback_growth_stays_paused_if_comeback_under_run():
             cb_end_day = day
         if cb_end_day is not None and day <= cb_end_day + 2:
             assert state.refill <= pre_refill + 1e-6
+
+
+def test_sustained_strain_resumes_growth_without_hangover_when_compliant():
+    state = _train(start(30.0, "VERY_HIGH", 14.0, break_days=3), 28, need=60.0)
+    pre_refill = state.refill
+    strain_facts = DayFacts(refill_cap=0.78)
+    for _ in range(5):
+        load = todays_refill(state, strain_facts)
+        state = finish_day(state, load, strain_facts, need=60.0)
+        assert state.refill == pytest.approx(pre_refill)
+    # First ordinary day after strain clears resumes growth immediately (no 3–5 day hangover).
+    after = finish_day(state, todays_refill(state, DayFacts()), DayFacts(), need=60.0)
+    assert after.refill > pre_refill
+
+
+def test_sustained_strain_keeps_growth_paused_if_under_run_and_never_inflates_refill():
+    base = _train(start(30.0, "VERY_HIGH", 14.0, break_days=3), 28, need=60.0)
+    pre_refill = base.refill
+    strain_facts = DayFacts(refill_cap=0.78)
+
+    # Under-run during strain keeps growth paused on the first day back.
+    under = base
+    for _ in range(5):
+        under = finish_day(under, 0.5 * todays_refill(under, strain_facts), strain_facts, need=60.0)
+    under_after = finish_day(under, todays_refill(under, DayFacts()), DayFacts(), need=60.0)
+    assert under_after.refill <= pre_refill + 1e-6
+
+    # Running full unreduced load during strain never inflates refill via the 28-day recent - race_extra floor.
+    over = base
+    for _ in range(5):
+        over = finish_day(over, pre_refill, strain_facts, need=60.0)
+    assert over.refill <= pre_refill + 1e-6

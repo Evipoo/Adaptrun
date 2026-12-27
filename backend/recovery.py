@@ -23,10 +23,10 @@ _D_DEBT = math.exp(-1.0 / TAU_DEBT_DAYS)
 # not evidence of injury reduction.
 RECOVERY_DEBT_LIMITS: Dict[str, float] = {
     "VERY_LOW": 2.40,
-    "LOW": 3.40,
-    "NORMAL": 4.35,
-    "HIGH": 5.30,
-    "VERY_HIGH": 6.30,
+    "LOW": 3.85,
+    "NORMAL": 5.25,
+    "HIGH": 6.65,
+    "VERY_HIGH": 8.10,
 }
 SUGGESTED_MULT = 0.78
 
