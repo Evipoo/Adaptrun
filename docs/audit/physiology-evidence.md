@@ -216,7 +216,10 @@ Evaluated strictly causally on `race_date - 1` across `2024-02-17 → 2026-07-04
 
 ---
 
-## Proposed GitHub Issues Plan (Q8 & Q14 — Pending Sign-Off)
+## Proposed GitHub Issues Plan (Q8 & Q14 — Historical; Superseded by ADR-0003..0012 & Dec 2026 Remediations)
+
+> [!NOTE]
+> The issue table below is preserved as the original `2026-12-06` audit snapshot. Its safety, readiness, heat, Critical Speed, GPX, and race-predictor items (`S1–S11`, `M1–M8`) have since been addressed or superseded by [ADR-0003](../adr/0003-true-hadley-wbgt-heat-model.md) (solar outdoor WBGT), [ADR-0004](../adr/0004-probabilistic-injury-risk-model.md) (Overload Risk Index & weekly caps), [ADR-0008](../adr/0008-need-triggered-recovery-replaces-3-1-cycle.md), [ADR-0010](../adr/0010-shared-post-race-recovery-and-hard-session-hold.md), [ADR-0012](../adr/0012-daily-load-allowance-replaces-weekly-targets.md), and the 2026-12-25/26 remediation passes. Treat the rows below as historical provenance rather than an open backlog.
 
 Per **Q8** (one checklist issue per model **plus** a dedicated issue for each item touching daily prescription or a safety gate) and **Q14** (created only after sign-off of this report):
 
