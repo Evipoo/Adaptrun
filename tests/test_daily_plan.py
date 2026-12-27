@@ -238,3 +238,101 @@ def test_s3_hard_ramp_is_continuous_with_no_flat_spots():
     assert _week_cost(20.0) - _week_cost(19.9) <= 0.005
     assert _week_cost(40.0) - _week_cost(39.9) <= 0.005
     assert _week_cost(30.0) > _week_cost(25.0) > _week_cost(20.0) == 1.0
+
+
+def test_b_race_floors_a_race_build_plateau_and_reverts_after_b_race():
+    from backend.allowance import start
+    from backend.daily_plan import (
+        PEAK_PLATEAU_DIV,
+        LongRunSettings,
+        _Athlete,
+        _daily_managed_schedule,
+        _Inputs,
+        _Planner,
+        _week_cost,
+        growth_limit,
+    )
+    from backend.models import RaceGoal
+
+    a_race = RaceGoal(
+        race_id="a60", name="60K Ultra", race_date=MONDAY + timedelta(weeks=22, days=6),
+        distance_km=60.0, priority="A", ambition="FINISH",
+    )
+    b_race = RaceGoal(
+        race_id="b42", name="Feb Marathon", race_date=MONDAY + timedelta(weeks=7, days=6),
+        distance_km=42.2, priority="B", goal_time_min=285.0,
+    )
+    b_small = RaceGoal(
+        race_id="b5", name="Tune-up 5K", race_date=MONDAY + timedelta(weeks=5, days=6),
+        distance_km=5.0, priority="B", ambition="STRONG",
+    )
+    cfg = EngineConfig(risk_tolerance="VERY_HIGH")
+    load_per_km = 6.0
+
+    def make_planner(races, weekly_cap_km=120.0):
+        managed = _daily_managed_schedule(races, ())
+        inp = _Inputs(
+            today=MONDAY, cfg=cfg, races=races, managed=managed, managed_days=set(managed),
+            load_per_km=load_per_km, easy_pace=330.0, typical_runs=5, typical_other_km=7.0,
+            build_other_km=7.0, weekly_cap_km=weekly_cap_km, maintain=True,
+            long_day=LongRunSettings(cfg=cfg), signals=True,
+        )
+        return _Planner(inp, _Athlete(start(40.0 * load_per_km / 7.0, "VERY_HIGH", 20.0 * load_per_km / 7.0)), None, {})
+
+    a_plateau = 60.0 / PEAK_PLATEAU_DIV
+
+    # Before the B-race marathon: floored at B-race full peak_km (64.0 km), not A-race plateau (~47.6 km).
+    planner = make_planner([b_race, a_race])
+    _, _, target_before = planner.need_at(MONDAY)
+    assert target_before == pytest.approx(64.0)
+    lim_before, _ = growth_limit([b_race, a_race], MONDAY, cfg, load_per_km, 120.0)
+    assert lim_before == pytest.approx(64.0 * load_per_km * _week_cost(64.0) / 7.0)
+
+    # Tighter weekly_cap_km caps both need_at and growth_limit.
+    planner_cap = make_planner([b_race, a_race], weekly_cap_km=55.0)
+    assert planner_cap.need_at(MONDAY)[2] == pytest.approx(55.0)
+    lim_capped, _ = growth_limit([b_race, a_race], MONDAY, cfg, load_per_km, 55.0)
+    assert lim_capped == pytest.approx(55.0 * load_per_km * _week_cost(55.0) / 7.0)
+
+    # After the B-race marathon: reverts to A-race plateau (~47.6 km).
+    after_b = b_race.race_date + timedelta(days=1)
+    assert planner.need_at(after_b)[2] == pytest.approx(a_plateau)
+
+    # Smaller 5K B-race (35 km < ~47.6 km plateau) leaves the A-race plateau unchanged.
+    planner_small = make_planner([b_small, a_race])
+    assert planner_small.need_at(MONDAY)[2] == pytest.approx(a_plateau)
+
+
+def test_b_race_marathon_build_grows_past_a_race_plateau():
+    from backend.models import RaceGoal, WellnessDay
+    from backend.physiology import compute_daily_metrics
+    from backend.plan_checks import plan_problems
+
+    a_race = RaceGoal(
+        race_id="a60", name="60K Ultra", race_date=MONDAY + timedelta(weeks=22, days=6),
+        distance_km=60.0, priority="A", ambition="FINISH",
+    )
+    b_race = RaceGoal(
+        race_id="b42", name="Feb Marathon", race_date=MONDAY + timedelta(weeks=7, days=6),
+        distance_km=42.2, priority="B", goal_time_min=285.0,
+    )
+    races = [b_race, a_race]
+    cfg = EngineConfig(risk_tolerance="VERY_HIGH")
+    acts = history(MONDAY, weekly_km=48.0, days=84)
+    result = plan(MONDAY, acts, races, cfg)
+
+    # Projected high weekly km in the build weeks before B-race (weeks 0..6) climbs above 53 km
+    # instead of flattening at the ~47.6 km A-race plateau.
+    pre_b_highs = [w["high_km"] for w in result["forecast"][:7]]
+    assert max(pre_b_highs) > 53.0, pre_b_highs
+
+    first = min(a.activity_date for a in acts)
+    well = [
+        WellnessDay(
+            day=first + timedelta(days=i), state_tag="NORMAL",
+            hrv_rmssd=60 + (i % 5) - 2, rhr=50 + (i % 3), sleep_hours=7.8,
+        )
+        for i in range((MONDAY - first).days + 1)
+    ]
+    metrics = compute_daily_metrics(well, acts, cfg, zones_info=ZONES, extend_to_today=True, races=races, today_ref=MONDAY)
+    assert plan_problems(result, metrics, cfg, None, races=races) == []

@@ -32,8 +32,23 @@ REBUILD_DAYS = 28                 # historical reference marker; detraining is c
 DETRAINING_FREE_DAYS = 13
 DETRAINING_PER_DAY = 0.01
 DETRAINING_MIN_KEEP = 0.50        # continuous decay across days 14..63 bottoms out at 0.50x pre-break refill
-# (minimum days off, first refill, days until full refill)
+# (minimum days off, first refill, days until full refill) — retained for medical breaks.
 COMEBACK_STEPS = ((14, 0.45, 35), (7, 0.60, 21), (3, 0.85, 7))
+# Smooth non-medical comeback knots: (days_off, first_share, length_days, easy_only_days).
+COMEBACK_KNOTS = (
+    (3,  0.90, 4,  3),
+    (7,  0.75, 10, 5),
+    (10, 0.61, 18, 7),
+    (14, 0.55, 22, 7),
+    (28, 0.45, 35, 7),
+)
+COMEBACK_TOLERANCE_SCALE = {
+    "VERY_LOW": 1.25,
+    "LOW": 1.10,
+    "NORMAL": 1.00,
+    "HIGH": 0.80,
+    "VERY_HIGH": 0.65,
+}
 EASY_RUNS_AFTER_BREAK = 3
 EASY_DAYS_AFTER_BREAK = 7
 
@@ -45,6 +60,7 @@ class Comeback:
     day: int = 0                  # completed days since returning
     runs: int = 0                 # completed runs since returning
     easy_only_days: int = EASY_DAYS_AFTER_BREAK
+    easy_only_runs: int = EASY_RUNS_AFTER_BREAK
 
     @property
     def share(self) -> float:
@@ -52,7 +68,7 @@ class Comeback:
 
     @property
     def easy_only(self) -> bool:
-        return self.easy_only_days > 0 and (self.day < self.easy_only_days or self.runs < EASY_RUNS_AFTER_BREAK)
+        return self.easy_only_days > 0 and (self.day < self.easy_only_days or self.runs < self.easy_only_runs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +101,8 @@ class Allowance:
     race_extra: Tuple[float, ...] = ()  # the part of `recent` that is C-race load beyond one normal day
     missed_signal_days: int = 0   # consecutive days without both sleep and HRV recorded
     cold_floor: Optional[float] = None  # established-athlete minimum keep floor (e.g. 20 km/wk equiv)
+    medical_break: bool = False   # whether any zero-run day in the current streak off was medical
+    lead_in_off: int = 0          # zero-run days appended to `recent` before `resting` kicked in
 
     @property
     def on_break(self) -> bool:
@@ -100,12 +118,37 @@ class Allowance:
         return 1.0 - BRAKE_DEPTH * min(1.0, max(0.0, over))
 
 
-def comeback_after(days_off: int, current: Optional[Comeback] = None) -> Comeback:
-    first, length = next(((f, n) for least, f, n in COMEBACK_STEPS if days_off >= least), COMEBACK_STEPS[-1][1:])
+def comeback_after(days_off: int, current: Optional[Comeback] = None,
+                   tolerance: str = "NORMAL", medical: bool = False) -> Comeback:
+    if medical:
+        first, length = next(((f, n) for least, f, n in COMEBACK_STEPS if days_off >= least), COMEBACK_STEPS[-1][1:])
+        easy_days, easy_runs = EASY_DAYS_AFTER_BREAK, EASY_RUNS_AFTER_BREAK
+    else:
+        ks = COMEBACK_KNOTS
+        if days_off <= ks[0][0]:
+            f, length_f, easy_f = ks[0][1], float(ks[0][2]), float(ks[0][3])
+        elif days_off >= ks[-1][0]:
+            f, length_f, easy_f = ks[-1][1], float(ks[-1][2]), float(ks[-1][3])
+        else:
+            f, length_f, easy_f = ks[-1][1], float(ks[-1][2]), float(ks[-1][3])
+            for (d0, f0, l0, e0), (d1, f1, l1, e1) in zip(ks, ks[1:]):
+                if days_off <= d1:
+                    t = (days_off - d0) / (d1 - d0)
+                    f = f0 + t * (f1 - f0)
+                    length_f = l0 + t * (l1 - l0)
+                    easy_f = e0 + t * (e1 - e0)
+                    break
+        scale = COMEBACK_TOLERANCE_SCALE[normalize_risk_tolerance(tolerance)]
+        first = round(max(0.35, min(0.95, 1.0 - (1.0 - f) * scale)), 4)
+        length = max(3, int(round(length_f * scale)))
+        easy_days = max(2, min(EASY_DAYS_AFTER_BREAK, length, int(round(easy_f * scale))))
+        easy_runs = max(1, min(EASY_RUNS_AFTER_BREAK, (easy_days + 1) // 2))
     if current is not None and current.share < first:
         # A second break during a comeback resumes from where the first one had got to.
         first, length = current.share, max(length, current.length - current.day)
-    return Comeback(first, length)
+        easy_days = max(easy_days, current.easy_only_days - current.day)
+        easy_runs = max(easy_runs, current.easy_only_runs - current.runs)
+    return Comeback(first, length, easy_only_days=easy_days, easy_only_runs=easy_runs)
 
 
 def start(daily_load: float, tolerance: str, floor: float, break_days: int = BREAK_DAYS,
@@ -144,7 +187,8 @@ def resume(state: Allowance) -> Allowance:
         race_extra=race_extra,
         days_off=0,
         repaying=0,
-        comeback=comeback_after(days_off, state.comeback),
+        medical_break=False,
+        comeback=comeback_after(days_off, state.comeback, tolerance=state.tolerance, medical=state.medical_break),
     )
 
 
@@ -169,6 +213,8 @@ def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need
     """Moves the state past one completed or planned day. `need` is the refill at which growth stops."""
     load = max(0.0, float(load))
     ran = load > 0.0
+    was_on_break = state.on_break
+    lead_in_off = state.lead_in_off
     if ran:
         state = resume(state)
     repaying = state.repaying + int(not ran and not facts.medical and (state.balance < 0.0 or facts.planned))
@@ -191,6 +237,7 @@ def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need
         balance = max(MIN_BALANCE_DAYS * refill, available(state, facts) - load)
 
     ordinary = not (resting or facts.medical or facts.race_managed or comeback is not None)
+    cb_tracking = comeback is not None and not resting and not facts.medical and not facts.race_managed
     fatigue = absorb_load(state.fatigue, load)
     if not ordinary and fatigue.chronic < state.fatigue.chronic:
         fatigue = absorb_load(state.fatigue, load, hold_chronic=True)  # held: it may rise but not fall
@@ -219,6 +266,20 @@ def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need
         # Follow real training in both directions, so a deliberately lighter spell lowers the allowance.
         refill = min(refill, MAX_REFILL_OVER_ABSORBED * max(weeks))
         refill = max(refill, (sum(recent) - sum(race_extra)) / RECENT_DAYS, state.floor)
+    elif cb_tracking:
+        if was_on_break and lead_in_off > 0:
+            drop = min(lead_in_off, len(recent) - 1)
+            head = recent[:-drop]
+            recent = (head[:1] * drop) + head
+            if race_extra:
+                drop_ex = min(lead_in_off, len(race_extra))
+                race_extra = (0.0,) * drop_ex + race_extra[:-drop_ex]
+            lead_in_off = 0
+        cb_share = max(comeback.share, 0.25)
+        normalized = min(load / cb_share, 6.0 * refill)
+        recent = (recent + (normalized,))[-RECENT_DAYS:]
+        cb_extra = max(0.0, normalized - refill) if facts.train_through else 0.0
+        race_extra = (race_extra + (cb_extra,))[-RECENT_DAYS:]
     calendar = (state.calendar + (load - extra,))[-RECENT_DAYS:]
     if not facts.race_managed:
         refill = max(refill, sum(calendar) / RECENT_DAYS)  # what is actually being run, comeback or not
@@ -227,6 +288,15 @@ def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need
         comeback = replace(comeback, day=comeback.day + 1, runs=comeback.runs + int(ran))
         if comeback.day >= comeback.length and not comeback.easy_only:
             comeback = None
+    if ran or facts.medical or facts.race_managed:
+        next_lead_in = 0
+    elif resting:
+        next_lead_in = lead_in_off
+    elif ordinary or cb_tracking:
+        next_lead_in = lead_in_off + 1
+    else:
+        next_lead_in = lead_in_off
+    next_medical_break = False if ran else (state.medical_break or facts.medical)
     if facts.strained or facts.medical or facts.refill_cap < 1.0:
         recovered_days = 0
         missed_signal_days = 0 if facts.signals else state.missed_signal_days + 1
@@ -241,6 +311,7 @@ def finish_day(state: Allowance, load: float, facts: DayFacts = DayFacts(), need
         state, recovered_days=recovered_days, missed_signal_days=missed_signal_days, refill=refill, balance=balance,
         fatigue=fatigue, recent=recent, race_extra=race_extra, calendar=calendar, comeback=comeback,
         days_off=0 if ran else state.days_off + 1, repaying=0 if ran else repaying,
+        medical_break=next_medical_break, lead_in_off=next_lead_in,
     )
 
 

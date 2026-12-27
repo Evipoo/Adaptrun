@@ -85,7 +85,7 @@ The athlete picks an ambition per race. Values are the **peak** week and the lon
 - Ultra rows are labelled low confidence in the app.
 - There is no race-pace distance target: no good basis was found. Workout selection keeps that job.
 - **Smooth interpolation (`backend/race_need.py`):** Distance knots (`5 / 10 / 21.1 / 42.2 / 60 / 100 km`) and goal-time knots (`_HALF_GOALS`, `_MARATHON_GOALS`) are interpolated smoothly rather than stepped at bracket boundaries, and the target long run is capped by `min(MAX_KM=35.0, 0.90 * distance_km, 0.45 * peak_km)`.
-- **Long-run build plateau & hold:** Build targets hold near `peak / 1.26` (`PEAK_PLATEAU_DIV`) until the final `5` ramp weeks (`PEAK_RAMP_WEEKS`), with a calendar-anchored 4th-week long-run hold (`HOLD_WEEK_ANCHOR`).
+- **Long-run build plateau & hold:** Build targets hold near `peak / 1.26` (`PEAK_PLATEAU_DIV`) until the final `5` ramp weeks (`PEAK_RAMP_WEEKS`), with a calendar-anchored 4th-week long-run hold (`HOLD_WEEK_ANCHOR`). When an upcoming B-race falls before the A-race within 24 weeks, the build ceiling before that B-race is floored at the B-race's `peak_km` (still capped by `weekly_cap_km`, `WEEKLY_GROWTH`, and injury risk).
 - **Continuous hard-session ramp:** The 1st hard session ramps continuously from `20 → 30 km/week`; the 2nd ramps from `40 → 50 km/week`.
 - **No race:** the athlete picks Maintain (default) or Build. Build grows slowly up to the weekly hours limit.
 
@@ -139,16 +139,20 @@ After a missed day the app asks why. The question can be skipped.
 | Ill or injured, any length | No refill |
 | 3 or more days, any reason | Counts as a break |
 
-After a break, the plan returns to the pre-break level, not to an average that includes the break:
+After a break, the plan returns to the pre-break level, not to an average that includes the break. Non-medical breaks use a smooth continuous curve (`COMEBACK_KNOTS`) scaled by `risk_tolerance` (`VERY_LOW: 1.25×`, `LOW: 1.10×`, `NORMAL: 1.00×`, `HIGH: 0.80×`, `VERY_HIGH: 0.65×`), with `easy_only_days` / `easy_only_runs` scaled proportionally; **medical breaks** keep the conservative step table (`COMEBACK_STEPS`: `3–6d → 85%/7d`, `7–13d → 60%/21d`, `14+d → 45%/35d`, `7` easy-only days) regardless of `risk_tolerance`:
 
-| Days off | First refill | Back to full refill after |
-|---|---|---|
-| 3–6 | 85% | 1 week |
-| 7–13 | 60% | 3 weeks |
-| 14–63 | 45% first refill, and `R` falls smoothly by 1% for each day past 13 (`DETRAINING_FREE_DAYS = 13`, `DETRAINING_PER_DAY = 0.01`), down to a floor of `max(COLD_START_WEEKLY_KM = 20.0, 0.50 * pre_break_R)` (`DETRAINING_MIN_KEEP = 0.50`) — **no 27→28d cliff** (Split 2 Option B) | 5 weeks |
-| Over 63 | Floor stays at `max(COLD_START_WEEKLY_KM = 20.0, 0.50 * pre_break_R)` while `longest_recent_km` decays smoothly to `>= 0.70×` (`LONGEST_DECAY_MIN = 0.70`) instead of resetting to 0 km | |
+| Days off (non-medical, `NORMAL` baseline) | First refill | Back to full refill after | Easy-only days |
+|---|---|---|---|
+| 3 | 90% | 4 days | 3 |
+| 7 | 75% | 10 days | 5 |
+| 10 | 61% | 18 days | 7 |
+| 14 | 55% | 22 days | 7 |
+| 28+ | 45% | 35 days | 7 |
 
-- The first three runs back are easy, with no long run and no hard session in the first week. If the long-run day falls there, it becomes an easy run.
+- Beyond day 13, `R` falls smoothly by 1% for each day past 13 (`DETRAINING_FREE_DAYS = 13`, `DETRAINING_PER_DAY = 0.01`), down to a floor of `max(COLD_START_WEEKLY_KM = 20.0, 0.50 * pre_break_R)` (`DETRAINING_MIN_KEEP = 0.50`) — **no 27→28d cliff** (Split 2 Option B).
+- Over 63 days off, the floor stays at `max(COLD_START_WEEKLY_KM = 20.0, 0.50 * pre_break_R)` while `longest_recent_km` decays smoothly to `>= 0.70×` (`LONGEST_DECAY_MIN = 0.70`) instead of resetting to 0 km.
+- On return from a break, the break's lead-in zero days are stripped from `recent` and each comeback day appends share-normalized load (`min(load / max(comeback.share, 0.25), 6.0 * refill)`) to `recent`, so growth resumes immediately once the comeback completes when training is absorbed (and stays paused if comeback runs are under-run).
+- The first easy-only runs back (up to 3) are easy, with no long run and no hard session during the easy-only window. If the long-run day falls there, it becomes an easy run.
 - The fatigue baseline and longest-run reference are held through the break. Without this, a 10-day break still had not recovered to its pre-break week by week 16. With it, the prototype was back in week 8, after a break in weeks 4–5.
 - **The injury score needs a matching rule.** After 10 days off, the prototype's score peaked at 58% because the rebuild was compared with the break's low mileage. For breaks of up to 27 days, load ratios compare against the held baseline (reduced by the same 1% a day). Every other risk factor still applies, and medical return-to-run limits (50%, then 75%) still win.
 - If time runs out, the peak is lower. The taper is not shortened.

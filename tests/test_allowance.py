@@ -66,14 +66,17 @@ def test_fatigue_and_strain_slow_the_refill():
     assert todays_refill(tired) - repaid == pytest.approx(min(tired.refill * tired.brake, tired.refill - repaid))
 
 
-@pytest.mark.parametrize("days_off, share, weeks", [(2, 1.0, 0), (3, 0.85, 1), (7, 0.60, 3), (14, 0.45, 5)])
-def test_comeback_steps(days_off, share, weeks):
+@pytest.mark.parametrize(
+    "days_off, share, length_days",
+    [(2, 1.0, 0), (3, 0.90, 4), (7, 0.75, 10), (10, 0.61, 18), (14, 0.55, 22), (28, 0.45, 35)],
+)
+def test_comeback_steps(days_off, share, length_days):
     state = start(45.0, "NORMAL", FLOOR)
     for _ in range(days_off):
         state = finish_day(state, 0.0)
     back = resume(state)
     assert todays_refill(back) / back.refill == pytest.approx(share)
-    assert (back.comeback.length if back.comeback else 0) == 7 * weeks
+    assert (back.comeback.length if back.comeback else 0) == length_days
     if back.comeback:
         assert state.balance <= state.refill and back.comeback.easy_only
 
@@ -122,15 +125,15 @@ def test_illness_earns_nothing_from_the_first_day():
 
 def test_break_severity_grades_on_days_off_minus_repaying():
     state = start(45.0, "NORMAL", FLOOR)
-    # 3 planned rest days + 3 unplanned days off -> effective_off = 3 -> lightest comeback (0.85, 7d)
+    # 3 planned rest days + 3 unplanned days off -> on_break via effective_off=3, graded smoothly on days_off=6 at NORMAL.
     for _ in range(3):
         state = finish_day(state, 0.0, DayFacts(planned=True))
     for _ in range(3):
         state = finish_day(state, 0.0, DayFacts(planned=False))
     resumed = resume(state)
     assert resumed.comeback is not None
-    assert resumed.comeback.first == pytest.approx(0.85)
-    assert resumed.comeback.length == 7
+    assert resumed.comeback.first == pytest.approx(0.7875)
+    assert resumed.comeback.length == 8
 
 
 def test_a_second_break_continues_from_where_the_comeback_was():
@@ -228,3 +231,86 @@ def test_split2b_established_athlete_never_decays_below_cold_floor():
         state = finish_day(state, 0.0)
     back = resume(state)
     assert back.refill == pytest.approx(20.0)
+
+
+@pytest.mark.parametrize("tolerance", ["NORMAL", "VERY_HIGH"])
+@pytest.mark.parametrize("days_off, share, length_days", [(3, 0.85, 7), (7, 0.60, 21), (14, 0.45, 35)])
+def test_medical_comeback_uses_conservative_steps_regardless_of_tolerance(tolerance, days_off, share, length_days):
+    state = start(45.0, tolerance, FLOOR)
+    for _ in range(days_off):
+        state = finish_day(state, 0.0, DayFacts(medical=True))
+    back = resume(state)
+    assert back.comeback is not None
+    assert back.comeback.first == pytest.approx(share)
+    assert back.comeback.length == length_days
+    assert back.comeback.easy_only_days == 7
+    assert back.comeback.easy_only_runs == 3
+
+
+def test_non_medical_comeback_scales_with_risk_tolerance():
+    def after_7d(tol):
+        state = start(45.0, tol, FLOOR)
+        for _ in range(7):
+            state = finish_day(state, 0.0)
+        return resume(state).comeback
+
+    vh, norm, vl = after_7d("VERY_HIGH"), after_7d("NORMAL"), after_7d("VERY_LOW")
+    assert vh.first > norm.first > vl.first
+    assert vh.length < norm.length < vl.length
+    # Smooth transition across 6d -> 7d -> 8d with no cliff > 5 percentage points.
+    shares = []
+    for n in (6, 7, 8):
+        s = start(45.0, "NORMAL", FLOOR)
+        for _ in range(n):
+            s = finish_day(s, 0.0)
+        shares.append(resume(s).comeback.first)
+    assert shares[0] - shares[1] <= 0.05
+    assert shares[1] - shares[2] <= 0.05
+
+
+def test_post_comeback_growth_resumes_without_lag_when_compliant():
+    state = start(30.0, "VERY_HIGH", 14.0, break_days=3)
+    pattern = (52.5, 52.5, 0.0, 52.5, 0.0, 52.5, 0.0)
+    for _ in range(4):
+        for x in pattern:
+            state = finish_day(state, x, DayFacts(), need=50.0)
+    for _ in range(7):
+        state = finish_day(state, 0.0, DayFacts(), need=50.0)
+    pre_refill = state.refill
+    first_grow_day = None
+    cb_end_day = None
+    for day in range(1, 20):
+        s_eff = resume(state)
+        load = todays_refill(s_eff, DayFacts())
+        was_cb = s_eff.comeback is not None
+        prev_r = state.refill
+        state = finish_day(state, load, DayFacts(), need=50.0)
+        if was_cb and state.comeback is None and cb_end_day is None:
+            cb_end_day = day
+        if first_grow_day is None and state.refill > prev_r + 1e-6:
+            first_grow_day = day
+    assert cb_end_day is not None
+    assert first_grow_day is not None
+    assert first_grow_day - cb_end_day <= 2
+    assert state.refill > pre_refill
+
+
+def test_post_comeback_growth_stays_paused_if_comeback_under_run():
+    state = start(30.0, "VERY_HIGH", 14.0, break_days=3)
+    pattern = (52.5, 52.5, 0.0, 52.5, 0.0, 52.5, 0.0)
+    for _ in range(4):
+        for x in pattern:
+            state = finish_day(state, x, DayFacts(), need=50.0)
+    for _ in range(7):
+        state = finish_day(state, 0.0, DayFacts(), need=50.0)
+    pre_refill = state.refill
+    cb_end_day = None
+    for day in range(1, 20):
+        s_eff = resume(state)
+        load = 0.5 * todays_refill(s_eff, DayFacts()) if s_eff.comeback is not None else todays_refill(s_eff, DayFacts())
+        was_cb = s_eff.comeback is not None
+        state = finish_day(state, load, DayFacts(), need=50.0)
+        if was_cb and state.comeback is None and cb_end_day is None:
+            cb_end_day = day
+        if cb_end_day is not None and day <= cb_end_day + 2:
+            assert state.refill <= pre_refill + 1e-6

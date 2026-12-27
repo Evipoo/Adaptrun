@@ -148,6 +148,22 @@ def _is_train_through(race: RaceGoal) -> bool:
     return race.priority.upper() not in ("A", "B")
 
 
+def _nearer_b_peak_km(races: Sequence[RaceGoal], day: date, a_race: Optional[RaceGoal]) -> float:
+    """Highest peak-week need among upcoming B races falling before `a_race` within MAX_WEEKS_OUT."""
+    if a_race is None or a_race.priority.upper() != "A":
+        return 0.0
+    return max(
+        (
+            race_need(r).peak_km
+            for r in races
+            if r.priority.upper() == "B"
+            and day <= r.race_date < a_race.race_date
+            and (_monday(r.race_date) - _monday(day)).days // 7 <= MAX_WEEKS_OUT
+        ),
+        default=0.0,
+    )
+
+
 def _total_hard_share(week_km: float, max_hard: int = 2) -> float:
     """Continuous total weekly share of hard running (zero flat spots at 19.9 or 39.9 km, T1-17)."""
     if max_hard <= 0 or week_km <= FIRST_HARD_RUN_KM:
@@ -187,7 +203,8 @@ def growth_limit(races: Sequence[RaceGoal], day: date, cfg: EngineConfig, load_p
     rate = WEEKLY_GROWTH[normalize_risk_tolerance(cfg.risk_tolerance)]
     race = _need_race(races, day)
     if race is not None:
-        km = min(weekly_cap_km, race_need(race).peak_km)
+        peak_km = max(race_need(race).peak_km, _nearer_b_peak_km(races, day, race))
+        km = min(weekly_cap_km, peak_km)
     elif cfg.no_race_goal == "BUILD":
         km, rate = weekly_cap_km, min(rate, NO_RACE_BUILD_GROWTH)
     else:
@@ -548,20 +565,23 @@ class _Planner:
         race = _need_race(self.inp.races, day)
         if race is not None:
             need = race_need(race)
-            full_peak = min(self.inp.weekly_cap_km, need.peak_km)
+            a_full_peak = min(self.inp.weekly_cap_km, need.peak_km)
             # T1-13: hold at peak / 1.26 until the final build ramp weeks before taper.
             # Use nominal rate (not growth_share-scaled) so cautious forecast never starts ramping earlier than full.
             weeks_left = self._build_weeks_left(day, race)
             rate = WEEKLY_GROWTH[normalize_risk_tolerance(self.inp.cfg.risk_tolerance)]
             ramp_weeks = max(PEAK_RAMP_WEEKS, math.ceil(math.log(PEAK_PLATEAU_DIV) / math.log(1.0 + max(rate, 0.01))))
             if weeks_left > ramp_weeks:
-                target = full_peak / PEAK_PLATEAU_DIV
+                a_target = a_full_peak / PEAK_PLATEAU_DIV
             elif weeks_left > 0 and ramp_weeks > 0:
                 frac = 1.0 - (weeks_left / ramp_weeks)
-                target = (full_peak / PEAK_PLATEAU_DIV) + frac * (full_peak - full_peak / PEAK_PLATEAU_DIV)
+                a_target = (a_full_peak / PEAK_PLATEAU_DIV) + frac * (a_full_peak - a_full_peak / PEAK_PLATEAU_DIV)
             else:
-                target = full_peak
-            return race, need, min(full_peak, max(target, min(self.hold_km, full_peak)))
+                a_target = a_full_peak
+            b_cap = min(self.inp.weekly_cap_km, _nearer_b_peak_km(self.inp.races, day, race))
+            eff_full_peak = max(a_full_peak, b_cap)
+            target = max(a_target, b_cap)
+            return race, need, min(eff_full_peak, max(target, min(self.hold_km, eff_full_peak)))
         target = self.hold_km if self.inp.maintain else self.inp.weekly_cap_km
         return None, None, min(self.inp.weekly_cap_km, target)
 
