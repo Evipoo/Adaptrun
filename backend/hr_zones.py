@@ -2204,6 +2204,83 @@ def evaluate_hr_zones_full(
     }
 
 
+def _pick_calibration_slot(
+    chosen_type: str,
+    ref_d: date,
+    start_off: int,
+    ab_dates: set,
+    cfg: EngineConfig,
+    calibration_slots: Optional[dict] = None,
+    exclude_date: Optional[str] = None,
+) -> Optional[date]:
+    """Selects the next eligible day in today+start_off..today+7 for `chosen_type`."""
+    candidate_date: Optional[date] = None
+    fallback_date: Optional[date] = None
+    min_date_iso = (ref_d + timedelta(days=start_off)).isoformat()
+    max_date_iso = (ref_d + timedelta(days=7)).isoformat()
+
+    by_type = calibration_slots.get("by_type") if isinstance(calibration_slots, dict) else None
+    if isinstance(by_type, dict) and isinstance(by_type.get(chosen_type), list):
+        for slot in by_type[chosen_type]:
+            s_iso = str(slot.get("date") or "")[:10]
+            if not s_iso or s_iso < min_date_iso or s_iso > max_date_iso:
+                continue
+            if exclude_date and s_iso == exclude_date:
+                continue
+            if not slot.get("eligible"):
+                continue
+            d = date.fromisoformat(s_iso)
+            if any(0 <= (ab_d - d).days <= 14 for ab_d in ab_dates):
+                continue
+            role = str(slot.get("role") or "AUTO").upper()
+            plan_kind = str(slot.get("plan_kind") or "").upper()
+            if chosen_type == "LTHR_30M":
+                if plan_kind == "LONG" or role == "PIN_LONG_RUN":
+                    continue
+                if plan_kind == "HARD" or role == "PIN_SPEEDWORK":
+                    candidate_date = d
+                    break
+                if role == "AUTO" and plan_kind == "EASY" and fallback_date is None:
+                    fallback_date = d
+            else:
+                if plan_kind == "HARD" or role == "PIN_SPEEDWORK":
+                    continue
+                if plan_kind == "LONG" or role == "PIN_LONG_RUN":
+                    candidate_date = d
+                    break
+                if role in ("AUTO", "PIN_EASY") and plan_kind == "EASY" and fallback_date is None:
+                    fallback_date = d
+        return candidate_date or fallback_date
+
+    # Standalone fallback when no daily plan/schedule slot table was supplied.
+    for off in range(start_off, 8):
+        d = ref_d + timedelta(days=off)
+        if exclude_date and d.isoformat() == exclude_date:
+            continue
+        if any(0 <= (ab_d - d).days <= 14 for ab_d in ab_dates):
+            continue
+        dc = resolve_day_constraint(cfg, d)
+        role = dc["role"]
+        cap = int(dc["max_duration_min"] or 0)
+        if role == "UNAVAILABLE":
+            continue
+        if chosen_type == "LTHR_30M":
+            if cap >= 55 and role in ("PIN_SPEEDWORK", "AUTO"):
+                if role == "PIN_SPEEDWORK":
+                    candidate_date = d
+                    break
+                if fallback_date is None:
+                    fallback_date = d
+        else:
+            if cap >= 80 and role in ("PIN_LONG_RUN", "AUTO", "PIN_EASY"):
+                if role in ("PIN_LONG_RUN", "AUTO"):
+                    candidate_date = d
+                    break
+                if fallback_date is None:
+                    fallback_date = d
+    return candidate_date or fallback_date
+
+
 def evaluate_calibration_test_prompt(
     zones_info: dict,
     today_metrics: dict,
@@ -2213,6 +2290,7 @@ def evaluate_calibration_test_prompt(
     cfg: EngineConfig,
     activities: Optional[List[SanitizedActivity]] = None,
     today: Optional[date] = None,
+    calibration_slots: Optional[dict] = None,
 ) -> dict:
     """
     Evaluates confidence-triggered opt-in calibration test prompts (Decision 9):
@@ -2222,15 +2300,52 @@ def evaluate_calibration_test_prompt(
       - Offers a 1-click swap onto the next eligible session within 7 days.
     """
     ref_d = today or date.today()
+    ab_dates = {r.race_date for r in (races or []) if str(getattr(r, "priority", "")).upper() in ("A", "B")}
+    status_str = str(adaptation.get("status") or "").upper()
+    already_ran_today = status_str == "COMPLETED_TODAY"
+    start_off = 1 if already_ran_today else 0
+    state_tag = str(today_metrics.get("state_tag") or "NORMAL").upper()
+
     sched = getattr(cfg, "scheduled_calibration_test", None)
     if isinstance(sched, dict) and sched.get("scheduled_date"):
         s_date = str(sched["scheduled_date"])[:10]
         if s_date >= ref_d.isoformat():
             t_type = str(sched.get("test_type") or "LTHR_30M").upper()
             label = "30m LTHR Calibration Test" if t_type == "LTHR_30M" else "60m AeT Drift Test"
+            booked_info = calibration_slots.get("booked") if isinstance(calibration_slots, dict) else None
+            is_deferred = bool(
+                isinstance(booked_info, dict)
+                and booked_info.get("scheduled_date") == s_date
+                and booked_info.get("deferred")
+            )
+            if is_deferred:
+                deferred_reason = str(booked_info.get("deferred_reason") or "Protected by schedule or readiness gates.")
+                can_reschedule = state_tag not in ("INJURY", "ILLNESS", "OFF_SEASON", "TRAVEL")
+                alt_d = (
+                    _pick_calibration_slot(
+                        t_type, ref_d, start_off, ab_dates, cfg, calibration_slots, exclude_date=s_date,
+                    )
+                    if can_reschedule
+                    else None
+                )
+                return {
+                    "available": True,
+                    "status": "SCHEDULED",
+                    "deferred": True,
+                    "deferred_reason": deferred_reason,
+                    "test_type": t_type,
+                    "workout_type": "CALIBRATION_LTHR_30M" if t_type == "LTHR_30M" else "CALIBRATION_AET_60M",
+                    "title": label,
+                    "scheduled_date": s_date,
+                    "reason": f"Scheduled {label} on {s_date} was deferred: {deferred_reason}",
+                    "reschedule_date": alt_d.isoformat() if alt_d else None,
+                    "reschedule_weekday": alt_d.strftime("%a") if alt_d else None,
+                }
             return {
                 "available": True,
                 "status": "SCHEDULED",
+                "deferred": False,
+                "deferred_reason": None,
                 "test_type": t_type,
                 "workout_type": "CALIBRATION_LTHR_30M" if t_type == "LTHR_30M" else "CALIBRATION_AET_60M",
                 "title": label,
@@ -2239,8 +2354,6 @@ def evaluate_calibration_test_prompt(
             }
 
     sev = int(adaptation.get("severity", 0) or 0)
-    status_str = str(adaptation.get("status") or "").upper()
-    state_tag = str(today_metrics.get("state_tag") or "NORMAL").upper()
     phase_str = str(periodization.get("active_phase") or "Build").lower()
     is_rtr = bool(today_metrics.get("rtr_gate_active", False))
     is_post_race = bool(today_metrics.get("post_race_recovery_active") or today_metrics.get("post_race_hard_hold"))
@@ -2293,38 +2406,7 @@ def evaluate_calibration_test_prompt(
     if not chosen_type:
         return {"available": False, "status": "NOT_NEEDED"}
 
-    # Pick next eligible slot within today..today+7d
-    ab_dates = {r.race_date for r in (races or []) if str(getattr(r, "priority", "")).upper() in ("A", "B")}
-    already_ran_today = status_str == "COMPLETED_TODAY"
-    start_off = 1 if already_ran_today else 0
-    candidate_date: Optional[date] = None
-    fallback_date: Optional[date] = None
-
-    for off in range(start_off, 8):
-        d = ref_d + timedelta(days=off)
-        if any(0 <= (ab_d - d).days <= 14 for ab_d in ab_dates):
-            continue
-        dc = resolve_day_constraint(cfg, d)
-        role = dc["role"]
-        cap = int(dc["max_duration_min"] or 0)
-        if role == "UNAVAILABLE":
-            continue
-        if chosen_type == "LTHR_30M":
-            if cap >= 45 and role in ("PIN_SPEEDWORK", "AUTO"):
-                if role == "PIN_SPEEDWORK":
-                    candidate_date = d
-                    break
-                if fallback_date is None:
-                    fallback_date = d
-        else:
-            if cap >= 65 and role in ("PIN_LONG_RUN", "AUTO", "PIN_EASY"):
-                if role in ("PIN_LONG_RUN", "AUTO") and cap >= 75:
-                    candidate_date = d
-                    break
-                if fallback_date is None:
-                    fallback_date = d
-
-    target_d = candidate_date or fallback_date
+    target_d = _pick_calibration_slot(chosen_type, ref_d, start_off, ab_dates, cfg, calibration_slots)
     if target_d is None:
         return {"available": False, "status": "NO_SLOT"}
 

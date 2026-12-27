@@ -284,7 +284,27 @@ export function renderCalibrationPromptBanner(promptData) {
   }
 
   let html = "";
-  if (promptData.status === "SCHEDULED") {
+  if (promptData.status === "SCHEDULED" && promptData.deferred) {
+    const tType = escHtml(promptData.test_type || "");
+    const reschedDate = promptData.reschedule_date ? escHtml(promptData.reschedule_date) : "";
+    const reschedDay = promptData.reschedule_weekday ? escHtml(promptData.reschedule_weekday) : "";
+    const moveBtn = reschedDate
+      ? `<button type="button" class="secondary sm" onclick="scheduleCalibrationTest('${tType}', '${reschedDate}')">Move to ${reschedDay || reschedDate}</button>`
+      : "";
+    html = `
+      <div class="cal-prompt-banner scheduled deferred">
+        <div>
+          <strong>Calibration Test Deferred: ${escHtml(promptData.title || promptData.test_type)}</strong>
+          <span class="badge amber" style="margin-left:6px;">Deferred &bull; ${escHtml(promptData.scheduled_date || "")}</span>
+          <p class="kpi-sub" style="margin:4px 0 0;">Not scheduled on ${escHtml(promptData.scheduled_date || "")}: ${escHtml(promptData.deferred_reason || "day is protected by your plan or readiness gates.")}</p>
+        </div>
+        <div class="cal-prompt-actions">
+          ${moveBtn}
+          <button type="button" class="secondary sm" onclick="cancelCalibrationTest()">Cancel Test</button>
+        </div>
+      </div>
+    `;
+  } else if (promptData.status === "SCHEDULED") {
     html = `
       <div class="cal-prompt-banner scheduled">
         <div>

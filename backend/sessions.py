@@ -184,25 +184,78 @@ def _in_rtr_gate(ctx: SessionContext, day: date) -> bool:
     return 0 <= offset <= (rtr_total - rtr_day)
 
 
+def calibration_slot_block_reason(
+    ctx: SessionContext,
+    day: date,
+    item: dict,
+    test_type: str,
+    include_heat: bool = True,
+    recent_metrics: Optional[Sequence[dict]] = None,
+) -> Optional[str]:
+    """Why `test_type` cannot run on `day`, or None when the slot is eligible."""
+    t_type = str(test_type or "").upper()
+    workout, full_min, _ = CALIBRATION_WORKOUTS.get(t_type, (None, 0, 0))
+    if workout is None:
+        return "Unsupported calibration test type."
+    rule = resolve_day_constraint(ctx.cfg, day)
+    if rule["role"] == "UNAVAILABLE":
+        return "Unavailable day in weekly schedule."
+    kind = item.get("kind")
+    if kind == "RACE":
+        return "Race day."
+    if kind == "DONE":
+        return "Already ran today."
+    if kind == "REST":
+        return item.get("reason") or "Planned rest day."
+    code = item.get("code")
+    if code not in ("NORMAL", "ALLOWANCE", "DAY_LIMIT"):
+        return item.get("reason") or f"Protected day ({code})."
+    if _in_post_race_hold(ctx, day):
+        return "Post-race recovery hold is active."
+    if _in_rtr_gate(ctx, day):
+        return "Return-to-run ramp is active."
+    phase_name = ctx.phase(day)
+    if normalize_phase(phase_name) in ("TAPER", "RECOVERY"):
+        return f"{phase_name} phase protects against calibration tests."
+    day_cap = int(rule["max_duration_min"])
+    limit_km = item.get("limit_km")
+    pace = ctx.easy_pace * (HARD_PACE_MULT if workout == "CALIBRATION_LTHR_30M" else 1.0)
+    limit_min = int(float(limit_km) * pace / 60.0) if (limit_km is not None and pace > 0) else full_min
+    effective_cap_min = min(day_cap, limit_min)
+    if day_cap < full_min:
+        return f"Day duration cap ({day_cap}m) is below the {full_min}m test minimum."
+    if limit_min < full_min:
+        return f"Daily distance limit ({float(limit_km):.1f} km, ~{limit_min}m) is below the {full_min}m test minimum."
+    if include_heat and _is_heat_deferred(ctx, day, workout):
+        return "Heat guard: forecast exceeds 18.3°C WBGT or 1% heat penalty."
+    if day == ctx.today and recent_metrics is not None and ctx.metrics:
+        gate = evaluate_daily_gates(
+            ctx.metrics[-1],
+            list(recent_metrics),
+            workout,
+            ctx.cfg,
+            target_race_distance_km=ctx.race_km,
+            weather_info=ctx.weather.get(day.isoformat()),
+            modality_override=ctx.modality,
+            max_duration_cap_min=effective_cap_min,
+            indoor_treadmill=ctx.treadmill,
+            heat_acclimation_pct=ctx.acclimation_pct,
+        )
+        if gate["adapted_type"] != workout:
+            reasons = [t for t in gate.get("triggers", []) if not t.startswith("All biometric")]
+            return reasons[0] if reasons else "Today's readiness or safety gates downgraded this test."
+    return None
+
+
 def _calibration_on(ctx: SessionContext, day: date, item: dict) -> Optional[str]:
     """The test the athlete booked for this day, unless the day is protected."""
     booked = ctx.cfg.scheduled_calibration_test
     if not isinstance(booked, dict) or booked.get("scheduled_date") != day.isoformat():
         return None
-    workout, full_min, min_valid_min = CALIBRATION_WORKOUTS.get(str(booked.get("test_type") or "").upper(), (None, 0, 0))
-    rule = resolve_day_constraint(ctx.cfg, day)
-    limit_km = item.get("limit_km")
-    pace = ctx.easy_pace * (HARD_PACE_MULT if workout == "CALIBRATION_LTHR_30M" else 1.0)
-    limit_min = int(float(limit_km) * pace / 60.0) if (limit_km is not None and pace > 0) else full_min
-    effective_cap_min = min(int(rule["max_duration_min"]), limit_min)
-    if (
-        workout is None or rule["role"] == "UNAVAILABLE" or effective_cap_min < full_min
-        or item["kind"] in ("RACE", "DONE", "REST") or item["code"] not in ("NORMAL", "ALLOWANCE", "DAY_LIMIT")
-        or _in_post_race_hold(ctx, day) or _in_rtr_gate(ctx, day)
-        or normalize_phase(ctx.phase(day)) in ("TAPER", "RECOVERY")
-    ):
+    t_type = str(booked.get("test_type") or "").upper()
+    if calibration_slot_block_reason(ctx, day, item, t_type, include_heat=False) is not None:
         return None
-    return workout
+    return CALIBRATION_WORKOUTS[t_type][0]
 
 
 def _day_type(ctx: SessionContext, item: dict, recency: Dict[str, int]) -> Tuple[str, str]:
@@ -500,3 +553,68 @@ def plan_schedule(ctx: SessionContext, plan: dict, today_item: dict) -> List[dic
         if kind in TEST_TYPES:
             ctx = replace(ctx, test_due=None)
     return out
+
+
+def evaluate_calibration_slots(
+    ctx: SessionContext,
+    plan: dict,
+    schedule: Sequence[dict],
+    recent_metrics: Sequence[dict],
+) -> dict:
+    """Single-source calibration slot eligibility (Days 0..7) and booked-test verification."""
+    days = plan.get("days") or []
+    by_type: Dict[str, List[dict]] = {}
+    for t_type in CALIBRATION_WORKOUTS:
+        slots = []
+        for item in days[:8]:
+            day = date.fromisoformat(item["date"])
+            rule = resolve_day_constraint(ctx.cfg, day)
+            reason = calibration_slot_block_reason(
+                ctx, day, item, t_type, include_heat=True, recent_metrics=recent_metrics,
+            )
+            slots.append({
+                "date": item["date"],
+                "weekday": day.strftime("%a"),
+                "role": rule["role"],
+                "plan_kind": item["kind"],
+                "plan_code": item["code"],
+                "eligible": reason is None,
+                "block_reason": reason,
+            })
+        by_type[t_type] = slots
+
+    booked_status = None
+    booked = ctx.cfg.scheduled_calibration_test
+    if isinstance(booked, dict) and booked.get("scheduled_date"):
+        s_date = str(booked["scheduled_date"])[:10]
+        t_type = str(booked.get("test_type") or "LTHR_30M").upper()
+        expected = CALIBRATION_WORKOUTS.get(t_type, (None,))[0]
+        plan_entry = next((d for d in days if d["date"] == s_date), None)
+        sched_entry = next((s for s in schedule if s["date"] == s_date), None)
+        if sched_entry is not None and expected is not None:
+            active = sched_entry.get("workout_type") == expected
+            deferred_reason = None
+            if not active:
+                if plan_entry is not None:
+                    deferred_reason = calibration_slot_block_reason(
+                        ctx, date.fromisoformat(s_date), plan_entry, t_type,
+                        include_heat=True, recent_metrics=recent_metrics,
+                    )
+                if not deferred_reason:
+                    deferred_reason = sched_entry.get("note") or "Deferred by schedule or readiness gates."
+            booked_status = {
+                "scheduled_date": s_date,
+                "test_type": t_type,
+                "active": active,
+                "deferred": not active,
+                "deferred_reason": deferred_reason,
+            }
+        else:
+            booked_status = {
+                "scheduled_date": s_date,
+                "test_type": t_type,
+                "active": True,
+                "deferred": False,
+                "deferred_reason": None,
+            }
+    return {"by_type": by_type, "booked": booked_status}
