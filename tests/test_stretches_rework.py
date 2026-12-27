@@ -73,13 +73,13 @@ def test_focus_area_presets_and_library_api():
 
     post_lib = get_mobility_library("post_run")
     pre_lib = get_mobility_library("pre_run")
-    assert len(post_lib) == len(POST_RUN_LIBRARY) == 12
+    assert len(post_lib) == len(POST_RUN_LIBRARY) == 11
     assert len(pre_lib) == len(PRE_RUN_DYNAMIC_LIBRARY) == 6
     assert all(item.get("alternative") for item in post_lib)
     assert all(item.get("alternative") for item in pre_lib)
 
 
-def test_all_44_stretch_diagrams_unique_and_mirrored():
+def test_all_stretch_diagrams_unique_and_mirrored():
     expected = set()
     for sid, item in POST_RUN_LIBRARY.items():
         expected.add(sid)
@@ -117,8 +117,8 @@ console.log(JSON.stringify({
     data = json.loads(out)
     got = set(data["keys"])
     assert expected == got, f"Diagram key mismatch: missing={expected - got}, extra={got - expected}"
-    assert len(got) == 44
-    assert data["uniqueSvgCount"] == 44
+    assert len(got) == 42
+    assert data["uniqueSvgCount"] == 42
     assert data["allHaveSvg"] is True
     assert data["mirroredHasScale"] is True
 
@@ -144,8 +144,10 @@ def test_s10_mobility_dedup_niggles_focus_and_prefs_bounds():
         today=today,
     )
     ids = [st["id"] for st in rec_plan["stretches"]]
-    assert len(ids) == len(set(ids)), f"Duplicate stretch IDs: {ids}"
-    assert ids.count("legs_up_breathing") == 1
+    assert len(ids) == len(set(ids)) == 8, f"Duplicate or short stretch IDs: {ids}"
+    assert "legs_up_breathing" not in ids
+    assert "parasympathetic" not in rec_plan["focus_title"].lower()
+    assert "venous" not in rec_plan["rationale"].lower()
 
     # 2. [AdaptRun] Sunshine Tempo must NOT falsely match 'shin' -> tibialis_raise
     sunshine = SanitizedActivity(

@@ -182,21 +182,6 @@ POST_RUN_LIBRARY: Dict[str, dict] = {
         },
         "tags": ["groin", "hip", "strength", "speed", "downhill"],
     },
-    "legs_up_breathing": {
-        "id": "legs_up_breathing",
-        "name": "Legs-Up-the-Wall Parasympathetic Reset",
-        "target_area": "Full Lower Chain / Nervous System",
-        "bilateral": False,
-        "sec_per_side": 60,
-        "cue": "Rest calves/heels gently against a wall, hands on belly, and breathe 4s inhale / 6s slow exhale to lower post-run heart rate and flush lower-leg fluid.",
-        "benefit": "Promotes venous return and parasympathetic recovery after long runs, races, or high-strain days.",
-        "alternative": {
-            "name": "Calves-on-Chair (90/90) Constructive Rest Breathing",
-            "cue": "Lie supine with lower legs resting on a chair or couch at 90° hip/knee angles, breathing 4s inhale / 6s exhale with jaw and shoulders soft.",
-            "when_to_use": "More comfortable if hamstrings are too tight for straight legs up a wall.",
-        },
-        "tags": ["recovery", "long", "downhill", "post_race"],
-    },
 }
 
 PRE_RUN_DYNAMIC_LIBRARY: List[dict] = [
@@ -403,7 +388,7 @@ FOCUS_AREA_PRESETS: Dict[str, dict] = {
         "rationale": "Targeted soleus, gastrocnemius, Achilles, and ankle-dorsiflexion decompression.",
         "ordered_ids": [
             "soleus_wall", "gastroc_wall", "ankle_knee_wall", "plantar_toe_stretch",
-            "hamstring_active_floss", "couch_hip_flexor", "figure4_glute", "legs_up_breathing",
+            "hamstring_active_floss", "couch_hip_flexor", "figure4_glute", "hip_90_90",
         ],
     },
     "hips_quads": {
@@ -412,7 +397,7 @@ FOCUS_AREA_PRESETS: Dict[str, dict] = {
         "rationale": "Targeted hip-flexor, eccentric quad, and anterior pelvic decompression.",
         "ordered_ids": [
             "couch_hip_flexor", "quad_couch_elevated", "hip_90_90", "adductor_rockback",
-            "figure4_glute", "thoracic_open_book", "soleus_wall", "legs_up_breathing",
+            "figure4_glute", "thoracic_open_book", "soleus_wall", "hamstring_active_floss",
         ],
     },
     "hamstrings": {
@@ -421,7 +406,7 @@ FOCUS_AREA_PRESETS: Dict[str, dict] = {
         "rationale": "Targeted hamstring flossing, glute release, and lower-leg posterior-chain decompression.",
         "ordered_ids": [
             "hamstring_active_floss", "figure4_glute", "gastroc_wall", "soleus_wall",
-            "couch_hip_flexor", "adductor_rockback", "hip_90_90", "legs_up_breathing",
+            "couch_hip_flexor", "adductor_rockback", "hip_90_90", "plantar_toe_stretch",
         ],
     },
     "glutes_itb": {
@@ -430,7 +415,7 @@ FOCUS_AREA_PRESETS: Dict[str, dict] = {
         "rationale": "Targeted deep glute, piriformis, hip-capsule rotation, and outer-hip release.",
         "ordered_ids": [
             "figure4_glute", "hip_90_90", "couch_hip_flexor", "adductor_rockback",
-            "quad_couch_elevated", "hamstring_active_floss", "thoracic_open_book", "legs_up_breathing",
+            "quad_couch_elevated", "hamstring_active_floss", "thoracic_open_book", "soleus_wall",
         ],
     },
     "feet_ankles": {
@@ -439,7 +424,7 @@ FOCUS_AREA_PRESETS: Dict[str, dict] = {
         "rationale": "Targeted plantar fascia, toe extension, ankle mobility, and lower-calf release.",
         "ordered_ids": [
             "plantar_toe_stretch", "ankle_knee_wall", "soleus_wall", "gastroc_wall",
-            "hamstring_active_floss", "figure4_glute", "couch_hip_flexor", "legs_up_breathing",
+            "hamstring_active_floss", "figure4_glute", "couch_hip_flexor", "hip_90_90",
         ],
     },
 }
@@ -528,12 +513,12 @@ def build_daily_mobility_plan(
         rationale = preset["rationale"]
         ordered_ids = list(preset["ordered_ids"])
     elif post_race or rtr_active or status in ("REST_OVERRIDE", "POST_RACE_RECOVERY", "RETURN_TO_RUN_GATE") or wtype == "REST":
-        focus_title = "Gentle Recovery & Parasympathetic Reset"
+        focus_title = "Gentle Recovery Mobility"
         focus_badge = "RECOVERY"
-        rationale = "Gentle, low-tension holds plus venous flush to restore joint range without loading recovering tissue."
+        rationale = "Gentle, low-tension holds to restore joint range without loading recovering tissue."
         ordered_ids = [
             "figure4_glute", "couch_hip_flexor", "soleus_wall", "hip_90_90",
-            "thoracic_open_book", "plantar_toe_stretch", "legs_up_breathing", "hamstring_active_floss",
+            "thoracic_open_book", "plantar_toe_stretch", "ankle_knee_wall", "hamstring_active_floss",
         ]
     elif wtype in ("DOWNHILL_CONDITIONING", "B2B_FATIGUE_RUN", "LONG_RUN", "RACE_PACE_LONG", "RACE_EXECUTION") or loss_elevated:
         focus_title = "Long-Run & Eccentric Quad / Calf Decompression"
@@ -545,7 +530,7 @@ def build_daily_mobility_plan(
         )
         ordered_ids = [
             "quad_couch_elevated", "couch_hip_flexor", "soleus_wall", "figure4_glute",
-            "hip_90_90", "hamstring_active_floss", "plantar_toe_stretch", "legs_up_breathing",
+            "hip_90_90", "hamstring_active_floss", "plantar_toe_stretch", "gastroc_wall",
         ]
     elif wtype in ("THRESHOLD", "VO2MAX", "HILL_REPS", "SUSTAINED_CLIMB", "TEMPO_Z3") or vert_elevated or vert_7d >= 600.0:
         focus_title = "Speedwork & Climbing Posterior-Chain Release"
@@ -585,12 +570,6 @@ def build_daily_mobility_plan(
             ordered_ids.insert(0, sid)
             priority_ids.add(sid)
             niggle_why[sid] = f"Prioritized from your recent note ({nh['source_date']}: {nh['area']}) — keep tension gentle, zero sharp pain."
-
-    if soreness is not None and int(soreness) >= 3 and "legs_up_breathing" in POST_RUN_LIBRARY:
-        if "legs_up_breathing" not in ordered_ids[:6]:
-            if "legs_up_breathing" in ordered_ids:
-                ordered_ids.remove("legs_up_breathing")
-            ordered_ids.insert(4, "legs_up_breathing")
 
     # Fit selected count & hold duration cleanly to requested 5 / 8 / 10 minute budget
     if tgt_min <= 5:

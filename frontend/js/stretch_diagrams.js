@@ -1,5 +1,5 @@
 /**
- * Pose library for AdaptRun's Stretches tab: one diagram per drill (44 total).
+ * Pose library for AdaptRun's Stretches tab: one diagram per drill (42 total).
  *
  * Each entry is a compact pose spec for the 2D figure engine in ./stretch_figure.js
  * (joint angles in absolute screen degrees: 0 = right, 90 = down, -90 = up; world
@@ -296,32 +296,6 @@ const POST_RUN_POSES = {
     armF: { palm: [2, -64], hand: 120, bend: 1 },
     muscles: [{ on: "thighF", side: "c", t: [0.02, 0.6] }],
     arrows: (J) => [{ from: add(J.hip, [14, 22]), to: add(J.hip, [-10, 22]), bend: 0 }],
-  },
-
-  // Legs-Up-the-Wall Parasympathetic Reset
-  legs_up_breathing: {
-    hip: [20, -12.5], pelvis: 180, chest: 177, neck: 178, head: 182,
-    legN: { a: [-90, -90], foot: -160 },
-    legF: { a: [-93, -93], foot: -162 },
-    armN: { palm: [6, -25], hand: 0 },
-    armF: { palm: [0, -24], hand: 0 },
-    muscles: [{ on: "thighN", side: "p", t: [0.12, 0.9] }, { on: "shinN", side: "p", t: [0.08, 0.7] }],
-    floor: "mat",
-    props: [{ type: "wall", x: 29 }],
-    arrows: (J) => [{ from: add(J.waist, [2, -16]), to: add(J.waist, [2, -36]), bend: 0 }],
-  },
-
-  // Calves-on-Chair (90/90) Constructive Rest Breathing
-  legs_up_breathing__alt: {
-    hip: [20, -12.5], pelvis: 180, chest: 177, neck: 178, head: 182,
-    legN: { a: [-90, 0] },
-    legF: { a: [-92, -2] },
-    armN: { palm: [6, -25], hand: 0 },
-    armF: { palm: [0, -24], hand: 0 },
-    muscles: [{ on: "thighN", side: "p", t: [0.12, 0.85] }],
-    floor: "mat",
-    props: [{ type: "chair", x: 26, w: 46, h: 47.5, back: "r" }],
-    arrows: (J) => [{ from: add(J.waist, [2, -16]), to: add(J.waist, [2, -36]), bend: 0 }],
   },
 };
 
