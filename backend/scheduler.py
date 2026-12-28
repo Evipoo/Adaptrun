@@ -17,7 +17,7 @@ from typing import List, Optional
 from .config import EngineConfig, CFG_LOCK, snapshot_config
 from .database import (
     resolve_db_path, load_activities, load_activities_since, load_wellness, load_wellness_since,
-    save_activities, save_wellness, save_synced_races, prune_missing_icu_races, save_prescriptions, save_settings,
+    save_activities, save_wellness, save_activities_and_wellness, save_synced_races, prune_missing_icu_races, save_prescriptions, save_settings,
     save_setting_key, load_setting_key,
     save_pace_curve_points, load_hr_curve_points, save_hr_curve_points,
     STREAM_BACKFILL_WINDOW_DAYS, create_rolling_backup, inspect_sqlite_counts
@@ -568,9 +568,8 @@ def run_focus_delta_sync(
             needs_wx = filter_activities_needing_weather(acts, db_path=db_path)
             if needs_wx:
                 maybe_backfill_activities_weather(needs_wx, cfg_snap, lookback_days=180)
-            save_activities(acts, db_path=db_path)
-        if well:
-            save_wellness(well, db_path=db_path)
+        if acts or well:
+            save_activities_and_wellness(acts, well, db_path=db_path)
 
         streams_fetched = 0
         if hasattr(client, "fetch_activity_streams"):
@@ -683,9 +682,8 @@ def _run_morning_sync_and_push_locked(cfg: EngineConfig, now: Optional[datetime]
             needs_wx = filter_activities_needing_weather(acts, db_path=resolve_db_path())
             if needs_wx:
                 maybe_backfill_activities_weather(needs_wx, cfg_snap, lookback_days=180)
-            save_activities(acts)
-        if well:
-            save_wellness(well)
+        if acts or well:
+            save_activities_and_wellness(acts, well)
         try:
             pc_pts = client.fetch_run_pace_curves()
             if pc_pts:

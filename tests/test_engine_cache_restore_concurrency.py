@@ -1,6 +1,6 @@
-"""Deterministic concurrency regression tests for the four EngineCacheRestore.tla invariants.
+"""Deterministic concurrency regression tests for EngineCacheRestore.tla invariants.
 
-Each test replays an exact TLC counterexample against the live backend modules:
+Covers the four baseline concurrency bugs plus the post-fix retry path:
   1. NoImportedSecretsCommitted: live SQLite settings never expose uploaded secrets during restore.
   2. NoTornSnapshot: engine reads never mix pre-write activities with post-write wellness.
   3. CacheKeyMatchesContent: _STATE_CACHE never stores post-write data under a pre-bump key.
@@ -113,11 +113,7 @@ def test_concurrent_sync_and_read_never_returns_torn_snapshot(tmp_path, monkeypa
 
     new_acts = [_make_run("act_synced", today, 15.0)]
     new_well = [_make_well(today, 77.0)]
-    if hasattr(db, "save_activities_and_wellness"):
-        db.save_activities_and_wellness(new_acts, new_well, db_path=live_db)
-    else:
-        db.save_activities(new_acts, db_path=live_db)
-        db.save_wellness(new_well, db_path=live_db)
+    db.save_activities_and_wellness(new_acts, new_well, db_path=live_db)
 
     writer_finished.set()
     t.join(timeout=5.0)
@@ -240,11 +236,11 @@ def test_restore_never_exposes_restored_db_with_pre_restore_config(tmp_path, mon
             main_mod.cfg.max_hr_default = old_max_hr
         es.invalidate_state_cache()
 
-    if observed["sanitized_ids"] == ["act_restored"]:
-        assert observed["cfg_max_hr"] == 175, (
-            f"Config/DB skew: served restored DB {observed['sanitized_ids']} "
-            f"while in-memory cfg still had pre-restore max_hr_default={observed['cfg_max_hr']}"
-        )
+    assert observed["sanitized_ids"] == ["act_restored"]
+    assert observed["cfg_max_hr"] == 175, (
+        f"Config/DB skew: served restored DB {observed['sanitized_ids']} "
+        f"while in-memory cfg still had pre-restore max_hr_default={observed['cfg_max_hr']}"
+    )
 
 
 def test_inflight_reader_retries_instead_of_pairing_old_cfg_with_restored_db(tmp_path, monkeypatch):
@@ -300,8 +296,8 @@ def test_inflight_reader_retries_instead_of_pairing_old_cfg_with_restored_db(tmp
 
     sanitized, _, _, zones, _ = result_box["state"]
     act_ids = [a.activity_id for a in sanitized]
-    if act_ids == ["act_restored"]:
-        assert zones.get("max_hr_used") == 175, (
-            f"In-flight reader evaluated restored DB {act_ids} under pre-restore "
-            f"max_hr_used={zones.get('max_hr_used')} instead of retrying with restored max_hr_used=175"
-        )
+    assert act_ids == ["act_restored"]
+    assert zones.get("max_hr_used") == 175, (
+        f"In-flight reader evaluated restored DB {act_ids} under pre-restore "
+        f"max_hr_used={zones.get('max_hr_used')} instead of retrying with restored max_hr_used=175"
+    )
