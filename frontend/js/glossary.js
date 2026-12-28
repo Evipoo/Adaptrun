@@ -97,6 +97,16 @@ export const GLOSSARY = {
     body: "How much running each risk level would have allowed per point of Overload Risk Index, when tested on your own history.",
     cue: "Higher means more running for the same risk index",
   },
+  wbgt: {
+    title: "WBGT (Heat Stress)",
+    body: "Wet-Bulb Globe Temperature — combines heat, humidity, and sun into one feels-like stress score for runners.",
+    cue: "Under 18°C is cool · Above 22.3°C slows pace and raises heart rate, triggering HR caps automatically",
+  },
+  weather_grade: {
+    title: "Runability Score (0–100)",
+    body: "Rates each hour for outdoor running by subtracting bounded penalties for WBGT heat/cold, direct sun, wind gusts, and rain from a 100-point baseline. Extreme wind, heavy rain/storm, heat, or cold flags cap the score.",
+    cue: "80+ Great · 62–79 Good · 42–61 Tough · <42 Extreme",
+  },
 };
 
 export function infoTip(termKey, ariaLabel = "") {

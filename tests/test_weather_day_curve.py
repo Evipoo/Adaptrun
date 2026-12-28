@@ -455,3 +455,236 @@ def test_fetch_open_meteo_weather_cache_hit_refreshes_day_curve_without_mutating
     assert third["day_curve"]["best_am"]["hour"] == first["day_curve"]["best_am"]["hour"]
     assert third["day_curve"]["best_pm"]["hour"] == first["day_curve"]["best_pm"]["hour"]
     assert third["day_curve"]["worst_slot"]["hour"] == first["day_curve"]["worst_slot"]["hour"]
+
+
+# --- Playwright Browser Tests for Variant B Weather Band ---
+
+try:
+    import pytest
+except ImportError:  # pragma: no cover
+    pytest = None
+
+if pytest is not None:
+    import os
+    import socket
+    import subprocess
+    import sys
+    import tempfile
+    import time
+    import urllib.request
+
+    BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def _free_port() -> int:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    def _build_browser_weather_payload() -> dict:
+        slots = []
+        for hr in range(24):
+            overrides = {
+                "temp_c": 14.0 + max(0, 7 - abs(hr - 13)) * 1.6,
+                "dew_point_c": 10.0,
+                "wbgt_c": 12.5 + max(0, 7 - abs(hr - 13)) * 1.4,
+                "wbgt_variant": "solar" if 7 <= hr <= 18 else "shade",
+                "shortwave_radiation_wm2": 520.0 if 10 <= hr <= 15 else (180.0 if 7 <= hr <= 18 else 0.0),
+                "uv_index": 5.5 if 10 <= hr <= 15 else (1.5 if 7 <= hr <= 18 else 0.0),
+                "wind_kph": 12.0,
+                "wind_gust_kph": 18.0,
+            }
+            if hr in (8, 9):
+                overrides.update(
+                    precip_mm=1.1 if hr == 8 else 0.8,
+                    precip_prob=70,
+                    is_rainy=True,
+                    weather_code=61,
+                )
+            elif hr == 10:
+                overrides.update(
+                    temp_c=16.5,
+                    wbgt_c=15.0,
+                    shortwave_radiation_wm2=260.0,
+                    uv_index=2.6,
+                    wind_kph=11.0,
+                    wind_gust_kph=17.0,
+                    precip_mm=0.0,
+                    precip_prob=15,
+                    weather_code=2,
+                )
+            elif hr in (15, 16):
+                overrides.update(
+                    temp_c=23.5,
+                    wbgt_c=22.6,
+                    wbgt_band="YELLOW",
+                    level="YELLOW",
+                    force_hr_fallback=True,
+                    pace_penalty_pct=2.2,
+                    wind_kph=41.0,
+                    wind_gust_kph=62.0,
+                    precip_mm=3.6 if hr == 16 else 2.8,
+                    precip_prob=92,
+                    weather_code=95,
+                    is_rainy=True,
+                    is_heavy_rain_or_storm=True,
+                    is_strong_wind=True,
+                )
+            slots.append(_make_slot(hr, **overrides))
+
+        current_slot = dict(slots[10], hour=10, hour_fmt="10:00", time_fmt="10:15")
+        curve = weather.build_day_weather_curve(
+            slots,
+            current_slot=current_slot,
+            now_hour=10,
+            now_time_fmt="10:15",
+            sunrise_hour=7,
+            sunset_hour=18,
+            date_str="2026-12-28",
+        )
+        return {
+            "temp_c": current_slot["temp_c"],
+            "dew_point_c": current_slot["dew_point_c"],
+            "humidity_pct": 62.0,
+            "wbgt_c": current_slot["wbgt_c"],
+            "wbgt_band": current_slot["wbgt_band"],
+            "wbgt_variant": current_slot["wbgt_variant"],
+            "pace_penalty_pct": 0.0,
+            "force_hr_fallback": False,
+            "forecast_hour": 10,
+            "source": "open-meteo-current",
+            "day_curve": curve,
+            "current": curve["current"],
+            "forecast_5d": [],
+            "forecast_7d": [],
+        }
+
+    @pytest.fixture(scope="module")
+    def _wx_ui_server():
+        pytest.importorskip("playwright.sync_api", reason="Playwright not installed")
+        port = _free_port()
+        td = tempfile.mkdtemp(prefix="adaptrun-wx-ui-")
+        env = dict(os.environ, ADAPTRUN_DB_PATH=os.path.join(td, "test.db"), ADAPTRUN_DEMO="1")
+        env.pop("ADAPTRUN_AUTH_TOKEN", None)
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "backend.main:app", "--port", str(port), "--log-level", "warning"],
+            cwd=BASE_DIR,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        url = f"http://127.0.0.1:{port}"
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                pytest.fail(f"uvicorn exited early: {proc.stderr.read().decode(errors='replace')[-2000:]}")
+            try:
+                urllib.request.urlopen(f"{url}/api/calendar?weeks=2&past_weeks=1", timeout=5).read()
+                break
+            except Exception:
+                time.sleep(0.2)
+        else:
+            proc.terminate()
+            pytest.fail("uvicorn did not become ready within 60s")
+        yield url
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+
+    def _intercept_dashboard_with_weather(page, wx_payload: dict) -> None:
+        def _handle(route):
+            resp = route.fetch()
+            body = json.loads(resp.text())
+            body["weather"] = wx_payload
+            route.fulfill(response=resp, json=body)
+
+        page.route("**/api/dashboard*", _handle)
+
+    @pytest.mark.browser
+    def test_browser_weather_band_desktop_interactions(_wx_ui_server):
+        from playwright.sync_api import sync_playwright
+
+        wx_payload = _build_browser_weather_payload()
+        page_errors = []
+        console_errors = []
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+            _intercept_dashboard_with_weather(page, wx_payload)
+
+            page.goto(_wx_ui_server, wait_until="networkidle")
+            page.wait_for_selector("#todayWeatherBand .sw-wx-now-bar")
+
+            # Locked RIGHT NOW bar, 24 SVG hour hit targets, synchronized tracks, chips, inspected card
+            now_bar = page.locator("#todayWeatherBand .sw-wx-now-bar")
+            assert now_bar.is_visible()
+            assert "RIGHT NOW" in now_bar.inner_text()
+            assert "10:15" in now_bar.inner_text()
+            assert page.locator("#todayWeatherBand svg[aria-label='24-hour running weather score curve'] .sw-wx-hit").count() == 24
+            assert page.locator("#todayWeatherBand svg[aria-label='Synchronized rain periods and wind/sun tracks']").is_visible()
+            assert page.locator("#todayWeatherBand .sw-wx-chip.rain").count() >= 1
+            assert page.locator("#todayWeatherBand .sw-wx-chip.extreme").count() >= 1
+
+            inspect = page.locator("#todayWeatherBand .sw-wx-inspect")
+            assert inspect.is_visible()
+            assert "LIVE NOW" in inspect.inner_text()
+
+            # Click extreme future hour (16:00) -> bottom card updates, top RIGHT NOW bar stays locked at 10:15
+            page.locator("#todayWeatherBand svg[aria-label='24-hour running weather score curve'] .sw-wx-hit[data-wx-hour='16']").click()
+            inspect_16 = inspect.inner_text()
+            assert "16:00" in inspect_16
+            assert "EXTREME" in inspect_16
+            assert "-" in inspect_16
+            assert "LIVE NOW" not in inspect_16
+            assert "10:15" in now_bar.inner_text()
+
+            # Click Now button -> snaps bottom card back to LIVE NOW
+            page.locator("#todayWeatherBand button[data-wx-jump='10']").click()
+            assert "LIVE NOW" in inspect.inner_text()
+
+            # Click rain period chip -> jumps inspected card to rain period start hour (08:00)
+            page.locator("#todayWeatherBand .sw-wx-chip.rain").first.click()
+            assert "08:00" in inspect.inner_text()
+            assert "10:15" in now_bar.inner_text()
+
+            # Click extreme period chip -> jumps inspected card to extreme period start hour (15:00)
+            page.locator("#todayWeatherBand .sw-wx-chip.extreme").first.click()
+            assert "15:00" in inspect.inner_text()
+            assert "EXTREME" in inspect.inner_text()
+            assert "10:15" in now_bar.inner_text()
+
+            assert not page_errors, f"Uncaught page errors: {page_errors}"
+            assert not console_errors, f"Console errors: {console_errors}"
+            browser.close()
+
+    @pytest.mark.browser
+    def test_browser_weather_band_mobile_no_overflow(_wx_ui_server):
+        from playwright.sync_api import sync_playwright
+
+        wx_payload = _build_browser_weather_payload()
+        page_errors = []
+        console_errors = []
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+            _intercept_dashboard_with_weather(page, wx_payload)
+
+            page.goto(_wx_ui_server, wait_until="networkidle")
+            page.wait_for_selector("#todayWeatherBand .sw-wx-now-bar")
+
+            assert page.locator("#todayWeatherBand .sw-wx-inspect").is_visible()
+            curve_vb = page.locator("#todayWeatherBand svg[aria-label='24-hour running weather score curve']").get_attribute("viewBox")
+            assert curve_vb and curve_vb.startswith("0 0 410 "), f"Expected mobile SVG viewBox width 410, got {curve_vb}"
+
+            overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
+            assert overflow <= 0, f"Horizontal overflow on 390px mobile: {overflow}px"
+            assert not page_errors, f"Uncaught page errors: {page_errors}"
+            assert not console_errors, f"Console errors: {console_errors}"
+            browser.close()

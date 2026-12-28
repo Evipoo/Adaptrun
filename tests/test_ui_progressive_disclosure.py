@@ -34,7 +34,6 @@ REMOVED_GLOSSARY_KEYS = {
     "hrv_cv",
     "rhr_z",
     "rtss",
-    "wbgt",
     "monotony",
     "d_prime_sizing",
     "adaptive_taper",
@@ -90,6 +89,7 @@ def test_core_visible_sections_not_hidden_in_section_drawers():
     )
     for visible_id in (
         "heroTodayCard",
+        "todayWeatherBand",
         "todaySpecMatrix",
         "calendarBoard",
         "planSeasonSvg",
@@ -214,8 +214,9 @@ if pytest is not None:
             page.goto(_ui_server, wait_until="networkidle")
             page.wait_for_selector("#todaySpecMatrix .sw-col")
 
-            # Today default state: 3-col spec matrix visible, inspector panels collapsed
-            assert page.locator("#todaySpecMatrix .sw-col").count() == 3
+            # Today default state: weather band + 2-col spec matrix visible, inspector panels collapsed
+            assert page.locator("#todayWeatherBand").is_visible()
+            assert page.locator("#todaySpecMatrix .sw-col").count() == 2
             assert not page.locator('[data-today-panel="charts"]').is_visible()
 
             # Expand charts tab -> canvases have non-zero width
