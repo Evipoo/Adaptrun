@@ -90,30 +90,29 @@ def _san_run(
 
 def test_empirical_lt1_lt2_zone_carving_and_guardrails():
     zones = build_empirical_lt1_lt2_zones(lt1_bpm=152, lt2_bpm=178, max_hr_used=202, rhr_base=50.0)
-    assert [(z["zone"], z["hr_min"], z["hr_max"]) for z in zones] == [
-        ("Z1", 0, 137),
-        ("Z2", 138, 152),
-        ("Z3", 153, 169),
-        ("Z4", 170, 178),
-        ("Z5", 179, 202),
+    assert [(z["zone"], z["hr_min"], z["hr_max"], z["domain"], z["domain_name"]) for z in zones] == [
+        ("Z1", 0, 137, "D1", "Moderate"),
+        ("Z2", 138, 152, "D1", "Moderate"),
+        ("Z3", 153, 165, "D2", "Heavy"),
+        ("Z4", 166, 178, "D2", "Heavy"),
+        ("Z5", 179, 202, "D3", "Severe"),
     ]
     for i in range(4):
         assert zones[i + 1]["hr_min"] == zones[i]["hr_max"] + 1
 
-    # Compressed LT1..LT2 gap must preserve >= 5 bpm Z4 width and contiguous bounds
     tight = build_empirical_lt1_lt2_zones(lt1_bpm=162, lt2_bpm=170, max_hr_used=188, rhr_base=48.0)
-    z4_w = tight[3]["hr_max"] - tight[3]["hr_min"] + 1
-    assert z4_w >= 5
+    assert [(z["zone"], z["hr_min"], z["hr_max"]) for z in tight[2:4]] == [("Z3", 163, 166), ("Z4", 167, 170)]
     assert tight[3]["hr_max"] == 170
     assert tight[1]["hr_max"] == 162
     for i in range(4):
         assert tight[i + 1]["hr_min"] == tight[i]["hr_max"] + 1
 
-    # Legacy selectable fallback models remain functional and contiguous
     for m_name in ("FRIEL_LTHR", "KARVONEN_HRR", "PCT_MAX_HR"):
         m_out, z_rows = build_zones_for_model(m_name, lt1_bpm=152, lt2_bpm=178, max_hr_used=202, rhr_base=50.0)
         assert m_out == m_name
         assert len(z_rows) == 5
+        assert [z["domain"] for z in z_rows] == ["D1", "D1", "D2", "D2", "D3"]
+        assert [z["domain_name"] for z in z_rows] == ["Moderate", "Moderate", "Heavy", "Heavy", "Severe"]
         for i in range(4):
             assert z_rows[i + 1]["hr_min"] == z_rows[i]["hr_max"] + 1
 
@@ -177,12 +176,11 @@ def test_stream_scrubbing_sustained_max_hr_pahr_and_local_tiz():
     grade2 = [0.0] * m_len
     pahr_res = compute_stream_pa_hr_decoupling({"time": t2, "heartrate": hr2, "velocity_smooth": vel2, "grade_smooth": grade2})
     assert pahr_res is not None
-    # Constant-pace half-split fallback: b2 = 156 - 145 = 11 bpm => 100 * 11 / 150.5 = +7.31% (slightly lower w/ skipped stop)
-    assert pahr_res["pa_hr_pct"] == pytest.approx(7.31, abs=0.2)
-    assert pahr_res["method"] == "CONSTANT_PACE_DIFF"
-    assert pahr_res["steady_avg_hr"] == pytest.approx(150.5, abs=0.3)
+    assert pahr_res["pa_hr_pct"] == pytest.approx(6.53, abs=0.2)
+    assert pahr_res["method"] == "EF_RATIO"
+    assert pahr_res["steady_avg_hr"] == pytest.approx(150.1, abs=0.4)
+    assert pahr_res["max_pause_sec"] == pytest.approx(10.0, abs=0.1)
 
-    # Progressive run (> 12% GAP increase from half 1 to half 2) must be rejected (None)
     vel_prog = [2.6 if i < mid else 3.4 for i in range(m_len)]
     assert compute_stream_pa_hr_decoupling({"time": t2, "heartrate": [145.0] * m_len, "velocity_smooth": vel_prog, "grade_smooth": grade2}) is None
 
@@ -467,7 +465,7 @@ def test_intervals_parsers_backfill_put_zones_and_sqlite_crud(tmp_path):
     assert requests_sent[1][0] == "PUT"
     assert requests_sent[1][1] == "/athlete/i999/sport-settings/77"
     assert requests_sent[1][2]["lthr"] == 178
-    assert requests_sent[1][2]["hr_zones"] == [137, 152, 169, 178, 202]
+    assert requests_sent[1][2]["hr_zones"] == [137, 152, 165, 178, 202]
     assert requests_sent[1][2]["max_hr"] == 202
 
 
@@ -706,16 +704,15 @@ def test_lt1_asymmetric_heat_gating_acclimated_seasonal_and_hill_relaxation():
     assert res_season["filter_diagnostics"]["window_days"] == 365
     assert res_season["filter_diagnostics"]["seasonal_365d_included"] == 3
 
-    # 4. Stream-backed hill relaxation: 35 m/km WITH grade stream qualifies; 35 m/km WITHOUT stream & 45 m/km WITH stream excluded
     t_hill = list(range(0, 3000, 5))
     hr_hill = [132.0 if idx < 120 else 150.0 for idx in range(len(t_hill))]
     vel_hill = [2.9] * len(t_hill)
-    grade_hill = [3.5] * len(t_hill)
+    grade_hill = [2.8] * len(t_hill)
     stream_hill = {"time": t_hill, "heartrate": hr_hill, "velocity_smooth": vel_hill, "grade_smooth": grade_hill}
 
-    hilly_ok = [_san_run(f"h_ok_{i}", today - timedelta(days=10 + i * 7), elev_gain=350.0, distance_km=10.0) for i in range(3)]
-    hilly_no_stream = _san_run("h_nostream", today - timedelta(days=4), elev_gain=350.0, distance_km=10.0, pa_hr=6.5)
-    hilly_too_steep = _san_run("h_steep", today - timedelta(days=5), elev_gain=450.0, distance_km=10.0)
+    hilly_ok = [_san_run(f"h_ok_{i}", today - timedelta(days=10 + i * 7), elev_gain=280.0, distance_km=10.0) for i in range(3)]
+    hilly_no_stream = _san_run("h_nostream", today - timedelta(days=4), elev_gain=280.0, distance_km=10.0, pa_hr=6.5)
+    hilly_too_steep = _san_run("h_steep", today - timedelta(days=5), elev_gain=350.0, distance_km=10.0)
     streams_map = {**{r.activity_id: stream_hill for r in hilly_ok}, "h_steep": stream_hill}
 
     res_hill = estimate_candidate_lt1(
@@ -1009,17 +1006,23 @@ def test_s6_lt1_bracket_edge_lt2_maximality_regression_pahr_and_edge_peaks():
     assert full_sub["lt2_status"] == "STALE"
     assert full_sub["pending_proposal"]["has_proposal"] is False
 
-    # 3. Zero-drift synthetic run with +10% second-half speed change produces < 0.5% regression Pa:Hr
     t_reg = list(range(0, 3000, 5))
     n_reg = len(t_reg)
     wu_idx = 600 // 5
     mid_idx = wu_idx + (n_reg - wu_idx) // 2
-    vel_reg = [3.0 if i < mid_idx else 3.3 for i in range(n_reg)]
-    hr_reg = [110.0 + 15.0 * v for v in vel_reg]  # exact linear HR(GAP), zero time drift
-    pahr_ols = compute_stream_pa_hr_decoupling({"time": t_reg, "heartrate": hr_reg, "velocity_smooth": vel_reg, "grade_smooth": [0.0] * n_reg})
-    assert pahr_ols is not None
-    assert pahr_ols["method"] == "OLS_REGRESSION"
-    assert abs(pahr_ols["pa_hr_pct"]) < 0.5
+    vel_prog = [3.0 if i < mid_idx else 3.3 for i in range(n_reg)]
+    hr_prog = [110.0 + 15.0 * v for v in vel_prog]
+    assert compute_stream_pa_hr_decoupling(
+        {"time": t_reg, "heartrate": hr_prog, "velocity_smooth": vel_prog, "grade_smooth": [0.0] * n_reg}
+    ) is None
+
+    vel_fade = [3.2 if i < mid_idx else 2.944 for i in range(n_reg)]
+    hr_const = [148.0] * n_reg
+    pahr_fade = compute_stream_pa_hr_decoupling(
+        {"time": t_reg, "heartrate": hr_const, "velocity_smooth": vel_fade, "grade_smooth": [0.0] * n_reg}
+    )
+    assert pahr_fade is not None and pahr_fade["method"] == "EF_RATIO"
+    assert pahr_fade["pa_hr_pct"] > 5.0
 
     # 4. 10s stream [200, 160, 140] 15s peak returns 186.7 bpm (not 173.3)
     peaks_10s = compute_stream_peak_hrs({"time": [0, 10, 20], "heartrate": [200.0, 160.0, 140.0]}, windows_sec=(15,))
@@ -1080,35 +1083,158 @@ def test_s6_lt1_bracket_edge_lt2_maximality_regression_pahr_and_edge_peaks():
     assert fit_bad_ib["cs_model"] != "HYPERBOLIC_2P"
 
 
-def test_f4_ols_pahr_half_split_scale_matches_constant_pace():
-    """Split 5B: identical linear HR drift must agree within +-0.2% between OLS_REGRESSION and CONSTANT_PACE_DIFF."""
-    import math as _m
+def test_ef_ratio_pause_progression_and_erratic_cv_gates():
     t_s = list(range(0, 3600, 5))
     n = len(t_s)
     wu_idx = 600 // 5
     steady_n = n - wu_idx
-    total_drift_bpm = 16.0  # +8.0 bpm half-split diff over ~150 bpm -> ~5.33%
+    mid_idx = wu_idx + (n - wu_idx - 180 // 5) // 2
 
     vel_const = [3.0] * n
-    hr_const = [
-        142.0 if i < wu_idx else (142.0 + total_drift_bpm * ((i - wu_idx) / max(1, steady_n - 1)))
+    hr_drift = [
+        142.0 if i < wu_idx else (142.0 + 16.0 * ((i - wu_idx) / max(1, steady_n - 1)))
         for i in range(n)
     ]
-    res_const = compute_stream_pa_hr_decoupling(
-        {"time": t_s, "heartrate": hr_const, "velocity_smooth": vel_const, "grade_smooth": [0.0] * n}
+    res_ef = compute_stream_pa_hr_decoupling(
+        {"time": t_s, "heartrate": hr_drift, "velocity_smooth": vel_const, "grade_smooth": [0.0] * n}
     )
-    assert res_const is not None and res_const["method"] == "CONSTANT_PACE_DIFF"
+    assert res_ef is not None and res_ef["method"] == "EF_RATIO"
+    assert res_ef["pa_hr_pct"] == pytest.approx((1.0 - res_ef["ef_2"] / res_ef["ef_1"]) * 100.0, abs=0.05)
 
-    vel_var = [3.0 if i < wu_idx else (3.0 + 0.12 * _m.sin(2.0 * _m.pi * (i - wu_idx) / 40.0)) for i in range(n)]
-    hr_var = [
-        142.0 if i < wu_idx else (142.0 + 15.0 * (vel_var[i] - 3.0) + total_drift_bpm * ((i - wu_idx) / max(1, steady_n - 1)))
-        for i in range(n)
-    ]
-    res_ols = compute_stream_pa_hr_decoupling(
-        {"time": t_s, "heartrate": hr_var, "velocity_smooth": vel_var, "grade_smooth": [0.0] * n}
+    t_paused = [t + (960 if t >= 1800 else 0) for t in t_s]
+    assert compute_stream_pa_hr_decoupling(
+        {"time": t_paused, "heartrate": [146.0] * n, "velocity_smooth": vel_const, "grade_smooth": [0.0] * n}
+    ) is None
+
+    vel_pos = [3.0 if i < mid_idx else 3.16 for i in range(n)]
+    assert compute_stream_pa_hr_decoupling(
+        {"time": t_s, "heartrate": [148.0] * n, "velocity_smooth": vel_pos, "grade_smooth": [0.0] * n}
+    ) is None
+
+    vel_int = [3.0 if i < wu_idx else (4.2 if ((i - wu_idx) // 24) % 2 == 0 else 2.2) for i in range(n)]
+    assert compute_stream_pa_hr_decoupling(
+        {"time": t_s, "heartrate": [150.0] * n, "velocity_smooth": vel_int, "grade_smooth": [0.0] * n}
+    ) is None
+
+    vel_fade = [3.0 if i < mid_idx else 2.76 for i in range(n)]
+    res_fade = compute_stream_pa_hr_decoupling(
+        {"time": t_s, "heartrate": [148.0] * n, "velocity_smooth": vel_fade, "grade_smooth": [0.0] * n}
     )
-    assert res_ols is not None and res_ols["method"] == "OLS_REGRESSION"
-    assert abs(res_ols["pa_hr_pct"] - res_const["pa_hr_pct"]) <= 0.2
+    assert res_fade is not None and res_fade["method"] == "EF_RATIO"
+    assert res_fade["pace_shift_pct"] < -4.0
+    assert res_fade["pa_hr_pct"] == pytest.approx(8.0, abs=0.4)
+
+
+def test_lt1_90d_window_nonsteady_names_theil_sen_and_10bpm_proposal_cap():
+    today = date(2026, 7, 1)
+    cfg = EngineConfig(max_hr_default=198, resting_hr_default=48)
+
+    recent_90 = [
+        _san_run(f"r{i}", today - timedelta(days=5 + i * 10), avg_hr=150.0 + i, pa_hr=2.0 + 0.3 * i)
+        for i in range(5)
+    ]
+    old_120 = [
+        _san_run("old_det", today - timedelta(days=120), avg_hr=138.0, pa_hr=8.5),
+    ]
+    nonsteady = [
+        _san_run("ns1", today - timedelta(days=3), avg_hr=158.0, pa_hr=9.0, name="Easy + Strides"),
+        _san_run("ns2", today - timedelta(days=4), avg_hr=158.0, pa_hr=9.0, name="Progressive Long Run"),
+        _san_run("ns3", today - timedelta(days=6), avg_hr=158.0, pa_hr=9.0, name="Fartlek fun"),
+        _san_run("ns4", today - timedelta(days=7), avg_hr=158.0, pa_hr=9.0, name="Hilly Progression"),
+    ]
+    res_90 = estimate_candidate_lt1(recent_90 + old_120 + nonsteady, {}, lt2_bpm=182, cfg=cfg, ref_date=today, heat_acclimation_pct=0.0)
+    assert res_90["filter_diagnostics"]["window_days"] == 90
+    assert res_90["lt1_tier"] == "PRIMARY_90D"
+    assert res_90["qualifying_run_count"] == 5
+    assert res_90["filter_diagnostics"]["excluded_interval_or_flag"] == 4
+
+    pts = [(142.0, 1.0), (144.0, 2.0), (146.0, 3.0), (148.0, 4.0), (154.0, 7.0), (156.0, 8.0), (158.0, 9.0), (164.0, 22.0)]
+    ts_runs = [
+        _san_run(f"ts{i}", today - timedelta(days=3 + i * 5), avg_hr=hr, pa_hr=pahr)
+        for i, (hr, pahr) in enumerate(pts)
+    ]
+    res_ts = estimate_candidate_lt1(ts_runs, {}, lt2_bpm=182, cfg=cfg, ref_date=today, heat_acclimation_pct=0.0)
+    assert res_ts["status"] == "BRACKETED"
+    assert res_ts["lt1_bpm"] == 150
+
+    t_s = list(range(0, 3600, 10))
+    wu = 600 // 10
+    mid = wu + (len(t_s) - wu - 180 // 10) // 2
+    stable_stream = {
+        "time": t_s,
+        "heartrate": [132.0 if i < wu else 140.0 for i in range(len(t_s))],
+        "velocity_smooth": [3.0] * len(t_s),
+        "grade_smooth": [0.0] * len(t_s),
+    }
+    drift_stream = {
+        "time": t_s,
+        "heartrate": [132.0 if i < wu else (140.0 if i < mid else 152.0) for i in range(len(t_s))],
+        "velocity_smooth": [3.0] * len(t_s),
+        "grade_smooth": [0.0] * len(t_s),
+    }
+    stable_runs = [
+        _san_run("cs1", today - timedelta(days=3), duration_min=60.0, avg_hr=140.0),
+        _san_run("cs2", today - timedelta(days=7), duration_min=60.0, avg_hr=140.0),
+    ]
+    drift_runs = [
+        _san_run("cd1", today - timedelta(days=4), duration_min=60.0, avg_hr=146.0),
+        _san_run("cd2", today - timedelta(days=9), duration_min=60.0, avg_hr=146.0),
+    ]
+    cfg_cap = EngineConfig(
+        max_hr_default=198, resting_hr_default=48,
+        confirmed_lt1_bpm=156, confirmed_lt2_bpm=180,
+        lt1_source="CONFIRMED", lthr_source="CONFIRMED",
+    )
+    well = [WellnessDay(day=today, rhr=48.0, hrv_rmssd=65.0, sleep_hours=7.5)]
+    streams_cap = {
+        **{r.activity_id: stable_stream for r in stable_runs},
+        **{r.activity_id: drift_stream for r in drift_runs},
+    }
+    res_cap = evaluate_hr_zones_full(
+        stable_runs + drift_runs, well, cfg_cap, activity_streams=streams_cap, reference_date=today, heat_acclimation_pct=0.0
+    )
+    assert res_cap["lt1_bpm"] == 156
+    assert res_cap["pending_proposal"]["has_proposal"] is True
+    assert res_cap["pending_proposal"]["proposed_lt1_bpm"] == 146
+
+
+def test_lt2_fresh_90d_not_demoted_stream_cs_maximality_and_maxhr_tie():
+    today = date(2026, 7, 1)
+    cfg = EngineConfig(max_hr_default=195, resting_hr_default=48)
+
+    r90 = _san_run("r90", today - timedelta(days=15), duration_min=26.0)
+    r200 = _san_run("r200", today - timedelta(days=200), duration_min=26.0)
+    streams = {
+        "r90": {"time": list(range(0, 1560, 10)), "heartrate": [180.0] * 156},
+        "r200": {"time": list(range(0, 1560, 10)), "heartrate": [188.0] * 156},
+    }
+    lt2 = estimate_candidate_lt2([r90, r200], streams, [], max_hr_used=195, rhr_base=48.0, cfg=cfg, ref_date=today)
+    assert lt2["tier"] == 2
+    assert lt2["status"] == "HIGH_90D"
+    assert lt2["confidence"] == "HIGH"
+    assert lt2["is_stale"] is False
+    assert lt2["lt2_bpm"] == round(180.0 * 0.95)
+
+    diluted = _san_run("dil", today - timedelta(days=10), duration_min=60.0, distance_km=12.0, avg_hr=155.0)
+    t_dil = list(range(0, 3600, 5))
+    dil_stream = {
+        "time": t_dil,
+        "heartrate": [172.0 if t < 1260 else 135.0 for t in t_dil],
+        "velocity_smooth": [4.05 if t < 1260 else 2.5 for t in t_dil],
+        "grade_smooth": [0.0] * len(t_dil),
+    }
+    cs_fit = {"se_passed": True, "cs_speed_ms": 3.8, "d_prime_m": 180.0}
+    lt2_cs = estimate_candidate_lt2([diluted], {"dil": dil_stream}, [], max_hr_used=195, rhr_base=48.0, cfg=cfg, ref_date=today, cs_fit=cs_fit)
+    assert lt2_cs["tier"] == 2 and lt2_cs["status"] == "HIGH_90D"
+
+    r_tie = _san_run("tie", today - timedelta(days=10), duration_min=20.0)
+    r_old = _san_run("old", today - timedelta(days=400), duration_min=20.0)
+    st_max = {
+        "tie": {"time": list(range(0, 120, 1)), "heartrate": [195.0] * 120},
+        "old": {"time": list(range(0, 120, 1)), "heartrate": [210.0] * 120},
+    }
+    max_val, max_src = compute_sustained_max_hr([r_tie, r_old], st_max, [], cfg, ref_date=today)
+    assert (max_val, max_src) == (195, "15S_STREAM_PEAK")
 
 
 def test_f4_lt2_maximality_rejects_intervals_and_easy_10k_at_submax_hr():
