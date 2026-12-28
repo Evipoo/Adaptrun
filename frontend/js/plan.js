@@ -230,11 +230,11 @@ export function renderRacePredictions(preds) {
     return;
   }
   tbl.innerHTML = `
-    <tr><th>Distance</th><th>Projected Time</th><th>Projected Pace</th><th>Durability Adj</th><th>Pace (sec/km)</th></tr>
+    <tr><th>Distance</th><th>Projected Time</th><th>Projected Pace</th><th>Durability Adj</th></tr>
     ${preds.map(p => {
       const da = Number(p.durability_adj_exp || 0);
       const daBadge = da === 0 ? '<span class="kpi-sub">Baseline</span>' : `<span class="badge ${da < 0 ? "green" : "amber"}">${da > 0 ? "+" : ""}${da.toFixed(3)} exp</span>`;
-      return `<tr><td><strong>${escHtml(p.event)}</strong></td><td><span class="badge blue mono">${escHtml(p.predicted_time)}</span></td><td class="mono">${escHtml(p.predicted_pace)}</td><td>${daBadge}</td><td class="kpi-sub mono">${p.pace_sec_km}s</td></tr>`;
+      return `<tr><td><strong>${escHtml(p.event)}</strong></td><td><span class="badge blue mono">${escHtml(p.predicted_time)}</span></td><td class="mono">${escHtml(p.predicted_pace)}</td><td>${daBadge}</td></tr>`;
     }).join("")}
   `;
 }
