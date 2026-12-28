@@ -994,21 +994,148 @@ def test_s8_t406_icu_race_rejects_non_goal_edits_with_409():
             assert r_bad.status_code == 409
             assert "Intervals.icu" in r_bad.json()["detail"]
 
-            # Goal-only edit -> 200
+            # Goal + course profile (vert/terrain) edit -> 200
             r_ok = tc.put(
                 "/api/races/icu_race_999",
                 headers=headers,
                 json={
                     "name": "Two Oceans", "race_date": r_date.isoformat(), "distance_km": 56.0,
-                    "priority": "A", "elevation_gain_m": 1200.0, "elevation_loss_m": 1200.0, "terrain": "ROAD",
+                    "priority": "A", "elevation_gain_m": 900.0, "elevation_loss_m": 850.0, "terrain": "TRAIL",
                     "target_peak_km": 95.0, "ambition": "TIME", "goal_time_min": 310.0, "is_qualifier": True,
                 },
             )
             assert r_ok.status_code == 200
             assert r_ok.json()["race"]["target_peak_km"] == 95.0
             assert r_ok.json()["race"]["ambition"] == "TIME"
+            assert r_ok.json()["race"]["elevation_gain_m"] == 900.0
+            assert r_ok.json()["race"]["elevation_loss_m"] == 850.0
+            assert r_ok.json()["race"]["terrain"] == "TRAIL"
+
+            # Subsequent Intervals.icu sync omitting vert/terrain preserves locally-edited course profile & goals
+            db_mod.save_synced_races([RaceGoal(
+                race_id="icu_race_999", name="Two Oceans", race_date=r_date,
+                distance_km=56.0, priority="A", elevation_gain_m=0.0, elevation_loss_m=0.0, terrain="ROAD",
+            )], db_path=db_path)
+            after_sync = db_mod.get_race("icu_race_999", db_path=db_path)
+            assert after_sync is not None
+            assert after_sync.elevation_gain_m == 900.0
+            assert after_sync.elevation_loss_m == 850.0
+            assert after_sync.terrain == "TRAIL"
+            assert after_sync.target_peak_km == 95.0
+            assert after_sync.ambition == "TIME"
+            assert after_sync.is_qualifier is True
+
+            # Explicit non-zero upstream elevation updates the synced race
+            db_mod.save_synced_races([RaceGoal(
+                race_id="icu_race_999", name="Two Oceans", race_date=r_date,
+                distance_km=56.0, priority="A", elevation_gain_m=1500.0, elevation_loss_m=1400.0, terrain="ROAD",
+            )], db_path=db_path)
+            after_upstream = db_mod.get_race("icu_race_999", db_path=db_path)
+            assert after_upstream.elevation_gain_m == 1500.0
+            assert after_upstream.elevation_loss_m == 1400.0
+            assert after_upstream.terrain == "TRAIL"
         finally:
             db_mod.DB_PATH = orig_db
+
+
+def test_save_synced_races_deduplicates_against_local_manual_races():
+    import backend.database as db_mod
+
+    with tempfile.TemporaryDirectory() as td:
+        db_path = os.path.join(td, "dedup_races.db")
+        init_db(db_path)
+        a_date = date(2027, 4, 4)
+        b_date = date(2027, 2, 12)
+        other_date = date(2027, 5, 1)
+
+        # Existing manual A race with vert + a distinct manual 5k on another date
+        manual_a = RaceGoal(
+            race_id="r_5361c6",
+            name="Two Oceans Ultra Marathon",
+            race_date=a_date,
+            distance_km=56.0,
+            priority="A",
+            elevation_gain_m=900.0,
+            elevation_loss_m=900.0,
+            terrain="ROAD",
+        )
+        manual_5k = RaceGoal(
+            race_id="r_park5k",
+            name="Parkrun 5k",
+            race_date=other_date,
+            distance_km=5.0,
+            priority="C",
+        )
+        save_races([manual_a, manual_5k], db_path=db_path)
+
+        # Sync brings in the same A race without vert, a different B race, and a different 10k on other_date
+        icu_a = RaceGoal(
+            race_id="icu_race_147441816",
+            name="Two Oceans Ultra Marathon",
+            race_date=a_date,
+            distance_km=56.0,
+            priority="A",
+            elevation_gain_m=0.0,
+            elevation_loss_m=0.0,
+            terrain="ROAD",
+        )
+        icu_b = RaceGoal(
+            race_id="icu_race_147460924",
+            name="Knysna Head Marathon",
+            race_date=b_date,
+            distance_km=43.17,
+            priority="B",
+            elevation_gain_m=0.0,
+            elevation_loss_m=0.0,
+            terrain="ROAD",
+        )
+        icu_10k = RaceGoal(
+            race_id="icu_race_99910",
+            name="Evening 10k",
+            race_date=other_date,
+            distance_km=10.0,
+            priority="B",
+        )
+        db_mod.save_synced_races([icu_a, icu_b, icu_10k], db_path=db_path)
+
+        races = db_mod.load_races(db_path=db_path)
+        by_id = {r.race_id: r for r in races}
+        assert "r_5361c6" in by_id
+        assert "icu_race_147441816" not in by_id
+        assert by_id["r_5361c6"].elevation_gain_m == 900.0
+        assert by_id["r_5361c6"].elevation_loss_m == 900.0
+        assert "icu_race_147460924" in by_id
+        assert "r_park5k" in by_id
+        assert "icu_race_99910" in by_id
+
+        # Pre-existing stale duplicate icu_race_* row + course is cleaned up and merged onto manual race
+        save_races([
+            icu_a.model_copy(update={"target_peak_km": 92.0, "is_qualifier": True}),
+        ], db_path=db_path)
+        db_mod.save_race_course("icu_race_147441816", {"filename": "tom.gpx", "distance_km": 56.0}, db_path=db_path)
+        assert db_mod.get_race("icu_race_147441816", db_path=db_path) is not None
+
+        db_mod.save_synced_races([icu_a, icu_b, icu_10k], db_path=db_path)
+        assert db_mod.get_race("icu_race_147441816", db_path=db_path) is None
+        kept_a = db_mod.get_race("r_5361c6", db_path=db_path)
+        assert kept_a is not None
+        assert kept_a.elevation_gain_m == 900.0
+        assert kept_a.elevation_loss_m == 900.0
+        assert kept_a.target_peak_km == 92.0
+        assert kept_a.is_qualifier is True
+        assert db_mod.load_race_course("r_5361c6", db_path=db_path) is not None
+        assert db_mod.load_race_course("icu_race_147441816", db_path=db_path) is None
+
+        # Variant name ("Two Oceans 56k") on same date also does not duplicate r_5361c6
+        db_mod.save_synced_races([
+            icu_a.model_copy(update={"race_id": "icu_race_88888", "name": "Two Oceans 56k"}),
+        ], db_path=db_path)
+        assert db_mod.get_race("icu_race_88888", db_path=db_path) is None
+
+        # Next year's edition on a different date IS imported as its own race
+        next_year = icu_a.model_copy(update={"race_id": "icu_race_2028", "race_date": date(2028, 4, 8)})
+        db_mod.save_synced_races([next_year], db_path=db_path)
+        assert db_mod.get_race("icu_race_2028", db_path=db_path) is not None
 
 
 def test_s10_scheduler_rapid_stop_start_and_digest_dedup_and_focus_cooldown():
