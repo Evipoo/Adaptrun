@@ -15,11 +15,12 @@ const outcomeLabel = (acts, well, cfg, ver) => {
 export const state = (v) => {
   let reader = "Idle";
   if (v.rPc === "locked") {
-    reader = "Keyed (awaiting reads)";
-  } else if (v.rPc === "read_acts") {
-    reader = `Read activities (${v.rActs})`;
-  } else if (v.rPc === "computed") {
-    reader = `Built (${outcomeLabel(v.rActs, v.rWell, v.rCfg, v.rVer)})`;
+    reader = "Keyed (awaiting WAL snapshot)";
+  } else if (v.rPc === "snapshotted") {
+    reader =
+      v.engineVer === v.rVer
+        ? `Snapshotted (${outcomeLabel(v.rActs, v.rWell, v.rCfg, v.rVer)})`
+        : "Snapshotted (version changed, must retry)";
   } else if (v.rPc === "done") {
     reader = `Served (${outcomeLabel(v.rResult.acts, v.rResult.well, v.rResult.cfg, v.rVer)})`;
   }
@@ -27,16 +28,13 @@ export const state = (v) => {
   const restore = {
     idle: "Idle",
     locked: "Holding sync lock",
-    copied: "Copied backup (imported secrets committed)",
-    scrubbed: "Scrubbed secrets (version unbumped)",
-    bumped: "Version bumped (old cfg in memory)",
+    staged: "Staged and scrubbed private copy",
     done: "Done",
   }[v.wPc];
 
   const sync = {
     idle: "Idle",
     locked: "Holding sync lock",
-    saved_acts: "Committed activities only",
     done: "Done",
   }[v.sPc];
 
@@ -46,29 +44,23 @@ export const state = (v) => {
 export const step = (action, from, to) => {
   switch (action) {
     case "ReaderStartMiss":
-      return "request snapshots cfg and cache key";
-    case "ReaderReadActivities":
-      return `request reads activities (${to.rActs})`;
-    case "ReaderReadWellness":
-      return `request reads wellness (${to.rWell}) -> ${outcomeLabel(to.rActs, to.rWell, to.rCfg, to.rVer)}`;
-    case "ReaderStoreAndReturn":
-      return "request caches and serves entry";
+      return "request atomically snapshots cfg and version";
+    case "ReaderSnapshotDb":
+      return "request takes single-transaction WAL snapshot";
+    case "ReaderVerifyAndStore":
+      return "request verifies version unchanged, caches, and serves entry";
+    case "ReaderRetryOnVersionChange":
+      return "request sees version changed, discards, and retries";
     case "RestoreAcquire":
       return "restore acquires sync lock";
-    case "RestoreCopyPages":
-      return "restore copies backup pages onto live DB";
-    case "RestoreScrubSecrets":
-      return "restore scrubs imported secrets and restores live keys";
-    case "RestoreBumpVersion":
-      return "restore bumps engine version";
-    case "RestoreReloadCfgAndRelease":
-      return "restore reloads in-memory cfg and releases lock";
+    case "RestoreStageAndScrub":
+      return "restore stages backup, scrubs secrets, and migrates private copy";
+    case "RestoreAtomicPublish":
+      return "restore atomically swaps live DB, reloads cfg, bumps version, and releases lock";
     case "SyncAcquire":
       return "sync acquires sync lock";
-    case "SyncSaveActivities":
-      return "sync commits activities and bumps version";
-    case "SyncSaveWellnessAndRelease":
-      return "sync commits wellness, bumps version, and releases lock";
+    case "SyncAtomicSaveAndRelease":
+      return "sync atomically commits activities and wellness, bumps version, and releases lock";
     case "Done":
       return null;
     default:

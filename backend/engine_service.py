@@ -9,7 +9,7 @@ from datetime import date, timedelta
 from typing import Dict, Optional, Tuple
 
 from . import database
-from .config import EngineConfig, engine_cfg_hash
+from .config import CFG_LOCK, EngineConfig, engine_cfg_hash, snapshot_config
 from .database import (
     STREAM_RETENTION_DAYS,
     get_engine_version,
@@ -40,15 +40,29 @@ from .season import MAX_WEEKS
 from .weather import fetch_weather_for_config
 
 CACHE_MAX_ENTRIES = 4
+MAX_SNAPSHOT_RETRIES = 4
 
 _STATE_CACHE_LOCK = threading.RLock()
 _STATE_CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
 _KEY_LOCKS: Dict[tuple, threading.Lock] = {}
 
 
-def make_cache_key(cfg_snap: EngineConfig, today: date, db_path: Optional[str] = None) -> tuple:
+def snapshot_config_and_version(cfg: EngineConfig) -> Tuple[EngineConfig, int]:
+    """Snapshots EngineConfig and _ENGINE_VERSION under CFG_LOCK -> _DB_VERSION_LOCK."""
+    with CFG_LOCK:
+        return snapshot_config(cfg), get_engine_version()
+
+
+def make_cache_key(
+    cfg_snap: EngineConfig,
+    today: date,
+    db_path: Optional[str] = None,
+    *,
+    engine_version: Optional[int] = None,
+) -> tuple:
     resolved = os.path.abspath(database.resolve_db_path(db_path))
-    return (resolved, get_engine_version(), today.isoformat(), engine_cfg_hash(cfg_snap))
+    ver = get_engine_version() if engine_version is None else engine_version
+    return (resolved, ver, today.isoformat(), engine_cfg_hash(cfg_snap))
 
 
 def invalidate_state_cache() -> None:
@@ -66,16 +80,22 @@ def _get_or_create_key_lock(cache_key: tuple) -> threading.Lock:
 
 
 def _compute_engine_entry(cfg_snap: EngineConfig, today: date, db_path: str) -> dict:
-    raw_acts = load_activities(db_path)
-    wellness = load_wellness(db_path)
-    prescriptions = load_prescriptions(db_path)
-    races = load_races(db_path)
-    pace_curves = load_pace_curve_points(db_path)
-    hr_curves = load_hr_curve_points(db_path=db_path)
-    act_streams = load_activity_streams(
-        cutoff_date=today - timedelta(days=STREAM_RETENTION_DAYS),
-        db_path=db_path,
-    )
+    conn = database.get_conn(db_path)
+    try:
+        conn.execute("BEGIN DEFERRED")
+        raw_acts = load_activities(db_path, conn=conn)
+        wellness = load_wellness(db_path, conn=conn)
+        prescriptions = load_prescriptions(db_path, conn=conn)
+        races = load_races(db_path, conn=conn)
+        pace_curves = load_pace_curve_points(db_path, conn=conn)
+        hr_curves = load_hr_curve_points(db_path=db_path, conn=conn)
+        act_streams = load_activity_streams(
+            cutoff_date=today - timedelta(days=STREAM_RETENTION_DAYS),
+            db_path=db_path,
+            conn=conn,
+        )
+    finally:
+        conn.close()
     # Pre-fit CS pace from raw activities (no stream dependency), then sanitize each cached stream
     # exactly once with CS/GAP-aware cadence-lock scrubbing and reuse it for Pa:Hr, zones, and TIZ.
     prefit_pace = estimate_threshold_pace_prefit(raw_acts, cfg_snap, pace_curve_points=pace_curves)
@@ -131,62 +151,86 @@ def _compute_engine_entry(cfg_snap: EngineConfig, today: date, db_path: str) -> 
 
 
 def _get_engine_entry(
-    cfg_snap: EngineConfig,
+    cfg_snap: Optional[EngineConfig],
     today: Optional[date] = None,
     db_path: Optional[str] = None,
-) -> Tuple[date, str, dict]:
+    *,
+    cfg_source: Optional[EngineConfig] = None,
+) -> Tuple[date, str, dict, EngineConfig]:
     ref_day = today or date.today()
     resolved_db = database.resolve_db_path(db_path)
-    cache_key = make_cache_key(cfg_snap, ref_day, resolved_db)
-    with _STATE_CACHE_LOCK:
-        cached = _STATE_CACHE.get(cache_key)
-        if cached is not None:
-            _STATE_CACHE.move_to_end(cache_key)
-            return ref_day, resolved_db, cached
-
-    # Single-flight per-key lock: concurrent requests for the same uncached key compute once,
-    # while distinct keys never block each other.
-    key_lock = _get_or_create_key_lock(cache_key)
-    with key_lock:
+    last_entry: Optional[dict] = None
+    last_cfg: Optional[EngineConfig] = None
+    for _ in range(MAX_SNAPSHOT_RETRIES):
+        if cfg_source is not None:
+            cur_cfg, v_start = snapshot_config_and_version(cfg_source)
+        else:
+            if cfg_snap is None:
+                raise ValueError("Either cfg_snap or cfg_source must be provided.")
+            cur_cfg = cfg_snap
+            v_start = get_engine_version()
+        cache_key = make_cache_key(cur_cfg, ref_day, resolved_db, engine_version=v_start)
         with _STATE_CACHE_LOCK:
             cached = _STATE_CACHE.get(cache_key)
             if cached is not None:
                 _STATE_CACHE.move_to_end(cache_key)
-                return ref_day, resolved_db, cached
-        entry = _compute_engine_entry(cfg_snap, ref_day, resolved_db)
-        with _STATE_CACHE_LOCK:
-            _STATE_CACHE[cache_key] = entry
-            _STATE_CACHE.move_to_end(cache_key)
-            while len(_STATE_CACHE) > CACHE_MAX_ENTRIES:
-                evicted_key, _ = _STATE_CACHE.popitem(last=False)
-                evicted_lock = _KEY_LOCKS.get(evicted_key)
-                if evicted_lock is not None and not evicted_lock.locked():
-                    _KEY_LOCKS.pop(evicted_key, None)
-            if len(_KEY_LOCKS) > CACHE_MAX_ENTRIES * 4:
-                for k in list(_KEY_LOCKS.keys()):
-                    if k not in _STATE_CACHE and not _KEY_LOCKS[k].locked():
-                        _KEY_LOCKS.pop(k, None)
-        return ref_day, resolved_db, entry
+                return ref_day, resolved_db, cached, cur_cfg
+
+        key_lock = _get_or_create_key_lock(cache_key)
+        with key_lock:
+            with _STATE_CACHE_LOCK:
+                cached = _STATE_CACHE.get(cache_key)
+                if cached is not None:
+                    _STATE_CACHE.move_to_end(cache_key)
+                    return ref_day, resolved_db, cached, cur_cfg
+            entry = _compute_engine_entry(cur_cfg, ref_day, resolved_db)
+            if get_engine_version() == v_start:
+                with _STATE_CACHE_LOCK:
+                    _STATE_CACHE[cache_key] = entry
+                    _STATE_CACHE.move_to_end(cache_key)
+                    while len(_STATE_CACHE) > CACHE_MAX_ENTRIES:
+                        evicted_key, _ = _STATE_CACHE.popitem(last=False)
+                        evicted_lock = _KEY_LOCKS.get(evicted_key)
+                        if evicted_lock is not None and not evicted_lock.locked():
+                            _KEY_LOCKS.pop(evicted_key, None)
+                    if len(_KEY_LOCKS) > CACHE_MAX_ENTRIES * 4:
+                        for k in list(_KEY_LOCKS.keys()):
+                            if k not in _STATE_CACHE and not _KEY_LOCKS[k].locked():
+                                _KEY_LOCKS.pop(k, None)
+                return ref_day, resolved_db, entry, cur_cfg
+            last_entry = entry
+            last_cfg = cur_cfg
+    assert last_entry is not None and last_cfg is not None
+    return ref_day, resolved_db, last_entry, last_cfg
 
 
 def get_engine_state(
-    cfg_snap: EngineConfig,
+    cfg_snap: Optional[EngineConfig] = None,
     today: Optional[date] = None,
     db_path: Optional[str] = None,
+    *,
+    cfg_source: Optional[EngineConfig] = None,
 ) -> Tuple[list, list, list, dict, list]:
     """Returns cached 5-tuple `(sanitized, wellness, metrics, zones, gaps)`."""
-    _, _, entry = _get_engine_entry(cfg_snap, today=today, db_path=db_path)
+    _, _, entry, _ = _get_engine_entry(cfg_snap, today=today, db_path=db_path, cfg_source=cfg_source)
     return (entry["sanitized"], entry["wellness"], entry["metrics"], entry["zones"], entry["gaps"])
 
 
 def build_engine_inputs(
-    cfg_snap: EngineConfig,
+    cfg_snap: Optional[EngineConfig] = None,
     today: Optional[date] = None,
     db_path: Optional[str] = None,
     allow_cold_start_row: bool = True,
+    *,
+    cfg_source: Optional[EngineConfig] = None,
 ) -> dict:
     """Builds the shared engine inputs (without duplicate `load_races` / `load_prescriptions` reads)."""
-    ref_day, resolved_db, entry = _get_engine_entry(cfg_snap, today=today, db_path=db_path)
+    ref_day, resolved_db, entry, used_cfg = _get_engine_entry(
+        cfg_snap,
+        today=today,
+        db_path=db_path,
+        cfg_source=cfg_source,
+    )
     today_iso = ref_day.isoformat()
     raw_metrics = entry["metrics"] if (allow_cold_start_row or entry["has_real_metrics"]) else []
     metrics_upto_today = [m for m in raw_metrics if m["date"] <= today_iso] or raw_metrics
@@ -197,8 +241,8 @@ def build_engine_inputs(
             entry["prescriptions"],
             entry["zones"],
             ref_date=ref_day,
-            min_compliance_pct=cfg_snap.compliance_min_score_pct,
-            max_easy_creep_pct=cfg_snap.compliance_max_easy_creep_pct,
+            min_compliance_pct=used_cfg.compliance_min_score_pct,
+            max_easy_creep_pct=used_cfg.compliance_max_easy_creep_pct,
         )
         if metrics_upto_today
         else {}
@@ -206,6 +250,7 @@ def build_engine_inputs(
     return {
         "today": ref_day,
         "db_path": resolved_db,
+        "cfg": used_cfg,
         "sanitized": entry["sanitized"],
         "wellness": entry["wellness"],
         "metrics": metrics_upto_today,
@@ -228,7 +273,7 @@ def expand_horizon_weeks(races: list, today: date, horizon_weeks: int = 52) -> i
 
 
 def build_today_bundle(
-    cfg_snap: EngineConfig,
+    cfg_snap: Optional[EngineConfig] = None,
     planned_type: str = "AUTO",
     modality: Optional[str] = None,
     horizon_weeks: int = 52,
@@ -239,6 +284,8 @@ def build_today_bundle(
     fetch_weather: bool = True,
     persist_plan: bool = False,
     allow_cold_start_row: bool = True,
+    *,
+    cfg_source: Optional[EngineConfig] = None,
 ) -> dict:
     """Single-source-of-truth bundle builder shared by `main.py` and `scheduler.py`."""
     inputs = build_engine_inputs(
@@ -246,17 +293,19 @@ def build_today_bundle(
         today=today,
         db_path=db_path,
         allow_cold_start_row=allow_cold_start_row,
+        cfg_source=cfg_source,
     )
     if not inputs["metrics"]:
         return {**inputs, "empty": True}
 
     ref_day = inputs["today"]
     resolved_db = inputs["db_path"]
-    eff_modality = modality if modality is not None else cfg_snap.training_modality
+    used_cfg = inputs["cfg"]
+    eff_modality = modality if modality is not None else used_cfg.training_modality
     eff_weather = (
         weather_info
         if weather_info is not None
-        else (fetch_weather_for_config(cfg_snap) if fetch_weather else None)
+        else (fetch_weather_for_config(used_cfg) if fetch_weather else None)
     )
     eff_horizon = expand_horizon_weeks(inputs["races"], ref_day, horizon_weeks)
     assembled = assemble_adaptation_bundle(
@@ -266,7 +315,7 @@ def build_today_bundle(
         zones=inputs["zones"],
         races=inputs["races"],
         adherence=inputs["adherence"],
-        cfg_snap=cfg_snap,
+        cfg_snap=used_cfg,
         weather_info=eff_weather,
         planned_type=planned_type,
         modality=eff_modality,

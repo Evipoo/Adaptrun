@@ -3,28 +3,31 @@
  * Formal model of AdaptRun's concurrent engine-state cache, SQLite database
  * restore, and Intervals.icu sync protocol.
  *
- * Covered code (verified at commit 6f48670):
+ * Covered code (verified at commit a9485d2):
  *   - backend/engine_service.py:
- *       make_cache_key, _get_or_create_key_lock, _compute_engine_entry,
- *       _get_engine_entry
+ *       snapshot_config_and_version, make_cache_key, _get_or_create_key_lock,
+ *       _compute_engine_entry, _get_engine_entry
  *   - backend/database.py:
  *       get_engine_version, _bump_db_version, save_activities, save_wellness,
- *       restore_sqlite_from_path
+ *       save_activities_and_wellness, restore_sqlite_from_path
  *   - backend/main.py:
- *       _build_today_adaptation_bundle, restore_rolling_backup,
+ *       _build_today_adaptation_bundle, _get_engine_state,
+ *       _apply_restored_settings_locked, restore_rolling_backup,
  *       _import_db_backup_blocking, _finalize_db_restore_locked,
  *       sync_from_intervals
+ *   - backend/scheduler.py:
+ *       _SYNC_PUSH_LOCK, run_focus_delta_sync, _run_morning_sync_and_push_locked
  *
  * Scope & bounds:
- *   - One concurrent reader request (`_build_today_adaptation_bundle` ->
- *     `_get_engine_entry`), one DB restore (`restore_rolling_backup` /
- *     `_import_db_backup_blocking`), and one sync (`sync_from_intervals` /
- *     `run_focus_delta_sync` / `run_morning_sync_and_push`).
- *   - Each actor runs at most once per trace so the full reachable state space
- *     stays small and every interleaving is checked exhaustively.
- *   - Only `activities` and `wellness` reads are modeled out of the 7 sequential
- *     SQLite reads in `_compute_engine_entry`; any torn-read interleaving across
- *     2 reads also occurs across 7.
+ *   - One concurrent reader request (`_build_today_adaptation_bundle` /
+ *     `_get_engine_state` -> `_get_engine_entry`), one DB restore
+ *     (`restore_rolling_backup` / `_import_db_backup_blocking`), and one sync
+ *     (`sync_from_intervals` / `run_focus_delta_sync` /
+ *     `_run_morning_sync_and_push_locked`).
+ *   - Restore and sync each run at most once per trace; reader may retry when
+ *     `get_engine_version()` changes before caching.
+ *   - `BEGIN DEFERRED` captures one SQLite WAL snapshot across all 7 reads in
+ *     `_compute_engine_entry` (modeled via `dbActs` and `dbWell`).
  *   - `invalidate_state_cache()` is omitted because it has no production caller
  *     (test-only helper).
  *)
@@ -35,9 +38,9 @@ DataGen   == {"v0", "synced", "restored"}
 CfgGen    == {"v0", "restored"}
 SecretGen == {"live", "imported"}
 LockOwner == {"free", "restore", "sync"}
-ReaderPC  == {"idle", "locked", "read_acts", "computed", "done"}
-RestorePC == {"idle", "locked", "copied", "scrubbed", "bumped", "done"}
-SyncPC    == {"idle", "locked", "saved_acts", "done"}
+ReaderPC  == {"idle", "locked", "snapshotted", "done"}
+RestorePC == {"idle", "locked", "staged", "done"}
+SyncPC    == {"idle", "locked", "done"}
 
 VARIABLES
     \* Live SQLite database state (committed rows observable by any new connection)
@@ -59,7 +62,7 @@ VARIABLES
     rWell,        \* Reader's load_wellness() result
     rResult,      \* Final entry served by Reader ("none" or [acts, well, cfg])
     wPc,          \* Restore: restore_rolling_backup -> restore_sqlite_from_path -> _finalize_db_restore_locked
-    sPc           \* Sync: sync_from_intervals (save_activities + save_wellness)
+    sPc           \* Sync: sync_from_intervals (save_activities_and_wellness)
 
 vars == <<
     dbActs, dbWell, dbCfg, dbSecrets,
@@ -104,14 +107,8 @@ Init ==
     /\ wPc          = "idle"
     /\ sPc          = "idle"
 
-\* ============================================================================
-\* Reader actions: backend/main.py:_build_today_adaptation_bundle
-\*                 -> backend/engine_service.py:_get_engine_entry
-\* ============================================================================
-
-\* main.py:558 snapshot_config(cfg) + engine_service.py:140-155 make_cache_key & key_lock
-\* (On a single-reader model the initial cache is empty, so this always misses and
-\* acquires _KEY_LOCKS[cache_key].)
+\* engine_service.py:snapshot_config_and_version (CFG_LOCK -> _DB_VERSION_LOCK)
+\* + make_cache_key & acquire _KEY_LOCKS[cache_key]
 ReaderStartMiss ==
     /\ rPc = "idle"
     /\ rCfg' = memCfg
@@ -120,25 +117,21 @@ ReaderStartMiss ==
     /\ UNCHANGED <<dbActs, dbWell, dbCfg, dbSecrets, memCfg, engineVer,
                    syncPushLock, cache, rActs, rWell, rResult, wPc, sPc>>
 
-\* engine_service.py:69 load_activities(db_path) — own SQLite connection/transaction
-ReaderReadActivities ==
-    /\ rPc   = "locked"
+\* engine_service.py:_compute_engine_entry — single BEGIN DEFERRED SQLite WAL
+\* snapshot across all 7 table reads, then conn.close() before version check.
+ReaderSnapshotDb ==
+    /\ rPc    = "locked"
     /\ rActs' = dbActs
-    /\ rPc'  = "read_acts"
-    /\ UNCHANGED <<dbActs, dbWell, dbCfg, dbSecrets, memCfg, engineVer,
-                   syncPushLock, cache, rVer, rCfg, rWell, rResult, wPc, sPc>>
-
-\* engine_service.py:70 load_wellness(db_path) — separate SQLite connection/transaction
-ReaderReadWellness ==
-    /\ rPc   = "read_acts"
     /\ rWell' = dbWell
-    /\ rPc'  = "computed"
+    /\ rPc'   = "snapshotted"
     /\ UNCHANGED <<dbActs, dbWell, dbCfg, dbSecrets, memCfg, engineVer,
-                   syncPushLock, cache, rVer, rCfg, rActs, rResult, wPc, sPc>>
+                   syncPushLock, cache, rVer, rCfg, rResult, wPc, sPc>>
 
-\* engine_service.py:157-169 write _STATE_CACHE[cache_key] = entry and return
-ReaderStoreAndReturn ==
-    /\ rPc = "computed"
+\* engine_service.py:_get_engine_entry — if get_engine_version() == v_start,
+\* store entry in _STATE_CACHE[cache_key] and return.
+ReaderVerifyAndStore ==
+    /\ rPc = "snapshotted"
+    /\ engineVer = rVer
     /\ LET entry == [ver |-> rVer, keyCfg |-> rCfg, acts |-> rActs, well |-> rWell, cfg |-> rCfg]
        IN /\ cache'   = cache \cup {entry}
           /\ rResult' = [acts |-> rActs, well |-> rWell, cfg |-> rCfg]
@@ -146,14 +139,19 @@ ReaderStoreAndReturn ==
     /\ UNCHANGED <<dbActs, dbWell, dbCfg, dbSecrets, memCfg, engineVer,
                    syncPushLock, rVer, rCfg, rActs, rWell, wPc, sPc>>
 
-\* ============================================================================
-\* Restore actions: backend/main.py:restore_rolling_backup / _import_db_backup_blocking
-\*                  -> backend/database.py:restore_sqlite_from_path
-\*                  -> backend/main.py:_finalize_db_restore_locked
-\* ============================================================================
+\* engine_service.py:_get_engine_entry — if get_engine_version() != v_start,
+\* discard computed entry without caching and retry from a fresh (cfg, ver) snapshot.
+ReaderRetryOnVersionChange ==
+    /\ rPc = "snapshotted"
+    /\ engineVer # rVer
+    /\ rActs' = None
+    /\ rWell' = None
+    /\ rPc'   = "idle"
+    /\ UNCHANGED <<dbActs, dbWell, dbCfg, dbSecrets, memCfg, engineVer,
+                   syncPushLock, cache, rVer, rCfg, rResult, wPc, sPc>>
 
-\* main.py:1178 / 1197 _SYNC_PUSH_LOCK.acquire(blocking=False)
-\* + database.py:1423-1429 read preserved live secrets & write pre-restore snapshot
+\* main.py:_SYNC_PUSH_LOCK.acquire(blocking=False)
+\* + database.py:preserve live secrets & write pre-restore snapshot
 RestoreAcquire ==
     /\ wPc = "idle"
     /\ syncPushLock = "free"
@@ -162,51 +160,32 @@ RestoreAcquire ==
     /\ UNCHANGED <<dbActs, dbWell, dbCfg, dbSecrets, memCfg, engineVer, cache,
                    rPc, rVer, rCfg, rActs, rWell, rResult, sPc>>
 
-\* database.py:1439 src_conn.backup(dst_conn) commits uploaded backup pages to live DB
-RestoreCopyPages ==
+\* database.py:restore_sqlite_from_path — copy into private temp file, drop
+\* non-allowlisted tables, scrub imported secrets, re-insert live secrets,
+\* init_db(staged_path), checkpoint + DELETE journal mode, load restored_settings.
+\* Live DB and memCfg are untouched.
+RestoreStageAndScrub ==
     /\ wPc = "locked"
-    /\ dbActs'    = "restored"
-    /\ dbWell'    = "restored"
-    /\ dbCfg'     = "restored"
-    /\ dbSecrets' = "imported"
-    /\ wPc'       = "copied"
-    /\ UNCHANGED <<memCfg, engineVer, syncPushLock, cache,
+    /\ wPc' = "staged"
+    /\ UNCHANGED <<dbActs, dbWell, dbCfg, dbSecrets, memCfg, engineVer, syncPushLock, cache,
                    rPc, rVer, rCfg, rActs, rWell, rResult, sPc>>
 
-\* database.py:1441-1460 drop non-allowlisted tables, delete imported secrets,
-\* re-insert preserved live secrets, dst_conn.commit()
-RestoreScrubSecrets ==
-    /\ wPc = "copied"
-    /\ dbSecrets' = "live"
-    /\ wPc'       = "scrubbed"
-    /\ UNCHANGED <<dbActs, dbWell, dbCfg, memCfg, engineVer, syncPushLock, cache,
-                   rPc, rVer, rCfg, rActs, rWell, rResult, sPc>>
-
-\* database.py:1465-1466 init_db(db_path) + _bump_db_version()
-RestoreBumpVersion ==
-    /\ wPc = "scrubbed"
+\* database.py:restore_sqlite_from_path — under CFG_LOCK -> _DB_VERSION_LOCK:
+\* backup(staged -> live), ensure WAL mode, on_commit(restored_settings) reloads
+\* memCfg, _bump_db_version(), then main.py releases _SYNC_PUSH_LOCK.
+RestoreAtomicPublish ==
+    /\ wPc = "staged"
     /\ engineVer < 3
-    /\ engineVer' = engineVer + 1
-    /\ wPc'       = "bumped"
-    /\ UNCHANGED <<dbActs, dbWell, dbCfg, dbSecrets, memCfg, syncPushLock, cache,
-                   rPc, rVer, rCfg, rActs, rWell, rResult, sPc>>
-
-\* main.py:1162-1168 _finalize_db_restore_locked reloads cfg under CFG_LOCK
-\* + main.py:1193 / 1210 _SYNC_PUSH_LOCK.release()
-RestoreReloadCfgAndRelease ==
-    /\ wPc = "bumped"
-    /\ memCfg'       = dbCfg
+    /\ dbActs'       = "restored"
+    /\ dbWell'       = "restored"
+    /\ dbCfg'        = "restored"
+    /\ memCfg'       = "restored"
+    /\ engineVer'    = engineVer + 1
     /\ syncPushLock' = "free"
     /\ wPc'          = "done"
-    /\ UNCHANGED <<dbActs, dbWell, dbCfg, dbSecrets, engineVer, cache,
-                   rPc, rVer, rCfg, rActs, rWell, rResult, sPc>>
+    /\ UNCHANGED <<dbSecrets, cache, rPc, rVer, rCfg, rActs, rWell, rResult, sPc>>
 
-\* ============================================================================
-\* Sync actions: backend/main.py:sync_from_intervals
-\*               (and backend/scheduler.py:run_focus_delta_sync / _run_morning_sync_and_push_locked)
-\* ============================================================================
-
-\* main.py:1973 _SYNC_PUSH_LOCK.acquire(blocking=False)
+\* main.py:_SYNC_PUSH_LOCK.acquire(blocking=False)
 SyncAcquire ==
     /\ sPc = "idle"
     /\ syncPushLock = "free"
@@ -215,26 +194,18 @@ SyncAcquire ==
     /\ UNCHANGED <<dbActs, dbWell, dbCfg, dbSecrets, memCfg, engineVer, cache,
                    rPc, rVer, rCfg, rActs, rWell, rResult, wPc>>
 
-\* main.py:2001 -> database.py:373,379 save_activities commits & bumps _ENGINE_VERSION
-SyncSaveActivities ==
+\* database.py:save_activities_and_wellness — under _DB_VERSION_LOCK, commits
+\* activities + wellness in one BEGIN IMMEDIATE transaction and bumps _ENGINE_VERSION;
+\* caller then releases _SYNC_PUSH_LOCK.
+SyncAtomicSaveAndRelease ==
     /\ sPc = "locked"
     /\ engineVer < 3
-    /\ dbActs'    = "synced"
-    /\ engineVer' = engineVer + 1
-    /\ sPc'       = "saved_acts"
-    /\ UNCHANGED <<dbWell, dbCfg, dbSecrets, memCfg, syncPushLock, cache,
-                   rPc, rVer, rCfg, rActs, rWell, rResult, wPc>>
-
-\* main.py:2002 -> database.py:456,462 save_wellness commits, bumps _ENGINE_VERSION,
-\* and main.py:2125 releases _SYNC_PUSH_LOCK
-SyncSaveWellnessAndRelease ==
-    /\ sPc = "saved_acts"
-    /\ engineVer < 3
+    /\ dbActs'       = "synced"
     /\ dbWell'       = "synced"
     /\ engineVer'    = engineVer + 1
     /\ syncPushLock' = "free"
     /\ sPc'          = "done"
-    /\ UNCHANGED <<dbActs, dbCfg, dbSecrets, memCfg, cache,
+    /\ UNCHANGED <<dbCfg, dbSecrets, memCfg, cache,
                    rPc, rVer, rCfg, rActs, rWell, rResult, wPc>>
 
 \* Terminal stuttering step so valid end states do not trigger false deadlock
@@ -246,28 +217,21 @@ Done ==
 
 Next ==
     \/ ReaderStartMiss
-    \/ ReaderReadActivities
-    \/ ReaderReadWellness
-    \/ ReaderStoreAndReturn
+    \/ ReaderSnapshotDb
+    \/ ReaderVerifyAndStore
+    \/ ReaderRetryOnVersionChange
     \/ RestoreAcquire
-    \/ RestoreCopyPages
-    \/ RestoreScrubSecrets
-    \/ RestoreBumpVersion
-    \/ RestoreReloadCfgAndRelease
+    \/ RestoreStageAndScrub
+    \/ RestoreAtomicPublish
     \/ SyncAcquire
-    \/ SyncSaveActivities
-    \/ SyncSaveWellnessAndRelease
+    \/ SyncAtomicSaveAndRelease
     \/ Done
 
 Spec == Init /\ [][Next]_vars
 
-\* ============================================================================
-\* Safety Invariants (promises the code makes)
-\* ============================================================================
-
 \* 1. Sync and Restore never execute concurrently (enforced by _SYNC_PUSH_LOCK).
 SyncRestoreMutualExclusion ==
-    ~(wPc \in {"locked", "copied", "scrubbed", "bumped"} /\ sPc \in {"locked", "saved_acts"})
+    ~(wPc \in {"locked", "staged"} /\ sPc = "locked")
 
 \* 2. Live SQLite settings never expose imported/unscrubbed secrets to concurrent
 \*    readers or backups between backup() and secret re-insertion.

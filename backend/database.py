@@ -1,9 +1,11 @@
+import contextlib
 import json
 import logging
 import math
 import os
 import random
 import sqlite3
+import tempfile
 import threading
 import uuid
 from datetime import date, datetime, timedelta
@@ -365,19 +367,47 @@ def save_activities(activities: List[ActivityIn], db_path: Optional[str] = None,
       preferring native Intervals.icu IDs over `csv_*` IDs.
     """
     db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        cur = conn.cursor()
-        saved_count = _upsert_activities_cur(cur, activities, overwrite_feedback=overwrite_feedback)
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    _bump_db_version()
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.cursor()
+            saved_count = _upsert_activities_cur(cur, activities, overwrite_feedback=overwrite_feedback)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        _bump_db_version()
     return saved_count
+
+def save_activities_and_wellness(
+    activities: List[ActivityIn],
+    wellness: List[WellnessDay],
+    db_path: Optional[str] = None,
+    overwrite_feedback: bool = False,
+    overwrite_tags: bool = False,
+) -> Tuple[int, int]:
+    """Atomically upserts activities and wellness inside one BEGIN IMMEDIATE transaction and version bump."""
+    if not activities and not wellness:
+        return 0, 0
+    db_path = resolve_db_path(db_path)
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.cursor()
+            n_act = _upsert_activities_cur(cur, activities, overwrite_feedback=overwrite_feedback) if activities else 0
+            n_well = _upsert_wellness_cur(cur, wellness, overwrite_tags=overwrite_tags) if wellness else 0
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        _bump_db_version()
+    return n_act, n_well
 
 def _parse_activity_rows(rows) -> List[ActivityIn]:
     out: List[ActivityIn] = []
@@ -389,13 +419,18 @@ def _parse_activity_rows(rows) -> List[ActivityIn]:
             logger.warning("Skipping malformed activity row %s: %s", rid, exc)
     return out
 
-def load_activities(db_path: Optional[str] = None) -> List[ActivityIn]:
-    db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
+def load_activities(
+    db_path: Optional[str] = None,
+    conn: Optional[sqlite3.Connection] = None,
+) -> List[ActivityIn]:
+    owns_conn = conn is None
+    if owns_conn:
+        conn = get_conn(resolve_db_path(db_path))
     try:
         rows = conn.execute("SELECT activity_id, payload FROM activities ORDER BY activity_date ASC").fetchall()
     finally:
-        conn.close()
+        if owns_conn:
+            conn.close()
     return _parse_activity_rows(rows)
 
 def load_activities_since(oldest: date, db_path: Optional[str] = None) -> List[ActivityIn]:
@@ -448,18 +483,19 @@ def save_wellness(days: List[WellnessDay], db_path: Optional[str] = None, overwr
     if the incoming row carries state_tag='NORMAL'. Explicit /api/state-tag calls pass overwrite_tags=True.
     """
     db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        cur = conn.cursor()
-        n = _upsert_wellness_cur(cur, days, overwrite_tags=overwrite_tags)
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    _bump_db_version()
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.cursor()
+            n = _upsert_wellness_cur(cur, days, overwrite_tags=overwrite_tags)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        _bump_db_version()
     return n
 
 def set_state_tag_atomic(target_day: date, state_tag: str, notes: str = "", db_path: Optional[str] = None) -> WellnessDay:
@@ -467,28 +503,29 @@ def set_state_tag_atomic(target_day: date, state_tag: str, notes: str = "", db_p
     db_path = resolve_db_path(db_path)
     day_iso = target_day.isoformat()
     clean_tag = (state_tag or "NORMAL").strip().upper()
-    conn = get_conn(db_path)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT payload FROM wellness WHERE day = ?", (day_iso,)).fetchone()
-        if row is not None:
-            w = WellnessDay.model_validate_json(row["payload"])
-            w.state_tag = clean_tag
-            if notes:
-                w.notes = notes
-        else:
-            w = WellnessDay(day=target_day, state_tag=clean_tag, notes=notes or "")
-        conn.execute(
-            "INSERT OR REPLACE INTO wellness (day, payload) VALUES (?, ?)",
-            (day_iso, w.model_dump_json()),
-        )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    _bump_db_version()
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT payload FROM wellness WHERE day = ?", (day_iso,)).fetchone()
+            if row is not None:
+                w = WellnessDay.model_validate_json(row["payload"])
+                w.state_tag = clean_tag
+                if notes:
+                    w.notes = notes
+            else:
+                w = WellnessDay(day=target_day, state_tag=clean_tag, notes=notes or "")
+            conn.execute(
+                "INSERT OR REPLACE INTO wellness (day, payload) VALUES (?, ?)",
+                (day_iso, w.model_dump_json()),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        _bump_db_version()
     return w
 
 def _parse_wellness_rows(rows) -> List[WellnessDay]:
@@ -501,13 +538,18 @@ def _parse_wellness_rows(rows) -> List[WellnessDay]:
             logger.warning("Skipping malformed wellness row %s: %s", rid, exc)
     return out
 
-def load_wellness(db_path: Optional[str] = None) -> List[WellnessDay]:
-    db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
+def load_wellness(
+    db_path: Optional[str] = None,
+    conn: Optional[sqlite3.Connection] = None,
+) -> List[WellnessDay]:
+    owns_conn = conn is None
+    if owns_conn:
+        conn = get_conn(resolve_db_path(db_path))
     try:
         rows = conn.execute("SELECT day, payload FROM wellness ORDER BY day ASC").fetchall()
     finally:
-        conn.close()
+        if owns_conn:
+            conn.close()
     return _parse_wellness_rows(rows)
 
 def load_wellness_since(oldest: date, db_path: Optional[str] = None) -> List[WellnessDay]:
@@ -524,56 +566,58 @@ def load_wellness_since(oldest: date, db_path: Optional[str] = None) -> List[Wel
 
 def save_races(races: List[RaceGoal], db_path: Optional[str] = None) -> None:
     db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        cur = conn.cursor()
-        for r in races:
-            cur.execute(
-                "INSERT OR REPLACE INTO races (race_id, payload) VALUES (?, ?)",
-                (r.race_id, r.model_dump_json()),
-            )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    _bump_db_version()
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.cursor()
+            for r in races:
+                cur.execute(
+                    "INSERT OR REPLACE INTO races (race_id, payload) VALUES (?, ?)",
+                    (r.race_id, r.model_dump_json()),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        _bump_db_version()
 
 def save_synced_races(races: List[RaceGoal], db_path: Optional[str] = None) -> None:
     """Saves races from Intervals.icu on one BEGIN IMMEDIATE connection, keeping athlete-set training goals."""
     db_path = resolve_db_path(db_path)
     goals = ("target_peak_km", "ambition", "goal_time_min", "is_qualifier")
-    conn = get_conn(db_path)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        cur = conn.cursor()
-        rows = cur.execute("SELECT race_id, payload FROM races").fetchall()
-        kept: Dict[str, RaceGoal] = {}
-        for row in rows:
-            try:
-                rg = RaceGoal.model_validate_json(row["payload"])
-                kept[rg.race_id] = rg
-            except Exception as exc:
-                logger.warning("Skipping malformed race row %s during synced save: %s", row["race_id"], exc)
-        for r in races:
-            merged = (
-                r.model_copy(update={g: getattr(kept[r.race_id], g) for g in goals})
-                if r.race_id in kept
-                else r
-            )
-            cur.execute(
-                "INSERT OR REPLACE INTO races (race_id, payload) VALUES (?, ?)",
-                (merged.race_id, merged.model_dump_json()),
-            )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    _bump_db_version()
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.cursor()
+            rows = cur.execute("SELECT race_id, payload FROM races").fetchall()
+            kept: Dict[str, RaceGoal] = {}
+            for row in rows:
+                try:
+                    rg = RaceGoal.model_validate_json(row["payload"])
+                    kept[rg.race_id] = rg
+                except Exception as exc:
+                    logger.warning("Skipping malformed race row %s during synced save: %s", row["race_id"], exc)
+            for r in races:
+                merged = (
+                    r.model_copy(update={g: getattr(kept[r.race_id], g) for g in goals})
+                    if r.race_id in kept
+                    else r
+                )
+                cur.execute(
+                    "INSERT OR REPLACE INTO races (race_id, payload) VALUES (?, ?)",
+                    (merged.race_id, merged.model_dump_json()),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        _bump_db_version()
 
 
 def save_daily_plan(day: date, payload: dict, db_path: Optional[str] = None) -> None:
@@ -615,41 +659,47 @@ def load_daily_plans(since: date, db_path: Optional[str] = None) -> List[dict]:
 def prune_missing_icu_races(oldest_date: date, newest_date: date, kept_race_ids: set, db_path: Optional[str] = None) -> int:
     """Removes stale `icu_race_*` rows inside `[oldest_date, newest_date]` that were deleted upstream."""
     db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
     deleted = 0
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        rows = conn.execute("SELECT race_id, payload FROM races WHERE race_id LIKE 'icu_race_%'").fetchall()
-        for r in rows:
-            rid = str(r["race_id"])
-            if rid in kept_race_ids:
-                continue
-            try:
-                rg = RaceGoal.model_validate_json(r["payload"])
-            except Exception as exc:
-                logger.warning("Skipping malformed race row %s during prune: %s", rid, exc)
-                continue
-            if oldest_date <= rg.race_date <= newest_date:
-                conn.execute("DELETE FROM races WHERE race_id = ?", (rid,))
-                conn.execute("DELETE FROM race_courses WHERE race_id = ?", (rid,))
-                deleted += 1
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    if deleted > 0:
-        _bump_db_version()
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute("SELECT race_id, payload FROM races WHERE race_id LIKE 'icu_race_%'").fetchall()
+            for r in rows:
+                rid = str(r["race_id"])
+                if rid in kept_race_ids:
+                    continue
+                try:
+                    rg = RaceGoal.model_validate_json(r["payload"])
+                except Exception as exc:
+                    logger.warning("Skipping malformed race row %s during prune: %s", rid, exc)
+                    continue
+                if oldest_date <= rg.race_date <= newest_date:
+                    conn.execute("DELETE FROM races WHERE race_id = ?", (rid,))
+                    conn.execute("DELETE FROM race_courses WHERE race_id = ?", (rid,))
+                    deleted += 1
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        if deleted > 0:
+            _bump_db_version()
     return deleted
 
-def load_races(db_path: Optional[str] = None) -> List[RaceGoal]:
-    db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
+def load_races(
+    db_path: Optional[str] = None,
+    conn: Optional[sqlite3.Connection] = None,
+) -> List[RaceGoal]:
+    owns_conn = conn is None
+    if owns_conn:
+        conn = get_conn(resolve_db_path(db_path))
     try:
         rows = conn.execute("SELECT race_id, payload FROM races").fetchall()
     finally:
-        conn.close()
+        if owns_conn:
+            conn.close()
     races: List[RaceGoal] = []
     for r in rows:
         try:
@@ -676,36 +726,38 @@ def get_race(race_id: str, db_path: Optional[str] = None) -> Optional[RaceGoal]:
 
 def delete_race(race_id: str, db_path: Optional[str] = None) -> None:
     db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute("DELETE FROM races WHERE race_id = ?", (race_id,))
-        conn.execute("DELETE FROM race_courses WHERE race_id = ?", (race_id,))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    _bump_db_version()
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM races WHERE race_id = ?", (race_id,))
+            conn.execute("DELETE FROM race_courses WHERE race_id = ?", (race_id,))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        _bump_db_version()
 
 
 def save_race_course(race_id: str, course_payload: dict, db_path: Optional[str] = None) -> None:
     db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
-            "INSERT OR REPLACE INTO race_courses (race_id, payload) VALUES (?, ?)",
-            (str(race_id), json.dumps(course_payload)),
-        )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    _bump_db_version()
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT OR REPLACE INTO race_courses (race_id, payload) VALUES (?, ?)",
+                (str(race_id), json.dumps(course_payload)),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        _bump_db_version()
 
 
 def load_race_course(race_id: str, db_path: Optional[str] = None) -> Optional[dict]:
@@ -727,17 +779,18 @@ def load_race_course(race_id: str, db_path: Optional[str] = None) -> Optional[di
 
 def delete_race_course(race_id: str, db_path: Optional[str] = None) -> None:
     db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute("DELETE FROM race_courses WHERE race_id = ?", (str(race_id),))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    _bump_db_version()
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM race_courses WHERE race_id = ?", (str(race_id),))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        _bump_db_version()
 
 def save_settings(settings_dict: dict, db_path: Optional[str] = None) -> None:
     """Persists all settings keys atomically inside one BEGIN IMMEDIATE write transaction.
@@ -748,44 +801,45 @@ def save_settings(settings_dict: dict, db_path: Optional[str] = None) -> None:
     db_path = resolve_db_path(db_path)
     engine_keys_in_write = [str(k) for k in settings_dict.keys() if str(k) in ENGINE_KEYS]
     engine_changed = False
-    conn = get_conn(db_path)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        cur = conn.cursor()
-        if engine_keys_in_write:
-            placeholders = ",".join("?" for _ in engine_keys_in_write)
-            existing = {
-                str(r["key"]): r["value"]
-                for r in cur.execute(
-                    f"SELECT key, value FROM settings WHERE key IN ({placeholders})",
-                    engine_keys_in_write,
-                ).fetchall()
-            }
-            for k in engine_keys_in_write:
-                new_canon = json.dumps(settings_dict[k], sort_keys=True)
-                old_raw = existing.get(k)
-                if old_raw is None:
-                    engine_changed = True
-                    break
-                try:
-                    old_canon = json.dumps(json.loads(old_raw), sort_keys=True)
-                except Exception:
-                    old_canon = str(old_raw)
-                if old_canon != new_canon:
-                    engine_changed = True
-                    break
-        for k, v in settings_dict.items():
-            cur.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-                (str(k), json.dumps(v)),
-            )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    _bump_db_version(engine_relevant=engine_changed)
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.cursor()
+            if engine_keys_in_write:
+                placeholders = ",".join("?" for _ in engine_keys_in_write)
+                existing = {
+                    str(r["key"]): r["value"]
+                    for r in cur.execute(
+                        f"SELECT key, value FROM settings WHERE key IN ({placeholders})",
+                        engine_keys_in_write,
+                    ).fetchall()
+                }
+                for k in engine_keys_in_write:
+                    new_canon = json.dumps(settings_dict[k], sort_keys=True)
+                    old_raw = existing.get(k)
+                    if old_raw is None:
+                        engine_changed = True
+                        break
+                    try:
+                        old_canon = json.dumps(json.loads(old_raw), sort_keys=True)
+                    except Exception:
+                        old_canon = str(old_raw)
+                    if old_canon != new_canon:
+                        engine_changed = True
+                        break
+            for k, v in settings_dict.items():
+                cur.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                    (str(k), json.dumps(v)),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        _bump_db_version(engine_relevant=engine_changed)
 
 
 def save_setting_key(key: str, value, db_path: Optional[str] = None) -> None:
@@ -794,31 +848,33 @@ def save_setting_key(key: str, value, db_path: Optional[str] = None) -> None:
     new_canon = json.dumps(value, sort_keys=True)
     is_engine = sk in ENGINE_KEYS
     engine_changed = False
-    conn = get_conn(resolve_db_path(db_path))
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        cur = conn.cursor()
-        if is_engine:
-            row = cur.execute("SELECT value FROM settings WHERE key = ?", (sk,)).fetchone()
-            if row is None:
-                engine_changed = True
-            else:
-                try:
-                    old_canon = json.dumps(json.loads(row["value"]), sort_keys=True)
-                except Exception:
-                    old_canon = str(row["value"])
-                engine_changed = (old_canon != new_canon)
-        cur.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-            (sk, new_canon),
-        )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    _bump_db_version(engine_relevant=engine_changed)
+    db_path = resolve_db_path(db_path)
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.cursor()
+            if is_engine:
+                row = cur.execute("SELECT value FROM settings WHERE key = ?", (sk,)).fetchone()
+                if row is None:
+                    engine_changed = True
+                else:
+                    try:
+                        old_canon = json.dumps(json.loads(row["value"]), sort_keys=True)
+                    except Exception:
+                        old_canon = str(row["value"])
+                    engine_changed = (old_canon != new_canon)
+            cur.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                (sk, new_canon),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        _bump_db_version(engine_relevant=engine_changed)
 
 
 def load_setting_key(key: str, default=None, db_path: Optional[str] = None):
@@ -861,90 +917,97 @@ def log_post_run_feedback(
 ) -> dict:
     db_path = resolve_db_path(db_path)
     day_iso = target_date.isoformat()
-    conn = get_conn(db_path)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        rows = conn.execute(
-            "SELECT payload FROM activities WHERE activity_date = ?", (day_iso,)
-        ).fetchall()
-        day_acts = []
-        for r in rows:
-            try:
-                day_acts.append(ActivityIn.model_validate_json(r["payload"]))
-            except Exception:
-                continue
-        if day_acts:
-            run_acts = [a for a in day_acts if a.sport_type in VALID_RUN_SPORTS and not a.activity_id.startswith("rpe_")]
-            target = max(run_acts, key=lambda a: a.duration_min) if run_acts else day_acts[-1]
-            target.rpe = rpe
-            target.expected_rpe = expected_rpe
-            target.failed_workout = failed_workout
-            target.injury_flag = injury_flag
-            if niggle_notes:
-                clean_niggle = niggle_notes.strip()
-                existing_niggle = _extract_bracket_niggle(target.name)
-                base_name = target.name[:-len(existing_niggle)].strip() if existing_niggle and target.name.endswith(existing_niggle) else target.name.strip()
-                target.name = f"{base_name} [{clean_niggle}]".strip()
-            conn.execute(
-                "INSERT OR REPLACE INTO activities (activity_id, activity_date, payload) VALUES (?, ?, ?)",
-                (target.activity_id, day_iso, target.model_dump_json()),
-            )
-            updated_id = target.activity_id
-        else:
-            fb = ActivityIn(
-                activity_id=f"rpe_{day_iso}",
-                activity_date=target_date,
-                sport_type="Run",
-                name=f"Manual RPE Check-in{f' [{niggle_notes}]' if niggle_notes else ''}",
-                duration_min=0.0,
-                distance_km=0.0,
-                raw_tss=0.0,
-                rpe=rpe,
-                expected_rpe=expected_rpe,
-                failed_workout=failed_workout,
-                injury_flag=injury_flag,
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO activities (activity_id, activity_date, payload) VALUES (?, ?, ?)",
-                (fb.activity_id, day_iso, fb.model_dump_json()),
-            )
-            updated_id = fb.activity_id
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    _bump_db_version()
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT payload FROM activities WHERE activity_date = ?", (day_iso,)
+            ).fetchall()
+            day_acts = []
+            for r in rows:
+                try:
+                    day_acts.append(ActivityIn.model_validate_json(r["payload"]))
+                except Exception:
+                    continue
+            if day_acts:
+                run_acts = [a for a in day_acts if a.sport_type in VALID_RUN_SPORTS and not a.activity_id.startswith("rpe_")]
+                target = max(run_acts, key=lambda a: a.duration_min) if run_acts else day_acts[-1]
+                target.rpe = rpe
+                target.expected_rpe = expected_rpe
+                target.failed_workout = failed_workout
+                target.injury_flag = injury_flag
+                if niggle_notes:
+                    clean_niggle = niggle_notes.strip()
+                    existing_niggle = _extract_bracket_niggle(target.name)
+                    base_name = target.name[:-len(existing_niggle)].strip() if existing_niggle and target.name.endswith(existing_niggle) else target.name.strip()
+                    target.name = f"{base_name} [{clean_niggle}]".strip()
+                conn.execute(
+                    "INSERT OR REPLACE INTO activities (activity_id, activity_date, payload) VALUES (?, ?, ?)",
+                    (target.activity_id, day_iso, target.model_dump_json()),
+                )
+                updated_id = target.activity_id
+            else:
+                fb = ActivityIn(
+                    activity_id=f"rpe_{day_iso}",
+                    activity_date=target_date,
+                    sport_type="Run",
+                    name=f"Manual RPE Check-in{f' [{niggle_notes}]' if niggle_notes else ''}",
+                    duration_min=0.0,
+                    distance_km=0.0,
+                    raw_tss=0.0,
+                    rpe=rpe,
+                    expected_rpe=expected_rpe,
+                    failed_workout=failed_workout,
+                    injury_flag=injury_flag,
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO activities (activity_id, activity_date, payload) VALUES (?, ?, ?)",
+                    (fb.activity_id, day_iso, fb.model_dump_json()),
+                )
+                updated_id = fb.activity_id
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        _bump_db_version()
     return {"updated_activity_id": updated_id, "date": day_iso}
 
 def save_prescriptions(prescriptions: List[PrescriptionRecord], db_path: Optional[str] = None) -> int:
     db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        cur = conn.cursor()
-        for p in prescriptions:
-            cur.execute(
-                "INSERT OR REPLACE INTO prescriptions (day, payload) VALUES (?, ?)",
-                (p.day.isoformat(), p.model_dump_json()),
-            )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    _bump_db_version()
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.cursor()
+            for p in prescriptions:
+                cur.execute(
+                    "INSERT OR REPLACE INTO prescriptions (day, payload) VALUES (?, ?)",
+                    (p.day.isoformat(), p.model_dump_json()),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        _bump_db_version()
     return len(prescriptions)
 
-def load_prescriptions(db_path: Optional[str] = None) -> List[PrescriptionRecord]:
-    db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
+def load_prescriptions(
+    db_path: Optional[str] = None,
+    conn: Optional[sqlite3.Connection] = None,
+) -> List[PrescriptionRecord]:
+    owns_conn = conn is None
+    if owns_conn:
+        conn = get_conn(resolve_db_path(db_path))
     try:
         rows = conn.execute("SELECT day, payload FROM prescriptions ORDER BY day ASC").fetchall()
     finally:
-        conn.close()
+        if owns_conn:
+            conn.close()
     out: List[PrescriptionRecord] = []
     for r in rows:
         try:
@@ -958,43 +1021,48 @@ def load_prescriptions(db_path: Optional[str] = None) -> List[PrescriptionRecord
 def save_pace_curve_points(points: List[dict], db_path: Optional[str] = None) -> int:
     """Replaces persisted Intervals.icu pace-curve anchor points in SQLite."""
     db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
     saved = 0
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        cur = conn.cursor()
-        cur.execute("DELETE FROM pace_curves")
-        for pt in points:
-            try:
-                w_days = int(pt.get("window_days", 90))
-                dur_s = float(pt["duration_sec"])
-                dist_m = float(pt["distance_m"])
-                f_date = str(pt.get("fetched_date") or date.today().isoformat())[:10]
-            except (KeyError, TypeError, ValueError):
-                continue
-            if dur_s <= 0 or dist_m <= 0:
-                continue
-            raw_aid = pt.get("activity_id")
-            act_id = str(raw_aid) if raw_aid is not None and str(raw_aid).strip() else None
-            raw_ad = pt.get("activity_date")
-            act_date = str(raw_ad)[:10] if raw_ad is not None and len(str(raw_ad).strip()) >= 10 else None
-            cur.execute(
-                "INSERT INTO pace_curves (window_days, duration_sec, distance_m, fetched_date, activity_id, activity_date) VALUES (?, ?, ?, ?, ?, ?)",
-                (w_days, round(dur_s, 1), round(dist_m, 1), f_date, act_id, act_date),
-            )
-            saved += 1
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    _bump_db_version()
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.cursor()
+            cur.execute("DELETE FROM pace_curves")
+            for pt in points:
+                try:
+                    w_days = int(pt.get("window_days", 90))
+                    dur_s = float(pt["duration_sec"])
+                    dist_m = float(pt["distance_m"])
+                    f_date = str(pt.get("fetched_date") or date.today().isoformat())[:10]
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if dur_s <= 0 or dist_m <= 0:
+                    continue
+                raw_aid = pt.get("activity_id")
+                act_id = str(raw_aid) if raw_aid is not None and str(raw_aid).strip() else None
+                raw_ad = pt.get("activity_date")
+                act_date = str(raw_ad)[:10] if raw_ad is not None and len(str(raw_ad).strip()) >= 10 else None
+                cur.execute(
+                    "INSERT INTO pace_curves (window_days, duration_sec, distance_m, fetched_date, activity_id, activity_date) VALUES (?, ?, ?, ?, ?, ?)",
+                    (w_days, round(dur_s, 1), round(dist_m, 1), f_date, act_id, act_date),
+                )
+                saved += 1
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        _bump_db_version()
     return saved
 
-def load_pace_curve_points(db_path: Optional[str] = None) -> List[dict]:
-    db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
+def load_pace_curve_points(
+    db_path: Optional[str] = None,
+    conn: Optional[sqlite3.Connection] = None,
+) -> List[dict]:
+    owns_conn = conn is None
+    if owns_conn:
+        conn = get_conn(resolve_db_path(db_path))
     try:
         rows = conn.execute(
             "SELECT window_days, duration_sec, distance_m, fetched_date, activity_id, activity_date FROM pace_curves ORDER BY window_days ASC, duration_sec ASC"
@@ -1002,7 +1070,8 @@ def load_pace_curve_points(db_path: Optional[str] = None) -> List[dict]:
     except sqlite3.OperationalError:
         return []
     finally:
-        conn.close()
+        if owns_conn:
+            conn.close()
     return [
         {
             "window_days": int(r["window_days"]),
@@ -1019,41 +1088,46 @@ def load_pace_curve_points(db_path: Optional[str] = None) -> List[dict]:
 def save_hr_curve_points(points: List[dict], db_path: Optional[str] = None) -> int:
     """Replaces persisted Intervals.icu HR-curve anchor points in SQLite."""
     db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
     saved = 0
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        cur = conn.cursor()
-        cur.execute("DELETE FROM hr_curves")
-        for pt in points:
-            try:
-                w_days = int(pt.get("window_days", 90))
-                dur_s = float(pt["duration_sec"])
-                bpm_v = float(pt["bpm"])
-                act_id = str(pt["activity_id"]).strip() if pt.get("activity_id") else None
-                f_date = str(pt.get("fetched_date") or date.today().isoformat())[:10]
-            except (KeyError, TypeError, ValueError):
-                continue
-            if dur_s <= 0 or not (60.0 <= bpm_v <= 230.0):
-                continue
-            cur.execute(
-                "INSERT INTO hr_curves (window_days, duration_sec, bpm, activity_id, fetched_date) VALUES (?, ?, ?, ?, ?)",
-                (w_days, round(dur_s, 1), round(bpm_v, 1), act_id, f_date),
-            )
-            saved += 1
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    _bump_db_version()
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.cursor()
+            cur.execute("DELETE FROM hr_curves")
+            for pt in points:
+                try:
+                    w_days = int(pt.get("window_days", 90))
+                    dur_s = float(pt["duration_sec"])
+                    bpm_v = float(pt["bpm"])
+                    act_id = str(pt["activity_id"]).strip() if pt.get("activity_id") else None
+                    f_date = str(pt.get("fetched_date") or date.today().isoformat())[:10]
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if dur_s <= 0 or not (60.0 <= bpm_v <= 230.0):
+                    continue
+                cur.execute(
+                    "INSERT INTO hr_curves (window_days, duration_sec, bpm, activity_id, fetched_date) VALUES (?, ?, ?, ?, ?)",
+                    (w_days, round(dur_s, 1), round(bpm_v, 1), act_id, f_date),
+                )
+                saved += 1
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        _bump_db_version()
     return saved
 
 
-def load_hr_curve_points(db_path: Optional[str] = None) -> List[dict]:
-    db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
+def load_hr_curve_points(
+    db_path: Optional[str] = None,
+    conn: Optional[sqlite3.Connection] = None,
+) -> List[dict]:
+    owns_conn = conn is None
+    if owns_conn:
+        conn = get_conn(resolve_db_path(db_path))
     try:
         rows = conn.execute(
             "SELECT window_days, duration_sec, bpm, activity_id, fetched_date FROM hr_curves ORDER BY window_days ASC, duration_sec ASC"
@@ -1061,7 +1135,8 @@ def load_hr_curve_points(db_path: Optional[str] = None) -> List[dict]:
     except sqlite3.OperationalError:
         return []
     finally:
-        conn.close()
+        if owns_conn:
+            conn.close()
     return [
         {
             "window_days": int(r["window_days"]),
@@ -1083,44 +1158,45 @@ def save_activity_streams(streams: List[dict], db_path: Optional[str] = None) ->
     db_path = resolve_db_path(db_path)
     if not streams:
         return 0
-    conn = get_conn(db_path)
     saved = 0
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        cur = conn.cursor()
-        for item in streams:
-            act_id = str(item.get("activity_id") or "").strip()
-            act_date = str(item.get("activity_date") or "")[:10]
-            status = str(item.get("status") or "OK").strip().upper()
-            if status not in ("OK", "UNAVAILABLE", "ERROR"):
-                status = "OK"
-            if not act_id or len(act_date) != 10:
-                continue
-            step_sec = max(1, int(item.get("sample_step_sec") or 1))
-            retry_count = max(0, int(item.get("retry_count") or 0))
-            raw_payload = item.get("payload")
-            if isinstance(raw_payload, str):
-                payload_json = raw_payload
-            else:
-                payload_json = json.dumps(raw_payload if raw_payload is not None else {}, separators=(",", ":"))
-            f_date = str(item.get("fetched_date") or date.today().isoformat())[:10]
-            cur.execute(
-                "INSERT OR REPLACE INTO activity_streams "
-                "(activity_id, activity_date, status, sample_step_sec, payload, fetched_date, retry_count) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (act_id, act_date, status, step_sec, payload_json, f_date, retry_count),
-            )
-            if status == "OK" and item.get("pa_hr_decoupling") is not None:
-                _fill_missing_pahr_cur(cur, act_id, float(item["pa_hr_decoupling"]))
-            saved += 1
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    if saved > 0:
-        _bump_db_version()
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.cursor()
+            for item in streams:
+                act_id = str(item.get("activity_id") or "").strip()
+                act_date = str(item.get("activity_date") or "")[:10]
+                status = str(item.get("status") or "OK").strip().upper()
+                if status not in ("OK", "UNAVAILABLE", "ERROR"):
+                    status = "OK"
+                if not act_id or len(act_date) != 10:
+                    continue
+                step_sec = max(1, int(item.get("sample_step_sec") or 1))
+                retry_count = max(0, int(item.get("retry_count") or 0))
+                raw_payload = item.get("payload")
+                if isinstance(raw_payload, str):
+                    payload_json = raw_payload
+                else:
+                    payload_json = json.dumps(raw_payload if raw_payload is not None else {}, separators=(",", ":"))
+                f_date = str(item.get("fetched_date") or date.today().isoformat())[:10]
+                cur.execute(
+                    "INSERT OR REPLACE INTO activity_streams "
+                    "(activity_id, activity_date, status, sample_step_sec, payload, fetched_date, retry_count) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (act_id, act_date, status, step_sec, payload_json, f_date, retry_count),
+                )
+                if status == "OK" and item.get("pa_hr_decoupling") is not None:
+                    _fill_missing_pahr_cur(cur, act_id, float(item["pa_hr_decoupling"]))
+                saved += 1
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        if saved > 0:
+            _bump_db_version()
     return saved
 
 
@@ -1139,10 +1215,15 @@ def _fill_missing_pahr_cur(cur: sqlite3.Cursor, activity_id: str, pa_hr_pct: flo
     return True
 
 
-def load_activity_streams(cutoff_date: Optional[date] = None, db_path: Optional[str] = None) -> Dict[str, dict]:
+def load_activity_streams(
+    cutoff_date: Optional[date] = None,
+    db_path: Optional[str] = None,
+    conn: Optional[sqlite3.Connection] = None,
+) -> Dict[str, dict]:
     """Returns `{activity_id: stream_payload_dict}` for cached status='OK' streams."""
-    db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
+    owns_conn = conn is None
+    if owns_conn:
+        conn = get_conn(resolve_db_path(db_path))
     try:
         if cutoff_date is not None:
             rows = conn.execute(
@@ -1156,7 +1237,8 @@ def load_activity_streams(cutoff_date: Optional[date] = None, db_path: Optional[
     except sqlite3.OperationalError:
         return {}
     finally:
-        conn.close()
+        if owns_conn:
+            conn.close()
     out: Dict[str, dict] = {}
     for r in rows:
         try:
@@ -1230,22 +1312,23 @@ def prune_old_activity_streams(keep_days: int = STREAM_RETENTION_DAYS, db_path: 
     db_path = resolve_db_path(db_path)
     ref_d = today_ref or date.today()
     cutoff = (ref_d - timedelta(days=max(30, int(keep_days)))).isoformat()
-    conn = get_conn(db_path)
     deleted = 0
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        cur = conn.execute("DELETE FROM activity_streams WHERE activity_date < ?", (cutoff,))
-        deleted = int(cur.rowcount or 0)
-        conn.commit()
-    except sqlite3.OperationalError:
-        return 0
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    if deleted > 0:
-        _bump_db_version()
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute("DELETE FROM activity_streams WHERE activity_date < ?", (cutoff,))
+            deleted = int(cur.rowcount or 0)
+            conn.commit()
+        except sqlite3.OperationalError:
+            return 0
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        if deleted > 0:
+            _bump_db_version()
     return deleted
 
 def create_sqlite_backup(dest_path: str, db_path: Optional[str] = None, scrub_secrets: bool = True) -> str:
@@ -1337,6 +1420,8 @@ def restore_sqlite_from_path(
     backup_dir: str,
     db_path: Optional[str] = None,
     source_label: Optional[str] = None,
+    commit_lock=None,
+    on_commit=None,
 ) -> dict:
     """
     Safely restores a SQLite backup file at `src_path` into `db_path`:
@@ -1344,10 +1429,11 @@ def restore_sqlite_from_path(
        passes `PRAGMA integrity_check`, rejects any triggers/views, validates required tables,
        columns, and JSON payload rows.
     2. Takes a `pre-restore-*.db` safety snapshot of the live DB first (if non-empty).
-    3. Drops any non-allowlisted tables and unconditionally deletes imported
-       `intervals_api_key` and `notification_webhook_url` before restoring current live secrets.
-    4. Atomically copies the backup via `sqlite3.Connection.backup()`, ensures WAL & newer tables
-       via `init_db(db_path)`, and bumps `_DB_VERSION`.
+    3. Stages the backup in a private temporary file, drops non-allowlisted tables, scrubs imported
+       `intervals_api_key` and `notification_webhook_url`, re-inserts live secrets, runs `init_db()`,
+       and checkpoints to DELETE journal mode before touching `db_path`.
+    4. Under `commit_lock` -> `_DB_VERSION_LOCK`, copies the staged file into `db_path`, enables WAL,
+       invokes `on_commit(restored_settings)`, and bumps `_DB_VERSION` and `_ENGINE_VERSION`.
     """
     db_path = resolve_db_path(db_path)
     if not src_path or not os.path.isfile(src_path):
@@ -1402,7 +1488,6 @@ def restore_sqlite_from_path(
                 present = {str(r[1]) for r in chk.execute(f"PRAGMA table_info({opt_tbl})").fetchall()}
                 if not cols.issubset(present):
                     raise ValueError(f"Backup table '{opt_tbl}' missing required columns: {sorted(cols - present)}")
-        # Validate JSON rows BEFORE swapping/backing up over the live DB
         _validate_json_column(chk, "activities", "payload", required_dict=True)
         _validate_json_column(chk, "wellness", "payload", required_dict=True)
         _validate_json_column(chk, "settings", "value", required_dict=False)
@@ -1415,7 +1500,6 @@ def restore_sqlite_from_path(
         chk.close()
 
     bdir_abs = os.path.abspath(backup_dir)
-    # Preserve live secrets before overwriting
     preserved_secrets = {}
     safety_path = None
     if db_path and os.path.exists(db_path) and os.path.getsize(db_path) > 0:
@@ -1432,38 +1516,80 @@ def restore_sqlite_from_path(
     if parent:
         os.makedirs(parent, exist_ok=True)
 
-    src_conn = sqlite3.connect(_sqlite_ro_uri(src_path), uri=True, timeout=15.0)
-    dst_conn = get_conn(db_path)
+    fd, staged_path = tempfile.mkstemp(prefix=".adaptrun-restore-", suffix=".db", dir=parent or None)
+    os.close(fd)
     try:
-        src_conn.execute("PRAGMA trusted_schema=OFF;")
-        src_conn.backup(dst_conn)
-        dst_conn.execute("PRAGMA trusted_schema=OFF;")
-        restored_tables = [
-            str(r[0])
-            for r in dst_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        ]
-        for tbl in restored_tables:
-            if tbl.startswith("sqlite_") or tbl in _RESTORE_TABLE_ALLOWLIST:
-                continue
-            safe_tbl = tbl.replace('"', '""')
-            dst_conn.execute(f'DROP TABLE IF EXISTS "{safe_tbl}"')
-        # Unconditionally scrub secrets imported from the uploaded DB before re-inserting live secrets
-        dst_conn.execute(
-            "DELETE FROM settings WHERE key IN ('intervals_api_key', 'notification_webhook_url')"
-        )
-        if preserved_secrets:
-            for sk, sv in preserved_secrets.items():
-                dst_conn.execute(
-                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-                    (sk, json.dumps(sv)),
-                )
-        dst_conn.commit()
-    finally:
-        dst_conn.close()
-        src_conn.close()
+        src_conn = sqlite3.connect(_sqlite_ro_uri(src_path), uri=True, timeout=15.0)
+        staged_conn = get_conn(staged_path)
+        try:
+            src_conn.execute("PRAGMA trusted_schema=OFF;")
+            src_conn.backup(staged_conn)
+            staged_conn.execute("PRAGMA trusted_schema=OFF;")
+            restored_tables = [
+                str(r[0])
+                for r in staged_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            ]
+            for tbl in restored_tables:
+                if tbl.startswith("sqlite_") or tbl in _RESTORE_TABLE_ALLOWLIST:
+                    continue
+                safe_tbl = tbl.replace('"', '""')
+                staged_conn.execute(f'DROP TABLE IF EXISTS "{safe_tbl}"')
+            staged_conn.execute(
+                "DELETE FROM settings WHERE key IN ('intervals_api_key', 'notification_webhook_url')"
+            )
+            if preserved_secrets:
+                for sk, sv in preserved_secrets.items():
+                    staged_conn.execute(
+                        "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                        (sk, json.dumps(sv)),
+                    )
+            staged_conn.commit()
+        finally:
+            staged_conn.close()
+            src_conn.close()
 
-    init_db(db_path)
-    _bump_db_version()
+        init_db(staged_path)
+        flush_conn = get_conn(staged_path)
+        try:
+            flush_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            flush_conn.execute("PRAGMA journal_mode=DELETE;")
+        finally:
+            flush_conn.close()
+
+        restored_settings = load_settings(staged_path)
+
+        lock_ctx = commit_lock if commit_lock is not None else contextlib.nullcontext()
+        with lock_ctx:
+            with _DB_VERSION_LOCK:
+                swapped = False
+                staged_ro = sqlite3.connect(_sqlite_ro_uri(staged_path), uri=True, timeout=15.0)
+                dst_conn = get_conn(db_path)
+                try:
+                    staged_ro.execute("PRAGMA trusted_schema=OFF;")
+                    staged_ro.backup(dst_conn)
+                    swapped = True
+                    staged_ro.close()
+                    staged_ro = None
+                    dst_conn.execute("PRAGMA journal_mode=WAL;")
+                finally:
+                    if staged_ro is not None:
+                        staged_ro.close()
+                    dst_conn.close()
+                if swapped:
+                    try:
+                        if on_commit is not None:
+                            on_commit(restored_settings)
+                    finally:
+                        _bump_db_version()
+    finally:
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.remove(staged_path + suffix)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("Failed to remove staged restore file %s: %s", staged_path + suffix, exc)
+
     return {
         "restored_from": source_label or os.path.basename(src_path),
         "safety_backup": os.path.basename(safety_path) if safety_path else None,
@@ -1475,6 +1601,8 @@ def restore_sqlite_backup(
     backup_filename: str,
     backup_dir: str,
     db_path: Optional[str] = None,
+    commit_lock=None,
+    on_commit=None,
 ) -> dict:
     """
     Safely restores a rolling SQLite backup into `db_path`:
@@ -1489,7 +1617,14 @@ def restore_sqlite_backup(
     src_path = os.path.realpath(os.path.join(bdir_abs, clean_name))
     if not src_path.startswith(bdir_abs + os.sep) or not os.path.isfile(src_path):
         raise FileNotFoundError(f"Backup file '{clean_name}' not found.")
-    return restore_sqlite_from_path(src_path, backup_dir=bdir_abs, db_path=db_path, source_label=clean_name)
+    return restore_sqlite_from_path(
+        src_path,
+        backup_dir=bdir_abs,
+        db_path=db_path,
+        source_label=clean_name,
+        commit_lock=commit_lock,
+        on_commit=on_commit,
+    )
 
 def create_rolling_backup(
     backup_dir: str,
@@ -1569,28 +1704,29 @@ def replace_all_training_data(
 ) -> Tuple[int, int]:
     """Atomically replaces activities, wellness, and pace_curves in a single BEGIN IMMEDIATE transaction."""
     db_path = resolve_db_path(db_path)
-    conn = get_conn(db_path)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        cur = conn.cursor()
-        cur.execute("DELETE FROM activities")
-        cur.execute("DELETE FROM wellness")
-        cur.execute("DELETE FROM pace_curves")
-        cur.execute("DELETE FROM hr_curves")
-        cur.execute("DELETE FROM activity_streams")
-        cur.execute("DELETE FROM daily_plans")
-        if clear_seed_races:
-            cur.execute("DELETE FROM races WHERE race_id IN ('r1', 'r2', 'r3')")
-            cur.execute("DELETE FROM prescriptions")
-        n_act = _upsert_activities_cur(cur, activities, overwrite_feedback=False)
-        n_well = _upsert_wellness_cur(cur, wellness, overwrite_tags=False)
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    _bump_db_version()
+    with _DB_VERSION_LOCK:
+        conn = get_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.cursor()
+            cur.execute("DELETE FROM activities")
+            cur.execute("DELETE FROM wellness")
+            cur.execute("DELETE FROM pace_curves")
+            cur.execute("DELETE FROM hr_curves")
+            cur.execute("DELETE FROM activity_streams")
+            cur.execute("DELETE FROM daily_plans")
+            if clear_seed_races:
+                cur.execute("DELETE FROM races WHERE race_id IN ('r1', 'r2', 'r3')")
+                cur.execute("DELETE FROM prescriptions")
+            n_act = _upsert_activities_cur(cur, activities, overwrite_feedback=False)
+            n_well = _upsert_wellness_cur(cur, wellness, overwrite_tags=False)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        _bump_db_version()
     return n_act, n_well
 
 def seed_realistic_dataset(db_path: Optional[str] = None, days: int = 730) -> Tuple[int, int]:

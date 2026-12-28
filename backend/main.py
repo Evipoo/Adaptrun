@@ -30,7 +30,7 @@ from .models import DailyOverride, BacktestRequest, WellnessDay, RaceGoal, VALID
 from . import database
 from .database import (
     init_db, load_activities, load_wellness, load_races, load_prescriptions,
-    save_wellness, save_activities, save_races, save_synced_races, prune_missing_icu_races, save_prescriptions, get_race, delete_race,
+    save_wellness, save_activities, save_activities_and_wellness, save_races, save_synced_races, prune_missing_icu_races, save_prescriptions, get_race, delete_race,
     save_race_course, load_race_course, delete_race_course,
     save_settings, save_setting_key, load_settings, log_post_run_feedback, set_state_tag_atomic,
     seed_realistic_dataset, replace_all_training_data,
@@ -535,8 +535,9 @@ def _invalidate_state_cache() -> None:
 
 
 def _get_engine_state(cfg_snap: Optional[EngineConfig] = None):
-    snap = cfg_snap or snapshot_config(cfg)
-    return get_engine_state(snap, db_path=database.resolve_db_path())
+    if cfg_snap is None:
+        return get_engine_state(None, db_path=database.resolve_db_path(), cfg_source=cfg)
+    return get_engine_state(cfg_snap, db_path=database.resolve_db_path())
 
 
 def _validate_planned_type_http(planned_type: Optional[str]) -> str:
@@ -555,9 +556,8 @@ def _build_today_adaptation_bundle(
 ) -> dict:
     """Single-source-of-truth builder shared by dashboard, calendar, lock-prescription, and push-today."""
     planned_type = _validate_planned_type_http(planned_type)
-    cfg_snap = snapshot_config(cfg)
     bundle = build_today_bundle(
-        cfg_snap=cfg_snap,
+        cfg_snap=None,
         planned_type=planned_type,
         modality=modality,
         horizon_weeks=horizon_weeks,
@@ -565,6 +565,7 @@ def _build_today_adaptation_bundle(
         db_path=database.resolve_db_path(),
         persist_plan=persist_plan,
         allow_cold_start_row=True,
+        cfg_source=cfg,
     )
     if bundle.get("empty"):
         raise HTTPException(status_code=404, detail="No wellness or activity data loaded yet.")
@@ -1155,15 +1156,18 @@ def trigger_rolling_backup_now():
 _ALLOWED_DB_EXTENSIONS = (".db", ".sqlite", ".sqlite3")
 
 
+def _apply_restored_settings_locked(persisted: dict) -> int:
+    """Resets and applies restored settings to live EngineConfig. Caller must hold `CFG_LOCK`."""
+    cfg.reset_to_defaults()
+    if persisted:
+        cfg.apply_persisted(persisted)
+    return cfg.auto_sync_hour
+
+
 def _finalize_db_restore_locked(res: dict, log_verb: str = "Restored") -> dict:
-    """Reloads live EngineConfig from restored DB. Caller must hold `_SYNC_PUSH_LOCK`."""
+    """Updates scheduler and logs after DB restore. Caller must hold `_SYNC_PUSH_LOCK`."""
     db_path = database.resolve_db_path()
-    # Hold CFG_LOCK across read + reset + apply so concurrent readers never observe half-reset config
     with CFG_LOCK:
-        persisted = load_settings(db_path)
-        cfg.reset_to_defaults()
-        if persisted:
-            cfg.apply_persisted(persisted)
         sync_h = cfg.auto_sync_hour
     update_scheduler_hour(sync_h)
     add_system_log(
@@ -1181,7 +1185,13 @@ def restore_rolling_backup(req: RestoreBackupRequest):
         db_path = database.resolve_db_path()
         backup_dir = os.path.join(os.path.dirname(os.path.abspath(db_path)) or ".", "backups")
         try:
-            res = restore_sqlite_backup(req.filename, backup_dir=backup_dir, db_path=db_path)
+            res = restore_sqlite_backup(
+                req.filename,
+                backup_dir=backup_dir,
+                db_path=db_path,
+                commit_lock=CFG_LOCK,
+                on_commit=_apply_restored_settings_locked,
+            )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:
@@ -1204,6 +1214,8 @@ def _import_db_backup_blocking(tmp_path: str, clean_name: str) -> dict:
             backup_dir=backup_dir,
             db_path=db_path,
             source_label=clean_name,
+            commit_lock=CFG_LOCK,
+            on_commit=_apply_restored_settings_locked,
         )
         return _finalize_db_restore_locked(res, log_verb="Imported")
     finally:
@@ -1998,8 +2010,7 @@ def sync_from_intervals(req: IntervalsSyncRequest):
                 add_system_log("INFO", "backup", f"Created pre-wipe SQLite backup: {os.path.basename(bak_path)}")
             n_a, n_w = replace_all_training_data(acts, well, clear_seed_races=True)
         else:
-            n_a = save_activities(acts) if acts else 0
-            n_w = save_wellness(well) if well else 0
+            n_a, n_w = save_activities_and_wellness(acts, well) if (acts or well) else (0, 0)
         n_pc = 0
         try:
             pc_pts = client.fetch_run_pace_curves()
