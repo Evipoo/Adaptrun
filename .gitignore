@@ -19,3 +19,7 @@ Thumbs.db
 
 # Local agent plans
 .plans/
+
+# Formal verification tool cache & run outputs
+formal/.cache/
+formal/out/
