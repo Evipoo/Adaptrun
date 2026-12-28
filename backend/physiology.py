@@ -1131,28 +1131,34 @@ def fit_critical_speed_model(
     reference_date: Optional[date] = None,
     max_lookback_days: int = 365,
     pace_curve_points: Optional[List[dict]] = None,
+    activity_streams: Optional[Dict[str, dict]] = None,
 ) -> dict:
     """
     2-Parameter Hyperbolic Critical Speed (CS & D') model:
         D(t) = CS * t + D'
-    Evaluates two consistent recency pools across 6 narrow duration bands (<= 20 min)
-    (short: 2.5–4m, 4–6.5m; medium: 6.5–10m, 10–15m; long: 15–18m, 18–20m):
-      1. Pool 90d (recent <=90d activities with uniform 1.0x weight + <=90d pace-curve anchors)
-      2. Pool 365d (all activities within max_lookback_days + >90d pace-curve anchors)
-    Numerical fitting guardrails (heuristics):
-      - Recency decay beyond 90d: `0.0003/d` floored at `0.88` (applied to both CS and D')
-      - Plausible short/long speed drop-off ratio <= `1.55x` (consistent with D' <= 320m over 2.5–20m)
-      - Unified D' bounds `[30m, 320m]`, fallback `D'=180m`
-      - >=3-point inverse-time OLS gate: `SE(CS) <= 3%`, `SE(D') <= 15%`, `r2_vt >= 0.90` (no silent 2pt fallback)
-      - Sparse long-effort fallback CS = `0.98 * best_long` (LOW confidence, `se_passed=False`)
+    Cascades across 90d -> 180d -> 365d pools (preferring GAP stream efforts across
+    180..1800s when `activity_streams` is supplied, else pace curves + whole runs
+    across 7 bands up to 30m):
+      - Upper Pareto speed frontier -> upper concave hull in `(t_sec, dist_m)`
+      - Distance-Time OLS `d(t) = CS * t + D'` with `SE(CS) <= 3%`
+        (reporting `d_prime_reliable` separately when `SE(D') <= 15%`)
+      - Recency decay beyond 90d: `0.0003/d` floored at `0.88`
+      - Sparse long-effort fallback: `v(t) - 180/t` for `t >= 720s` (else `0.96 * v(t)`)
     """
     default_cs_pace = 255.0
     default_cs_ms = round(1000.0 / default_cs_pace, 3)
 
+    def _is_cs_unreliable_gps(a) -> bool:
+        if getattr(a, "avg_speed_corrupted_flagged", False):
+            return True
+        if getattr(a, "gps_spike_flagged", False) and not getattr(a, "max_speed_spike_flagged", False):
+            return True
+        return False
+
     valid_runs = [
         a for a in activities
         if a.sport_type in VALID_RUN_SPORTS
-        and not a.gps_spike_flagged
+        and not _is_cs_unreliable_gps(a)
         and a.duration_min >= 2.5
         and ((a.gap_sec_km and a.gap_sec_km > 0) or (a.avg_pace_sec_km and a.avg_pace_sec_km > 0) or a.distance_km > 0.2)
     ]
@@ -1162,6 +1168,8 @@ def fit_critical_speed_model(
             "cs_pace_sec_km": default_cs_pace,
             "cs_pace_fmt": _fmt_pace(default_cs_pace),
             "d_prime_m": 180.0,
+            "d_prime_reliable": False,
+            "se_passed": False,
             "cs_model": "DEFAULT_FALLBACK",
             "cs_points_used": [],
         }
@@ -1179,7 +1187,9 @@ def fit_critical_speed_model(
         (10.0, 14.0, "medium"),
         (14.0, 17.0, "long"),
         (17.0, 20.0, "long"),
+        (20.0, 30.0, "long"),
     ]
+    STREAM_DURS_SEC = (180, 240, 360, 480, 600, 720, 900, 1080, 1200, 1500, 1800)
     D_PRIME_MIN_M = 30.0
     D_PRIME_MAX_M = 320.0
 
@@ -1228,7 +1238,33 @@ def fit_critical_speed_model(
         }
 
     pool_90_pts: List[dict] = []
+    pool_180_pts: List[dict] = []
     pool_365_pts: List[dict] = []
+    stream_90_pts: List[dict] = []
+    stream_180_pts: List[dict] = []
+    stream_365_pts: List[dict] = []
+
+    if activity_streams:
+        from .hr_zones import extract_stream_gap_efforts
+        for a in activities:
+            if a.sport_type not in VALID_RUN_SPORTS or getattr(a, "avg_speed_corrupted_flagged", False):
+                continue
+            age_days = (ref_date - a.activity_date).days
+            if age_days < 0 or age_days > max_lookback_days:
+                continue
+            st = activity_streams.get(str(a.activity_id))
+            if not st:
+                continue
+            eff_map = extract_stream_gap_efforts(st, STREAM_DURS_SEC)
+            dt_iso = a.activity_date.isoformat()
+            for dur_s, spd_ms in eff_map.items():
+                pt_s = _make_pt(str(a.activity_id), dt_iso, age_days, dur_s / 60.0, float(dur_s), spd_ms, 1.0)
+                if pt_s is not None:
+                    stream_365_pts.append(pt_s)
+                    if age_days <= 180:
+                        stream_180_pts.append(dict(pt_s))
+                    if age_days <= 90:
+                        stream_90_pts.append(dict(pt_s))
 
     for a in recent_runs:
         t_sec = a.duration_min * 60.0
@@ -1241,14 +1277,14 @@ def fit_critical_speed_model(
         age_days = max(0, (ref_date - a.activity_date).days)
         dt_iso = a.activity_date.isoformat()
 
-        # Keep uniform 1.0 weight inside each pool so mixed-age points never tilt OLS slope/D'.
         pt_365 = _make_pt(a.activity_id, dt_iso, age_days, a.duration_min, t_sec, raw_speed_ms, 1.0)
         if pt_365 is not None:
             pool_365_pts.append(pt_365)
+            if age_days <= 180:
+                pool_180_pts.append(dict(pt_365))
             if age_days <= 90:
                 pool_90_pts.append(dict(pt_365))
 
-        # Also inspect embedded Intervals.icu best-effort pace curves / work intervals
         for eff in (getattr(a, "best_efforts", None) or []):
             try:
                 e_t_sec = float(eff.get("duration_sec", 0.0))
@@ -1264,12 +1300,13 @@ def fit_critical_speed_model(
             e_pt_365 = _make_pt(a.activity_id, dt_iso, age_days, e_dur_min, e_t_sec, e_raw_speed, 1.0)
             if e_pt_365 is not None:
                 pool_365_pts.append(e_pt_365)
+                if age_days <= 180:
+                    pool_180_pts.append(dict(e_pt_365))
                 if age_days <= 90:
                     pool_90_pts.append(dict(e_pt_365))
 
     act_date_by_id = {str(a.activity_id): a.activity_date for a in valid_runs}
 
-    # Incorporate persisted Intervals.icu athlete pace-curve anchors (90d into Pool 90d, >90d into Pool 365d)
     for pc in (pace_curve_points or []):
         try:
             p_t_sec = float(pc.get("duration_sec", 0.0))
@@ -1277,7 +1314,7 @@ def fit_critical_speed_model(
             p_win = int(pc.get("window_days", 90))
         except (TypeError, ValueError, AttributeError):
             continue
-        if p_t_sec < 150.0 or p_t_sec > 1200.0 or p_dist_m < 200.0:
+        if p_t_sec < 150.0 or p_t_sec > 1800.0 or p_dist_m < 200.0:
             continue
         p_raw_speed = p_dist_m / p_t_sec
         if not (1.8 <= p_raw_speed <= 7.5):
@@ -1289,7 +1326,6 @@ def fit_critical_speed_model(
                 fetch_lag = max(0, (ref_date - date.fromisoformat(fetched_str)).days)
             except ValueError:
                 fetch_lag = None
-        # Resolve true effort date from activity_date or linked activity_id; never stamp undated points as age_days=0.
         raw_act_date = str(pc.get("activity_date") or "")[:10]
         resolved_act_date: Optional[date] = None
         if len(raw_act_date) == 10:
@@ -1309,38 +1345,59 @@ def fit_critical_speed_model(
             (p_age is not None and p_age <= 90)
             or (p_age is None and (fetch_lag is None or fetch_lag <= 45))
         )
-        if is_fresh_90:
-            p_pt = _make_pt(
-                f"pace_curve_{p_win}d",
-                dt_label,
-                p_age,
-                p_dur_min,
-                p_t_sec,
-                p_raw_speed,
-                1.0,
-                staleness_age_days=staleness_age,
-            )
-            if p_pt is not None:
+        p_pt = _make_pt(
+            f"pace_curve_{p_win}d",
+            dt_label,
+            p_age,
+            p_dur_min,
+            p_t_sec,
+            p_raw_speed,
+            1.0,
+            staleness_age_days=staleness_age,
+        )
+        if p_pt is not None:
+            if is_fresh_90:
                 pool_90_pts.append(p_pt)
-        else:
-            p_pt = _make_pt(
-                f"pace_curve_{p_win}d",
-                dt_label,
-                p_age,
-                p_dur_min,
-                p_t_sec,
-                p_raw_speed,
-                1.0,
-                staleness_age_days=staleness_age,
-            )
-            if p_pt is not None:
+                pool_180_pts.append(dict(p_pt))
+            else:
                 pool_365_pts.append(p_pt)
+                if p_age is not None and p_age <= 180:
+                    pool_180_pts.append(dict(p_pt))
+
+    def _upper_concave_hull_dt(pts: List[dict]) -> List[dict]:
+        best_by_t: Dict[float, dict] = {}
+        for pt in pts:
+            t_key = round(pt["t_sec"], 1)
+            prev = best_by_t.get(t_key)
+            if prev is None or pt["eff_speed_ms"] > prev["eff_speed_ms"]:
+                best_by_t[t_key] = pt
+        sorted_pts = [best_by_t[k] for k in sorted(best_by_t)]
+        frontier_rev: List[dict] = []
+        max_longer_speed = 0.0
+        for pt in reversed(sorted_pts):
+            if pt["eff_speed_ms"] > max_longer_speed:
+                frontier_rev.append(pt)
+                max_longer_speed = pt["eff_speed_ms"]
+        frontier = list(reversed(frontier_rev))
+        if len(frontier) <= 2:
+            return frontier
+        hull: List[dict] = []
+        for p in frontier:
+            while len(hull) >= 2:
+                p1, p2 = hull[-2], hull[-1]
+                slope12 = (p2["eff_dist_m"] - p1["eff_dist_m"]) / (p2["t_sec"] - p1["t_sec"])
+                slope23 = (p["eff_dist_m"] - p2["eff_dist_m"]) / (p["t_sec"] - p2["t_sec"])
+                if slope23 > slope12 + 1e-6:
+                    hull.pop()
+                else:
+                    break
+            hull.append(p)
+        return hull
 
     def _try_ols_fit(pts: List[dict]) -> Optional[dict]:
         if len(pts) < 2:
             return None
         pts_s = sorted(pts, key=lambda p: p["t_sec"])
-        # Heuristic: strictly decreasing speed & plausible physiological drop-off (<= 1.55x, matching D'<=320m over 2.5–20m)
         for j in range(len(pts_s) - 1):
             if pts_s[j]["eff_speed_ms"] <= pts_s[j + 1]["eff_speed_ms"]:
                 return None
@@ -1351,19 +1408,17 @@ def fit_critical_speed_model(
         if not ((has_s and has_l) or (pts_s[-1]["t_sec"] - pts_s[0]["t_sec"] >= 480.0)):
             return None
 
-        # Fit inverse-time hyperbolic model v(t) = CS + D' * (1 / t) via OLS (avoids vacuous D(t) R^2).
         n_pts = len(pts_s)
-        xs = [1.0 / p["t_sec"] for p in pts_s]
-        ys = [p["eff_dist_m"] / p["t_sec"] for p in pts_s]
-        x_mean = statistics.mean(xs)
-        y_mean = statistics.mean(ys)
-        s_xx = sum((x - x_mean) ** 2 for x in xs)
-        if s_xx <= 0.0:
+        ts = [p["t_sec"] for p in pts_s]
+        ds = [p["eff_dist_m"] for p in pts_s]
+        t_mean = statistics.mean(ts)
+        d_mean = statistics.mean(ds)
+        s_tt = sum((t - t_mean) ** 2 for t in ts)
+        if s_tt <= 0.0:
             return None
-        d_prime_m = sum((x - x_mean) * (y - y_mean) for x, y in zip(xs, ys)) / s_xx
-        cs_ms = y_mean - d_prime_m * x_mean
+        cs_ms = sum((t - t_mean) * (d - d_mean) for t, d in zip(ts, ds)) / s_tt
+        d_prime_m = d_mean - cs_ms * t_mean
 
-        # Consistent physiological D' bounds across 2pt and 3+pt fits.
         if d_prime_m > D_PRIME_MAX_M and n_pts == 2:
             d_prime_m = D_PRIME_MAX_M
             cs_ms = max(cs_ms, (pts_s[-1]["eff_dist_m"] - d_prime_m) / pts_s[-1]["t_sec"])
@@ -1375,20 +1430,22 @@ def fit_critical_speed_model(
         se_d_prime_pct: Optional[float] = None
         r2_vt: Optional[float] = None
         if n_pts >= 3:
+            ss_d = sum((d - (cs_ms * t + d_prime_m)) ** 2 for t, d in zip(ts, ds))
+            s2_d = ss_d / (n_pts - 2)
+            se_cs = math.sqrt(max(0.0, s2_d / s_tt))
+            se_d_prime = math.sqrt(max(0.0, s2_d * (1.0 / n_pts + (t_mean ** 2) / s_tt)))
+            se_cs_pct = (se_cs / max(1e-6, cs_ms)) * 100.0
+            se_d_prime_pct = (se_d_prime / max(1e-6, abs(d_prime_m))) * 100.0
+            xs = [1.0 / p["t_sec"] for p in pts_s]
+            ys = [p["eff_dist_m"] / p["t_sec"] for p in pts_s]
+            y_mean = statistics.mean(ys)
             ss_res = sum((y - (cs_ms + d_prime_m * x)) ** 2 for x, y in zip(xs, ys))
             ss_tot = sum((y - y_mean) ** 2 for y in ys)
             r2_vt = (1.0 - ss_res / ss_tot) if ss_tot > 0.0 else 0.0
-            dof = n_pts - 2
-            s2 = ss_res / dof
-            se_d_prime = math.sqrt(max(0.0, s2 / s_xx))
-            se_cs = math.sqrt(max(0.0, s2 * (1.0 / n_pts + (x_mean ** 2) / s_xx)))
-            se_cs_pct = (se_cs / max(1e-6, cs_ms)) * 100.0
-            se_d_prime_pct = (se_d_prime / max(1e-6, abs(d_prime_m))) * 100.0
-            if se_cs_pct > 3.0 or se_d_prime_pct > 15.0 or r2_vt < 0.90:
+            if se_cs_pct > 3.0:
                 return None
             se_passed = True
 
-        # Apply uniform staleness decay when all fitted points are >90d old (decays D' alongside CS).
         stale_ages = [p["_staleness_age_days"] for p in pts_s if p.get("_staleness_age_days") is not None]
         min_age = min(stale_ages) if stale_ages else None
         stale_decay = 1.0 if (min_age is None or min_age <= 90) else max(0.88, 1.0 - 0.0003 * (min_age - 90))
@@ -1411,6 +1468,7 @@ def fit_critical_speed_model(
             "cs_pace_sec_km": cs_pace,
             "cs_pace_fmt": _fmt_pace(cs_pace),
             "d_prime_m": round(d_prime_decayed, 1),
+            "d_prime_reliable": bool(se_d_prime_pct is not None and se_d_prime_pct <= 15.0),
             "cs_model": "HYPERBOLIC_2P",
             "se_passed": se_passed,
             "se_cs_pct": round(se_cs_pct, 2) if se_cs_pct is not None else None,
@@ -1419,11 +1477,12 @@ def fit_critical_speed_model(
             "cs_points_used": points_out,
         }
 
-    def _fit_pool(pool_pts: List[dict]) -> Optional[dict]:
+    def _fit_pool(pool_pts: List[dict], use_midpoint_bands: bool) -> Optional[dict]:
         if not pool_pts:
             return None
-        # Compute upper Pareto speed frontier first across all durations so faster efforts eliminate
-        # slower submaximal efforts at shorter durations without favoring left edges of bands.
+        if not use_midpoint_bands:
+            return _try_ols_fit(_upper_concave_hull_dt(pool_pts))
+
         best_by_t: Dict[float, dict] = {}
         for pt in pool_pts:
             t_key = round(pt["t_sec"], 1)
@@ -1445,8 +1504,6 @@ def fit_critical_speed_model(
             if b_idx is not None:
                 band_buckets[b_idx].append(pt)
 
-        # Within each band on the Pareto frontier, pick the point closest to band midpoint
-        # (eliminates left-edge selection bias across dense pace curves).
         anchors: List[dict] = []
         for b_idx, (lo, hi, _) in enumerate(NARROW_BANDS):
             pts_in_band = band_buckets[b_idx]
@@ -1457,36 +1514,51 @@ def fit_critical_speed_model(
                     key=lambda p: (abs(p["duration_min"] - band_mid), -p["eff_speed_ms"]),
                 )
                 anchors.append(rep)
-        anchors.sort(key=lambda p: p["t_sec"])
+        return _try_ols_fit(_upper_concave_hull_dt(anchors))
 
-        # Do not silently fall back from a failing >=3-point SE gate to a noisy 2-point fit.
-        return _try_ols_fit(anchors)
-
-    fit_res = _fit_pool(pool_90_pts)
-    if fit_res is None:
-        # Prefer pure 365d pace-curve anchors first if available, else unified <=365d pool
-        pc_365_only = [p for p in pool_365_pts if str(p.get("activity_id", "")).startswith("pace_curve_")]
-        if pc_365_only:
-            fit_res = _fit_pool(pc_365_only)
-        if fit_res is None:
-            fit_res = _fit_pool(pool_365_pts)
+    fit_res = None
+    for s_pool, ns_pool, is_365 in (
+        (stream_90_pts, pool_90_pts, False),
+        (stream_180_pts, pool_180_pts, False),
+        (stream_365_pts, pool_365_pts, True),
+    ):
+        if s_pool:
+            fit_res = _fit_pool(s_pool, use_midpoint_bands=False)
+            if fit_res is not None:
+                break
+        if is_365:
+            pc_365_only = [p for p in ns_pool if str(p.get("activity_id", "")).startswith("pace_curve_")]
+            if pc_365_only:
+                fit_res = _fit_pool(pc_365_only, use_midpoint_bands=True)
+        if fit_res is None and ns_pool:
+            fit_res = _fit_pool(ns_pool, use_midpoint_bands=True)
+        if fit_res is not None:
+            break
     if fit_res is not None:
         return fit_res
 
-    all_pts = pool_90_pts + pool_365_pts
+    all_pts = stream_365_pts + pool_90_pts + pool_365_pts
     all_long_pts = [p for p in all_pts if p["bucket"] == "long"]
     all_short_pts = [p for p in all_pts if p["bucket"] == "short"]
 
     if all_long_pts:
-        best_l = max(all_long_pts, key=lambda p: p["raw_speed_ms"] * p["age_decay"])
+        best_l = max(
+            all_long_pts,
+            key=lambda p: (p["raw_speed_ms"] * p["age_decay"]) - ((180.0 * p["age_decay"]) / p["t_sec"] if p["t_sec"] >= 720.0 else 0.0),
+        )
         best_l_eff = best_l["raw_speed_ms"] * best_l["age_decay"]
-        cs_ms = max(2.2, min(6.5, best_l_eff * 0.98))
+        d_prior = 180.0 * best_l["age_decay"]
+        if best_l["t_sec"] >= 720.0:
+            cs_ms = max(2.2, min(6.5, best_l_eff - d_prior / best_l["t_sec"]))
+        else:
+            cs_ms = max(2.2, min(6.5, best_l_eff * 0.96))
         cs_pace = round(1000.0 / cs_ms, 1)
         return {
             "cs_speed_ms": round(cs_ms, 3),
             "cs_pace_sec_km": cs_pace,
             "cs_pace_fmt": _fmt_pace(cs_pace),
-            "d_prime_m": round(180.0 * best_l["age_decay"], 1),
+            "d_prime_m": round(d_prior, 1),
+            "d_prime_reliable": False,
             "cs_model": "FALLBACK_LONG_EFFORT",
             "se_passed": False,
             "cs_points_used": [{
@@ -1503,6 +1575,7 @@ def fit_critical_speed_model(
     if sustained_candidates:
         best_eff_speed = 0.0
         best_decay = 1.0
+        best_t_sec = 900.0
         best_point = None
         for a in sustained_candidates:
             t_sec = a.duration_min * 60.0
@@ -1514,6 +1587,7 @@ def fit_critical_speed_model(
             if eff_speed > best_eff_speed:
                 best_eff_speed = eff_speed
                 best_decay = decay
+                best_t_sec = t_sec
                 best_point = {
                     "bucket": "long",
                     "date": a.activity_date.isoformat(),
@@ -1523,18 +1597,20 @@ def fit_critical_speed_model(
                     "eff_pace_fmt": _fmt_pace(1000.0 / eff_speed),
                 }
         if best_eff_speed > 0:
-            # Avoid letting an easy 20m jog drag CS far below a proven fast short effort (3-6m)
             short_floor_ms = 0.0
             if all_short_pts:
                 best_short_ms = max(p["eff_speed_ms"] * p["age_decay"] for p in all_short_pts)
                 short_floor_ms = best_short_ms * 0.85
-            cs_ms = max(2.2, min(6.5, max(best_eff_speed * 0.98, short_floor_ms)))
+            d_prior = 180.0 * best_decay
+            raw_long_cs = (best_eff_speed - d_prior / best_t_sec) if best_t_sec >= 720.0 else (best_eff_speed * 0.96)
+            cs_ms = max(2.2, min(6.5, max(raw_long_cs, short_floor_ms)))
             cs_pace = round(1000.0 / cs_ms, 1)
             return {
                 "cs_speed_ms": round(cs_ms, 3),
                 "cs_pace_sec_km": cs_pace,
                 "cs_pace_fmt": _fmt_pace(cs_pace),
-                "d_prime_m": round(180.0 * best_decay, 1),
+                "d_prime_m": round(d_prior, 1),
+                "d_prime_reliable": False,
                 "cs_model": "FALLBACK_LONG_EFFORT",
                 "se_passed": False,
                 "cs_points_used": [best_point] if best_point else [],
@@ -1545,6 +1621,8 @@ def fit_critical_speed_model(
         "cs_pace_sec_km": default_cs_pace,
         "cs_pace_fmt": _fmt_pace(default_cs_pace),
         "d_prime_m": 180.0,
+        "d_prime_reliable": False,
+        "se_passed": False,
         "cs_model": "DEFAULT_FALLBACK",
         "cs_points_used": [],
     }
@@ -1591,6 +1669,169 @@ def estimate_threshold_pace_prefit(
     fit = fit_critical_speed_model([_RunProxy(a) for a in clean_runs], pace_curve_points=pace_curve_points)
     return float(fit["cs_pace_sec_km"])
 
+def _extract_cool_steady_5m_blocks(
+    activities: List[SanitizedActivity],
+    activity_streams: Optional[Dict[str, dict]],
+    ref_date: date,
+    window_days: int,
+) -> List[dict]:
+    if not activity_streams:
+        return []
+    from .hr_zones import _is_hr_unreliable_gps, _minetti_gap_multiplier, sanitize_hr_stream
+
+    cutoff = ref_date - timedelta(days=window_days)
+    blocks: List[dict] = []
+    for a in activities:
+        if a.sport_type not in VALID_RUN_SPORTS or not (cutoff <= a.activity_date <= ref_date):
+            continue
+        if getattr(a, "cadence_lock_flagged", False) or _is_hr_unreliable_gps(a):
+            continue
+        elev_per_km = (float(a.elevation_gain_m or 0.0) / float(a.distance_km)) if float(a.distance_km or 0.0) > 0.0 else 999.0
+        if elev_per_km > 25.0:
+            continue
+        wbgt = activity_ambient_wbgt_c(a)
+        if wbgt is None or wbgt >= 22.3:
+            continue
+        st = activity_streams.get(str(a.activity_id))
+        if not st or not st.get("time"):
+            continue
+        san = st if "dt" in st and "is_pause" in st else sanitize_hr_stream(st)
+        dts = san["dt"]
+        hrs = san["heartrate"]
+        vel = san["velocity_smooth"]
+        grade = san["grade_smooth"]
+        gap_arr = san["gap"]
+
+        mov = 0.0
+        cur_blk: List[Tuple[float, float, float]] = []
+        blk_dt = 0.0
+        for i in range(len(dts)):
+            d = dts[i]
+            h = hrs[i]
+            if d <= 0.0 or h is None:
+                continue
+            gp = gap_arr[i]
+            v = vel[i]
+            if gp is not None and 0.5 <= gp <= 8.0:
+                if v is not None and v < 1.0:
+                    continue
+                gv = gp
+            elif v is not None and 1.0 <= v <= 8.0:
+                gv = v * _minetti_gap_multiplier(grade[i])
+            else:
+                continue
+            mov += d
+            if mov < 600.0:
+                continue
+            cur_blk.append((gv, h, d))
+            blk_dt += d
+            if blk_dt >= 300.0:
+                mean_gap = sum(g * dt for g, _, dt in cur_blk) / blk_dt
+                mean_hr = sum(hr * dt for _, hr, dt in cur_blk) / blk_dt
+                gaps = [g for g, _, _ in cur_blk]
+                gap_cv = (statistics.stdev(gaps) / statistics.mean(gaps)) if (len(gaps) > 2 and statistics.mean(gaps) > 0.0) else 0.0
+                if gap_cv <= 0.12 and 80.0 <= mean_hr <= 215.0 and 1.5 <= mean_gap <= 6.5:
+                    blocks.append({"hr": mean_hr, "gap_ms": mean_gap})
+                cur_blk = []
+                blk_dt = 0.0
+    return blocks
+
+
+def _estimate_empirical_v_lt1(
+    blocks: List[dict],
+    lt1_bpm: int,
+    v_lt2: float,
+) -> Tuple[float, str]:
+    z2_blks = [b for b in blocks if (lt1_bpm - 18) <= b["hr"] <= (lt1_bpm + 6)]
+    if len(z2_blks) < 8:
+        return 0.85 * v_lt2, "CS_MLSS_FALLBACK"
+    med_hr = statistics.median(b["hr"] for b in z2_blks)
+    med_spd = statistics.median(b["gap_ms"] for b in z2_blks)
+    hr_span = max(b["hr"] for b in blocks) - min(b["hr"] for b in blocks)
+    slope = 0.028
+    if len(blocks) >= 15 and hr_span >= 20.0:
+        pts = [(b["hr"], b["gap_ms"]) for b in blocks]
+        if len(pts) > 120:
+            step = len(pts) / 120.0
+            pts = [pts[int(i * step)] for i in range(120)]
+        slopes = [
+            (pts[j][1] - pts[i][1]) / (pts[j][0] - pts[i][0])
+            for i in range(len(pts))
+            for j in range(i + 1, len(pts))
+            if abs(pts[j][0] - pts[i][0]) >= 8.0
+        ]
+        if slopes:
+            slope = max(0.018, min(0.045, statistics.median(slopes)))
+    v_lt1 = med_spd + slope * (lt1_bpm - med_hr)
+    return max(0.70 * v_lt2, min(0.88 * v_lt2, v_lt1)), "EMPIRICAL_TWO_ANCHOR"
+
+
+def _attach_contiguous_paces(z_list: List[dict], v_lt1: float, v_lt2: float) -> None:
+    v_z1_max = v_lt1 * 0.90
+    v_z1_min = v_z1_max * 0.88
+    v_z3_max = (v_lt1 + v_lt2) / 2.0
+    v_z5_max = v_lt2 * 1.15
+    p_z1_slow = round(1000.0 / v_z1_min, 1)
+    p_z1_fast = round(1000.0 / v_z1_max, 1)
+    p_z2_fast = round(1000.0 / v_lt1, 1)
+    p_z3_fast = round(1000.0 / v_z3_max, 1)
+    p_z4_fast = round(1000.0 / v_lt2, 1)
+    p_z5_fast = round(1000.0 / v_z5_max, 1)
+    bounds = [
+        (p_z1_fast, p_z1_slow),
+        (p_z2_fast, p_z1_fast),
+        (p_z3_fast, p_z2_fast),
+        (p_z4_fast, p_z3_fast),
+        (p_z5_fast, p_z4_fast),
+    ]
+    for z, (fast_s, slow_s) in zip(z_list, bounds):
+        z["pace_fast_sec"] = fast_s
+        z["pace_slow_sec"] = slow_s
+        z["pace_fast"] = _fmt_pace(fast_s)
+        z["pace_slow"] = _fmt_pace(slow_s)
+
+
+def _build_domains(z_list: List[dict]) -> List[dict]:
+    return [
+        {
+            "domain": "D1",
+            "name": "Moderate",
+            "label": "<= LT1",
+            "zones": ["Z1", "Z2"],
+            "hr_min": z_list[0]["hr_min"],
+            "hr_max": z_list[1]["hr_max"],
+            "pace_fast_sec": z_list[1]["pace_fast_sec"],
+            "pace_slow_sec": z_list[0]["pace_slow_sec"],
+            "pace_fast": z_list[1]["pace_fast"],
+            "pace_slow": z_list[0]["pace_slow"],
+        },
+        {
+            "domain": "D2",
+            "name": "Heavy",
+            "label": "LT1-LT2",
+            "zones": ["Z3", "Z4"],
+            "hr_min": z_list[2]["hr_min"],
+            "hr_max": z_list[3]["hr_max"],
+            "pace_fast_sec": z_list[3]["pace_fast_sec"],
+            "pace_slow_sec": z_list[2]["pace_slow_sec"],
+            "pace_fast": z_list[3]["pace_fast"],
+            "pace_slow": z_list[2]["pace_slow"],
+        },
+        {
+            "domain": "D3",
+            "name": "Severe",
+            "label": "> LT2",
+            "zones": ["Z5"],
+            "hr_min": z_list[4]["hr_min"],
+            "hr_max": z_list[4]["hr_max"],
+            "pace_fast_sec": z_list[4]["pace_fast_sec"],
+            "pace_slow_sec": z_list[4]["pace_slow_sec"],
+            "pace_fast": z_list[4]["pace_fast"],
+            "pace_slow": z_list[4]["pace_slow"],
+        },
+    ]
+
+
 def estimate_lthr_and_zones(
     activities: List[SanitizedActivity],
     wellness: List[WellnessDay],
@@ -1604,16 +1845,21 @@ def estimate_lthr_and_zones(
 ) -> dict:
     """
     Empirical Two-Threshold HR & 5-Zone Engine (EMPIRICAL_LT1_LT2 + legacy models):
-    - Evaluates personal LT1 (Z2 ceiling via Pa:Hr Decoupling) and LT2 (LTHR via 4-tier sustained-effort hierarchy)
+    - Evaluates personal LT1 (Pa:Hr EF-ratio / Theil-Sen) and LT2 (4-tier sustained-effort hierarchy)
       alongside sustained >= 15s Max HR from HR Curves and cached telemetry streams.
-    - Supports EMPIRICAL_LT1_LT2 (default narrow-Z4 model), FRIEL_LTHR, KARVONEN_HRR, and PCT_MAX_HR.
-    - Pairs HR zones with 2-Parameter Hyperbolic Critical Speed pace zones using heuristic CS pace multipliers
-      (Z4 fast boundary anchored at 1.00x CS; Z5 strictly faster than CS).
+    - Pairs HR zones with contiguous two-anchor pace zones (v_LT2 = 0.96 * CS; empirical v_LT1 from
+      cool flat steady 5m stream blocks with 0.85 * v_LT2 cold-start fallback) and a 3-domain view.
     """
     from .hr_zones import evaluate_hr_zones_full
 
-    cs_fit = fit_critical_speed_model(activities, pace_curve_points=pace_curve_points, reference_date=reference_date)
+    cs_fit = fit_critical_speed_model(
+        activities,
+        pace_curve_points=pace_curve_points,
+        reference_date=reference_date,
+        activity_streams=activity_streams,
+    )
     cs_pace = cs_fit["cs_pace_sec_km"]
+    v_lt2 = 0.96 * float(cs_fit["cs_speed_ms"])
 
     hr_res = evaluate_hr_zones_full(
         activities=activities,
@@ -1626,27 +1872,39 @@ def estimate_lthr_and_zones(
         cs_fit=cs_fit,
     )
 
-    # Heuristic CS pace zone multipliers (Z4 upper/fast boundary anchored at 1.00x CS; Z5 strictly faster than CS)
-    pace_multipliers = [(1.29, 1.45), (1.16, 1.28), (1.08, 1.15), (1.00, 1.07), (0.86, 0.99)]
+    ref_d = reference_date or (max((a.activity_date for a in activities), default=None) or date.today())
+    blocks_90 = _extract_cool_steady_5m_blocks(activities, activity_streams, ref_d, 90)
+    blocks_180: Optional[List[dict]] = None
 
-    def _attach_paces(z_list: List[dict]) -> None:
-        for z, (lo, hi) in zip(z_list, pace_multipliers):
-            z["pace_fast_sec"] = round(cs_pace * lo, 1)
-            z["pace_slow_sec"] = round(cs_pace * hi, 1)
-            z["pace_fast"] = _fmt_pace(z["pace_fast_sec"])
-            z["pace_slow"] = _fmt_pace(z["pace_slow_sec"])
+    def _resolve_v_lt1(lt1_bpm_val: int) -> Tuple[float, str]:
+        nonlocal blocks_180
+        v_est, src = _estimate_empirical_v_lt1(blocks_90, lt1_bpm_val, v_lt2)
+        if src == "EMPIRICAL_TWO_ANCHOR":
+            return v_est, src
+        if blocks_180 is None:
+            blocks_180 = _extract_cool_steady_5m_blocks(activities, activity_streams, ref_d, 180)
+        return _estimate_empirical_v_lt1(blocks_180, lt1_bpm_val, v_lt2)
 
-    _attach_paces(hr_res["zones"])
+    v_lt1, pace_zones_source = _resolve_v_lt1(int(hr_res["lt1_bpm"]))
+    _attach_contiguous_paces(hr_res["zones"], v_lt1, v_lt2)
+    domains = _build_domains(hr_res["zones"])
+
     prop = hr_res.get("pending_proposal")
     if isinstance(prop, dict) and prop.get("has_proposal") and isinstance(prop.get("proposed_zones"), list):
-        _attach_paces(prop["proposed_zones"])
+        prop_v_lt1, _ = _resolve_v_lt1(int(prop.get("proposed_lt1_bpm", hr_res["lt1_bpm"])))
+        _attach_contiguous_paces(prop["proposed_zones"], prop_v_lt1, v_lt2)
 
     return {
         **hr_res,
+        "domains": domains,
+        "pace_zones_source": pace_zones_source,
+        "lt1_pace_sec_km": round(1000.0 / v_lt1, 1),
+        "lt2_pace_sec_km": round(1000.0 / v_lt2, 1),
         "cs_speed_ms": cs_fit["cs_speed_ms"],
         "cs_pace_sec_km": cs_pace,
         "cs_pace_fmt": cs_fit["cs_pace_fmt"],
         "d_prime_m": cs_fit["d_prime_m"],
+        "d_prime_reliable": bool(cs_fit.get("d_prime_reliable", False)),
         "cs_model": cs_fit["cs_model"],
         "cs_points_used": cs_fit["cs_points_used"],
     }

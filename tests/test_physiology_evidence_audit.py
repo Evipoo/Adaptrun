@@ -288,10 +288,14 @@ def test_61_63_cs_consistent_90d_window_and_z4_boundary():
     assert fit["cs_speed_ms"] == pytest.approx(3.5, abs=0.02)
     assert fit["d_prime_m"] == pytest.approx(200.0, abs=10.0)
 
-    # 6.3: Z4 fastest bound sits at 1.00 * CS pace (not 0.98 * CS)
     zones = estimate_lthr_and_zones([], [], EngineConfig(), pace_curve_points=pts_90)
     z4 = next(z for z in zones["zones"] if z["zone"] == "Z4")
-    assert z4["pace_fast_sec"] == pytest.approx(zones["cs_pace_sec_km"], abs=0.2)
+    expected_lt2_pace = round(1000.0 / (0.96 * zones["cs_speed_ms"]), 1)
+    assert z4["pace_fast_sec"] == pytest.approx(expected_lt2_pace, abs=0.2)
+    assert zones["pace_zones_source"] == "CS_MLSS_FALLBACK"
+    assert [d["domain"] for d in zones["domains"]] == ["D1", "D2", "D3"]
+    for i in range(4):
+        assert zones["zones"][i + 1]["pace_slow_sec"] == zones["zones"][i]["pace_fast_sec"]
 
 
 def test_71_to_73_minetti_uphill_smooth_downhill_and_no_stacked_extra():
@@ -368,7 +372,72 @@ def test_365d_cs_fallback_no_mixed_decay_tilt_and_no_left_edge_bias():
     fit_dense = fit_critical_speed_model([], reference_date=ref, pace_curve_points=pts_dense)
     assert fit_dense["cs_model"] == "HYPERBOLIC_2P"
     used_durs = [p["duration_min"] for p in fit_dense["cs_points_used"]]
-    assert used_durs == [3.2, 5.2, 8.2, 12.5, 15.1, 18.5]
+    assert used_durs == [3.2, 5.2, 8.2, 12.5, 15.1, 18.5, 22.1]
+
+
+def test_gap_stream_cs_concave_hull_and_empirical_two_anchor_contiguous_pace_zones():
+    ref = date(2026, 11, 1)
+    cfg = EngineConfig(max_hr_default=198, resting_hr_default=48, confirmed_lt1_bpm=150, confirmed_lt2_bpm=178)
+
+    r_long = sanitize_activity(ActivityIn(
+        activity_id="cs_30m", activity_date=ref - timedelta(days=5), sport_type="Run", name="30m TT",
+        duration_min=30.0, distance_km=7.02, avg_hr=175.0, temp_c=12.0, dew_point_c=6.0,
+    ), cfg)
+    r_short = sanitize_activity(ActivityIn(
+        activity_id="cs_4m", activity_date=ref - timedelta(days=10), sport_type="Run", name="4m TT",
+        duration_min=10.0, distance_km=2.0, avg_hr=182.0, temp_c=12.0, dew_point_c=6.0,
+    ), cfg)
+    t_long = list(range(0, 1805, 5))
+    t_short = list(range(0, 605, 5))
+    streams = {
+        "cs_30m": {"time": t_long, "heartrate": [175.0] * len(t_long), "velocity_smooth": [3.90] * len(t_long), "grade_smooth": [0.0] * len(t_long)},
+        "cs_4m": {"time": t_short, "heartrate": [182.0] * len(t_short), "velocity_smooth": [4.55 if t < 240 else 2.5 for t in t_short], "grade_smooth": [0.0] * len(t_short)},
+    }
+    fit = fit_critical_speed_model([r_long, r_short], reference_date=ref, activity_streams=streams)
+    assert fit["cs_model"] == "HYPERBOLIC_2P"
+    assert fit["cs_speed_ms"] == pytest.approx(3.8, abs=0.03)
+    assert fit["d_prime_m"] == pytest.approx(180.0, abs=12.0)
+
+    noisy_pts = [
+        {"window_days": 90, "duration_sec": 240.0, "distance_m": (3.8 + 180.0 / 240.0) * 240.0, "fetched_date": ref.isoformat()},
+        {"window_days": 90, "duration_sec": 720.0, "distance_m": (3.8 + 180.0 / 720.0 + 0.08) * 720.0, "fetched_date": ref.isoformat()},
+        {"window_days": 90, "duration_sec": 1800.0, "distance_m": (3.8 + 180.0 / 1800.0) * 1800.0, "fetched_date": ref.isoformat()},
+    ]
+    fit_noisy = fit_critical_speed_model([], reference_date=ref, pace_curve_points=noisy_pts)
+    assert fit_noisy["cs_model"] == "HYPERBOLIC_2P"
+    assert fit_noisy["se_passed"] is True
+    assert fit_noisy["se_d_prime_pct"] > 15.0
+    assert fit_noisy["d_prime_reliable"] is False
+
+    r_single = sanitize_activity(ActivityIn(
+        activity_id="single_20m", activity_date=ref - timedelta(days=5), sport_type="Run", name="20m Run",
+        duration_min=20.0, distance_km=4.8, avg_hr=170.0, gap_sec_km=250.0,
+    ), cfg)
+    fit_fb = fit_critical_speed_model([r_single], reference_date=ref)
+    assert fit_fb["cs_model"] == "FALLBACK_LONG_EFFORT"
+    assert fit_fb["cs_speed_ms"] == pytest.approx(4.0 - 180.0 / 1200.0, abs=0.01)
+
+    steady_acts = []
+    for idx in range(2):
+        aid = f"easy_{idx}"
+        steady_acts.append(sanitize_activity(ActivityIn(
+            activity_id=aid, activity_date=ref - timedelta(days=2 + idx * 3), sport_type="Run", name="Steady Easy",
+            duration_min=50.0, distance_km=9.0, elevation_gain_m=40.0, avg_hr=149.0, temp_c=11.0, dew_point_c=5.0,
+        ), cfg))
+        t_ez = list(range(0, 3005, 5))
+        streams[aid] = {
+            "time": t_ez,
+            "heartrate": [149.0] * len(t_ez),
+            "velocity_smooth": [3.0] * len(t_ez),
+            "grade_smooth": [0.0] * len(t_ez),
+        }
+    zones = estimate_lthr_and_zones([r_long, r_short] + steady_acts, [], cfg, activity_streams=streams, reference_date=ref)
+    assert zones["pace_zones_source"] == "EMPIRICAL_TWO_ANCHOR"
+    assert zones["lt2_pace_sec_km"] == round(1000.0 / (0.96 * zones["cs_speed_ms"]), 1)
+    assert zones["lt1_pace_sec_km"] == pytest.approx(1000.0 / (3.0 + 0.028 * 1.0), abs=1.0)
+    assert len(zones["domains"]) == 3
+    for i in range(4):
+        assert zones["zones"][i + 1]["pace_slow_sec"] == zones["zones"][i]["pace_fast_sec"]
 
 
 def test_api_calibration_fields_and_csv_weather_backfill(monkeypatch):
