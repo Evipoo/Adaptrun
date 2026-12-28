@@ -1691,9 +1691,6 @@ def update_race(race_id: str, req: RaceCreateRequest):
         raise HTTPException(status_code=404, detail=f"Race ID '{race_id}' not found.")
     fields = _validate_race_request(req)
     if race_id.startswith("icu_race_"):
-        existing_loss = float(
-            existing.elevation_loss_m if existing.elevation_loss_m is not None else existing.elevation_gain_m or 0.0
-        )
         changed_upstream: list[str] = []
         if fields["name"] != existing.name:
             changed_upstream.append("name")
@@ -1703,19 +1700,13 @@ def update_race(race_id: str, req: RaceCreateRequest):
             changed_upstream.append("distance_km")
         if fields["priority"] != (existing.priority or "A").strip().upper():
             changed_upstream.append("priority")
-        if abs(fields["elevation_gain_m"] - round(float(existing.elevation_gain_m or 0.0), 1)) > 1e-6:
-            changed_upstream.append("elevation_gain_m")
-        if abs(fields["elevation_loss_m"] - round(existing_loss, 1)) > 1e-6:
-            changed_upstream.append("elevation_loss_m")
-        if fields["terrain"] != (existing.terrain or "ROAD").strip().upper():
-            changed_upstream.append("terrain")
         if changed_upstream:
             raise HTTPException(
                 status_code=409,
                 detail=(
                     f"Race '{existing.name}' is synced from Intervals.icu. Edit {', '.join(changed_upstream)} "
-                    "in Intervals.icu (local edits are limited to training goals: target_peak_km, ambition, "
-                    "goal_time_min, and is_qualifier)."
+                    "in Intervals.icu (local edits are limited to course profile and training goals: "
+                    "elevation, terrain, target_peak_km, ambition, goal_time_min, and is_qualifier)."
                 ),
             )
     updated = RaceGoal(

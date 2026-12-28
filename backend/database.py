@@ -541,10 +541,98 @@ def save_races(races: List[RaceGoal], db_path: Optional[str] = None) -> None:
         conn.close()
     _bump_db_version()
 
+_RACE_GENERIC_TOKENS = frozenset({
+    "race", "run", "running", "marathon", "half", "ultra", "trail",
+    "road", "km", "k", "mi", "mile", "miles", "a", "b", "c", "the", "of",
+})
+_RACE_DIST_TOKEN_RE = re.compile(r"^\d+(?:k|km|mi|m)?$")
+_SYNCED_RACE_LOCAL_GOALS = ("target_peak_km", "target_pace_sec_km", "ambition", "goal_time_min", "is_qualifier")
+
+
+def _norm_race_name(name: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", (name or "").lower())).strip()
+
+
+def _is_same_race_event(incoming: RaceGoal, existing: RaceGoal) -> bool:
+    """Returns True when an incoming Intervals.icu race represents the same event as an existing local race."""
+    if incoming.race_date != existing.race_date:
+        return False
+    norm_in = _norm_race_name(incoming.name)
+    norm_ex = _norm_race_name(existing.name)
+    if norm_in and norm_ex and norm_in == norm_ex:
+        return True
+    dist_in = float(incoming.distance_km or 0.0)
+    dist_ex = float(existing.distance_km or 0.0)
+    dist_max = max(dist_in, dist_ex)
+    dist_diff = abs(dist_in - dist_ex)
+    dist_close = dist_diff <= max(1.5, 0.08 * dist_max)
+    if dist_close and norm_in and norm_ex:
+        shorter = min(len(norm_in), len(norm_ex))
+        if shorter >= 4 and (norm_in in norm_ex or norm_ex in norm_in):
+            return True
+        sig_in = {
+            t for t in norm_in.split()
+            if len(t) >= 3 and t not in _RACE_GENERIC_TOKENS and not _RACE_DIST_TOKEN_RE.match(t)
+        }
+        sig_ex = {
+            t for t in norm_ex.split()
+            if len(t) >= 3 and t not in _RACE_GENERIC_TOKENS and not _RACE_DIST_TOKEN_RE.match(t)
+        }
+        if sig_in and sig_ex and (sig_in & sig_ex):
+            return True
+    dist_very_close = dist_diff <= max(0.5, 0.03 * dist_max)
+    if (
+        dist_very_close
+        and (incoming.priority or "A").strip().upper() == "A"
+        and (existing.priority or "A").strip().upper() == "A"
+    ):
+        return True
+    return False
+
+
+def _merge_synced_race(incoming: RaceGoal, prev: RaceGoal) -> RaceGoal:
+    """Preserves athlete-set training goals and local course profile (vert/terrain) when Intervals.icu omits them."""
+    updates: Dict[str, object] = {g: getattr(prev, g) for g in _SYNCED_RACE_LOCAL_GOALS}
+    in_gain = float(incoming.elevation_gain_m or 0.0)
+    prev_gain = float(prev.elevation_gain_m or 0.0)
+    in_loss = incoming.effective_elevation_loss_m()
+    if in_gain <= 0.0 and prev_gain > 0.0:
+        updates["elevation_gain_m"] = prev.elevation_gain_m
+    if in_loss <= 0.0:
+        if prev.elevation_loss_m is not None and float(prev.elevation_loss_m) > 0.0:
+            updates["elevation_loss_m"] = prev.elevation_loss_m
+        elif in_gain <= 0.0 and prev.elevation_loss_m is None and prev_gain > 0.0:
+            updates["elevation_loss_m"] = None
+    if (incoming.terrain or "ROAD").strip().upper() == "ROAD" and (prev.terrain or "ROAD").strip().upper() == "TRAIL":
+        updates["terrain"] = "TRAIL"
+    return incoming.model_copy(update=updates)
+
+
+def _carry_fields_from_duplicate_icu(local_race: RaceGoal, dup_icu: RaceGoal) -> RaceGoal:
+    """Copies any non-default goals or course metadata from a duplicate synced row if missing on the local race."""
+    updates: Dict[str, object] = {}
+    if local_race.target_peak_km is None and dup_icu.target_peak_km is not None:
+        updates["target_peak_km"] = dup_icu.target_peak_km
+    if local_race.target_pace_sec_km is None and dup_icu.target_pace_sec_km is not None:
+        updates["target_pace_sec_km"] = dup_icu.target_pace_sec_km
+    if local_race.goal_time_min is None and dup_icu.goal_time_min is not None:
+        updates["goal_time_min"] = dup_icu.goal_time_min
+    if not local_race.is_qualifier and dup_icu.is_qualifier:
+        updates["is_qualifier"] = True
+    if local_race.ambition == "STRONG" and dup_icu.ambition != "STRONG":
+        updates["ambition"] = dup_icu.ambition
+    if float(local_race.elevation_gain_m or 0.0) <= 0.0 and float(dup_icu.elevation_gain_m or 0.0) > 0.0:
+        updates["elevation_gain_m"] = dup_icu.elevation_gain_m
+    if local_race.effective_elevation_loss_m() <= 0.0 and dup_icu.effective_elevation_loss_m() > 0.0:
+        updates["elevation_loss_m"] = dup_icu.elevation_loss_m
+    if (local_race.terrain or "ROAD").strip().upper() == "ROAD" and (dup_icu.terrain or "ROAD").strip().upper() == "TRAIL":
+        updates["terrain"] = "TRAIL"
+    return local_race.model_copy(update=updates) if updates else local_race
+
+
 def save_synced_races(races: List[RaceGoal], db_path: Optional[str] = None) -> None:
-    """Saves races from Intervals.icu on one BEGIN IMMEDIATE connection, keeping athlete-set training goals."""
+    """Saves races from Intervals.icu on one BEGIN IMMEDIATE connection, keeping athlete-set goals/vert and avoiding duplicates of local races."""
     db_path = resolve_db_path(db_path)
-    goals = ("target_peak_km", "ambition", "goal_time_min", "is_qualifier")
     conn = get_conn(db_path)
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -557,16 +645,51 @@ def save_synced_races(races: List[RaceGoal], db_path: Optional[str] = None) -> N
                 kept[rg.race_id] = rg
             except Exception as exc:
                 logger.warning("Skipping malformed race row %s during synced save: %s", row["race_id"], exc)
+        local_races: List[RaceGoal] = [rg for rid, rg in kept.items() if not rid.startswith("icu_race_")]
         for r in races:
-            merged = (
-                r.model_copy(update={g: getattr(kept[r.race_id], g) for g in goals})
-                if r.race_id in kept
-                else r
+            local_match = (
+                next((lr for lr in local_races if _is_same_race_event(r, lr)), None)
+                if r.race_id.startswith("icu_race_")
+                else None
             )
+            if local_match is not None:
+                # Local manual race is authoritative for this event; do not create a duplicate icu_race_* row.
+                dup_icu = kept.pop(r.race_id, None)
+                if dup_icu is not None:
+                    updated_local = _carry_fields_from_duplicate_icu(local_match, dup_icu)
+                    if updated_local is not local_match:
+                        cur.execute(
+                            "INSERT OR REPLACE INTO races (race_id, payload) VALUES (?, ?)",
+                            (updated_local.race_id, updated_local.model_dump_json()),
+                        )
+                        kept[updated_local.race_id] = updated_local
+                        local_races = [
+                            updated_local if lr.race_id == updated_local.race_id else lr
+                            for lr in local_races
+                        ]
+                    has_local_course = cur.execute(
+                        "SELECT 1 FROM race_courses WHERE race_id = ?",
+                        (local_match.race_id,),
+                    ).fetchone()
+                    if has_local_course is None:
+                        cur.execute(
+                            "UPDATE race_courses SET race_id = ? WHERE race_id = ?",
+                            (local_match.race_id, r.race_id),
+                        )
+                    else:
+                        cur.execute("DELETE FROM race_courses WHERE race_id = ?", (r.race_id,))
+                    cur.execute("DELETE FROM races WHERE race_id = ?", (r.race_id,))
+                logger.info(
+                    "Skipped duplicate synced race %s ('%s' on %s); matched existing local race %s.",
+                    r.race_id, r.name, r.race_date.isoformat(), local_match.race_id,
+                )
+                continue
+            merged = _merge_synced_race(r, kept[r.race_id]) if r.race_id in kept else r
             cur.execute(
                 "INSERT OR REPLACE INTO races (race_id, payload) VALUES (?, ?)",
                 (merged.race_id, merged.model_dump_json()),
             )
+            kept[merged.race_id] = merged
         conn.commit()
     except Exception:
         conn.rollback()
