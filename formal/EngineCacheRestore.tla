@@ -3,7 +3,7 @@
  * Formal model of AdaptRun's concurrent engine-state cache, SQLite database
  * restore, and Intervals.icu sync protocol.
  *
- * Covered code (fixed protocol):
+ * Covered code (verified at commit a9485d2):
  *   - backend/engine_service.py:
  *       snapshot_config_and_version, make_cache_key, _get_or_create_key_lock,
  *       _compute_engine_entry, _get_engine_entry
