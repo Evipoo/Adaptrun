@@ -19,7 +19,7 @@ fi
 
 DOMAIN="run.yourdomain.com"
 if [[ -f "$SCRIPT_DIR/.env" ]]; then
-  ENV_DOMAIN="$(grep -E '^RUNBUG_DOMAIN=' "$SCRIPT_DIR/.env" | tail -n 1 | cut -d '=' -f2- | tr -d ' \r"'\''')"
+  ENV_DOMAIN="$(grep -E '^(RUNBUG|ADAPTRUN)_DOMAIN=' "$SCRIPT_DIR/.env" | tail -n 1 | cut -d '=' -f2- | tr -d ' \r"'\''')"
   if [[ -n "$ENV_DOMAIN" ]]; then
     DOMAIN="$ENV_DOMAIN"
   fi

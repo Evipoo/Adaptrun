@@ -15,7 +15,7 @@ STAMP="$(date -u +%Y%m%d-%H%M%S)"
 mkdir -p "$BACKUP_ROOT"
 chmod 700 "$BACKUP_ROOT"
 
-CONTAINERS="$(docker ps --format '{{.Names}}' | grep -E '^runbug-' | grep -v '^runbug-caddy$' || true)"
+CONTAINERS="$(docker ps --format '{{.Names}}' | grep -E '^(runbug|adaptrun)-' | grep -vE '^(runbug|adaptrun)-caddy$' || true)"
 if [[ -z "$CONTAINERS" ]]; then
   echo "No running runbug-* containers found."
   exit 0
@@ -23,6 +23,7 @@ fi
 
 for cname in $CONTAINERS; do
   slug="${cname#runbug-}"
+  slug="${slug#adaptrun-}"
   dest_dir="$BACKUP_ROOT/$slug"
   mkdir -p "$dest_dir"
   dest_file="$dest_dir/${slug}-${STAMP}.db"
@@ -30,8 +31,9 @@ for cname in $CONTAINERS; do
 
   echo "Backing up ${cname} -> ${dest_file}"
   docker exec "$cname" python -c "
-import sqlite3, sys
-src = sqlite3.connect('/app/data/runbug.db', timeout=30.0)
+import os, sqlite3
+db_path = '/app/data/runbug.db' if os.path.exists('/app/data/runbug.db') else '/app/data/adaptrun.db'
+src = sqlite3.connect(db_path, timeout=30.0)
 dst = sqlite3.connect('${tmp_in_container}')
 try:
     src.backup(dst)

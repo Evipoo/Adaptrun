@@ -88,7 +88,19 @@ def _apply_proxy_header_flags(cmd: list[str]) -> list[str]:
     return out
 
 
+def _resolve_docker_db_path(data_dir: str = DATA_DIR) -> None:
+    default_db = os.path.join(data_dir, "runbug.db")
+    legacy_db = os.path.join(data_dir, "adaptrun.db")
+    configured = _env("DB_PATH", "").strip()
+    if configured and configured != default_db:
+        return
+    if not os.path.exists(default_db) and os.path.exists(legacy_db):
+        os.environ["RUNBUG_DB_PATH"] = legacy_db
+        _log(f"using existing legacy database {legacy_db} (rename to {default_db} when ready)")
+
+
 def main() -> None:
+    _resolve_docker_db_path()
     cmd = _apply_proxy_header_flags(
         sys.argv[1:] or ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
     )

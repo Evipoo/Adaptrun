@@ -106,3 +106,74 @@ def test_legacy_adaptrun_bracket_tags_ignored_as_niggles():
     corr = compute_niggle_correlations([], [act])
     assert corr["recent_events"] == []
     assert _extract_recent_niggles([act], date(2026, 6, 2)) == []
+
+
+def test_entrypoint_preserves_legacy_docker_db_on_upgrade(tmp_path, monkeypatch):
+    monkeypatch.delenv("RUNBUG_DB_PATH", raising=False)
+    monkeypatch.delenv("ADAPTRUN_DB_PATH", raising=False)
+    legacy = tmp_path / "adaptrun.db"
+    legacy.write_bytes(b"sqlite")
+
+    entrypoint._resolve_docker_db_path(str(tmp_path))
+    assert entrypoint._env("DB_PATH") == str(legacy)
+
+    monkeypatch.setenv("RUNBUG_DB_PATH", str(tmp_path / "runbug.db"))
+    (tmp_path / "runbug.db").write_bytes(b"new-sqlite")
+    entrypoint._resolve_docker_db_path(str(tmp_path))
+    assert entrypoint._env("DB_PATH") == str(tmp_path / "runbug.db")
+
+
+def test_intervals_push_deletes_legacy_adaptrun_events_on_rest_and_dedups():
+    calls = []
+
+    class FakeClient(IntervalsClient):
+        def __init__(self):
+            self.athlete_id = "i123"
+            self.api_key = "k"
+
+        def _request(self, method, path, body=None, timeout=15):
+            calls.append((method, path, body))
+            if method == "GET":
+                return [
+                    {"id": "ev-1", "name": "[AdaptRun] Easy Run", "start_date_local": "2026-06-02T06:00:00"},
+                    {"id": "ev-2", "name": "[RunBug] Easy Run", "start_date_local": "2026-06-02T06:00:00"},
+                ]
+            return {"id": "ev-1"}
+
+    client = FakeClient()
+    res = client.push_daily_workout(date(2026, 6, 2), "Rest", "", workout_type="REST")
+    assert res["action"] == "DELETED"
+    assert sorted(res["deleted_ids"]) == ["ev-1", "ev-2"]
+
+    calls.clear()
+    hres = client.push_schedule_horizon(
+        [{"date": "2026-06-02", "workout_type": "EASY", "title": "Easy Run", "intervals_icu_syntax": "- 30m"}],
+    )
+    assert hres["updated"] == 1
+    assert hres["deleted"] == 1
+
+
+def test_weekly_backup_recognizes_legacy_adaptrun_backup(tmp_path):
+    import os
+    from backend.scheduler import maybe_run_weekly_backup
+
+    db_file = tmp_path / "runbug.db"
+    db_file.write_bytes(b"")
+    bdir = tmp_path / "backups"
+    bdir.mkdir()
+    legacy_bak = bdir / "adaptrun-weekly-20261228-050000.db"
+    legacy_bak.write_bytes(b"bk")
+    now_ts = os.path.getmtime(legacy_bak) + 3600
+    assert maybe_run_weekly_backup(str(db_file), backup_dir=str(bdir), now_ts=now_ts) is None
+
+
+def test_updaters_preserve_legacy_adaptrun_db():
+    import os
+
+    root = os.path.dirname(os.path.dirname(__file__))
+    upd_sh = open(os.path.join(root, "update.sh"), encoding="utf-8").read()
+    upd_ps1 = open(os.path.join(root, "update-windows.ps1"), encoding="utf-8").read()
+    assert "--exclude='adaptrun.db*'" in upd_sh
+    assert "--exclude='runbug.db*'" in upd_sh
+    assert 'adaptrun.db*' in upd_ps1
+    assert 'runbug.db*' in upd_ps1

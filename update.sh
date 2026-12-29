@@ -4,11 +4,11 @@ set -euo pipefail
 ORIG_PWD="$(pwd)"
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-REPO_URL="${RUNBUG_GIT_REPO:-https://github.com/Evipoo/Adaptrun.git}"
-FALLBACK_REPO="${RUNBUG_GIT_FALLBACK_REPO:-git@github.com:Evipoo/Adaptrun.git}"
-REMOTE="${RUNBUG_GIT_REMOTE:-origin}"
-BRANCH="${RUNBUG_GIT_BRANCH:-main}"
-PORT="${RUNBUG_PORT:-8000}"
+REPO_URL="${RUNBUG_GIT_REPO:-${ADAPTRUN_GIT_REPO:-https://github.com/Evipoo/Adaptrun.git}}"
+FALLBACK_REPO="${RUNBUG_GIT_FALLBACK_REPO:-${ADAPTRUN_GIT_FALLBACK_REPO:-git@github.com:Evipoo/Adaptrun.git}}"
+REMOTE="${RUNBUG_GIT_REMOTE:-${ADAPTRUN_GIT_REMOTE:-origin}}"
+BRANCH="${RUNBUG_GIT_BRANCH:-${ADAPTRUN_GIT_BRANCH:-main}}"
+PORT="${RUNBUG_PORT:-${ADAPTRUN_PORT:-8000}}"
 ARG="${1:-}"
 ZIP_FILE=""
 

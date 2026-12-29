@@ -10,7 +10,7 @@ services:
       - path: .env
         required: false
     environment:
-      - RUNBUG_DB_PATH=/app/data/runbug.db
+      - RUNBUG_DB_PATH=${RUNBUG_DB_PATH:-${ADAPTRUN_DB_PATH:-/app/data/runbug.db}}
       - TZ=${TZ:-UTC}
     volumes:
       - ./data:/app/data
