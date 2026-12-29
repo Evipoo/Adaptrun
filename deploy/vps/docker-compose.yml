@@ -2,13 +2,13 @@
 # Usage from this directory (deploy/vps/):
 #   1. cp .env.example .env && edit RUNBUG_DOMAIN
 #   2. ./add-instance.sh evan Europe/Athens
-#   3. docker compose up --build -d
+#   3. docker compose pull && docker compose up -d   (or `docker compose up --build -d` to build locally)
 
 x-runbug-instance: &runbug-instance
+  image: ${RUNBUG_IMAGE:-${ADAPTRUN_IMAGE:-ghcr.io/evipoo/runbug:latest}}
   build:
     context: ../..
     dockerfile: Dockerfile
-  image: runbug-engine:latest
   restart: unless-stopped
   networks:
     - runbug_net

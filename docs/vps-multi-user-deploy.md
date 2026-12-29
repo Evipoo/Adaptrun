@@ -121,14 +121,49 @@ Send your friend their URL (`https://alex.run.yourdomain.com`) and passphrase. T
 
 ## 6. Updating All Instances
 
+### Automatic updates on every merge to `main` (recommended)
+
+`.github/workflows/deploy.yml` runs automatically whenever `CI` passes on `main` (or when triggered manually via **Actions -> Deploy VPS -> Run workflow**):
+
+1. GitHub builds a multi-arch image (`linux/amd64`, `linux/arm64`) and pushes it to `ghcr.io/evipoo/runbug:latest`.
+2. GitHub connects to your VPS over SSH and runs `docker compose pull && docker compose up -d && docker image prune -f`.
+
+One-time setup:
+
+1. On your VPS, generate a dedicated deploy keypair and authorize it:
+   ```bash
+   ssh-keygen -t ed25519 -f ~/.ssh/runbug_deploy -N "" -C "github-actions-deploy"
+   cat ~/.ssh/runbug_deploy.pub >> ~/.ssh/authorized_keys
+   cat ~/.ssh/runbug_deploy   # copy the private key into GitHub Secrets
+   ```
+2. In your GitHub repo (**Settings -> Secrets and variables -> Actions -> New repository secret**), add:
+   - `VPS_HOST`: your VPS public IP (e.g. `84.8.137.0`)
+   - `VPS_USER`: SSH username (e.g. `ubuntu`)
+   - `VPS_SSH_KEY`: the full private key printed above
+   - Optional: `VPS_DEPLOY_DIR` (if `deploy/vps` is not under `~/RunBug`, `~/runbug`, `~/Adaptrun`, or `~/adaptrun`) and `VPS_KNOWN_HOSTS` (output of `ssh-keyscan -H <VPS_HOST>` for strict host-key pinning).
+3. After the first workflow run publishes `ghcr.io/evipoo/runbug`, check **Packages -> runbug -> Package settings -> Change visibility** and set it to **Public** so your VPS can pull without a personal access token.
+
+### Manual update
+
+Pull the latest prebuilt image (fast, low RAM):
+
+```bash
+cd ~/runbug/deploy/vps
+docker compose pull
+docker compose up -d
+docker image prune -f
+```
+
+Or rebuild locally from source on the VPS:
+
 ```bash
 cd ~/runbug
-git pull
+git pull --ff-only
 cd deploy/vps
 docker compose up --build -d
 ```
 
-All `runbug-*` containers share the `runbug-engine:latest` image, so one build updates every person's instance while keeping every `instances/<name>/data/` volume untouched.
+All `runbug-*` containers share the same image, so one update refreshes every person's instance while keeping every `instances/<name>/data/` volume untouched.
 
 ---
 
