@@ -1,4 +1,4 @@
-import { state, localIsoDate, escHtml, showToast, withBusyButton, updateOverridePill, isTreadmillEnabled, heatBandMeta } from "./state.js";
+import { state, localIsoDate, escHtml, showToast, withBusyButton, updateOverridePill, isTreadmillEnabled } from "./state.js";
 import { apiFetch } from "./api.js";
 import { infoTip } from "./glossary.js";
 import { formatSustainedStrainNotice } from "./daily_plan.js";
@@ -592,20 +592,6 @@ export function renderTodayVitals(vitalsDist, latestMetrics = null) {
   }).join("");
 }
 
-function selectHeatSlots(weatherInfo) {
-  const hw = weatherInfo && (weatherInfo.heat_window || weatherInfo.morning_window);
-  if (!hw || !Array.isArray(hw.slots) || !hw.slots.length) return [];
-  const targets = [6, 9, 12, 17, 20];
-  const picked = [];
-  for (const hr of targets) {
-    const match = hw.slots.reduce((best, s) =>
-      Math.abs(Number(s.hour) - hr) < Math.abs(Number(best.hour) - hr) ? s : best
-    , hw.slots[0]);
-    if (match && !picked.some(p => p.hour === match.hour)) picked.push(match);
-  }
-  return picked.slice(0, 5);
-}
-
 export function renderTodaySpecMatrix(data) {
   const el = document.getElementById("todaySpecMatrix");
   if (!el || !data) return;
@@ -620,46 +606,7 @@ export function renderTodaySpecMatrix(data) {
   const mechSpark = series.map(d => d.mech_acwr).filter(v => v != null);
   const volSpark = series.map(d => d.vol_7d_km).filter(v => v != null);
 
-  // Col 2: Interactive 5-bar Heat & Window
-  const slots = selectHeatSlots(data.weather);
-  const hw = data.weather && (data.weather.heat_window || data.weather.morning_window);
-  let wxHtml = `<div class="sw-col-head"><span>Heat &amp; Window</span><span>OFF</span></div><div class="kpi-sub">Enable Open-Meteo weather in 06 System for hourly WBGT heat windows.</div>`;
-  if (slots.length) {
-    const maxW = Math.max(...slots.map(s => Number(s.wbgt_c ?? s.temp_c ?? 20)));
-    const minW = Math.min(...slots.map(s => Number(s.wbgt_c ?? s.temp_c ?? 10))) - 2.2;
-    const span = Math.max(2, maxW - minW);
-    const active = slots[0];
-    const bestWin = hw && hw.best_morning ? hw.best_morning.hour_fmt : (hw && hw.scan_range ? hw.scan_range : `${String(active.hour).padStart(2, "0")}:00`);
-    const fmtTax = (s) => s.force_hr_fallback ? "HR CAP" : (Number(s.pace_penalty_pct || 0) > 0 ? `+${s.pace_penalty_pct}%` : "0.0%");
-    const fmtNote = (s) => {
-      const hb = heatBandMeta(s.level);
-      const cond = s.is_heavy_rain_or_storm ? "Storm/rain advisory." : (s.is_rainy ? `Rain ${Math.round(s.precip_prob || 0)}%.` : (s.is_strong_wind ? `Wind ${Math.round(s.wind_kph || 0)} km/h.` : hb.lvl));
-      return `${s.temp_c}°C / Dew ${s.dew_point_c}°C · ${cond}`;
-    };
-    wxHtml = `
-      <div class="sw-col-head"><span>Heat &amp; Window</span><span>${escHtml(bestWin)}</span></div>
-      <div class="sw-wx-kv mono" data-wx-kv>
-        <div><span style="color:var(--s-muted);">TEMP</span> <strong data-wx-out="temp">${escHtml(Math.round(Number(active.temp_c)))}&deg;C</strong></div>
-        <div><span style="color:var(--s-muted);">WBGT</span> <strong data-wx-out="wbgt">${escHtml(active.wbgt_c != null ? `${active.wbgt_c}°C` : "—")}</strong></div>
-        <div><span style="color:var(--s-muted);">DEW</span> <strong data-wx-out="dew">${escHtml(Math.round(Number(active.dew_point_c)))}&deg;C</strong></div>
-        <div><span style="color:var(--s-muted);">TAX</span> <strong data-wx-out="tax">${escHtml(fmtTax(active))}</strong></div>
-      </div>
-      <div class="sw-bars" role="group" aria-label="Hourly heat bars">
-        ${slots.map((s, idx) => {
-          const val = Number(s.wbgt_c ?? s.temp_c ?? 15);
-          const pct = Math.max(22, Math.round(((val - minW) / span) * 100));
-          const isAct = idx === 0;
-          return `<button type="button" class="sw-bar-btn" data-wx-slot="${idx}" data-wx-time="${escHtml(String(s.hour).padStart(2, "0") + ":00")}" data-wx-temp="${escHtml(Math.round(Number(s.temp_c)) + "°C")}" data-wx-wbgt="${escHtml(s.wbgt_c != null ? s.wbgt_c + "°C" : "—")}" data-wx-dew="${escHtml(Math.round(Number(s.dew_point_c)) + "°C")}" data-wx-tax="${escHtml(fmtTax(s))}" data-wx-note="${escHtml(fmtNote(s))}" aria-label="${escHtml(s.hour_fmt || s.hour + ":00")}">
-            <div class="sw-bar-col" style="height:${pct}%;background:${isAct ? "var(--s-accent)" : "var(--s-ink)"};opacity:${isAct ? "1" : "0.72"};"></div>
-            <span class="mono" style="font-size:11px;color:${isAct ? "var(--s-ink)" : "var(--s-muted)"};font-weight:${isAct ? "700" : "400"};">${String(s.hour).padStart(2, "0")}h</span>
-          </button>`;
-        }).join("")}
-      </div>
-      <div class="sw-wx-note"><strong class="mono" data-wx-out="time">${String(active.hour).padStart(2, "0")}:00</strong> &middot; <span data-wx-out="note">${escHtml(fmtNote(active))}</span></div>
-    `;
-  }
-
-  // Col 3: Week & 4-Day Horizon
+  // Col 2: Week & 4-Day Horizon
   const dpDays = (data.daily_plan && Array.isArray(data.daily_plan.days)) ? data.daily_plan.days : [];
   const sched = Array.isArray(data.schedule_14d) ? data.schedule_14d : [];
   const ahead = dpDays.length
@@ -703,7 +650,6 @@ export function renderTodaySpecMatrix(data) {
         <strong class="mono">${wkDone}${wkTarget > 0 ? `/${wkTarget}K` : "K"}</strong>
       </div>
     </div>
-    <div class="sw-col">${wxHtml}</div>
     <div class="sw-col">
       <div class="sw-col-head"><span>Week &amp; 4-Day Horizon</span><span>KM</span></div>
       <div class="sw-past-strip mono">${pastStripHtml}</div>

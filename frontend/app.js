@@ -7,6 +7,7 @@ import {
 import { apiFetch, copySyntax, downloadDbBackup } from "./js/api.js";
 import { initInfoTooltips } from "./js/glossary.js";
 import { renderLoadAndBioCharts, renderEfTrend } from "./js/charts.js";
+import { renderTodayWeatherBand } from "./js/weather_curve.js";
 import {
   renderHeroToday, renderTodayVitals, renderTodaySpecMatrix, renderTodayInspector,
   renderOnboardingBanner, renderRaceWeekCountdown, openRpeForDate,
@@ -229,6 +230,7 @@ async function refreshDashboard() {
   renderCalibrationPromptBanner(data.calibration_prompt);
   renderHeroToday(data.adaptation, data.scheduler, data.system, data.shoe_mileage, data.recommended_shoe, data.weather, data.heat_acclimation, data.active_quality_tss_modifier, l, data.races, data.daily_plan, data.gaps);
   renderTodayVitals(data.vitals_distributions, l);
+  renderTodayWeatherBand(data.weather);
   renderTodaySpecMatrix(data);
   renderTodayInspector(data);
   renderWeatherForecastStrip((data.weather && Array.isArray(data.weather.forecast_5d)) ? data.weather.forecast_5d : []);
@@ -542,27 +544,6 @@ document.addEventListener("keydown", (ev) => {
 document.addEventListener("click", (ev) => {
   const segEl = ev.target.closest(".sw-seg-svg [data-step-idx]");
   if (segEl) { selectSegmentStep(segEl); return; }
-
-  const wxBtn = ev.target.closest("[data-wx-slot]");
-  if (wxBtn) {
-    const col = wxBtn.closest(".sw-col");
-    if (!col) return;
-    col.querySelectorAll("[data-wx-slot]").forEach(b => {
-      const isAct = b === wxBtn;
-      const bar = b.querySelector(".sw-bar-col");
-      const lbl = b.querySelector("span");
-      if (bar) { bar.style.background = isAct ? "var(--s-accent)" : "var(--s-ink)"; bar.style.opacity = isAct ? "1" : "0.72"; }
-      if (lbl) { lbl.style.color = isAct ? "var(--s-ink)" : "var(--s-muted)"; lbl.style.fontWeight = isAct ? "700" : "400"; }
-    });
-    const setWx = (k, v) => { const el = col.querySelector(`[data-wx-out="${k}"]`); if (el && v != null) el.textContent = v; };
-    setWx("time", wxBtn.getAttribute("data-wx-time"));
-    setWx("temp", wxBtn.getAttribute("data-wx-temp"));
-    setWx("wbgt", wxBtn.getAttribute("data-wx-wbgt"));
-    setWx("dew", wxBtn.getAttribute("data-wx-dew"));
-    setWx("tax", wxBtn.getAttribute("data-wx-tax"));
-    setWx("note", wxBtn.getAttribute("data-wx-note"));
-    return;
-  }
 
   const todayTab = ev.target.closest("[data-today-tab]");
   if (todayTab) {

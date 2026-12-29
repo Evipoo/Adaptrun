@@ -14,6 +14,7 @@ const STATIC_ASSETS = [
   "/static/js/api.js",
   "/static/js/glossary.js",
   "/static/js/charts.js",
+  "/static/js/weather_curve.js",
   "/static/js/today.js",
   "/static/js/calendar.js",
   "/static/js/plan.js",

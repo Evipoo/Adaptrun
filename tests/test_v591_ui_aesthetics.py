@@ -37,13 +37,15 @@ def test_v591_styles_focus_contrast_density_and_breakpoints():
 
 
 def test_v591_js_markup_and_version_bump():
-    today_js = _read_fe("js", "today.js")
+    weather_curve_js = _read_fe("js", "weather_curve.js")
+    app_js = _read_fe("app.js")
     cal_js = _read_fe("js", "calendar.js")
     plan_js = _read_fe("js", "plan.js")
     html = _read_fe("index.html")
     sw = _read_fe("sw.js")
 
-    assert "function selectHeatSlots(" in today_js
+    assert "export function renderTodayWeatherBand(" in weather_curve_js
+    assert "renderTodayWeatherBand(" in app_js
     hr_zones_js = _read_fe("js", "hr_zones.js")
     assert "<span>LT1: ${escHtml(lt1Bpm)} bpm &middot; LT2 (LTHR): ${escHtml(lt2Bpm)} bpm</span>" in hr_zones_js
     assert 'display:inline-flex;gap:6px;flex-wrap:wrap' in hr_zones_js

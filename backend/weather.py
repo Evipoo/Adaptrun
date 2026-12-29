@@ -4,7 +4,7 @@ import threading
 import time
 import urllib.request
 from datetime import date, datetime, timedelta
-from typing import Dict, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 _WEATHER_LOCK = threading.RLock()
 _WEATHER_CACHE: Dict[Tuple[float, float, int, str], Tuple[float, Optional[dict], bool]] = {}
@@ -330,6 +330,457 @@ def compute_heat_adjustment(
         "level": level,
     }
 
+_IDEAL_TEMP_MIN_C = 6.0
+_WBGT_PENALTY_SEGMENTS: Tuple[Tuple[float, float, float], ...] = (
+    (15.0, 18.3, 2.4),
+    (18.3, 22.3, 3.5),
+    (22.3, 25.5, 5.0),
+    (25.5, math.inf, 5.8),
+)
+_SUN_LABEL_RULES: Tuple[Tuple[str, Callable[[float, float], bool]], ...] = (
+    ("INTENSE", lambda rad, uv: rad >= 750.0 or uv >= 8.0),
+    ("HIGH", lambda rad, uv: rad >= 450.0 or uv >= 5.0),
+    ("MODERATE", lambda rad, _uv: rad >= 180.0),
+    ("LOW", lambda rad, _uv: rad > 15.0),
+)
+_PENALTY_CAPS: Dict[str, int] = {
+    "wbgt": 55,
+    "sun": 15,
+    "wind": 32,
+    "rain": 45,
+}
+_EXTREME_FLAG_ORDER: Tuple[str, ...] = (
+    "STORM",
+    "EXTREME RAIN",
+    "EXTREME WIND",
+    "EXTREME HEAT",
+    "EXTREME COLD",
+)
+_GRADE_TIERS: Tuple[Tuple[int, str], ...] = (
+    (80, "GREAT"),
+    (62, "GOOD"),
+    (42, "TOUGH"),
+    (0, "EXTREME"),
+)
+_EXTREME_WIND_KPH = 38.0
+_EXTREME_GUST_KPH = 55.0
+_EXTREME_HEAT_WBGT_C = 27.5
+_EXTREME_COLD_TEMP_C = -10.0
+
+
+def _opt_float(value) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _num_or_zero(value) -> float:
+    parsed = _opt_float(value)
+    return parsed if parsed is not None else 0.0
+
+
+def _int_or_zero(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def grade_weather_slot(slot: dict) -> dict:
+    """
+    Pure, deterministic runability grade for a normalized weather slot.
+    Deducts additive penalties for WBGT/cold, sun exposure, wind, and rain from 100,
+    caps score on single/multi extreme hazards, and returns factor subscores plus summary.
+    Subscores normalize each factor penalty against its cap (0 penalty -> 100, cap -> 0).
+    """
+    temp_c = _num_or_zero(slot.get("temp_c"))
+    wbgt_c = _num_or_zero(slot.get("wbgt_c"))
+    rad_wm2 = max(0.0, _num_or_zero(slot.get("shortwave_radiation_wm2")))
+    uv_val = max(0.0, _num_or_zero(slot.get("uv_index")))
+    w_kph = max(0.0, _num_or_zero(slot.get("wind_kph")))
+    wg_kph = max(0.0, _num_or_zero(slot.get("wind_gust_kph")))
+    p_mm = max(0.0, _num_or_zero(slot.get("precip_mm")))
+    p_prob = max(0.0, min(100.0, _num_or_zero(slot.get("precip_prob"))))
+    wmo = _int_or_zero(slot.get("weather_code"))
+
+    if wbgt_c > 15.0:
+        raw_wbgt = sum(
+            max(0.0, min(wbgt_c, hi) - lo) * slope
+            for lo, hi, slope in _WBGT_PENALTY_SEGMENTS
+        )
+        pen_wbgt = min(_PENALTY_CAPS["wbgt"], int(round(raw_wbgt)))
+    elif temp_c < _IDEAL_TEMP_MIN_C:
+        pen_wbgt = min(22, int(round((_IDEAL_TEMP_MIN_C - temp_c) * 1.8)))
+    else:
+        pen_wbgt = 0
+
+    if rad_wm2 >= 250.0 or uv_val >= 4.0:
+        raw_sun = max(0.0, (rad_wm2 - 220.0) / 55.0) + max(0.0, (uv_val - 4.0) * 0.9)
+        pen_sun = min(_PENALTY_CAPS["sun"], int(round(raw_sun)))
+    else:
+        pen_sun = 0
+
+    sun_label = next(
+        (label for label, matches in _SUN_LABEL_RULES if matches(rad_wm2, uv_val)),
+        "DARK",
+    )
+
+    eff_wind = max(w_kph, wg_kph * 0.68)
+    pen_wind = (
+        min(_PENALTY_CAPS["wind"], int(round((eff_wind - 14.0) * 0.95)))
+        if eff_wind > 14.0
+        else 0
+    )
+    is_extreme_wind = (w_kph >= _EXTREME_WIND_KPH) or (wg_kph >= _EXTREME_GUST_KPH)
+
+    # Reuse the single rain/storm threshold definition from evaluate_condition_advisory.
+    adv = evaluate_condition_advisory(
+        precip_mm=p_mm,
+        precip_prob=p_prob,
+        wind_kph=w_kph,
+        wind_gust_kph=wg_kph,
+        weather_code=wmo,
+    )
+    is_rainy = adv["is_rainy"]
+    is_extreme_rain = adv["is_heavy_rain_or_storm"]
+
+    if is_extreme_rain:
+        pen_rain = min(
+            _PENALTY_CAPS["rain"],
+            int(round(28.0 + p_mm * 3.0 + (8.0 if wmo >= 95 else 0.0))),
+        )
+    elif is_rainy:
+        pen_rain = min(
+            22,
+            int(round(7.0 + p_mm * 7.5 + max(0.0, p_prob - 50.0) * 0.12)),
+        )
+    elif p_prob >= 35.0 or p_mm >= 0.2:
+        pen_rain = int(round(2.0 + p_mm * 5.0 + max(0.0, p_prob - 30.0) * 0.08))
+    else:
+        pen_rain = 0
+
+    is_extreme_heat = wbgt_c >= _EXTREME_HEAT_WBGT_C
+    is_extreme_cold = temp_c <= _EXTREME_COLD_TEMP_C
+
+    extreme_flags: List[str] = []
+    if is_extreme_rain:
+        extreme_flags.append("STORM" if wmo >= 95 else "EXTREME RAIN")
+    if is_extreme_wind:
+        extreme_flags.append("EXTREME WIND")
+    if is_extreme_heat:
+        extreme_flags.append("EXTREME HEAT")
+    if is_extreme_cold:
+        extreme_flags.append("EXTREME COLD")
+
+    score = max(5, min(100, 100 - pen_wbgt - pen_sun - pen_wind - pen_rain))
+    if len(extreme_flags) >= 2:
+        score = min(score, 26)
+    elif len(extreme_flags) == 1:
+        score = min(score, 41)
+
+    tier = next(name for floor, name in _GRADE_TIERS if score >= floor)
+
+    penalties = {
+        "wbgt": pen_wbgt,
+        "sun": pen_sun,
+        "wind": pen_wind,
+        "rain": pen_rain,
+    }
+    subscores = {
+        key: max(0, min(100, int(round(100.0 * (1.0 - penalties[key] / cap)))))
+        for key, cap in _PENALTY_CAPS.items()
+    }
+
+    summary_parts: List[str] = []
+    if is_extreme_rain and wmo >= 95:
+        summary_parts.append("Thunderstorm")
+    elif is_extreme_rain:
+        summary_parts.append("Heavy downpour")
+    elif is_rainy:
+        summary_parts.append("Rain")
+    elif pen_rain > 0:
+        summary_parts.append("Light drizzle risk")
+
+    if is_extreme_wind:
+        summary_parts.append(
+            "Extreme gusts"
+            if wg_kph >= _EXTREME_GUST_KPH and w_kph < _EXTREME_WIND_KPH
+            else "Extreme wind"
+        )
+    elif adv["is_strong_wind"]:
+        summary_parts.append("Strong wind")
+    elif pen_wind >= 6:
+        summary_parts.append("Breezy")
+
+    if is_extreme_heat:
+        summary_parts.append("Extreme heat")
+    elif wbgt_c >= 22.3:
+        summary_parts.append("Hot")
+    elif wbgt_c >= 18.3:
+        summary_parts.append("Warm")
+    elif wbgt_c > 15.0:
+        summary_parts.append("Mild warmth")
+    elif is_extreme_cold:
+        summary_parts.append("Extreme cold")
+    elif temp_c < _IDEAL_TEMP_MIN_C:
+        summary_parts.append("Cold")
+    else:
+        summary_parts.append("Cool")
+
+    if sun_label == "INTENSE":
+        summary_parts.append("Intense sun")
+    elif sun_label == "HIGH":
+        summary_parts.append("Strong sun")
+
+    return {
+        "score": score,
+        "tier": tier,
+        "penalties": penalties,
+        "subscores": subscores,
+        "sun_label": sun_label,
+        "is_extreme_wind": is_extreme_wind,
+        "is_extreme_rain": is_extreme_rain,
+        "is_extreme_heat": is_extreme_heat,
+        "is_extreme_cold": is_extreme_cold,
+        "is_extreme": bool(extreme_flags),
+        "extreme_flags": extreme_flags,
+        "summary_text": " · ".join(summary_parts),
+    }
+
+
+def _end_hour_disp(end_hour: int) -> str:
+    return "24:00" if end_hour >= 23 else f"{end_hour + 1:02d}:00"
+
+
+def _span_fmt(start_hour: int, end_hour: int) -> str:
+    return f"{start_hour:02d}:00–{_end_hour_disp(end_hour)}"
+
+
+def _group_contiguous_slots(
+    slots: List[dict],
+    predicate: Callable[[dict], bool],
+) -> List[List[dict]]:
+    groups: List[List[dict]] = []
+    for slot in slots:
+        if not predicate(slot):
+            continue
+        hr = int(slot.get("hour", 0))
+        if groups and hr == int(groups[-1][-1].get("hour", 0)) + 1:
+            groups[-1].append(slot)
+        else:
+            groups.append([slot])
+    return groups
+
+
+def _enrich_graded_slot(slot: dict) -> dict:
+    grade = grade_weather_slot(slot)
+    uv_parsed = _opt_float(slot.get("uv_index"))
+    uv_val = round(max(0.0, uv_parsed), 1) if uv_parsed is not None else None
+    hr = max(0, min(23, _int_or_zero(slot.get("hour"))))
+    enriched = {
+        **slot,
+        "hour": hr,
+        "hour_fmt": slot.get("hour_fmt") or f"{hr:02d}:00",
+        "uv_index": uv_val,
+        "grade": grade,
+        "score": grade["score"],
+        "tier": grade["tier"],
+        "is_extreme_wind": grade["is_extreme_wind"],
+        "is_extreme_rain": grade["is_extreme_rain"],
+        "is_extreme": grade["is_extreme"],
+        "extreme_flags": list(grade["extreme_flags"]),
+        "sun_label": grade["sun_label"],
+    }
+    if "is_rainy" not in enriched:
+        adv = evaluate_condition_advisory(
+            precip_mm=slot.get("precip_mm", 0.0),
+            precip_prob=slot.get("precip_prob", 0.0),
+            wind_kph=slot.get("wind_kph", 0.0),
+            wind_gust_kph=slot.get("wind_gust_kph", 0.0),
+            weather_code=slot.get("weather_code", 0),
+        )
+        enriched["is_rainy"] = adv["is_rainy"]
+        enriched["is_heavy_rain_or_storm"] = adv["is_heavy_rain_or_storm"]
+    return enriched
+
+
+def _build_rain_now_note(
+    current: dict,
+    now_hour: int,
+    rain_periods: List[dict],
+) -> str:
+    active = next(
+        (p for p in rain_periods if p["start_hour"] <= now_hour <= p["end_hour"]),
+        None,
+    )
+    if active is not None:
+        end_disp = _end_hour_disp(active["end_hour"])
+        if active["is_extreme"] or current.get("is_extreme_rain"):
+            return f"Heavy rain / storm now until ~{end_disp}"
+        cur_mm = round(max(0.0, _num_or_zero(current.get("precip_mm")) or active["peak_mm"]), 1)
+        return f"Raining now ({cur_mm:.1f} mm/h) until ~{end_disp}"
+
+    if current.get("is_rainy") or current.get("is_extreme_rain"):
+        if current.get("is_extreme_rain"):
+            return "Heavy rain / storm right now"
+        cur_mm = round(max(0.0, _num_or_zero(current.get("precip_mm"))), 1)
+        return f"Raining now ({cur_mm:.1f} mm/h)"
+
+    upcoming = next((p for p in rain_periods if p["start_hour"] > now_hour), None)
+    if upcoming is not None:
+        delta_h = upcoming["start_hour"] - now_hour
+        if upcoming["severity"] == "STORM":
+            label = "Storm"
+        elif upcoming["severity"] == "EXTREME":
+            label = "Heavy rain"
+        else:
+            label = "Rain"
+        return f"{label} starts at {upcoming['start_hour']:02d}:00 (in ~{delta_h}h)"
+
+    return "Dry for the rest of today"
+
+
+def build_day_weather_curve(
+    slots_24h: List[dict],
+    current_slot: Optional[dict] = None,
+    now_hour: Optional[int] = None,
+    now_time_fmt: Optional[str] = None,
+    sunrise_hour: Optional[int] = None,
+    sunset_hour: Optional[int] = None,
+    date_str: Optional[str] = None,
+) -> dict:
+    """
+    Aggregates a sorted 24-hour slot series into a runability curve with per-slot grades,
+    contiguous rain and extreme hazard periods, AM/PM/overall best picks, and a live snapshot.
+    """
+    slots = sorted(
+        (_enrich_graded_slot(s) for s in (slots_24h or [])),
+        key=lambda x: x["hour"],
+    )
+
+    rain_periods: List[dict] = []
+    for run in _group_contiguous_slots(slots, lambda s: bool(s.get("is_rainy"))):
+        has_storm = any(
+            s["is_extreme_rain"] and _int_or_zero(s.get("weather_code")) >= 95
+            for s in run
+        )
+        has_extreme = any(s["is_extreme_rain"] for s in run)
+        severity = "STORM" if has_storm else ("EXTREME" if has_extreme else "RAIN")
+        start_hr = run[0]["hour"]
+        end_hr = run[-1]["hour"]
+        rain_periods.append({
+            "start_hour": start_hr,
+            "end_hour": end_hr,
+            "span_fmt": _span_fmt(start_hr, end_hr),
+            "peak_mm": round(max(_num_or_zero(s.get("precip_mm")) for s in run), 1),
+            "max_prob": int(round(max(_num_or_zero(s.get("precip_prob")) for s in run))),
+            "is_extreme": severity != "RAIN",
+            "severity": severity,
+        })
+
+    extreme_periods: List[dict] = []
+    for run in _group_contiguous_slots(slots, lambda s: bool(s.get("is_extreme"))):
+        present_flags = {flag for s in run for flag in s["extreme_flags"]}
+        ordered_flags = [flag for flag in _EXTREME_FLAG_ORDER if flag in present_flags]
+        start_hr = run[0]["hour"]
+        end_hr = run[-1]["hour"]
+        extreme_periods.append({
+            "start_hour": start_hr,
+            "end_hour": end_hr,
+            "span_fmt": _span_fmt(start_hr, end_hr),
+            "flags": ordered_flags,
+            "min_score": min(s["score"] for s in run),
+        })
+
+    def _best_key(s: dict) -> Tuple[int, float, float, int]:
+        return (
+            -s["score"],
+            _num_or_zero(s.get("pace_penalty_pct")),
+            _num_or_zero(s.get("wbgt_c")),
+            s["hour"],
+        )
+
+    runnable_slots = [s for s in slots if 5 <= s["hour"] <= 21]
+    am_slots = [s for s in slots if 5 <= s["hour"] <= 10]
+    pm_slots = [s for s in slots if 16 <= s["hour"] <= 21]
+
+    best_slot = min(runnable_slots or slots, key=_best_key) if slots else {}
+    best_am = min(am_slots, key=_best_key) if am_slots else best_slot
+    best_pm = min(pm_slots, key=_best_key) if pm_slots else best_slot
+    worst_slot = (
+        min(
+            slots,
+            key=lambda s: (
+                s["score"],
+                -_num_or_zero(s.get("wbgt_c")),
+                -_num_or_zero(s.get("precip_mm")),
+                s["hour"],
+            ),
+        )
+        if slots
+        else {}
+    )
+
+    if current_slot is not None:
+        cur_enriched = _enrich_graded_slot(current_slot)
+        resolved_now_hr = (
+            max(0, min(23, _int_or_zero(now_hour)))
+            if now_hour is not None
+            else cur_enriched["hour"]
+        )
+        resolved_now_fmt = (
+            now_time_fmt
+            or cur_enriched.get("time_fmt")
+            or f"{resolved_now_hr:02d}:00"
+        )
+        cur_enriched["hour"] = resolved_now_hr
+        cur_enriched["time_fmt"] = resolved_now_fmt
+    else:
+        resolved_now_hr = (
+            max(0, min(23, _int_or_zero(now_hour)))
+            if now_hour is not None
+            else best_slot.get("hour", 0)
+        )
+        resolved_now_fmt = now_time_fmt or f"{resolved_now_hr:02d}:00"
+        matched = next((s for s in slots if s["hour"] == resolved_now_hr), best_slot)
+        cur_enriched = {**matched, "time_fmt": resolved_now_fmt} if matched else {"hour": resolved_now_hr, "time_fmt": resolved_now_fmt}
+
+    lit_hours = [s["hour"] for s in slots if _num_or_zero(s.get("shortwave_radiation_wm2")) > 10.0]
+    resolved_sunrise = (
+        max(0, min(23, _int_or_zero(sunrise_hour)))
+        if sunrise_hour is not None
+        else (lit_hours[0] if lit_hours else 6)
+    )
+    resolved_sunset = (
+        max(0, min(23, _int_or_zero(sunset_hour)))
+        if sunset_hour is not None
+        else (lit_hours[-1] if lit_hours else 19)
+    )
+
+    rain_now_note = _build_rain_now_note(cur_enriched, resolved_now_hr, rain_periods)
+
+    return {
+        "date": date_str or date.today().isoformat(),
+        "now_hour": resolved_now_hr,
+        "now_time_fmt": resolved_now_fmt,
+        "sunrise_hour": resolved_sunrise,
+        "sunset_hour": resolved_sunset,
+        "current": cur_enriched,
+        "slots": slots,
+        "rain_periods": rain_periods,
+        "extreme_periods": extreme_periods,
+        "rain_now_note": rain_now_note,
+        "best_slot": best_slot,
+        "best_am": best_am,
+        "best_pm": best_pm,
+        "worst_slot": worst_slot,
+    }
+
+
 def clear_weather_cache() -> None:
     with _WEATHER_LOCK:
         _WEATHER_CACHE.clear()
@@ -417,13 +868,36 @@ def fetch_open_meteo_weather(
                     ]
                     out["heat_window"] = hw_copy
                     out["morning_window"] = hw_copy
+                if isinstance(out.get("day_curve"), dict) and isinstance(out["day_curve"].get("slots"), list):
+                    dc_orig = out["day_curve"]
+                    refreshed_slots = [
+                        _refresh_slot_for_config(s, wbgt_thr, ha_pct, max_damp_pct)
+                        for s in dc_orig["slots"]
+                    ]
+                    orig_cur = dc_orig.get("current")
+                    refreshed_cur = (
+                        _refresh_slot_for_config(orig_cur, wbgt_thr, ha_pct, max_damp_pct)
+                        if isinstance(orig_cur, dict) and orig_cur.get("wbgt_c") is not None
+                        else None
+                    )
+                    dc_rebuilt = build_day_weather_curve(
+                        refreshed_slots,
+                        current_slot=refreshed_cur,
+                        now_hour=dc_orig.get("now_hour"),
+                        now_time_fmt=dc_orig.get("now_time_fmt"),
+                        sunrise_hour=dc_orig.get("sunrise_hour"),
+                        sunset_hour=dc_orig.get("sunset_hour"),
+                        date_str=dc_orig.get("date"),
+                    )
+                    out["day_curve"] = dc_rebuilt
+                    out["current"] = dc_rebuilt["current"]
                 return out
 
     url = (
         f"https://api.open-meteo.com/v1/forecast"
         f"?latitude={lat_r}&longitude={lon_r}"
-        f"&hourly=temperature_2m,dew_point_2m,relative_humidity_2m,precipitation,precipitation_probability,wind_speed_10m,wind_gusts_10m,weather_code,shortwave_radiation"
-        f"&current=temperature_2m,dew_point_2m,relative_humidity_2m,precipitation,wind_speed_10m,wind_gusts_10m,weather_code,shortwave_radiation"
+        f"&hourly=temperature_2m,dew_point_2m,relative_humidity_2m,precipitation,precipitation_probability,wind_speed_10m,wind_gusts_10m,weather_code,shortwave_radiation,uv_index"
+        f"&current=temperature_2m,dew_point_2m,relative_humidity_2m,precipitation,wind_speed_10m,wind_gusts_10m,weather_code,shortwave_radiation,uv_index"
         f"&forecast_days=7&timezone=auto"
     )
     try:
@@ -450,6 +924,7 @@ def fetch_open_meteo_weather(
         h_gust = hourly.get("wind_gusts_10m") or []
         h_wmo = hourly.get("weather_code") or []
         h_rad = hourly.get("shortwave_radiation") or []
+        h_uv = hourly.get("uv_index") or []
 
         def _at(arr, i, default=0.0):
             if i is not None and i < len(arr) and arr[i] is not None:
@@ -457,11 +932,8 @@ def fetch_open_meteo_weather(
             return default
 
         def _at_opt_float(arr, i) -> Optional[float]:
-            if i is not None and i < len(arr) and arr[i] is not None:
-                try:
-                    return float(arr[i])
-                except (TypeError, ValueError):
-                    return None
+            if i is not None and i < len(arr):
+                return _opt_float(arr[i])
             return None
 
         cur_time_raw = str((payload.get("current") or {}).get("time") or "")
@@ -497,9 +969,11 @@ def fetch_open_meteo_weather(
                     weather_code=_at(h_wmo, match_idx, 0),
                 )
 
-        # Build Full-Day Heat & Condition Window Advisor (05:00-21:00 today, plus preferred_run_hour)
-        # & 7-Day Run-Hour Forecast Strip
+        # Build Full-Day Heat & Condition Window Advisor (05:00-21:00 today, plus preferred_run_hour),
+        # 24-hour Runability Curve (00:00-23:00 today), & 7-Day Run-Hour Forecast Strip
         today_day_slots = []
+        today_all_slots = []
+        today_pprob_by_hour: Dict[int, float] = {}
         daily_run_hour = {}
         first_day_prefix = str(h_times[0])[:10] if h_times else coord_day
         today_prefix = coord_day if any(str(t).startswith(coord_day) for t in h_times) else first_day_prefix
@@ -516,6 +990,7 @@ def fetch_open_meteo_weather(
             except (ValueError, IndexError):
                 continue
             slot_rad = _at_opt_float(h_rad, idx)
+            slot_uv = _at_opt_float(h_uv, idx)
             slot_wk = _at_opt_float(h_wind, idx)
             slot_wind_ms = round(slot_wk / 3.6, 2) if slot_wk is not None else None
             adj = compute_heat_adjustment(
@@ -550,8 +1025,9 @@ def fetch_open_meteo_weather(
                 "raw_pace_penalty_pct": adj["raw_pace_penalty_pct"],
                 "acclimation_dampening_pct": adj["acclimation_dampening_pct"],
             }
-            if d_part == today_prefix and ((5 <= hr_int <= 21) or hr_int == run_hr):
-                today_day_slots.append({
+            if d_part == today_prefix and 0 <= hr_int <= 23:
+                today_pprob_by_hour[hr_int] = adv["precip_prob"]
+                base_slot = {
                     "hour": hr_int,
                     "hour_fmt": f"{hr_int:02d}:00",
                     "temp_c": adj["temp_c"],
@@ -563,7 +1039,10 @@ def fetch_open_meteo_weather(
                     "force_hr_fallback": adj["force_hr_fallback"],
                     "level": adj["level"],
                     **slot_meta,
-                })
+                }
+                today_all_slots.append({**base_slot, "uv_index": round(max(0.0, slot_uv), 1) if slot_uv is not None else None})
+                if (5 <= hr_int <= 21) or hr_int == run_hr:
+                    today_day_slots.append(base_slot)
             if hr_int == run_hr and d_part not in daily_run_hour:
                 try:
                     wd = date.fromisoformat(d_part).strftime("%a")
@@ -681,30 +1160,102 @@ def fetch_open_meteo_weather(
         forecast_7d = [daily_run_hour[k] for k in sorted(daily_run_hour.keys())[:7]]
         forecast_5d = forecast_7d[:5]
 
-        if temp_val is None or dew_val is None:
-            cur = payload.get("current") or {}
-            if "temperature_2m" in cur and "dew_point_2m" in cur:
-                temp_val = float(cur["temperature_2m"])
-                dew_val = float(cur["dew_point_2m"])
-                hum_val = float(cur.get("relative_humidity_2m", 0.0) or 0.0)
-                if cur.get("shortwave_radiation") is not None:
-                    try:
-                        rad_pref = float(cur["shortwave_radiation"])
-                    except (TypeError, ValueError):
-                        rad_pref = None
-                if cur.get("wind_speed_10m") is not None:
-                    try:
-                        wind_ms_pref = round(float(cur["wind_speed_10m"]) / 3.6, 2)
-                    except (TypeError, ValueError):
-                        wind_ms_pref = None
-                pref_adv = evaluate_condition_advisory(
-                    precip_mm=cur.get("precipitation", 0.0),
-                    precip_prob=0.0,
-                    wind_kph=cur.get("wind_speed_10m", 0.0),
-                    wind_gust_kph=cur.get("wind_gusts_10m", 0.0),
-                    weather_code=cur.get("weather_code", 0),
-                )
+        cur = payload.get("current") or {}
+        cur_now_hour: Optional[int] = None
+        cur_now_time_fmt: Optional[str] = None
+        if len(cur_time_raw) >= 13:
+            try:
+                parsed_hr = int(cur_time_raw[11:13])
+                if 0 <= parsed_hr <= 23:
+                    cur_now_hour = parsed_hr
+            except ValueError:
+                cur_now_hour = None
+        if len(cur_time_raw) >= 16 and cur_time_raw[13] == ":":
+            cur_now_time_fmt = cur_time_raw[11:16]
+        elif cur_now_hour is not None:
+            cur_now_time_fmt = f"{cur_now_hour:02d}:00"
+
+        current_slot: Optional[dict] = None
+        if cur.get("temperature_2m") is not None and cur.get("dew_point_2m") is not None:
+            cur_temp = float(cur["temperature_2m"])
+            cur_dew = float(cur["dew_point_2m"])
+            cur_hum = float(cur.get("relative_humidity_2m", 0.0) or 0.0)
+            cur_rad = _opt_float(cur.get("shortwave_radiation"))
+            cur_uv = _opt_float(cur.get("uv_index"))
+            cur_wk = _opt_float(cur.get("wind_speed_10m"))
+            cur_wind_ms = round(cur_wk / 3.6, 2) if cur_wk is not None else None
+            cur_pprob_raw = _opt_float(cur.get("precipitation_probability"))
+            cur_pprob = (
+                cur_pprob_raw
+                if cur_pprob_raw is not None
+                else today_pprob_by_hour.get(cur_now_hour, 0.0) if cur_now_hour is not None else 0.0
+            )
+            cur_adv = evaluate_condition_advisory(
+                precip_mm=cur.get("precipitation", 0.0),
+                precip_prob=cur_pprob,
+                wind_kph=cur.get("wind_speed_10m", 0.0),
+                wind_gust_kph=cur.get("wind_gusts_10m", 0.0),
+                weather_code=cur.get("weather_code", 0),
+            )
+            cur_adj = compute_heat_adjustment(
+                cur_temp,
+                cur_dew,
+                hr_fallback_threshold_c=hr_thr_r,
+                heat_acclimation_pct=ha_pct,
+                max_dampening_pct=max_damp_pct,
+                hr_fallback_wbgt_c=wbgt_thr,
+                shortwave_radiation_wm2=cur_rad,
+                wind_speed_ms=cur_wind_ms,
+            )
+            cur_hr_resolved = cur_now_hour if cur_now_hour is not None else run_hr
+            current_slot = {
+                "hour": cur_hr_resolved,
+                "hour_fmt": f"{cur_hr_resolved:02d}:00",
+                "time_fmt": cur_now_time_fmt or f"{cur_hr_resolved:02d}:00",
+                "temp_c": cur_adj["temp_c"],
+                "dew_point_c": cur_adj["dew_point_c"],
+                "humidity_pct": round(cur_hum, 1),
+                "heat_sum_c": cur_adj["heat_sum_c"],
+                "wbgt_c": cur_adj["wbgt_c"],
+                "wbgt_band": cur_adj["wbgt_band"],
+                "wbgt_variant": cur_adj["wbgt_variant"],
+                "shortwave_radiation_wm2": cur_adj["shortwave_radiation_wm2"],
+                "uv_index": round(max(0.0, cur_uv), 1) if cur_uv is not None else None,
+                "wind_speed_ms": cur_adj["wind_speed_ms"],
+                "raw_pace_penalty_pct": cur_adj["raw_pace_penalty_pct"],
+                "pace_penalty_pct": cur_adj["pace_penalty_pct"],
+                "acclimation_dampening_pct": cur_adj["acclimation_dampening_pct"],
+                "force_hr_fallback": cur_adj["force_hr_fallback"],
+                "level": cur_adj["level"],
+                "precip_mm": cur_adv["precip_mm"],
+                "precip_prob": cur_adv["precip_prob"],
+                "wind_kph": cur_adv["wind_kph"],
+                "wind_gust_kph": cur_adv["wind_gust_kph"],
+                "weather_code": cur_adv["weather_code"],
+                "is_rainy": cur_adv["is_rainy"],
+                "is_heavy_rain_or_storm": cur_adv["is_heavy_rain_or_storm"],
+                "is_strong_wind": cur_adv["is_strong_wind"],
+                "condition_advisory": cur_adv,
+            }
+
+            if temp_val is None or dew_val is None:
+                temp_val = cur_temp
+                dew_val = cur_dew
+                hum_val = cur_hum
+                rad_pref = cur_rad
+                wind_ms_pref = cur_wind_ms
+                pref_adv = cur_adv
                 used_source = "open-meteo-current"
+
+        day_curve = None
+        if today_all_slots or current_slot is not None:
+            day_curve = build_day_weather_curve(
+                today_all_slots,
+                current_slot=current_slot,
+                now_hour=cur_now_hour if cur_now_hour is not None else run_hr,
+                now_time_fmt=cur_now_time_fmt,
+                date_str=today_prefix,
+            )
 
         if temp_val is None or dew_val is None:
             with _WEATHER_LOCK:
@@ -749,6 +1300,9 @@ def fetch_open_meteo_weather(
             "forecast_5d": forecast_5d,
             "forecast_7d": forecast_7d,
         }
+        if day_curve is not None:
+            result["day_curve"] = day_curve
+            result["current"] = day_curve["current"]
         with _WEATHER_LOCK:
             _WEATHER_CACHE[key] = (now, result, True)
         return dict(result)
