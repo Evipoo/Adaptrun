@@ -40,7 +40,7 @@ This guide is written for **Android 13**. Allow about 30 minutes, most of it wai
 2. Type (or paste) this line and press Enter:
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/Evipoo/Adaptrun/main/install-termux.sh | bash -s -- --server
+   curl -fsSL https://raw.githubusercontent.com/Evipoo/RunBug/main/install-termux.sh | bash -s -- --server
    ```
 
 3. Tap **Allow** when Android asks for storage access.

@@ -236,7 +236,7 @@ def test_docker_packaging_files_present():
     # Linux updaters & Docker hygiene
     upd = _read("update.sh")
     assert "--exclude='runbug.db*'" in upd and "--exclude='backups/'" in upd
-    assert "https://github.com/Evipoo/Adaptrun.git" in upd
+    assert "https://github.com/Evipoo/RunBug.git" in upd
     gui = _read("gui-update.sh")
     assert "--no-markup" in gui and 'PIPESTATUS[0]' in gui and "TMP_DIR" in gui
     dignore = _read(".dockerignore")

@@ -111,9 +111,9 @@ $PrimaryRepo = if (-not [string]::IsNullOrWhiteSpace($RepoUrl)) {
 } elseif (-not [string]::IsNullOrWhiteSpace($env:RUNBUG_GIT_REPO)) {
     $env:RUNBUG_GIT_REPO
 } else {
-    "https://github.com/Evipoo/Adaptrun.git"
+    "https://github.com/Evipoo/RunBug.git"
 }
-$FallbackRepo = "git@github.com:Evipoo/Adaptrun.git"
+$FallbackRepo = "git@github.com:Evipoo/RunBug.git"
 
 $AppVersion = Get-RunBugVersion $AppDir
 $Host.UI.RawUI.WindowTitle = "RunBug Engine v$AppVersion - Updater"

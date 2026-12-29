@@ -47,7 +47,7 @@ sudo ufw allow 443/udp
 sudo ufw enable
 
 # Clone RunBug
-git clone https://github.com/Evipoo/Adaptrun.git ~/runbug
+git clone https://github.com/Evipoo/RunBug.git ~/runbug
 cd ~/runbug/deploy/vps
 ```
 

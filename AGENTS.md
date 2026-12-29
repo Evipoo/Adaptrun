@@ -1,6 +1,6 @@
 # RunBug
 
-FastAPI + SQLite + vanilla ES-module running coach (`Evipoo/Adaptrun`) synced with Intervals.icu and Open-Meteo.
+FastAPI + SQLite + vanilla ES-module running coach (`Evipoo/RunBug`) synced with Intervals.icu and Open-Meteo.
 
 ## Run & test
 

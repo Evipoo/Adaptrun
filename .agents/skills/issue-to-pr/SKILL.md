@@ -2,7 +2,7 @@
 name: issue-to-pr
 description: >-
   Use when triaging, claiming, implementing, or opening a pull request for a
-  GitHub issue in Evipoo/Adaptrun.
+  GitHub issue in Evipoo/RunBug.
 ---
 
 # GitHub Issue to PR Workflow

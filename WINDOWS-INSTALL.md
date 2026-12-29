@@ -16,7 +16,7 @@ Self-contained Windows release with a zero-admin guided installer, Start Menu & 
 - The launcher probes `http://127.0.0.1:8000/manifest.json`: if `RunBug Engine` is already running, double-clicking the shortcut opens your dashboard immediately instead of failing with a port conflict.
 
 ## 3. Updating from Git (Default)
-- Double-click **`update-windows.bat`** (shim to `update-windows.ps1`, or use **Start Menu -> RunBug Engine -> Update RunBug**) to fetch the latest changes from Git (`main` branch on `https://github.com/Evipoo/Adaptrun.git`). Your `.env`, `data\` SQLite database, `backups\`, and `.venv\` are preserved.
+- Double-click **`update-windows.bat`** (shim to `update-windows.ps1`, or use **Start Menu -> RunBug Engine -> Update RunBug**) to fetch the latest changes from Git (`main` branch on `https://github.com/Evipoo/RunBug.git`). Your `.env`, `data\` SQLite database, `backups\`, and `.venv\` are preserved.
 - Optional overrides: pass a branch name (`update-windows.bat feat/my-branch`), or pass `-ZipFile path\to\release.zip` for offline ZIP updates (also opens as automatic fallback if `git` is not installed).
 
 ## 4. Uninstalling

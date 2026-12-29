@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ==============================================================================
 # RunBug — Termux Automated Installer
-# Repo: https://github.com/Evipoo/Adaptrun
+# Repo: https://github.com/Evipoo/RunBug
 #
 # Usage:
 #   bash install-termux.sh            # asks which mode you want
@@ -11,13 +11,13 @@ set -euo pipefail
 #   bash install-termux.sh --local    # personal: only this device uses RunBug
 #
 # Via curl:
-#   curl -fsSL https://raw.githubusercontent.com/Evipoo/Adaptrun/main/install-termux.sh | bash -s -- --server
+#   curl -fsSL https://raw.githubusercontent.com/Evipoo/RunBug/main/install-termux.sh | bash -s -- --server
 #
 # Re-running the installer is safe: it updates the code and keeps your database
 # and (in server mode) your existing access token.
 # ==============================================================================
 
-REPO_URL="${RUNBUG_REPO_URL:-https://github.com/Evipoo/Adaptrun.git}"
+REPO_URL="${RUNBUG_REPO_URL:-https://github.com/Evipoo/RunBug.git}"
 APP_DIR="${RUNBUG_DIR:-$HOME/runbug}"
 VENV_DIR="$APP_DIR/.venv"
 DOWNLOADS_DIR="$HOME/storage/downloads"
@@ -609,7 +609,7 @@ if [ "$SERVER_MODE" = "1" ]; then
   fi
   printf 'Finish the Android settings in ANDROID-SERVER.md (battery, Termux:Boot, process limit)\n'
   printf 'so Android does not stop RunBug in the background:\n'
-  printf '  https://github.com/Evipoo/Adaptrun/blob/main/ANDROID-SERVER.md\n\n'
+  printf '  https://github.com/Evipoo/RunBug/blob/main/ANDROID-SERVER.md\n\n'
 elif ask_yes_no "Launch RunBug now on http://127.0.0.1:$PORT? [Y/n]" "Y"; then
   "$HOME/run-runbug.sh"
 fi

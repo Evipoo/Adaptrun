@@ -37,7 +37,7 @@ docker compose up --build -d
 - See `WINDOWS-INSTALL.md` for updater (`update-windows.bat`), uninstaller (`uninstall-windows.bat`), and `.ps1` shim details.
 
 ## Quick Start (Android / Termux)
-- **Personal (this device only):** `curl -fsSL https://raw.githubusercontent.com/Evipoo/Adaptrun/main/install-termux.sh | bash -s -- --local`
+- **Personal (this device only):** `curl -fsSL https://raw.githubusercontent.com/Evipoo/RunBug/main/install-termux.sh | bash -s -- --local`
 - **Home server (phone + desktop share one RunBug):** run the same line with `--server` on an always-on tablet or phone. It listens on your network with an access token, restarts itself if it crashes, and starts on boot via Termux:Boot. Follow `ANDROID-SERVER.md` for the step-by-step setup, including the Android 13 battery and background-process settings.
 
 ## Security & Environment Variables
