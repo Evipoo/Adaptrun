@@ -500,17 +500,83 @@ def _collect_robust_365d_max_peaks(
     return sorted(by_effort.values(), reverse=True)
 
 
+_NONSTEADY_LT1_RE = re.compile(
+    r"\b(strides?|progressive|pickups?|fartlek|hill\s+repeats?|hills|hilly\s+pro\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_nonsteady_lt1_name(name: Optional[str]) -> bool:
+    return bool(_NONSTEADY_LT1_RE.search(name or ""))
+
+
+def extract_stream_gap_efforts(stream: dict, durations_sec: Tuple[int, ...]) -> Dict[int, float]:
+    """Returns best moving-time GAP speed (m/s) per requested duration (seconds) from a stream."""
+    if not stream or not stream.get("time") or not durations_sec:
+        return {}
+    san = stream if "dt" in stream and "is_pause" in stream else sanitize_hr_stream(stream)
+    dts = san["dt"]
+    vel = san["velocity_smooth"]
+    grade = san["grade_smooth"]
+    gap_arr = san["gap"]
+    if not any(v is not None for v in vel) and not any(g is not None for g in gap_arr):
+        return {}
+
+    cum_t = [0.0]
+    cum_d = [0.0]
+    for i in range(len(dts)):
+        d = dts[i]
+        v = vel[i]
+        gp = gap_arr[i]
+        if d <= 0.0:
+            continue
+        if gp is not None and 0.5 <= gp <= 7.5:
+            if v is not None and v < 0.5:
+                continue
+            gv = gp
+        elif v is not None and 0.5 <= v <= 7.5:
+            gv = v * _minetti_gap_multiplier(grade[i])
+        else:
+            continue
+        if gv > 7.5:
+            continue
+        cum_t.append(cum_t[-1] + d)
+        cum_d.append(cum_d[-1] + gv * d)
+
+    total_t = cum_t[-1]
+    out: Dict[int, float] = {}
+    for dur_s in durations_sec:
+        if total_t < dur_s:
+            continue
+        best_v = 0.0
+        j = 0
+        for i in range(1, len(cum_t)):
+            while j < i and (cum_t[i] - cum_t[j]) >= dur_s:
+                span = cum_t[i] - cum_t[j]
+                if dur_s <= span <= dur_s + 15.0:
+                    spd = (cum_d[i] - cum_d[j]) / span
+                    if spd > best_v:
+                        best_v = spd
+                j += 1
+        if best_v >= 2.0:
+            out[int(dur_s)] = best_v
+    return out
+
+
 def compute_sustained_max_hr(
     activities: List[SanitizedActivity],
     activity_streams: Optional[Dict[str, dict]],
     hr_curve_points: Optional[List[dict]],
     cfg: EngineConfig,
+    ref_date: Optional[date] = None,
 ) -> Tuple[int, str]:
     """
     Derives `max_hr_used` from sustained >= 15s peaks across clean cached streams and/or
-    Intervals.icu 15s-30s HR Curve points, floored by `cfg.max_hr_default` and capped at 225 bpm.
-    Eliminates single-second optical HR spikes that inflate activity `max_hr`.
+    Intervals.icu 15s-30s HR Curve points within 365 days, floored by `cfg.max_hr_default`
+    and capped at 225 bpm. Eliminates single-second optical HR spikes.
     """
+    today = ref_date or (max((a.activity_date for a in (activities or [])), default=None) or date.today())
+    cutoff_365 = today - timedelta(days=365)
     floor_max = float(cfg.max_hr_default)
     cadence_locked_ids = {str(a.activity_id) for a in (activities or []) if getattr(a, "cadence_lock_flagged", False)}
     act_map = {str(a.activity_id): a for a in (activities or [])}
@@ -520,7 +586,11 @@ def compute_sustained_max_hr(
         if str(act_id) in cadence_locked_ids:
             continue
         act = act_map.get(str(act_id))
-        if act is not None and (act.sport_type not in VALID_RUN_SPORTS or _is_hr_unreliable_gps(act)):
+        if act is not None and (
+            act.sport_type not in VALID_RUN_SPORTS
+            or _is_hr_unreliable_gps(act)
+            or not (cutoff_365 <= act.activity_date <= today)
+        ):
             continue
         pk = compute_stream_sustained_max_hr(stream, min_duration_sec=15.0)
         if pk is not None and 120.0 <= pk <= 225.0:
@@ -540,15 +610,25 @@ def compute_sustained_max_hr(
         aid = pt.get("activity_id")
         if aid:
             if str(aid) in cadence_locked_ids or str(aid) in stream_ids:
-                # Locally scrubbed streams are authoritative over raw HR Curve peaks for that activity
                 continue
             linked = act_map.get(str(aid))
-            if linked is not None and (linked.sport_type not in VALID_RUN_SPORTS or _is_hr_unreliable_gps(linked)):
+            if linked is not None and (
+                linked.sport_type not in VALID_RUN_SPORTS
+                or _is_hr_unreliable_gps(linked)
+                or not (cutoff_365 <= linked.activity_date <= today)
+            ):
                 continue
+        else:
+            f_str = str(pt.get("fetched_date") or "")[:10]
+            if len(f_str) == 10:
+                try:
+                    if (today - date.fromisoformat(f_str)).days > 365:
+                        continue
+                except ValueError:
+                    pass
         if best_curve_peak is None or bpm_v > best_curve_peak:
             best_curve_peak = bpm_v
 
-    # Logged lab/field test anchors with an observed Max HR are trusted sustained peaks
     best_anchor_peak: Optional[float] = None
     for anc in (getattr(cfg, "hr_test_anchors", None) or []):
         try:
@@ -568,7 +648,7 @@ def compute_sustained_max_hr(
 
     if candidates:
         top_val, top_src = max(candidates, key=lambda x: x[0])
-        if top_val > floor_max:
+        if top_val >= floor_max:
             return int(round(min(225.0, top_val))), top_src
 
     return int(round(floor_max)), "CONFIG_DEFAULT"
@@ -578,18 +658,16 @@ def compute_stream_pa_hr_decoupling(
     stream: dict,
     warmup_sec: float = 600.0,
     min_steady_sec: float = 1800.0,
-    cooldown_sec: float = 0.0,
+    cooldown_sec: float = 180.0,
 ) -> Optional[dict]:
     """
-    Computes internal Pa:Hr Decoupling from a cached activity stream via within-run OLS regression:
-      1. Collects moving non-zero-dt samples (preserving valid post-pause samples) and trims
-         `warmup_sec` / `cooldown_sec` in moving time.
-      2. Computes Grade-Adjusted Speed (GAP m/s) via Intervals.icu `gap` stream or Minetti grade cost.
-      3. Rejects non-steady progressive/interval sessions (> 12% GAP difference between halves).
-      4. Smooths both GAP and HR over a centered 60s time-weighted window.
-      5. Fits weighted OLS `HR = b0 + b1 * GAP + b2 * t_norm` (t_norm in [0, 1]), falling back to
-         `b2 = mean_hr_2 - mean_hr_1` when GAP variance is near zero or collinear with time.
-      6. Reports `pa_hr_pct = 100 * b2 / mean_hr`.
+    Computes internal Pa:Hr Decoupling from a cached activity stream via half-split GAP EF ratio:
+      1. Collects moving samples and trims `warmup_sec` / `cooldown_sec` in moving time.
+      2. Rejects steady windows containing any internal wall-clock pause > 120 s.
+      3. Computes Grade-Adjusted Speed (GAP m/s) via Intervals.icu `gap` stream or Minetti grade cost.
+      4. Rejects positive progression (`pace_shift_pct > 4.0%`), extreme collapse (`< -15.0%`),
+         and erratic/interval sessions (60s-smoothed GAP CV > 18.0%).
+      5. Reports `pa_hr_pct = (1.0 - ef_2 / ef_1) * 100.0` (`method = "EF_RATIO"`).
     """
     san = stream if "dt" in stream and "is_pause" in stream else sanitize_hr_stream(stream)
     times = san["time"]
@@ -607,8 +685,7 @@ def compute_stream_pa_hr_decoupling(
     if not has_vel and not has_gap:
         return None
 
-    # Gather all valid moving samples (preserve valid post-pause samples whose forward dt > 0).
-    moving_samples: List[Tuple[float, float, float]] = []  # (gap_ms, hr, dt)
+    moving_samples: List[Tuple[float, float, float, float]] = []
     for i in range(n):
         if dts[i] <= 0.0:
             continue
@@ -625,7 +702,7 @@ def compute_stream_pa_hr_decoupling(
             eff_gap = v_ms * _minetti_gap_multiplier(grade[i])
         else:
             continue
-        moving_samples.append((eff_gap, hr_v, dts[i]))
+        moving_samples.append((eff_gap, hr_v, dts[i], float(times[i])))
 
     total_moving_dt = sum(s[2] for s in moving_samples)
     wu = max(0.0, float(warmup_sec))
@@ -634,28 +711,34 @@ def compute_stream_pa_hr_decoupling(
     if trim_end - wu < min_steady_sec:
         return None
 
-    # Slice moving time to [wu, total_moving_dt - cd]
-    steady_samples: List[Tuple[float, float, float]] = []
+    steady_samples: List[Tuple[float, float, float, float]] = []
     cum_m = 0.0
-    for g_ms, hr_v, seg_dt in moving_samples:
+    for g_ms, hr_v, seg_dt, wall_t in moving_samples:
         seg_start = cum_m
         seg_end = cum_m + seg_dt
         cum_m = seg_end
         lo = max(seg_start, wu)
         hi = min(seg_end, trim_end)
         if hi > lo + 1e-6:
-            steady_samples.append((g_ms, hr_v, hi - lo))
+            steady_samples.append((g_ms, hr_v, hi - lo, wall_t))
 
     total_dt = sum(s[2] for s in steady_samples)
     if total_dt < min_steady_sec or len(steady_samples) < 2:
         return None
 
-    # Compute first/second half averages for progressivity gate & diagnostics
+    max_pause_sec = 0.0
+    for k in range(1, len(steady_samples)):
+        wall_gap = steady_samples[k][3] - steady_samples[k - 1][3]
+        if wall_gap > max_pause_sec:
+            max_pause_sec = wall_gap
+    if max_pause_sec > 120.0:
+        return None
+
     half_dt = total_dt / 2.0
     cum_dt = 0.0
     h1_gap = h1_hr = h1_dt = 0.0
     h2_gap = h2_hr = h2_dt = 0.0
-    for g_ms, hr_v, seg_dt in steady_samples:
+    for g_ms, hr_v, seg_dt, _ in steady_samples:
         if cum_dt + seg_dt <= half_dt:
             h1_gap += g_ms * seg_dt
             h1_hr += hr_v * seg_dt
@@ -685,15 +768,14 @@ def compute_stream_pa_hr_decoupling(
     if mean_gap_1 <= 0.5 or mean_hr_1 < 60.0 or mean_hr_2 < 60.0:
         return None
 
-    # Reject progressive/split workouts where steady pace changed > 12% across halves
-    if abs(mean_gap_2 - mean_gap_1) / mean_gap_1 > 0.12:
+    pace_shift_pct = (mean_gap_2 - mean_gap_1) / mean_gap_1 * 100.0
+    if pace_shift_pct > 4.0 or pace_shift_pct < -15.0:
         return None
 
-    # Centered 60s time-weighted smoothing applied identically to GAP and HR (commutes with affine maps)
     m_s = len(steady_samples)
     mids: List[float] = []
     acc_t = 0.0
-    for _, _, seg_dt in steady_samples:
+    for _, _, seg_dt, _ in steady_samples:
         mids.append(acc_t + seg_dt * 0.5)
         acc_t += seg_dt
 
@@ -702,66 +784,33 @@ def compute_stream_pa_hr_decoupling(
     r_ptr = 0
     win_dt = 0.0
     win_g = 0.0
-    win_h = 0.0
     sm_gaps: List[float] = []
-    sm_hrs: List[float] = []
-    t_norms: List[float] = []
-    weights: List[float] = []
     for i in range(m_s):
         tc = mids[i]
         while r_ptr < m_s and mids[r_ptr] <= tc + half_win_s:
-            g_r, h_r, d_r = steady_samples[r_ptr]
+            g_r, _, d_r, _ = steady_samples[r_ptr]
             win_dt += d_r
             win_g += g_r * d_r
-            win_h += h_r * d_r
             r_ptr += 1
         while l_ptr < m_s and mids[l_ptr] < tc - half_win_s:
-            g_l, h_l, d_l = steady_samples[l_ptr]
+            g_l, _, d_l, _ = steady_samples[l_ptr]
             win_dt -= d_l
             win_g -= g_l * d_l
-            win_h -= h_l * d_l
             l_ptr += 1
-        if win_dt > 0.0:
-            sm_gaps.append(win_g / win_dt)
-            sm_hrs.append(win_h / win_dt)
-        else:
-            sm_gaps.append(steady_samples[i][0])
-            sm_hrs.append(steady_samples[i][1])
-        t_norms.append(tc / total_dt)
-        weights.append(steady_samples[i][2])
+        sm_gaps.append((win_g / win_dt) if win_dt > 0.0 else steady_samples[i][0])
 
-    w_tot = sum(weights)
-    g_bar = sum(w * g for w, g in zip(weights, sm_gaps)) / w_tot
-    t_bar = sum(w * t for w, t in zip(weights, t_norms)) / w_tot
-    y_bar = sum(w * y for w, y in zip(weights, sm_hrs)) / w_tot
-
-    s_gg = sum(w * (g - g_bar) ** 2 for w, g in zip(weights, sm_gaps))
-    s_tt = sum(w * (t - t_bar) ** 2 for w, t in zip(weights, t_norms))
-    s_gt = sum(w * (g - g_bar) * (t - t_bar) for w, g, t in zip(weights, sm_gaps, t_norms))
-    s_gy = sum(w * (g - g_bar) * (y - y_bar) for w, g, y in zip(weights, sm_gaps, sm_hrs))
-    s_ty = sum(w * (t - t_bar) * (y - y_bar) for w, t, y in zip(weights, t_norms, sm_hrs))
-
-    var_g = s_gg / w_tot
-    det = s_gg * s_tt - s_gt * s_gt
-    b1_val = 0.0
-    if var_g < 1e-4 or s_tt <= 1e-9 or det <= 1e-6 * s_gg * s_tt:
-        # Constant-pace or near-collinear run: clean half-split HR difference
-        b2_val = mean_hr_2 - mean_hr_1
-        method = "CONSTANT_PACE_DIFF"
-    else:
-        b1_val = (s_tt * s_gy - s_gt * s_ty) / det
-        # Scale full-run OLS slope to half-split equivalent so OLS_REGRESSION matches
-        # CONSTANT_PACE_DIFF, Intervals Pa:Hr, and Friel's 5% threshold.
-        b2_val = 0.5 * ((s_gg * s_ty - s_gt * s_gy) / det)
-        method = "OLS_REGRESSION"
-
-    steady_avg_hr = (h1_hr + h2_hr) / total_dt
-    pa_hr_pct = (100.0 * b2_val) / steady_avg_hr
-    if not (-15.0 <= pa_hr_pct <= 30.0):
+    gap_mean = statistics.mean(sm_gaps)
+    gap_cv_pct = (statistics.stdev(sm_gaps) / gap_mean * 100.0) if (len(sm_gaps) > 2 and gap_mean > 0.0) else 0.0
+    if gap_cv_pct > 18.0:
         return None
 
     ef_1 = mean_gap_1 / mean_hr_1
     ef_2 = mean_gap_2 / mean_hr_2
+    pa_hr_pct = (1.0 - ef_2 / ef_1) * 100.0
+    if not (-15.0 <= pa_hr_pct <= 30.0):
+        return None
+
+    steady_avg_hr = (h1_hr + h2_hr) / total_dt
     return {
         "pa_hr_pct": round(pa_hr_pct, 2),
         "steady_avg_hr": round(steady_avg_hr, 1),
@@ -770,9 +819,10 @@ def compute_stream_pa_hr_decoupling(
         "ef_2": round(ef_2, 5),
         "half1_hr": round(mean_hr_1, 1),
         "half2_hr": round(mean_hr_2, 1),
-        "b1_hr_per_ms": round(b1_val, 2),
-        "b2_drift_bpm": round(b2_val, 2),
-        "method": method,
+        "pace_shift_pct": round(pace_shift_pct, 2),
+        "gap_cv_pct": round(gap_cv_pct, 1),
+        "max_pause_sec": round(max_pause_sec, 1),
+        "method": "EF_RATIO",
     }
 
 
@@ -1157,9 +1207,13 @@ def estimate_candidate_lt2(
             )
             if peak_hr >= hard_floor_85 and (is_lthr_calibration_name(act.name) or is_race_tag):
                 return True
-            if cs_se_ok and cs_ms > 0.0 and dur_sec > 0.0:
-                eff_pace = act.gap_sec_km or act.avg_pace_sec_km
-                eff_ms = (1000.0 / float(eff_pace)) if (eff_pace and float(eff_pace) > 0.0) else None
+            if cs_se_ok and cs_ms > 0.0 and 0.0 < dur_sec <= 1800.0:
+                eff_ms = None
+                if stream is not None:
+                    eff_ms = extract_stream_gap_efforts(stream, (int(round(dur_sec)),)).get(int(round(dur_sec)))
+                if eff_ms is None:
+                    eff_pace = act.gap_sec_km or act.avg_pace_sec_km
+                    eff_ms = (1000.0 / float(eff_pace)) if (eff_pace and float(eff_pace) > 0.0) else None
                 if eff_ms is None and float(act.duration_min or 0.0) > 0.0 and float(act.distance_km or 0.0) > 0.0:
                     eff_ms = (float(act.distance_km) * 1000.0) / (float(act.duration_min) * 60.0)
                 if eff_ms is not None and eff_ms >= 0.97 * (cs_ms + cs_d_prime / dur_sec):
@@ -1253,43 +1307,28 @@ def estimate_candidate_lt2(
     cands_90 = _rank([c for c in stream_cands if c["age_days"] <= 90] + curve_90)
     cands_365 = _rank(stream_cands + curve_365)
 
-    def _is_genuinely_older(c: dict) -> bool:
-        """True when a 365d anchor demonstrably predates the 90-day window."""
-        if c.get("age_days") is not None:
-            return c["age_days"] > 90
-        # Unmatched 1y curve row: older only if it beats every 90d candidate at the same duration
-        same_dur_90 = [x["peak_hr"] for x in cands_90 if x["duration_sec"] == c["duration_sec"]]
-        return not same_dur_90 or c["peak_hr"] > max(same_dur_90)
-
-    # Tier 2: 90-day qualifying maximal effort
     maximal_90 = [c for c in cands_90 if c.get("is_maximal")]
     if maximal_90:
         top_90 = maximal_90[0]
-        # Independent qualifying efforts (distinct activity_id or date when unlinked)
         indep_keys = {
             (str(c["activity_id"]) if c.get("activity_id") else f"{c['date']}:{c['source']}:{c['duration_sec']}")
             for c in maximal_90
         }
-        has_hard_365 = any(
-            c.get("is_maximal") and c["implied_lt2"] > top_90["implied_lt2"] and _is_genuinely_older(c)
-            for c in cands_365
-        )
-        if not has_hard_365:
-            lt2_val = max(110, min(215, top_90["implied_lt2"]))
-            return {
-                "lt2_bpm": lt2_val,
-                "source": "HR_CURVE_90D" if top_90["source"] != "STREAM" else "STREAM_90D",
-                "status": "HIGH_90D",
-                "confidence": "HIGH",
-                "tier": 2,
-                "is_stale": False,
-                "is_formal_test": False,
-                "independent_qual_count": len(indep_keys),
-                "anchor_date": top_90["date"],
-                "anchor_age_days": top_90.get("age_days"),
-                "provenance": f"{lt2_val} bpm = {round(top_90['implied_lt2'] / max(1.0, top_90['peak_hr']) * 100)}% of {top_90['window']} peak {top_90['peak_hr']:.0f} bpm ({top_90['name']})",
-                "supporting_runs": cands_90[:5],
-            }
+        lt2_val = max(110, min(215, top_90["implied_lt2"]))
+        return {
+            "lt2_bpm": lt2_val,
+            "source": "HR_CURVE_90D" if top_90["source"] != "STREAM" else "STREAM_90D",
+            "status": "HIGH_90D",
+            "confidence": "HIGH",
+            "tier": 2,
+            "is_stale": False,
+            "is_formal_test": False,
+            "independent_qual_count": len(indep_keys),
+            "anchor_date": top_90["date"],
+            "anchor_age_days": top_90.get("age_days"),
+            "provenance": f"{lt2_val} bpm = {round(top_90['implied_lt2'] / max(1.0, top_90['peak_hr']) * 100)}% of {top_90['window']} peak {top_90['peak_hr']:.0f} bpm ({top_90['name']})",
+            "supporting_runs": cands_90[:5],
+        }
 
     # Tier 3: 365-day or sub-maximal 90-day fallback (STALE / LOW)
     qual_365 = [c for c in cands_365 if c.get("is_maximal") or c["peak_hr"] >= hard_floor_85]
@@ -1370,7 +1409,7 @@ def estimate_candidate_lt1(
         (a) Heat-acclimated YELLOW WBGT (22.3–25.7°C) drift runs at MEDIUM confidence, with acclimation
             (>= 80%) evaluated on each run's historical date unless `heat_acclimation_pct` is injected;
         (b) 365-day seasonal lookback at MEDIUM confidence.
-      - Hill cap relaxes from 25 m/km to 40 m/km when a cached grade/GAP stream is present.
+      - Hill cap relaxes from 25 m/km to 30 m/km when a cached grade/GAP stream is present.
       - Isolated drift runs contradicted by a stronger stable cluster at/above their HR are dropped as outliers.
     `lt2_bpm` should be the active LT2 anchor (see `evaluate_hr_zones_full`). Clamped to [0.78, 0.90] * LT2.
     """
@@ -1379,7 +1418,7 @@ def estimate_candidate_lt1(
     today = ref_date or (max((a.activity_date for a in activities), default=None) or date.today())
     lt2_i = max(120, int(round(lt2_bpm)))
     lo_guard = int(round(0.78 * lt2_i))
-    hi_guard = min(lt2_i - 6, int(round(0.90 * lt2_i)))
+    hi_guard = min(lt2_i - MIN_LT1_LT2_GAP_BPM, int(round(0.90 * lt2_i)))
 
     max_damp = float(getattr(cfg, "max_heat_dampening_pct", 45.0))
     ha_injected = heat_acclimation_pct is not None
@@ -1392,7 +1431,7 @@ def estimate_candidate_lt1(
         "window_days": 180,
         "tier_used": "PRIMARY_180D",
         "heat_acclimation_pct": cur_ha,
-        "elev_cap_stream_m_per_km": 40.0,
+        "elev_cap_stream_m_per_km": 30.0,
         "elev_cap_no_stream_m_per_km": 25.0,
         "total_runs_180d": 0,
         "qualified_count": 0,
@@ -1429,7 +1468,7 @@ def estimate_candidate_lt1(
         td, _, age, best_t = formal_lt1[0]
         raw_val = float(best_t["lt1_bpm"])
         if best_t["test_type"] == "LAB_LACTATE":
-            lt1_val = max(int(round(0.72 * lt2_i)), min(min(lt2_i - 6, int(round(0.92 * lt2_i))), int(round(raw_val))))
+            lt1_val = max(int(round(0.72 * lt2_i)), min(min(lt2_i - MIN_LT1_LT2_GAP_BPM, int(round(0.92 * lt2_i))), int(round(raw_val))))
             status_lbl = "FORMAL_TEST"
             src_lbl = "LAB_TEST"
         else:
@@ -1471,8 +1510,10 @@ def estimate_candidate_lt1(
         }
 
     # 2. Collect qualifying steady >= 45m runs across 365d (partitioned into 180d primary vs 181-365d seasonal)
+    cutoff_90 = today - timedelta(days=90)
     cutoff_180 = today - timedelta(days=180)
     cutoff_365 = today - timedelta(days=365)
+    primary_90d: List[dict] = []
     primary_180d: List[dict] = []
     acclimated_yellow_drift_180d: List[dict] = []
     seasonal_365d: List[dict] = []
@@ -1484,6 +1525,7 @@ def estimate_candidate_lt1(
         if not (cutoff_365 <= a.activity_date <= today):
             continue
         is_180d = a.activity_date >= cutoff_180
+        is_90d = a.activity_date >= cutoff_90
         if is_180d:
             diag["total_runs_180d"] += 1
 
@@ -1496,6 +1538,7 @@ def estimate_candidate_lt1(
             or a.cadence_lock_flagged
             or _is_hr_unreliable_gps(a)
             or is_lthr_calibration_name(a.name)
+            or _is_nonsteady_lt1_name(a.name)
         ):
             if is_180d:
                 diag["excluded_interval_or_flag"] += 1
@@ -1509,7 +1552,7 @@ def estimate_candidate_lt1(
                 or any(v is not None for v in (stream.get("grade_smooth") or []))
             )
         )
-        elev_cap = 40.0 if has_grade_or_gap_stream else 25.0
+        elev_cap = 30.0 if has_grade_or_gap_stream else 25.0
         elev_per_km = round(float(a.elevation_gain_m or 0.0) / float(a.distance_km), 1) if float(a.distance_km or 0.0) > 0.0 else 0.0
         if elev_per_km > elev_cap:
             if is_180d:
@@ -1573,20 +1616,20 @@ def estimate_candidate_lt1(
         }
 
         if pa_hr < 5.0:
-            # Stable (< 5%) runs in GREEN/MODERATE/YELLOW/RED heat (< 27.8°C) prove lower bound
             if wbgt_c is not None and wbgt_c >= 22.3:
                 entry["inclusion_tag"] = "WARM_STABLE"
             if is_180d:
                 primary_180d.append(entry)
+                if is_90d:
+                    primary_90d.append(entry)
             else:
                 seasonal_365d.append(entry)
         else:
-            # Drifting (>= 5%) runs: strict verified-cool gate (< 22.3°C shade WBGT), else acclimated YELLOW
-            # fallback (22.3-25.7°C). Outdoor drift with unknown weather is excluded: heat-driven cardiac drift
-            # cannot be ruled out, so it must not pull the LT1 ceiling down. Indoor runs are climate-controlled.
             if is_indoor or (wbgt_c is not None and wbgt_c < 22.3):
                 if is_180d:
                     primary_180d.append(entry)
+                    if is_90d:
+                        primary_90d.append(entry)
                 else:
                     seasonal_365d.append(entry)
             elif wbgt_c is None:
@@ -1612,11 +1655,16 @@ def estimate_candidate_lt1(
                 if is_180d:
                     diag["excluded_hot_drift"] += 1
 
-    # Tiered fallback selection
-    qualifying = list(primary_180d)
-    warm_cnt = sum(1 for r in qualifying if r["inclusion_tag"] == "WARM_STABLE")
-    tier_used = "WARM_STABLE_180D" if warm_cnt > 0 else "PRIMARY_180D"
-    window_days = 180
+    if len(primary_90d) >= 5:
+        qualifying = list(primary_90d)
+        window_days = 90
+        warm_cnt = sum(1 for r in qualifying if r["inclusion_tag"] == "WARM_STABLE")
+        tier_used = "WARM_STABLE_90D" if warm_cnt > 0 else "PRIMARY_90D"
+    else:
+        qualifying = list(primary_180d)
+        window_days = 180
+        warm_cnt = sum(1 for r in qualifying if r["inclusion_tag"] == "WARM_STABLE")
+        tier_used = "WARM_STABLE_180D" if warm_cnt > 0 else "PRIMARY_180D"
 
     # Tier 2A: Heat-acclimated YELLOW drift fallback (helps bracket warm-climate steady runs)
     if (
@@ -1704,21 +1752,20 @@ def estimate_candidate_lt1(
             if len(upper_drift_hrs) == 1
             else (upper_drift_hrs[0] + upper_drift_hrs[1]) / 2.0
         )
+        upper_drift_runs = sorted(
+            (r for r in drift if r["steady_hr"] >= med_stable),
+            key=lambda r: r["steady_hr"],
+        )
         clean_below = sorted(h for h in stable_hrs if h < drift_floor)
         if clean_below:
             edge_stable_below = sorted(
                 (r for r in edge_stable if r["steady_hr"] < drift_floor),
                 key=lambda r: r["steady_hr"],
             )
-            upper_drift_runs = sorted(
-                (r for r in drift if (not stable_hrs or r["steady_hr"] >= med_stable)),
-                key=lambda r: r["steady_hr"],
-            )
             edge_stream_ok = (
                 any(r.get("source") == "STREAM" for r in edge_stable_below[-2:])
                 and any(r.get("source") == "STREAM" for r in upper_drift_runs[:2])
             )
-            # Bracket-edge estimator: midpoint of top robust stable HR below drift floor and drift floor.
             top_stable = (clean_below[-1] + clean_below[-2]) / 2.0 if len(clean_below) >= 2 else clean_below[-1]
             raw_lt1 = (top_stable + drift_floor) / 2.0
             status = "BRACKETED"
@@ -1727,6 +1774,26 @@ def estimate_candidate_lt1(
             raw_lt1 = drift_floor - 2.0
             status = "BRACKETED"
             conf = "MEDIUM"
+
+        edge_pool = edge_stable + upper_drift_runs
+        if len(edge_pool) >= 6:
+            pool_hrs = [r["steady_hr"] for r in edge_pool]
+            min_hr, max_hr = min(pool_hrs), max(pool_hrs)
+            if (max_hr - min_hr) >= 6.0:
+                slopes = [
+                    (edge_pool[j]["pa_hr_pct"] - edge_pool[i]["pa_hr_pct"])
+                    / (edge_pool[j]["steady_hr"] - edge_pool[i]["steady_hr"])
+                    for i in range(len(edge_pool))
+                    for j in range(i + 1, len(edge_pool))
+                    if abs(edge_pool[j]["steady_hr"] - edge_pool[i]["steady_hr"]) >= 3.0
+                ]
+                if slopes:
+                    b_ts = statistics.median(slopes)
+                    if 0.15 <= b_ts <= 1.50:
+                        a_ts = statistics.median([r["pa_hr_pct"] - b_ts * r["steady_hr"] for r in edge_pool])
+                        ts_lt1 = (5.0 - a_ts) / b_ts
+                        if (min_hr - 2.0) <= ts_lt1 <= (max_hr + 2.0):
+                            raw_lt1 = ts_lt1
     elif stable_hrs:
         # LOWER_BOUND = mean of top 2 robust stable HRs (never decreases LT1 in proposal governance).
         raw_lt1 = (stable_hrs[-1] + stable_hrs[-2]) / 2.0 if len(stable_hrs) >= 2 else stable_hrs[-1]
@@ -1750,7 +1817,7 @@ def estimate_candidate_lt1(
     span_days = (today - earliest_d).days if is_lower_bound else 0
 
     tier_suffix = ""
-    if tier_used == "WARM_STABLE_180D":
+    if tier_used in ("WARM_STABLE_90D", "WARM_STABLE_180D"):
         tier_suffix = f"; incl. {diag['warm_stable_included']} warm <5% stable"
     elif tier_used == "HEAT_ACCLIMATED_180D":
         tier_suffix = f"; incl. heat-acclimated ({cur_ha:.0f}%) YELLOW drift"
@@ -1785,6 +1852,23 @@ def estimate_candidate_lt1(
     }
 
 
+_ZONE_DOMAINS = {
+    "Z1": ("D1", "Moderate"),
+    "Z2": ("D1", "Moderate"),
+    "Z3": ("D2", "Heavy"),
+    "Z4": ("D2", "Heavy"),
+    "Z5": ("D3", "Severe"),
+}
+
+
+def _tag_zone_domains(zones: List[dict]) -> List[dict]:
+    for z in zones:
+        dom, dom_name = _ZONE_DOMAINS.get(str(z.get("zone") or "").upper(), ("D1", "Moderate"))
+        z["domain"] = dom
+        z["domain_name"] = dom_name
+    return zones
+
+
 def build_empirical_lt1_lt2_zones(
     lt1_bpm: int,
     lt2_bpm: int,
@@ -1792,11 +1876,11 @@ def build_empirical_lt1_lt2_zones(
     rhr_base: float,
 ) -> List[dict]:
     """
-    Carves 5 contiguous HR zones around personal LT1 (Z2 ceiling) and LT2 (Z4 ceiling):
-      - Z1: 0 .. round(LT1 * 0.90) (clamped >= RHR + 1, but always leaving >= 6 bpm Z2 width)
+    Carves 5 contiguous HR zones around personal LT1 (Moderate/Heavy boundary) and LT2 (Heavy/Severe):
+      - Z1: 0 .. round(LT1 * 0.90) (clamped >= RHR + 1, leaving >= 6 bpm Z2 width)
       - Z2: Z1_max + 1 .. LT1
-      - Z3: LT1 + 1 .. LT2 - Z4_width (lower ~65% of LT1..LT2 gap, >= 2 bpm)
-      - Z4: Z3_max + 1 .. LT2 (upper ~35% of LT1..LT2 gap, >= 5 bpm width guardrail)
+      - Z3: LT1 + 1 .. LT1 + z3_width (lower half of LT1..LT2 gap, >= 2 bpm)
+      - Z4: Z3_max + 1 .. LT2 (upper half up to LT2, >= 3 bpm)
       - Z5: LT2 + 1 .. max(MaxHR, LT2 + 5)
     """
     lt2_i = max(120, int(round(lt2_bpm)))
@@ -1805,29 +1889,27 @@ def build_empirical_lt1_lt2_zones(
 
     z1_max = int(round(lt1_i * 0.90))
     z1_max = max(rhr_i + 1, min(lt1_i - 6, z1_max))
-    # Extreme resting HR must never push Z1 past LT1 (inverting Z2): Z2 width guardrail wins
     z1_max = min(lt1_i - 6, z1_max)
     z2_min = z1_max + 1
     z2_max = lt1_i
 
     gap = lt2_i - lt1_i
-    z4_width = max(5, int(round(gap * 0.35)))
-    z4_width = min(max(1, gap - 2), z4_width)
+    z3_width = min(max(2, gap // 2), max(2, gap - 3))
 
     z3_min = lt1_i + 1
-    z3_max = lt2_i - z4_width
+    z3_max = lt1_i + z3_width
     z4_min = z3_max + 1
     z4_max = lt2_i
     z5_min = lt2_i + 1
     z5_max = max(int(round(max_hr_used)), lt2_i + 5)
 
-    return [
+    return _tag_zone_domains([
         {"zone": "Z1", "name": "Recovery", "hr_min": 0, "hr_max": z1_max, "hybrid_metric": "HR"},
         {"zone": "Z2", "name": "Aerobic Base", "hr_min": z2_min, "hr_max": z2_max, "hybrid_metric": "HR"},
         {"zone": "Z3", "name": "Tempo / Aerobic Power", "hr_min": z3_min, "hr_max": z3_max, "hybrid_metric": "HR"},
         {"zone": "Z4", "name": "Lactate Threshold", "hr_min": z4_min, "hr_max": z4_max, "hybrid_metric": "PACE"},
         {"zone": "Z5", "name": "VO2max / Speed", "hr_min": z5_min, "hr_max": z5_max, "hybrid_metric": "PACE"},
-    ]
+    ])
 
 
 def build_zones_for_model(
@@ -1845,38 +1927,38 @@ def build_zones_for_model(
         def khr(pct: float) -> int:
             return int(round(float(rhr_base) + pct * hrr))
 
-        return m_up, [
+        return m_up, _tag_zone_domains([
             {"zone": "Z1", "name": "Recovery", "hr_min": 0, "hr_max": khr(0.60), "hybrid_metric": "HR"},
             {"zone": "Z2", "name": "Aerobic Base", "hr_min": khr(0.60) + 1, "hr_max": khr(0.70), "hybrid_metric": "HR"},
             {"zone": "Z3", "name": "Tempo / Aerobic Power", "hr_min": khr(0.70) + 1, "hr_max": khr(0.80), "hybrid_metric": "HR"},
             {"zone": "Z4", "name": "Lactate Threshold", "hr_min": khr(0.80) + 1, "hr_max": khr(0.90), "hybrid_metric": "PACE"},
             {"zone": "Z5", "name": "VO2max / Speed", "hr_min": khr(0.90) + 1, "hr_max": int(round(max_hr_used)), "hybrid_metric": "PACE"},
-        ]
+        ])
 
     if m_up == "PCT_MAX_HR":
         def mhr(pct: float) -> int:
             return int(round(pct * float(max_hr_used)))
 
-        return m_up, [
+        return m_up, _tag_zone_domains([
             {"zone": "Z1", "name": "Recovery", "hr_min": 0, "hr_max": mhr(0.60), "hybrid_metric": "HR"},
             {"zone": "Z2", "name": "Aerobic Base", "hr_min": mhr(0.60) + 1, "hr_max": mhr(0.70), "hybrid_metric": "HR"},
             {"zone": "Z3", "name": "Tempo / Aerobic Power", "hr_min": mhr(0.70) + 1, "hr_max": mhr(0.80), "hybrid_metric": "HR"},
             {"zone": "Z4", "name": "Lactate Threshold", "hr_min": mhr(0.80) + 1, "hr_max": mhr(0.90), "hybrid_metric": "PACE"},
             {"zone": "Z5", "name": "VO2max / Speed", "hr_min": mhr(0.90) + 1, "hr_max": int(round(max_hr_used)), "hybrid_metric": "PACE"},
-        ]
+        ])
 
     if m_up == "FRIEL_LTHR":
         z1_max = int(round(lt2_bpm * 0.84))
         z2_max = max(z1_max + 2, int(round(lt2_bpm * 0.89)))
         z3_max = max(z2_max + 2, int(round(lt2_bpm * 0.94)))
         z4_max = max(z3_max + 2, int(round(lt2_bpm)) - 1)
-        return m_up, [
+        return m_up, _tag_zone_domains([
             {"zone": "Z1", "name": "Recovery", "hr_min": 0, "hr_max": z1_max, "hybrid_metric": "HR"},
             {"zone": "Z2", "name": "Aerobic Base", "hr_min": z1_max + 1, "hr_max": z2_max, "hybrid_metric": "HR"},
             {"zone": "Z3", "name": "Tempo / Aerobic Power", "hr_min": z2_max + 1, "hr_max": z3_max, "hybrid_metric": "HR"},
             {"zone": "Z4", "name": "Lactate Threshold", "hr_min": z3_max + 1, "hr_max": z4_max, "hybrid_metric": "PACE"},
             {"zone": "Z5", "name": "VO2max / Speed", "hr_min": z4_max + 1, "hr_max": max(int(round(max_hr_used)), z4_max + 5), "hybrid_metric": "PACE"},
-        ]
+        ])
 
     return "EMPIRICAL_LT1_LT2", build_empirical_lt1_lt2_zones(lt1_bpm, lt2_bpm, max_hr_used, rhr_base)
 
@@ -1902,7 +1984,9 @@ def evaluate_hr_zones_full(
     rhrs = [float(w.rhr) for w in (wellness or [])[-60:] if w.rhr is not None]
     rhr_base = statistics.mean(rhrs) if rhrs else float(cfg.resting_hr_default)
 
-    sustained_max_hr, max_hr_source = compute_sustained_max_hr(activities, activity_streams, hr_curve_points, cfg)
+    sustained_max_hr, max_hr_source = compute_sustained_max_hr(
+        activities, activity_streams, hr_curve_points, cfg, ref_date=today
+    )
     robust_365_peaks = _collect_robust_365d_max_peaks(activities, activity_streams, hr_curve_points, ref_date=today)
     detected_tests = detect_completed_calibration_tests(activities, activity_streams, prescriptions=prescriptions)
 
@@ -1967,7 +2051,7 @@ def evaluate_hr_zones_full(
         heat_acclimation_pct=heat_acclimation_pct,
     )
 
-    lt1_prior = max(int(round(0.78 * active_lt2)), min(active_lt2 - 6, int(round(0.89 * active_lt2))))
+    lt1_prior = max(int(round(0.78 * active_lt2)), min(active_lt2 - MIN_LT1_LT2_GAP_BPM, int(round(0.89 * active_lt2))))
     if lt1_override > 0:
         active_lt1 = lt1_override
         lt1_source = cfg.lt1_source if cfg.lt1_source in ("MANUAL", "LAB_TEST", "FIELD_TEST") else "MANUAL"
@@ -2033,8 +2117,7 @@ def evaluate_hr_zones_full(
         and abs(lt1_delta) >= 2
         and (cand_lt1["confidence"] in ("HIGH", "MEDIUM") or cand_lt1.get("is_formal_test", False))
     )
-    # M-02: Warm-only stable runs cannot propose shifts; LOWER_BOUND may only raise LT1 (+2 or more);
-    # lowering LT1 requires >= 2 cool drift runs at/below (active_lt1 - 2) or a formal test (capped at 5 bpm/proposal).
+    max_lt1_drop_bpm = 10
     if lt1_qualifies:
         if cand_lt1.get("has_warm_only_stable") and not cand_lt1.get("is_formal_test", False):
             lt1_qualifies = False
@@ -2074,7 +2157,7 @@ def evaluate_hr_zones_full(
         prop_lt2 = cand_lt2["lt2_bpm"] if lt2_qualifies else active_lt2
         if lt1_qualifies:
             if lt1_delta < 0 and not cand_lt1.get("is_formal_test", False):
-                prop_lt1 = max(active_lt1 - 5, cand_lt1["lt1_bpm"])
+                prop_lt1 = max(active_lt1 - max_lt1_drop_bpm, cand_lt1["lt1_bpm"])
             else:
                 prop_lt1 = cand_lt1["lt1_bpm"]
         else:

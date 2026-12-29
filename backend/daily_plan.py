@@ -567,10 +567,9 @@ class _Planner:
             need = race_need(race)
             a_full_peak = min(self.inp.weekly_cap_km, need.peak_km)
             # T1-13: hold at peak / 1.26 until the final build ramp weeks before taper.
-            # Use nominal rate (not growth_share-scaled) so cautious forecast never starts ramping earlier than full.
             weeks_left = self._build_weeks_left(day, race)
-            rate = WEEKLY_GROWTH[normalize_risk_tolerance(self.inp.cfg.risk_tolerance)]
-            ramp_weeks = max(PEAK_RAMP_WEEKS, math.ceil(math.log(PEAK_PLATEAU_DIV) / math.log(1.0 + max(rate, 0.01))))
+            nominal_ramp_rate = WEEKLY_GROWTH["NORMAL"]
+            ramp_weeks = max(PEAK_RAMP_WEEKS, math.ceil(math.log(PEAK_PLATEAU_DIV) / math.log(1.0 + max(nominal_ramp_rate, 0.01))))
             if weeks_left > ramp_weeks:
                 a_target = a_full_peak / PEAK_PLATEAU_DIV
             elif weeks_left > 0 and ramp_weeks > 0:

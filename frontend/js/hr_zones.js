@@ -41,6 +41,19 @@ export function renderLabHrZonesSection(z, modality, stateVector, latestMetrics,
     ? `<span class="badge amber" title="Peak anchor is over 90 days old">STALE (&gt;90d)</span>`
     : "";
 
+  const paceSrcLabel = z.pace_zones_source === "EMPIRICAL_TWO_ANCHOR"
+    ? "Empirical LT1 + 0.96× CS"
+    : "CS/MLSS fallback";
+  const domainsHtml = Array.isArray(z.domains) && z.domains.length
+    ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+        ${z.domains.map(d => `
+          <span class="badge ${d.domain === "D1" ? "green" : (d.domain === "D2" ? "amber" : "red")}" style="border:1px solid var(--s-line);padding:4px 8px;">
+            <strong>${escHtml(d.domain)} ${escHtml(d.name)}</strong> (${escHtml(d.label)}) &middot; ${escHtml(d.hr_min)}&ndash;${escHtml(d.hr_max)} bpm &middot; ${escHtml(d.pace_fast)}&ndash;${escHtml(d.pace_slow)}/km
+          </span>
+        `).join("")}
+      </div>`
+    : "";
+
   const lthrSummaryEl = document.getElementById("lthrSummary");
   if (lthrSummaryEl) {
     lthrSummaryEl.innerHTML = `
@@ -63,8 +76,9 @@ export function renderLabHrZonesSection(z, modality, stateVector, latestMetrics,
         <strong>LT2</strong>${infoTip("lt2")} ${escHtml(z.lt2_provenance || "Awaiting sustained peak anchor")}
         ${z.lt2_anchor_age_days != null ? ` &bull; Peak ${_formatAgeBadge(z.lt2_anchor_age_days, z.lt2_anchor_date)}` : ""}
         <br/>
-        Critical Speed${infoTip("cs")}: <strong class="mono">${escHtml(z.cs_pace_fmt || "-")}</strong> (${escHtml(z.cs_speed_ms ?? "-")} m/s) &bull; D'${infoTip("d_prime")}: <strong>${escHtml(z.d_prime_m ?? "-")} m</strong> &bull; Model: <span class="badge blue">${escHtml(z.cs_model || "HYPERBOLIC_2P")}</span>
+        Critical Speed${infoTip("cs")}: <strong class="mono">${escHtml(z.cs_pace_fmt || "-")}</strong> (${escHtml(z.cs_speed_ms ?? "-")} m/s) &bull; D'${infoTip("d_prime")}: <strong>${escHtml(z.d_prime_m ?? "-")} m</strong> &bull; Model: <span class="badge blue">${escHtml(z.cs_model || "HYPERBOLIC_2P")}</span> &bull; Pace Anchors: <span class="badge blue">${escHtml(paceSrcLabel)}</span>
       </p>
+      ${domainsHtml}
     `;
   }
 
@@ -132,7 +146,7 @@ export function renderLabHrZonesSection(z, modality, stateVector, latestMetrics,
   const zonesTableEl = document.getElementById("zonesTable");
   if (zonesTableEl) {
     zonesTableEl.innerHTML = `
-      <tr><th>Zone</th><th>Name</th><th>BPM</th><th>CS Pace</th><th>Active</th><th>Intensity</th></tr>
+      <tr><th>Zone</th><th>Name</th><th>BPM</th><th>Target Pace</th><th>Active</th><th>Intensity</th></tr>
       ${(z.zones || []).map((row, idx) => {
         const active = modality === "HR_ONLY" ? "HR" : modality === "PACE_ONLY" ? "PACE" : row.hybrid_metric;
         const barCol = idx === 3 ? "var(--s-accent)" : (idx === 2 ? "var(--s-long)" : (idx === 1 ? "var(--s-done)" : (idx >= 4 ? "var(--s-ink)" : "var(--s-muted)")));
@@ -171,7 +185,7 @@ export function renderLabHrZonesSection(z, modality, stateVector, latestMetrics,
       ["hot drift", lt1Diag.excluded_hot_drift],
       ["unknown-weather drift", lt1Diag.excluded_unknown_weather_drift],
       ["BLACK &ge;27.8&deg;C", lt1Diag.excluded_extreme_heat],
-      ["progressive &gt;12%", lt1Diag.excluded_progressive],
+      ["non-steady / paused", lt1Diag.excluded_progressive],
       ["no Pa:Hr", lt1Diag.excluded_no_pahr],
     ].filter(([, cnt]) => Number(cnt) > 0);
     const totalExcl = exclPairs.reduce((acc, [, cnt]) => acc + Number(cnt), 0);
@@ -211,7 +225,7 @@ export function renderLabHrZonesSection(z, modality, stateVector, latestMetrics,
             </li>
           `;
         }).join("")
-      : `<li class="kpi-sub">No qualifying steady runs (&ge;45m, cool or warm &lt;5% stable, &le;40 m/km w/ stream) yet.</li>`;
+      : `<li class="kpi-sub">No qualifying steady runs (&ge;45m, cool or warm &lt;5% stable, &le;30 m/km w/ stream) yet.</li>`;
 
     const testsHtml = tests.length
       ? tests.map(t => `
