@@ -104,7 +104,7 @@ export function renderSeasonSvg(periodization, selectedIdx = 0) {
   if (!el) return;
   const weeks = (periodization && Array.isArray(periodization.weeks)) ? periodization.weeks : [];
   if (!weeks.length) {
-    el.innerHTML = `<div class="empty-state"><strong>No season projection yet</strong>Add a race goal in 03 Race Goals to build your season curve.</div>`;
+    el.innerHTML = `<div class="empty-state"><strong>No season projection yet</strong>Add a race goal under Race Goals to build your season curve.</div>`;
     return;
   }
   const selIdx = Math.max(0, Math.min(selectedIdx, weeks.length - 1));

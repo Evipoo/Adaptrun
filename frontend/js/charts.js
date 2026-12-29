@@ -1,8 +1,32 @@
 import { state, escHtml, setChartVisibility } from "./state.js";
 
-const CHART_INK = "#eef0ea";
-const CHART_MUTED = "#8b978a";
-const CHART_GRID = "rgba(39, 51, 42, 0.85)";
+function readChartTheme() {
+  const cs = (typeof window !== "undefined" && typeof getComputedStyle === "function" && document.documentElement)
+    ? getComputedStyle(document.documentElement)
+    : null;
+  const tok = (name, fallback) => {
+    const val = cs ? cs.getPropertyValue(name).trim() : "";
+    return val || fallback;
+  };
+  return {
+    bg: tok("--s-bg", "#0d1510"),
+    panel: tok("--s-panel", "#16221b"),
+    ink: tok("--s-ink", "#efede4"),
+    inkSoft: tok("--s-ink-soft", "#cfd8ce"),
+    muted: tok("--s-muted", "#a6b7aa"),
+    line: tok("--s-line", "#304437"),
+    accent: tok("--s-accent", "#e2934b"),
+    done: tok("--s-done", "#5cc9a7"),
+    good: tok("--s-good", "#84cf90"),
+    long: tok("--s-long", "#f2c652"),
+    extreme: tok("--s-extreme", "#db5e52"),
+    rain: tok("--s-rain", "#66b8f0"),
+    fontSans: tok("--font-sans", "'Space Grotesk', system-ui, sans-serif"),
+    fontMono: tok("--font-mono", "'JetBrains Mono', ui-monospace, monospace"),
+    radius: Math.max(4, parseInt(tok("--r-sm", "6"), 10) || 6),
+  };
+}
+
 const CHART_FONT_SANS = "'Space Grotesk', system-ui, sans-serif";
 const CHART_FONT_MONO = "'JetBrains Mono', ui-monospace, monospace";
 if (typeof Chart !== "undefined" && Chart.defaults && Chart.defaults.font) {
@@ -10,32 +34,39 @@ if (typeof Chart !== "undefined" && Chart.defaults && Chart.defaults.font) {
 }
 
 function drawCanvasPillLabel(c, text, x, y, textColor) {
+  const th = readChartTheme();
   c.save();
-  c.font = `600 10px ${CHART_FONT_MONO}`;
-  const padX = 5;
-  const h = 15;
+  c.font = `600 10px ${th.fontMono}`;
+  const padX = 6;
+  const h = 16;
   const w = c.measureText(text).width + padX * 2;
   const rx = x;
   const ry = y - h + 3;
-  c.fillStyle = "rgba(15, 20, 17, 0.92)";
-  c.strokeStyle = "#27332a";
+  const r = 4;
+  c.fillStyle = th.bg;
+  c.strokeStyle = th.line;
   c.lineWidth = 1;
-  c.fillRect(rx, ry, w, h);
-  c.strokeRect(rx, ry, w, h);
+  c.beginPath();
+  c.roundRect ? c.roundRect(rx, ry, w, h, r) : c.rect(rx, ry, w, h);
+  c.fill();
+  c.stroke();
   c.fillStyle = textColor;
   c.fillText(text, rx + padX, y);
   c.restore();
 }
-const SHARED_TOOLTIP = {
-  backgroundColor: "#0f1411",
-  titleColor: "#eef0ea",
-  bodyColor: "#ccd2c7",
-  borderColor: "#27332a",
-  borderWidth: 1,
-  padding: 10,
-  cornerRadius: 0,
-  displayColors: true,
-};
+
+function sharedTooltip(th) {
+  return {
+    backgroundColor: th.panel,
+    titleColor: th.ink,
+    bodyColor: th.inkSoft,
+    borderColor: th.line,
+    borderWidth: 1,
+    padding: 10,
+    cornerRadius: th.radius,
+    displayColors: true,
+  };
+}
 
 function makeVerticalGradient(ctx, topColor, bottomColor) {
   const h = (ctx && ctx.canvas && ctx.canvas.clientHeight) ? ctx.canvas.clientHeight : 240;
@@ -90,9 +121,11 @@ export function renderLoadAndBioCharts(data) {
   const acwrCaution = Number((data.thresholds && data.thresholds.acwr_caution) ?? 1.35);
   const acwrCeilingPts = pts.map(d => +(Math.max(Number(d.ctl || 0), Number((data.calibration && data.calibration.metabolic_chronic_floor) || 20)) * acwrCaution).toFixed(1));
 
+  const th = readChartTheme();
+  const chartGrid = `${th.line}cc`;
   const ctx = document.getElementById("loadChart").getContext("2d");
   if (state.loadChart) state.loadChart.destroy();
-  const ctlGrad = makeVerticalGradient(ctx, "rgba(137, 184, 122, 0.28)", "rgba(137, 184, 122, 0.01)");
+  const ctlGrad = makeVerticalGradient(ctx, "rgba(102, 184, 240, 0.24)", "rgba(102, 184, 240, 0.01)");
   state.loadChart = new Chart(ctx, {
     type: "line",
     data: {
@@ -101,7 +134,7 @@ export function renderLoadAndBioCharts(data) {
         {
           label: "Fitness (CTL)",
           data: pts.map(d => d.ctl),
-          borderColor: "#ebebd8",
+          borderColor: th.rain,
           backgroundColor: ctlGrad,
           fill: true,
           borderWidth: 2.4,
@@ -112,7 +145,7 @@ export function renderLoadAndBioCharts(data) {
         {
           label: "Fatigue (ATL)",
           data: pts.map(d => d.atl),
-          borderColor: "#d4a359",
+          borderColor: th.accent,
           borderWidth: 2.0,
           tension: 0.28,
           pointRadius: 0,
@@ -121,7 +154,7 @@ export function renderLoadAndBioCharts(data) {
         {
           label: "7d Rolling Mech Load",
           data: pts.map(d => d.mech_acute_7d ?? d.mechanical_load),
-          borderColor: "#8db5a8",
+          borderColor: th.done,
           borderWidth: 1.8,
           borderDash: [5, 4],
           tension: 0.25,
@@ -131,7 +164,7 @@ export function renderLoadAndBioCharts(data) {
         {
           label: `ACWR Caution Ceiling (${acwrCaution}×)`,
           data: acwrCeilingPts,
-          borderColor: "rgba(212, 106, 92, 0.45)",
+          borderColor: "rgba(219, 94, 82, 0.55)",
           borderWidth: 1.2,
           borderDash: [3, 4],
           tension: 0.25,
@@ -145,9 +178,9 @@ export function renderLoadAndBioCharts(data) {
       maintainAspectRatio: false,
       interaction: { mode: "index", intersect: false },
       plugins: {
-        legend: { position: "top", align: "start", labels: { color: CHART_INK, usePointStyle: true, boxWidth: 8, padding: 12, font: { size: 11, weight: "600" } } },
+        legend: { position: "top", align: "start", labels: { color: th.ink, usePointStyle: true, boxWidth: 8, padding: 12, font: { size: 11, weight: "600" } } },
         tooltip: {
-          ...SHARED_TOOLTIP,
+          ...sharedTooltip(th),
           callbacks: {
             title: (items) => (items && items.length && pts[items[0].dataIndex]) ? pts[items[0].dataIndex].date : "",
             afterBody: (items) => {
@@ -160,12 +193,12 @@ export function renderLoadAndBioCharts(data) {
         },
       },
       scales: {
-        x: { grid: { display: false }, ticks: { color: CHART_MUTED, maxTicksLimit: 8, font: { size: 11 } } },
+        x: { grid: { display: false }, ticks: { color: th.muted, maxTicksLimit: 8, font: { size: 11 } } },
         y: {
           beginAtZero: true,
-          grid: { color: CHART_GRID },
-          ticks: { color: CHART_MUTED, font: { family: CHART_FONT_MONO, size: 11 } },
-          title: { display: true, text: "Load / TSS", color: CHART_MUTED, font: { size: 11, weight: "600" } },
+          grid: { color: chartGrid },
+          ticks: { color: th.muted, font: { family: th.fontMono, size: 11 } },
+          title: { display: true, text: "Load / TSS", color: th.muted, font: { size: 11, weight: "600" } },
         },
       },
     },
@@ -182,7 +215,7 @@ export function renderLoadAndBioCharts(data) {
       const yBot = scales.y.getPixelForValue(hrvLowThresh);
       const yZero = scales.y.getPixelForValue(0);
       c.save();
-      c.fillStyle = "rgba(137, 184, 122, 0.10)";
+      c.fillStyle = "rgba(92, 201, 167, 0.10)";
       c.fillRect(chartArea.left, Math.max(chartArea.top, yTop), chartArea.right - chartArea.left, Math.min(chartArea.bottom, yBot) - Math.max(chartArea.top, yTop));
       const drawDash = (yPx, col) => {
         if (yPx < chartArea.top || yPx > chartArea.bottom) return;
@@ -194,9 +227,9 @@ export function renderLoadAndBioCharts(data) {
         c.lineTo(chartArea.right, yPx);
         c.stroke();
       };
-      drawDash(yZero, "rgba(235, 235, 216, 0.24)");
-      drawDash(yBot, "rgba(141, 181, 168, 0.72)");
-      drawDash(yTop, "rgba(212, 106, 92, 0.72)");
+      drawDash(yZero, "rgba(239, 237, 228, 0.24)");
+      drawDash(yBot, th.done);
+      drawDash(yTop, th.extreme);
       c.restore();
     },
     afterDatasetsDraw(chart) {
@@ -205,13 +238,13 @@ export function renderLoadAndBioCharts(data) {
       const drawTag = (yPx, col, label) => {
         if (!label || yPx < chartArea.top + 12 || yPx > chartArea.bottom) return;
         c.save();
-        c.font = `600 10px ${CHART_FONT_MONO}`;
-        const pillW = c.measureText(label).width + 10;
+        c.font = `600 10px ${th.fontMono}`;
+        const pillW = c.measureText(label).width + 12;
         drawCanvasPillLabel(c, label, Math.max(chartArea.left + 2, chartArea.right - pillW - 4), yPx - 4, col);
         c.restore();
       };
-      drawTag(scales.y.getPixelForValue(hrvLowThresh), "#a9d4c6", `HRV ${hrvLowThresh}`);
-      drawTag(scales.y.getPixelForValue(rhrHighThresh), "#eb958a", `RHR +${rhrHighThresh}`);
+      drawTag(scales.y.getPixelForValue(hrvLowThresh), th.done, `HRV ${hrvLowThresh}`);
+      drawTag(scales.y.getPixelForValue(rhrHighThresh), th.extreme, `RHR +${rhrHighThresh}`);
     },
   };
 
@@ -225,7 +258,7 @@ export function renderLoadAndBioCharts(data) {
         {
           label: "HRV Z-Score (7d vs 60d)",
           data: pts.map(d => d.hrv_z),
-          borderColor: "#8db5a8",
+          borderColor: th.done,
           borderWidth: 2.2,
           tension: 0.28,
           pointRadius: 0,
@@ -234,7 +267,7 @@ export function renderLoadAndBioCharts(data) {
         {
           label: "RHR Z-Score (7d vs 60d)",
           data: pts.map(d => d.rhr_z),
-          borderColor: "#d46a5c",
+          borderColor: th.extreme,
           borderWidth: 2.0,
           tension: 0.28,
           pointRadius: 0,
@@ -248,9 +281,9 @@ export function renderLoadAndBioCharts(data) {
       maintainAspectRatio: false,
       interaction: { mode: "index", intersect: false },
       plugins: {
-        legend: { position: "top", align: "start", labels: { color: CHART_INK, usePointStyle: true, boxWidth: 8, padding: 14, font: { size: 11, weight: "600" } } },
+        legend: { position: "top", align: "start", labels: { color: th.ink, usePointStyle: true, boxWidth: 8, padding: 14, font: { size: 11, weight: "600" } } },
         tooltip: {
-          ...SHARED_TOOLTIP,
+          ...sharedTooltip(th),
           callbacks: {
             title: (items) => (items && items.length && pts[items[0].dataIndex]) ? pts[items[0].dataIndex].date : "",
             afterBody: (items) => {
@@ -266,13 +299,13 @@ export function renderLoadAndBioCharts(data) {
         },
       },
       scales: {
-        x: { grid: { display: false }, ticks: { color: CHART_MUTED, maxTicksLimit: 8, font: { size: 11 } } },
+        x: { grid: { display: false }, ticks: { color: th.muted, maxTicksLimit: 8, font: { size: 11 } } },
         y: {
           suggestedMin: -2.0,
           suggestedMax: 2.0,
-          grid: { color: CHART_GRID },
-          ticks: { color: CHART_MUTED, font: { family: CHART_FONT_MONO, size: 11 } },
-          title: { display: true, text: `Z-Score (SD) • Band ${hrvLowThresh} to +${rhrHighThresh}`, color: CHART_MUTED, font: { size: 11, weight: "600" } },
+          grid: { color: chartGrid },
+          ticks: { color: th.muted, font: { family: th.fontMono, size: 11 } },
+          title: { display: true, text: `Z-Score (SD) • Band ${hrvLowThresh} to +${rhrHighThresh}`, color: th.muted, font: { size: 11, weight: "600" } },
         },
       },
     },
@@ -280,13 +313,15 @@ export function renderLoadAndBioCharts(data) {
 }
 
 export function renderMacroChart(data, onInspectWeek) {
+  const th = readChartTheme();
+  const chartGrid = `${th.line}cc`;
   const pWeeks = (data.periodization && data.periodization.weeks) ? data.periodization.weeks : [];
   const phaseColors = {
-    Build: "#8fa393",
-    Peak: "#d6a554",
-    Taper: "#ccd2c7",
-    Race: "#ff5a1f",
-    Recovery: "#445448",
+    Build: th.done,
+    Peak: th.long,
+    Taper: th.rain,
+    Race: th.accent,
+    Recovery: th.line,
   };
   const legEl = document.getElementById("macroPhaseLegend");
   if (legEl) {
@@ -379,11 +414,11 @@ export function renderMacroChart(data, onInspectWeek) {
         c.lineTo(xPx, chartArea.bottom);
         c.stroke();
         c.setLineDash([]);
-        c.font = `600 10px ${CHART_FONT_MONO}`;
+        c.font = `600 10px ${th.fontMono}`;
         const tag = hasRace ? `${raceList[0].priority}-Race` : "Today";
-        const pillW = c.measureText(tag).width + 10;
+        const pillW = c.measureText(tag).width + 12;
         const tx = Math.min(chartArea.right - pillW - 2, xPx + 3);
-        drawCanvasPillLabel(c, tag, Math.max(chartArea.left + 2, tx), chartArea.top + (hasRace ? 15 : 29), hasRace ? "#ff5a1f" : "#eef0ea");
+        drawCanvasPillLabel(c, tag, Math.max(chartArea.left + 2, tx), chartArea.top + (hasRace ? 15 : 29), hasRace ? th.accent : th.ink);
       });
       c.restore();
     },
@@ -398,9 +433,9 @@ export function renderMacroChart(data, onInspectWeek) {
       interaction: { mode: "index", intersect: false },
       onClick: (_, els) => { if (els.length && onInspectWeek) onInspectWeek(els[0].index); },
       plugins: {
-        legend: { position: "top", align: "start", labels: { color: CHART_INK, usePointStyle: true, boxWidth: 8, padding: 14, font: { size: 11, weight: "600" } } },
+        legend: { position: "top", align: "start", labels: { color: th.ink, usePointStyle: true, boxWidth: 8, padding: 14, font: { size: 11, weight: "600" } } },
         tooltip: {
-          ...SHARED_TOOLTIP,
+          ...sharedTooltip(th),
           callbacks: {
             afterBody: (items) => {
               if (!items || !items.length) return "";
@@ -416,20 +451,20 @@ export function renderMacroChart(data, onInspectWeek) {
         },
       },
       scales: {
-        x: { grid: { display: false }, ticks: { color: CHART_MUTED, maxTicksLimit: (typeof window !== "undefined" && window.innerWidth < 640) ? 6 : 12, font: { size: 11 } } },
+        x: { grid: { display: false }, ticks: { color: th.muted, maxTicksLimit: (typeof window !== "undefined" && window.innerWidth < 640) ? 6 : 12, font: { size: 11 } } },
         y: {
           beginAtZero: true,
-          grid: { color: CHART_GRID },
-          ticks: { color: CHART_MUTED, font: { family: CHART_FONT_MONO, size: 11 } },
-          title: { display: true, text: "Weekly Volume (km)", color: CHART_MUTED, font: { size: 11, weight: "600" } },
+          grid: { color: chartGrid },
+          ticks: { color: th.muted, font: { family: th.fontMono, size: 11 } },
+          title: { display: true, text: "Weekly Volume (km)", color: th.muted, font: { size: 11, weight: "600" } },
         },
         ...(hasVertSeries ? {
           yVert: {
             position: "right",
             beginAtZero: true,
             grid: { drawOnChartArea: false },
-            ticks: { color: CHART_INK, font: { family: CHART_FONT_MONO, size: 11 } },
-            title: { display: true, text: "Weekly Vert (m)", color: CHART_INK, font: { size: 11, weight: "600" } },
+            ticks: { color: th.ink, font: { family: th.fontMono, size: 11 } },
+            title: { display: true, text: "Weekly Vert (m)", color: th.ink, font: { size: 11, weight: "600" } },
           },
         } : {}),
       },

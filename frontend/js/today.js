@@ -185,11 +185,11 @@ export function renderOnboardingBanner(systemInfo, races) {
   const hasRace = Array.isArray(races) && races.length > 0;
   if (!isSeed && hasKey && hasRace) { el.style.display = "none"; return; }
   const missing = [];
-  if (!hasKey) missing.push("Intervals.icu API key (06 System)");
-  if (!hasRace) missing.push("goal race (03 Plan)");
+  if (!hasKey) missing.push("Intervals.icu API key (System)");
+  if (!hasRace) missing.push("goal race (Plan)");
   el.style.display = "block";
   el.innerHTML = isSeed
-    ? `<strong>Demo Data Active:</strong> Connect your ${escHtml(missing.length ? missing.join(" and ") : "Intervals.icu account (06 System)")} for live prescriptions and projections.`
+    ? `<strong>Demo Data Active:</strong> Connect your ${escHtml(missing.length ? missing.join(" and ") : "Intervals.icu account (System)")} for live prescriptions and projections.`
     : `<strong>Setup:</strong> Configure your ${escHtml(missing.join(" and "))} for live prescriptions and projections.`;
 }
 

@@ -146,7 +146,7 @@ def test_login_form_flow_logout_and_rate_limiting(monkeypatch):
             # GET /login renders dark login page with instance label and password-manager fields
             r_login_page = client.get("/login")
             assert r_login_page.status_code == 200
-            assert "RUNBUG // EVAN" in r_login_page.text
+            assert "RunBug" in r_login_page.text and "EVAN" in r_login_page.text
             assert 'autocomplete="current-password"' in r_login_page.text
             assert "no-store" in r_login_page.headers.get("cache-control", "")
 
