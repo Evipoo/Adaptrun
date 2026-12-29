@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f1411" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
+  <title>Sign In — AdaptRun</title>
+  <link rel="stylesheet" href="/static/styles.css?v=5.13.0-r4" />
+  <style>
+    html, body {
+      min-height: 100%;
+    }
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100dvh;
+      padding: 20px;
+      margin: 0;
+      background: var(--s-bg);
+      color: var(--s-ink);
+    }
+    .login-card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--s-panel);
+      border: 1px solid var(--s-line);
+      padding: 28px 24px 24px;
+      box-sizing: border-box;
+    }
+    .login-header {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 22px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--s-line);
+    }
+    .login-icon {
+      width: 44px;
+      height: 44px;
+      flex: 0 0 44px;
+      display: block;
+    }
+    .login-kicker {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--s-muted);
+      margin-bottom: 2px;
+    }
+    .login-title {
+      font-family: 'Barlow Condensed', sans-serif;
+      font-size: 28px;
+      font-weight: 800;
+      line-height: 1.05;
+      letter-spacing: 0.03em;
+      margin: 0;
+      color: var(--s-ink);
+    }
+    .login-error {
+      background: rgba(255, 90, 31, 0.12);
+      border: 1px solid var(--s-accent);
+      color: var(--s-ink);
+      font-size: 13px;
+      line-height: 1.4;
+      padding: 10px 12px;
+      margin-bottom: 16px;
+    }
+    .login-form {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .login-sr-user {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .login-input-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    .login-input-wrap input {
+      width: 100%;
+      min-height: 46px;
+      padding: 10px 64px 10px 12px;
+      font-size: 16px;
+      box-sizing: border-box;
+    }
+    .login-toggle {
+      position: absolute;
+      right: 8px;
+      background: transparent;
+      border: 1px solid var(--s-line);
+      color: var(--s-muted);
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      padding: 5px 8px;
+      cursor: pointer;
+    }
+    .login-toggle:hover,
+    .login-toggle:focus-visible {
+      color: var(--s-ink);
+      border-color: var(--s-ink-soft);
+    }
+    .login-submit {
+      width: 100%;
+      min-height: 48px;
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      cursor: pointer;
+    }
+    .login-foot {
+      margin-top: 18px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11px;
+      color: var(--s-muted);
+      line-height: 1.45;
+    }
+  </style>
+</head>
+<body>
+  <main class="login-card">
+    <div class="login-header">
+      <img src="/static/icon.svg" alt="" class="login-icon" width="44" height="44" />
+      <div>
+        <div class="login-kicker">ADAPTRUN // __INSTANCE_LABEL__</div>
+        <h1 class="login-title">SIGN IN</h1>
+      </div>
+    </div>
+
+    __ERROR_HTML__
+
+    <form class="login-form" method="post" action="/login" autocomplete="on">
+      <input
+        type="text"
+        name="username"
+        value="__USERNAME_HINT__"
+        autocomplete="username"
+        readonly
+        tabindex="-1"
+        aria-hidden="true"
+        class="login-sr-user"
+      />
+      <label class="sw-field" for="loginPassword">
+        Access Passphrase
+        <span class="login-input-wrap">
+          <input
+            id="loginPassword"
+            name="password"
+            type="password"
+            autocomplete="current-password"
+            placeholder="Enter passphrase"
+            required
+            autofocus
+          />
+          <button type="button" id="togglePwBtn" class="login-toggle" aria-label="Show passphrase">Show</button>
+        </span>
+      </label>
+      <button type="submit" class="sw-cta login-submit">Sign In</button>
+    </form>
+
+    <div class="login-foot">
+      Session stays signed in for 30 days on this device via an HttpOnly cookie.
+    </div>
+  </main>
+  <script>
+    (function () {
+      var btn = document.getElementById("togglePwBtn");
+      var inp = document.getElementById("loginPassword");
+      if (!btn || !inp) return;
+      btn.addEventListener("click", function () {
+        var showing = inp.type === "text";
+        inp.type = showing ? "password" : "text";
+        btn.textContent = showing ? "Show" : "Hide";
+        btn.setAttribute("aria-label", showing ? "Show passphrase" : "Hide passphrase");
+        inp.focus();
+      });
+    })();
+  </script>
+</body>
+</html>

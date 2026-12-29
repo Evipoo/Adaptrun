@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+import html as html_lib
 import hmac
 import json
 import math
@@ -11,12 +12,27 @@ import uuid
 from urllib.parse import unquote, urlparse
 from datetime import date, timedelta
 from typing import Any, Dict, Optional
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi import FastAPI, Form, HTTPException, Request, UploadFile, File
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
+from .auth import (
+    check_login_rate_limit,
+    clear_auth_cookies,
+    clear_login_failures,
+    client_ip_for_rate_limit,
+    effective_request_scheme,
+    extract_direct_token,
+    get_auth_token,
+    get_instance_name,
+    is_auth_enabled,
+    is_request_authenticated,
+    record_login_failure,
+    set_session_cookie,
+    verify_password,
+)
 from .config import (
     EngineConfig, CFG_LOCK, normalize_day_constraints,
     snapshot_config, resolve_day_constraint, normalize_date_overrides, VALID_SHOE_ROLES,
@@ -180,13 +196,7 @@ class _DynamicHostMiddleware:
 
 
 def _extract_request_token(request) -> str:
-    auth = request.headers.get("authorization", "")
-    if auth.lower().startswith("bearer "):
-        return auth[7:].strip()
-    hdr = request.headers.get("x-adaptrun-token")
-    if hdr:
-        return hdr.strip()
-    return unquote(request.cookies.get("adaptrun_token") or "").strip()
+    return extract_direct_token(request)
 
 
 def _parse_host_port(netloc: str, scheme: str) -> tuple:
@@ -228,7 +238,7 @@ def _is_cross_origin_request(request) -> bool:
     req_host_hdr = (request.headers.get("host") or "").strip()
     if not req_host_hdr:
         return True
-    req_scheme = (getattr(getattr(request, "url", None), "scheme", None) or "http").lower()
+    req_scheme = effective_request_scheme(request)
     if op.scheme != req_scheme:
         return True
     o_host, o_port = _parse_host_port(op.netloc, op.scheme)
@@ -253,23 +263,23 @@ def _intervals_http_exception(exc: IntervalsAPIError) -> HTTPException:
 @app.middleware("http")
 async def api_token_guard(request, call_next):
     """
-    Cross-origin CSRF guard (always active on mutating /api/* requests) plus optional shared-secret
-    token guard when ADAPTRUN_AUTH_TOKEN is set. Also rejects non-finite JSON numbers (NaN/Infinity)
-    with HTTP 400.
+    Cross-origin CSRF guard (always active on mutating /api/* and auth endpoints) plus optional
+    shared-secret / signed HttpOnly session guard when ADAPTRUN_AUTH_TOKEN is set. Also rejects
+    non-finite JSON numbers (NaN/Infinity) with HTTP 400.
     """
-    expected = os.getenv("ADAPTRUN_AUTH_TOKEN", "").strip()
+    expected = get_auth_token()
     norm_path = re.sub(r"^/+", "/", request.url.path or "/")
     is_api = norm_path.startswith("/api/")
+    is_auth_public_api = norm_path in ("/api/auth/login", "/api/auth/logout", "/api/auth/status")
     is_protected = (
-        is_api
+        (is_api and not is_auth_public_api)
         or norm_path in ("/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect")
     )
-    if is_api and request.method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+    if (is_api or norm_path in ("/login", "/logout")) and request.method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
         if _is_cross_origin_request(request):
             return JSONResponse({"detail": "Forbidden: cross-origin request rejected."}, status_code=403)
     if expected and is_protected:
-        supplied = _extract_request_token(request)
-        if not hmac.compare_digest(supplied.encode(), expected.encode()):
+        if not is_request_authenticated(request, expected):
             return JSONResponse({"detail": "Unauthorized: missing or invalid AdaptRun access token."}, status_code=401)
     if is_api and request.method.upper() in ("POST", "PUT", "PATCH"):
         ctype = (request.headers.get("content-type") or "").lower()
@@ -777,6 +787,8 @@ def get_dashboard(
             "total_activities_count": len(sanitized),
             "rtr_cleared_date": cfg_snap.rtr_cleared_date,
             "has_only_seed_data": has_only_seed_data(),
+            "auth_enabled": is_auth_enabled(),
+            "instance_name": get_instance_name(),
         },
         "sanitizer_audit": list(reversed(flagged_acts)),
     }
@@ -2404,6 +2416,76 @@ def cancel_or_dismiss_calibration_test(dismiss_type: Optional[str] = None):
         save_settings(cfg.export_persisted())
     return {"status": "UPDATED"}
 
+class AuthLoginRequest(BaseModel):
+    password: Optional[str] = None
+    token: Optional[str] = None
+
+
+def _render_login_html(error_msg: str = "") -> str:
+    login_path = os.path.join(FRONTEND_DIR, "login.html")
+    with open(login_path, "r", encoding="utf-8") as fh:
+        raw = fh.read()
+    inst = get_instance_name()
+    inst_label = html_lib.escape(inst.upper()) if inst else "PRIVATE ENGINE"
+    username_hint = html_lib.escape(inst.lower().replace(" ", "-")) if inst else "adaptrun"
+    err_html = (
+        f'<div class="login-error" role="alert">{html_lib.escape(error_msg)}</div>'
+        if error_msg
+        else ""
+    )
+    return (
+        raw.replace("__INSTANCE_LABEL__", inst_label)
+        .replace("__USERNAME_HINT__", username_hint)
+        .replace("__ERROR_HTML__", err_html)
+    )
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request):
+    return JSONResponse(
+        {
+            "auth_enabled": is_auth_enabled(),
+            "authenticated": is_request_authenticated(request),
+            "instance_name": get_instance_name(),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/auth/login")
+def api_auth_login(payload: AuthLoginRequest, request: Request):
+    expected = get_auth_token()
+    if not expected:
+        return JSONResponse({"authenticated": True, "auth_enabled": False}, headers={"Cache-Control": "no-store"})
+    ip = client_ip_for_rate_limit(request)
+    allowed, retry_after = check_login_rate_limit(ip)
+    if not allowed:
+        return JSONResponse(
+            {"detail": f"Too many sign-in attempts. Try again in {retry_after}s."},
+            status_code=429,
+            headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"},
+        )
+    supplied = payload.password if payload.password is not None else (payload.token or "")
+    if not verify_password(supplied, expected):
+        record_login_failure(ip)
+        return JSONResponse(
+            {"detail": "Invalid access passphrase."},
+            status_code=401,
+            headers={"Cache-Control": "no-store"},
+        )
+    clear_login_failures(ip)
+    resp = JSONResponse({"authenticated": True, "auth_enabled": True}, headers={"Cache-Control": "no-store"})
+    set_session_cookie(resp, expected, secure=(effective_request_scheme(request) == "https"))
+    return resp
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout(request: Request):
+    resp = JSONResponse({"authenticated": False}, headers={"Cache-Control": "no-store"})
+    clear_auth_cookies(resp, secure=(effective_request_scheme(request) == "https"))
+    return resp
+
+
 class _RevalidatingStaticFiles(StaticFiles):
     async def get_response(self, path, scope):
         resp = await super().get_response(path, scope)
@@ -2416,9 +2498,51 @@ FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "fronten
 if os.path.isdir(FRONTEND_DIR):
     app.mount("/static", _RevalidatingStaticFiles(directory=FRONTEND_DIR), name="static")
 
+    @app.get("/login")
+    def serve_login(request: Request):
+        if not is_auth_enabled() or is_request_authenticated(request):
+            return RedirectResponse("/", status_code=302, headers={"Cache-Control": "no-store"})
+        return HTMLResponse(_render_login_html(), headers={"Cache-Control": "no-store"})
+
+    @app.post("/login")
+    def submit_login(request: Request, password: str = Form(default=""), token: str = Form(default="")):
+        expected = get_auth_token()
+        if not expected:
+            return RedirectResponse("/", status_code=303, headers={"Cache-Control": "no-store"})
+        ip = client_ip_for_rate_limit(request)
+        allowed, retry_after = check_login_rate_limit(ip)
+        if not allowed:
+            return HTMLResponse(
+                _render_login_html(f"Too many sign-in attempts. Please wait {retry_after} seconds and try again."),
+                status_code=429,
+                headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"},
+            )
+        supplied = password or token
+        if not verify_password(supplied, expected):
+            record_login_failure(ip)
+            return HTMLResponse(
+                _render_login_html("Incorrect passphrase. Please try again."),
+                status_code=401,
+                headers={"Cache-Control": "no-store"},
+            )
+        clear_login_failures(ip)
+        resp = RedirectResponse("/", status_code=303, headers={"Cache-Control": "no-store"})
+        set_session_cookie(resp, expected, secure=(effective_request_scheme(request) == "https"))
+        return resp
+
+    @app.post("/logout")
+    def submit_logout(request: Request):
+        target = "/login" if is_auth_enabled() else "/"
+        resp = RedirectResponse(target, status_code=303, headers={"Cache-Control": "no-store"})
+        clear_auth_cookies(resp, secure=(effective_request_scheme(request) == "https"))
+        return resp
+
     @app.get("/")
-    def serve_index():
-        return FileResponse(os.path.join(FRONTEND_DIR, "index.html"), headers={"Cache-Control": "no-cache"})
+    def serve_index(request: Request):
+        if is_auth_enabled() and not is_request_authenticated(request):
+            return RedirectResponse("/login", status_code=302, headers={"Cache-Control": "no-store"})
+        cc = "no-cache, no-store" if is_auth_enabled() else "no-cache"
+        return FileResponse(os.path.join(FRONTEND_DIR, "index.html"), headers={"Cache-Control": cc})
 
     @app.get("/manifest.json")
     def serve_manifest():

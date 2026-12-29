@@ -1,6 +1,5 @@
-const CACHE_NAME = "adaptrun-v5.13.0-swiss-broadsheet-r6";
+const CACHE_NAME = "adaptrun-v5.13.0-swiss-broadsheet-r7";
 const STATIC_ASSETS = [
-  "/",
   "/static/styles.css",
   "/static/vendor/chart.umd.min.js",
   "/static/vendor/fonts/BarlowCondensed-700.woff2",
@@ -27,6 +26,8 @@ const STATIC_ASSETS = [
   "/static/js/daily_plan.js",
   "/static/js/system.js",
   "/static/icon.svg",
+  "/static/icon-192.png",
+  "/static/icon-512.png",
   "/manifest.json",
 ];
 
@@ -48,7 +49,11 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-  if (url.pathname.startsWith("/api/")) {
+  if (
+    url.pathname.startsWith("/api/")
+    || url.pathname === "/login"
+    || url.pathname === "/logout"
+  ) {
     event.respondWith(fetch(event.request));
     return;
   }
@@ -58,7 +63,7 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     fetch(req)
       .then((resp) => {
-        if (resp && resp.status === 200 && event.request.method === "GET") {
+        if (resp && resp.status === 200 && !resp.redirected && event.request.method === "GET") {
           const clone = resp.clone();
           caches.open(CACHE_NAME).then((c) => c.put(event.request, clone)).catch(() => {});
         }

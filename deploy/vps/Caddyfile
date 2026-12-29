@@ -1,0 +1,20 @@
+(adaptrun_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "same-origin"
+		-Server
+	}
+}
+
+evan.{$ADAPTRUN_DOMAIN} {
+	import adaptrun_headers
+	reverse_proxy adaptrun-evan:8000
+}
+
+# Add one 4-line block per friend/family instance:
+# alex.{$ADAPTRUN_DOMAIN} {
+# 	import adaptrun_headers
+# 	reverse_proxy adaptrun-alex:8000
+# }

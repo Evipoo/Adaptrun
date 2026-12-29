@@ -1,0 +1,61 @@
+# Multi-instance VPS deployment: Caddy (auto-HTTPS) + 1 isolated AdaptRun container per person.
+# Usage from this directory (deploy/vps/):
+#   1. cp .env.example .env && edit ADAPTRUN_DOMAIN
+#   2. ./add-instance.sh evan Europe/Athens
+#   3. docker compose up --build -d
+
+x-adaptrun-instance: &adaptrun-instance
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+  image: adaptrun-engine:latest
+  restart: unless-stopped
+  networks:
+    - adaptrun_net
+  environment:
+    - ADAPTRUN_DB_PATH=/app/data/adaptrun.db
+    - ADAPTRUN_TRUST_PROXY_HEADERS=1
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: adaptrun-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    env_file:
+      - .env
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - adaptrun_net
+
+  # Primary instance (create ./instances/evan/.env via ./add-instance.sh evan <TZ>)
+  adaptrun-evan:
+    <<: *adaptrun-instance
+    container_name: adaptrun-evan
+    env_file:
+      - ./instances/evan/.env
+    volumes:
+      - ./instances/evan/data:/app/data
+
+  # Add friends/family by running `./add-instance.sh <name> <TZ>` and uncommenting a block like:
+  # adaptrun-alex:
+  #   <<: *adaptrun-instance
+  #   container_name: adaptrun-alex
+  #   env_file:
+  #     - ./instances/alex/.env
+  #   volumes:
+  #     - ./instances/alex/data:/app/data
+
+networks:
+  adaptrun_net:
+    driver: bridge
+
+volumes:
+  caddy_data:
+  caddy_config:

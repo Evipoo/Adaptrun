@@ -4,10 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0f1411" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <link rel="manifest" href="/static/manifest.json" />
+  <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
   <title>AdaptRun Engine v5.13.0</title>
   <link rel="stylesheet" href="/static/styles.css?v=5.13.0-r4" />
   <script src="/static/vendor/chart.umd.min.js"></script>
@@ -715,6 +717,7 @@
               <button type="button" class="sw-cta" onclick="saveSystemSettings()">Save Settings</button>
               <button type="button" class="sw-btn-line" onclick="testWebhook()">Test Morning</button>
               <button type="button" class="sw-btn-line" onclick="testWeeklyDigest()">Test Weekly</button>
+              <button type="button" id="signOutBtn" class="sw-btn-line" style="display:none;margin-left:auto;" onclick="signOut()">Sign Out</button>
             </div>
             <div id="sysSettingsStatus" class="kpi-sub"></div>
           </div>
