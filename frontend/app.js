@@ -4,7 +4,7 @@ import {
   updateActivePreset, updateOverridePill, suggestExpectedRpe,
   setChartVisibility, isTreadmillEnabled,
 } from "./js/state.js";
-import { apiFetch, copySyntax, downloadDbBackup } from "./js/api.js";
+import { apiFetch, copySyntax, downloadDbBackup, signOut } from "./js/api.js";
 import { initInfoTooltips } from "./js/glossary.js";
 import { renderLoadAndBioCharts, renderEfTrend } from "./js/charts.js";
 import { renderTodayWeatherBand } from "./js/weather_curve.js";
@@ -207,6 +207,8 @@ async function refreshDashboard() {
       const gapTxt = (data.gaps && data.gaps.length) ? `<span style="color:var(--s-warn);">${data.gaps.length} GAPS</span>` : `<span style="color:var(--s-done);">0 GAPS</span>`;
       credsEl.innerHTML = `CONNECTED: <strong>${ath}</strong> &middot; LAST SYNC: <strong>${last}</strong> &middot; ${gapTxt}`;
     }
+    const signOutBtn = document.getElementById("signOutBtn");
+    if (signOutBtn) signOutBtn.style.display = data.system.auth_enabled ? "" : "none";
   }
 
   syncSliders(l.hrv_z, l.hrv_cv, l.rhr_z, l.sleep_hours ?? 7.5, l.sys_acwr, l.mech_acwr, l.pa_hr_valid_pct ?? 2.5, l.recent_spike_ratio ?? 1.0, l.foster_monotony_7d ?? 1.2);
@@ -412,6 +414,7 @@ Object.assign(window, {
   setHorizon,
   copySyntax,
   downloadDbBackup,
+  signOut,
   openRpeForDate,
   pushTodayToIntervals,
   recordTodayRx,

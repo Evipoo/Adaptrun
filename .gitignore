@@ -23,3 +23,8 @@ Thumbs.db
 # Formal verification tool cache & run outputs
 formal/.cache/
 formal/out/
+
+# VPS deployment secrets, per-instance data, and backups
+deploy/vps/.env
+deploy/vps/instances/
+deploy/vps/backups/
