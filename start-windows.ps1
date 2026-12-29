@@ -2,7 +2,7 @@ $ErrorActionPreference = "Stop"
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $AppDir
 
-function Get-AdaptRunVersion([string]$Root) {
+function Get-RunBugVersion([string]$Root) {
     $mainPy = Join-Path $Root "backend\main.py"
     if (Test-Path -LiteralPath $mainPy) {
         $content = Get-Content -LiteralPath $mainPy -Raw -ErrorAction SilentlyContinue
@@ -72,33 +72,33 @@ function Import-DotEnv([string]$EnvPath) {
     }
 }
 
-$AppVersion = Get-AdaptRunVersion $AppDir
-$Host.UI.RawUI.WindowTitle = "AdaptRun Engine v$AppVersion"
+$AppVersion = Get-RunBugVersion $AppDir
+$Host.UI.RawUI.WindowTitle = "RunBug Engine v$AppVersion"
 
-# Load optional .env before reading ADAPTRUN_PORT / ADAPTRUN_DB_PATH
+# Load optional .env before reading RUNBUG_PORT / RUNBUG_DB_PATH
 Import-DotEnv (Join-Path $AppDir ".env")
 
 $Port = 8000
-if (-not [string]::IsNullOrWhiteSpace($env:ADAPTRUN_PORT)) {
+if (-not [string]::IsNullOrWhiteSpace($env:RUNBUG_PORT)) {
     $parsedPort = 0
-    if ([int]::TryParse($env:ADAPTRUN_PORT.Trim(), [ref]$parsedPort) -and $parsedPort -ge 1 -and $parsedPort -le 65535) {
+    if ([int]::TryParse($env:RUNBUG_PORT.Trim(), [ref]$parsedPort) -and $parsedPort -ge 1 -and $parsedPort -le 65535) {
         $Port = $parsedPort
     } else {
-        Write-Host "[WARN] Invalid ADAPTRUN_PORT='$($env:ADAPTRUN_PORT)'; using default 8000." -ForegroundColor Yellow
+        Write-Host "[WARN] Invalid RUNBUG_PORT='$($env:RUNBUG_PORT)'; using default 8000." -ForegroundColor Yellow
     }
 }
 $LocalUrl = "http://127.0.0.1:$Port"
 
 Write-Host "=================================================="
-Write-Host "  AdaptRun Engine v$AppVersion - Windows Launcher"
+Write-Host "  RunBug Engine v$AppVersion - Windows Launcher"
 Write-Host "=================================================="
 Write-Host ""
 
-# 0. If AdaptRun Engine is already running, just open the browser
+# 0. If RunBug Engine is already running, just open the browser
 try {
     $resp = Invoke-WebRequest -UseBasicParsing -Uri "$LocalUrl/manifest.json" -TimeoutSec 2
     if ($resp.StatusCode -eq 200) {
-        Write-Host "AdaptRun Engine is already running at $LocalUrl"
+        Write-Host "RunBug Engine is already running at $LocalUrl"
         Write-Host "Opening dashboard in your default browser..."
         Start-Process $LocalUrl | Out-Null
         exit 0
@@ -122,7 +122,7 @@ if (-not (Test-Path -LiteralPath $VenvPython)) {
     $PyExe = Find-Python311Plus
     if (-not $PyExe) {
         Write-Host "[ERROR] Python 3.11 or newer was not found (required for Starlette 1.10+)." -ForegroundColor Red
-        Write-Host "Run Install-AdaptRun.bat to install Python 3.12 automatically,"
+        Write-Host "Run Install-RunBug.bat to install Python 3.12 automatically,"
         Write-Host "or install Python 3.12 from https://www.python.org/downloads/windows/"
         Write-Host "(check 'Add python.exe to PATH' during installation), then retry."
         Read-Host "Press Enter to close" | Out-Null
@@ -187,13 +187,13 @@ $DataDir = Join-Path $AppDir "data"
 if (-not (Test-Path -LiteralPath $DataDir)) {
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
 }
-if ([string]::IsNullOrWhiteSpace($env:ADAPTRUN_DB_PATH)) {
-    $env:ADAPTRUN_DB_PATH = Join-Path $DataDir "adaptrun.db"
+if ([string]::IsNullOrWhiteSpace($env:RUNBUG_DB_PATH)) {
+    $env:RUNBUG_DB_PATH = Join-Path $DataDir "runbug.db"
 }
 
-Write-Host "[3/3] Starting AdaptRun Engine at $LocalUrl"
-Write-Host "      Database: $($env:ADAPTRUN_DB_PATH)"
-Write-Host "      Keep this window open while using AdaptRun. Press Ctrl+C to stop."
+Write-Host "[3/3] Starting RunBug Engine at $LocalUrl"
+Write-Host "      Database: $($env:RUNBUG_DB_PATH)"
+Write-Host "      Keep this window open while using RunBug. Press Ctrl+C to stop."
 Write-Host ""
 
 # Open browser automatically after 2 seconds
@@ -208,7 +208,7 @@ Start-Job -ScriptBlock {
 $exitCode = $LASTEXITCODE
 if ($exitCode -ne 0) {
     Write-Host ""
-    Write-Host "[ERROR] AdaptRun Engine exited unexpectedly (code $exitCode). See messages above." -ForegroundColor Red
+    Write-Host "[ERROR] RunBug Engine exited unexpectedly (code $exitCode). See messages above." -ForegroundColor Red
     Read-Host "Press Enter to close" | Out-Null
     exit $exitCode
 }

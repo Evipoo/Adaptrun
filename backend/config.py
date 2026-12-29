@@ -6,6 +6,8 @@ import threading
 from dataclasses import dataclass, asdict, replace
 from typing import Optional
 
+from .env import env_get
+
 CFG_LOCK = threading.RLock()
 
 # Minimum LT1 -> LT2 separation (bpm) enforced by the zone engine and every zone-mutating API endpoint
@@ -620,7 +622,7 @@ class EngineConfig:
     weight_source: str = "AUTO"             # AUTO | MANUAL | INTERVALS_ICU
     enable_weekly_digest_webhook: bool = False  # Optional Sunday weekly review webhook digest
     last_weekly_digest_date: str = ""       # ISO YYYY-MM-DD of last sent weekly digest (idempotency guard)
-    notification_webhook_url: str = os.getenv("ADAPTRUN_WEBHOOK_URL", "")
+    notification_webhook_url: str = env_get("WEBHOOK_URL", "")
     rtr_cleared_date: str = ""              # ISO YYYY-MM-DD when athlete manually ended an active Return-to-Run Gate early
     next_quality_tss_modifier: dict = None  # One-shot opt-in quality TSS scale from Rep-Split Debrief
 

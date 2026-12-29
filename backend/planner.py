@@ -1009,7 +1009,7 @@ def _build_structured_workout_core(
                 f"Warmup\n- {wu_min}m Z2 HR\n\n"
                 f"30m LTHR Calibration Test\n- {test_min}m All-out even effort (no HR ceiling; final 20m avg HR = LTHR)\n\n"
                 f"Cooldown\n- {cd_min}m Z1 HR",
-                "Protocol: Run evenly all-out for 30 min (no HR cap); AdaptRun extracts final 20m avg HR as LT2",
+                "Protocol: Run evenly all-out for 30 min (no HR cap); RunBug extracts final 20m avg HR as LT2",
             ),
             "scaling": scaling_meta,
         }

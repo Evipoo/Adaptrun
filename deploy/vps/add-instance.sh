@@ -19,7 +19,7 @@ fi
 
 DOMAIN="run.yourdomain.com"
 if [[ -f "$SCRIPT_DIR/.env" ]]; then
-  ENV_DOMAIN="$(grep -E '^ADAPTRUN_DOMAIN=' "$SCRIPT_DIR/.env" | tail -n 1 | cut -d '=' -f2- | tr -d ' \r"'\''')"
+  ENV_DOMAIN="$(grep -E '^RUNBUG_DOMAIN=' "$SCRIPT_DIR/.env" | tail -n 1 | cut -d '=' -f2- | tr -d ' \r"'\''')"
   if [[ -n "$ENV_DOMAIN" ]]; then
     DOMAIN="$ENV_DOMAIN"
   fi
@@ -49,10 +49,10 @@ DISPLAY_NAME="$(echo "${SLUG:0:1}" | tr '[:lower:]' '[:upper:]')${SLUG:1}"
 HOST="${SLUG}.${DOMAIN}"
 
 cat > "$ENV_FILE" <<EOF
-ADAPTRUN_INSTANCE_NAME=${DISPLAY_NAME}
-ADAPTRUN_AUTH_TOKEN=${TOKEN}
-ADAPTRUN_ALLOWED_HOSTS=${HOST}
-ADAPTRUN_TRUST_PROXY_HEADERS=1
+RUNBUG_INSTANCE_NAME=${DISPLAY_NAME}
+RUNBUG_AUTH_TOKEN=${TOKEN}
+RUNBUG_ALLOWED_HOSTS=${HOST}
+RUNBUG_TRUST_PROXY_HEADERS=1
 TZ=${TZ_VAL}
 AUTO_SYNC_HOUR=5
 EOF
@@ -60,7 +60,7 @@ EOF
 chmod 600 "$ENV_FILE"
 
 cat <<EOF
-Created isolated AdaptRun instance: ${SLUG}
+Created isolated RunBug instance: ${SLUG}
   Data dir : ${DATA_DIR}
   Env file : ${ENV_FILE} (chmod 600)
   URL      : https://${HOST}
@@ -68,9 +68,9 @@ Created isolated AdaptRun instance: ${SLUG}
 
 1) Add this service to deploy/vps/docker-compose.yml:
 
-  adaptrun-${SLUG}:
-    <<: *adaptrun-instance
-    container_name: adaptrun-${SLUG}
+  runbug-${SLUG}:
+    <<: *runbug-instance
+    container_name: runbug-${SLUG}
     env_file:
       - ./instances/${SLUG}/.env
     volumes:
@@ -78,9 +78,9 @@ Created isolated AdaptRun instance: ${SLUG}
 
 2) Add this site block to deploy/vps/Caddyfile:
 
-${SLUG}.{\$ADAPTRUN_DOMAIN} {
-	import adaptrun_headers
-	reverse_proxy adaptrun-${SLUG}:8000
+${SLUG}.{\$RUNBUG_DOMAIN} {
+	import runbug_headers
+	reverse_proxy runbug-${SLUG}:8000
 }
 
 3) Apply changes:

@@ -562,9 +562,9 @@ if pytest is not None:
     def _wx_ui_server():
         pytest.importorskip("playwright.sync_api", reason="Playwright not installed")
         port = _free_port()
-        td = tempfile.mkdtemp(prefix="adaptrun-wx-ui-")
-        env = dict(os.environ, ADAPTRUN_DB_PATH=os.path.join(td, "test.db"), ADAPTRUN_DEMO="1")
-        env.pop("ADAPTRUN_AUTH_TOKEN", None)
+        td = tempfile.mkdtemp(prefix="runbug-wx-ui-")
+        env = dict(os.environ, RUNBUG_DB_PATH=os.path.join(td, "test.db"), RUNBUG_DEMO="1")
+        env.pop("RUNBUG_AUTH_TOKEN", None)
         proc = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "backend.main:app", "--port", str(port), "--log-level", "warning"],
             cwd=BASE_DIR,

@@ -2,11 +2,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APP_DIR="${APP_DIR:-${ADAPTRUN_DIR:-$(cd "$SCRIPT_DIR/../.." && pwd)}}"
-DEFAULT_PORT="${DEFAULT_PORT:-${ADAPTRUN_PORT:-8000}}"
-PID_FILE="${PID_FILE:-${ADAPTRUN_PID_FILE:-$HOME/.adaptrun.pid}}"
-LOG_FILE="${LOG_FILE:-${ADAPTRUN_LOG_FILE:-$APP_DIR/adaptrun.log}}"
-SERVER_ENV="${SERVER_ENV:-${ADAPTRUN_SERVER_ENV:-$HOME/.adaptrun-server.env}}"
+APP_DIR="${APP_DIR:-${RUNBUG_DIR:-$(cd "$SCRIPT_DIR/../.." && pwd)}}"
+DEFAULT_PORT="${DEFAULT_PORT:-${RUNBUG_PORT:-8000}}"
+PID_FILE="${PID_FILE:-${RUNBUG_PID_FILE:-$HOME/.runbug.pid}}"
+LOG_FILE="${LOG_FILE:-${RUNBUG_LOG_FILE:-$APP_DIR/runbug.log}}"
+SERVER_ENV="${SERVER_ENV:-${RUNBUG_SERVER_ENV:-$HOME/.runbug-server.env}}"
 
 HOST="127.0.0.1"
 PORT="$DEFAULT_PORT"
@@ -15,11 +15,11 @@ if [ -f "$SERVER_ENV" ]; then
   # shellcheck disable=SC1090
   . "$SERVER_ENV"
   set +a
-  HOST="${ADAPTRUN_HOST:-$HOST}"
-  PORT="${ADAPTRUN_PORT:-$PORT}"
+  HOST="${RUNBUG_HOST:-$HOST}"
+  PORT="${RUNBUG_PORT:-$PORT}"
 fi
 
-is_adaptrun_pid() {
+is_runbug_pid() {
   local pid="$1"
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
@@ -27,7 +27,7 @@ is_adaptrun_pid() {
     local cmd
     cmd="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)"
     case "$cmd" in
-      *run-adaptrun.sh*--supervise*|*scripts/termux/run-adaptrun.sh*|*uvicorn*backend.main:app*) return 0 ;;
+      *run-runbug.sh*--supervise*|*scripts/termux/run-runbug.sh*|*uvicorn*backend.main:app*) return 0 ;;
       *) return 1 ;;
     esac
   fi
@@ -38,7 +38,7 @@ is_running() {
   [ -f "$PID_FILE" ] || return 1
   local pid
   pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-  is_adaptrun_pid "$pid"
+  is_runbug_pid "$pid"
 }
 
 was_running=0
@@ -47,12 +47,12 @@ if is_running; then was_running=1; fi
 # A home server should come back up after an update, even if the update fails part-way.
 restart_if_needed() {
   if [ "$was_running" -eq 1 ] || [ -f "$SERVER_ENV" ]; then
-    bash "$SCRIPT_DIR/run-adaptrun.sh" --no-open || true
+    bash "$SCRIPT_DIR/run-runbug.sh" --no-open || true
   fi
 }
 trap restart_if_needed EXIT
 
-bash "$SCRIPT_DIR/stop-adaptrun.sh" || true
+bash "$SCRIPT_DIR/stop-runbug.sh" || true
 
 cd "$APP_DIR"
 prev="$(git rev-parse HEAD)"
@@ -90,4 +90,4 @@ fi
 
 chmod +x "$APP_DIR"/scripts/termux/*.sh 2>/dev/null || true
 
-echo "AdaptRun updated cleanly (from ${prev:0:7} to $(git rev-parse --short HEAD))."
+echo "RunBug updated cleanly (from ${prev:0:7} to $(git rev-parse --short HEAD))."

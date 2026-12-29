@@ -176,12 +176,12 @@ def test_api_dashboard_includes_vitals_distributions():
     with tempfile.TemporaryDirectory() as td:
         test_db = os.path.join(td, "vitals_api.db")
         orig_db = DB.DB_PATH
-        orig_tok = os.environ.get("ADAPTRUN_AUTH_TOKEN")
+        orig_tok = os.environ.get("RUNBUG_AUTH_TOKEN")
         try:
             DB.DB_PATH = test_db
             DB.init_db(test_db)
             DB.seed_realistic_dataset(test_db, days=90)
-            os.environ.pop("ADAPTRUN_AUTH_TOKEN", None)
+            os.environ.pop("RUNBUG_AUTH_TOKEN", None)
 
             client = TestClient(M.app)
             resp = client.get("/api/dashboard")
@@ -203,9 +203,9 @@ def test_api_dashboard_includes_vitals_distributions():
         finally:
             DB.DB_PATH = orig_db
             if orig_tok is None:
-                os.environ.pop("ADAPTRUN_AUTH_TOKEN", None)
+                os.environ.pop("RUNBUG_AUTH_TOKEN", None)
             else:
-                os.environ["ADAPTRUN_AUTH_TOKEN"] = orig_tok
+                os.environ["RUNBUG_AUTH_TOKEN"] = orig_tok
 
 
 def _free_port():
@@ -219,9 +219,9 @@ def _vitals_server():
     pytest.importorskip("playwright.sync_api", reason="Playwright not installed")
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     port = _free_port()
-    td = tempfile.mkdtemp(prefix="adaptrun-vitals-")
-    env = dict(os.environ, ADAPTRUN_DB_PATH=os.path.join(td, "test.db"), ADAPTRUN_DEMO="1")
-    env.pop("ADAPTRUN_AUTH_TOKEN", None)
+    td = tempfile.mkdtemp(prefix="runbug-vitals-")
+    env = dict(os.environ, RUNBUG_DB_PATH=os.path.join(td, "test.db"), RUNBUG_DEMO="1")
+    env.pop("RUNBUG_AUTH_TOKEN", None)
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "backend.main:app", "--port", str(port), "--log-level", "warning"],
         cwd=base_dir,

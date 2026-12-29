@@ -1,16 +1,16 @@
 services:
-  adaptrun:
+  runbug:
     build: .
-    container_name: adaptrun-engine
+    container_name: runbug-engine
     # Bound to localhost by default. To reach it from other devices, change to "8000:8000"
-    # AND set ADAPTRUN_AUTH_TOKEN in .env (the API has no other authentication).
+    # AND set RUNBUG_AUTH_TOKEN in .env (the API has no other authentication).
     ports:
       - "127.0.0.1:8000:8000"
     env_file:
       - path: .env
         required: false
     environment:
-      - ADAPTRUN_DB_PATH=/app/data/adaptrun.db
+      - RUNBUG_DB_PATH=/app/data/runbug.db
       - TZ=${TZ:-UTC}
     volumes:
       - ./data:/app/data

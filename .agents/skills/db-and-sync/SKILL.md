@@ -10,16 +10,16 @@ description: >-
 
 ## 1. Schema & migration rules
 
-- Every schema change in `backend/database.py` must be **idempotent** and registered in the ordered `PRAGMA user_version` migration path (currently `user_version = 2`) so existing `adaptrun.db` databases upgrade cleanly on startup:
+- Every schema change in `backend/database.py` must be **idempotent** and registered in the ordered `PRAGMA user_version` migration path (currently `user_version = 2`) so existing `runbug.db` databases upgrade cleanly on startup:
   - Use `CREATE TABLE IF NOT EXISTS` for new tables (all 10 tables incl. `daily_plans` live in `init_db()`).
   - Guard `ALTER TABLE ... ADD COLUMN` by checking `PRAGMA table_info(<table>)` first.
   - Use `BEGIN IMMEDIATE` for read-modify-write upserts so concurrent sync/API writes cannot lose updates.
-- Never require deleting or manually migrating an existing `adaptrun.db`.
+- Never require deleting or manually migrating an existing `runbug.db`.
 
 ## 2. Dynamic `DB_PATH` resolution
 
 - Resolve `DB_PATH` at call time (do not bind `DB_PATH` as a default argument value or module-import snapshot).
-- Tests monkeypatch `DB_PATH` to isolate temporary SQLite databases; binding it early leaks state into `adaptrun.db` and breaks test isolation.
+- Tests monkeypatch `DB_PATH` to isolate temporary SQLite databases; binding it early leaks state into `runbug.db` and breaks test isolation.
 
 ## 3. Sync & import safety
 

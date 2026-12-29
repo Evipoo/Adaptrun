@@ -6,7 +6,7 @@
 
 ## Context
 
-Previously, AdaptRun selected Day 0 greedily in `backend/selector.py:select_optimal_workout()` and then executed duplicated greedy day-by-day loops in `build_14day_schedule()` and `build_training_calendar()`. This caused three core limitations relative to modern adaptive coaching engines (e.g., TrainAsONE):
+Previously, RunBug selected Day 0 greedily in `backend/selector.py:select_optimal_workout()` and then executed duplicated greedy day-by-day loops in `build_14day_schedule()` and `build_training_calendar()`. This caused three core limitations relative to modern adaptive coaching engines (e.g., TrainAsONE):
 
 1. **Myopic single-day decisions:** Day 0 could not look ahead across a 7-day forecast window to move quality or long runs away from severe heat/storms or elevated injury risk.
 2. **Legacy heat-band mismatch:** `selector.py:1048` and `periodization.py:2177` checked legacy `"HOT"`/`"EXTREME"` strings while `weather.py` emits ACSM WBGT bands (`GREEN`–`BLACK`), preventing live forecast-driven shifting.

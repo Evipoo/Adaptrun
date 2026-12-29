@@ -1,4 +1,4 @@
-"""Regression tests for all confirmed v5.8.0 audit bugs fixed in AdaptRun Engine v5.8.1."""
+"""Regression tests for all confirmed v5.8.0 audit bugs fixed in RunBug Engine v5.8.1."""
 
 import http.client
 import json
@@ -338,7 +338,7 @@ def test_v581_config_reset_and_webhook_header_sanitization():
     assert cfg.enable_fueling_cues is False
 
     # Webhook Title header containing Unicode bullet '•' must sanitize cleanly to latin-1
-    hdr = _sanitize_http_header("AdaptRun: Easy Run • 45m → Home\r\nInjected")
+    hdr = _sanitize_http_header("RunBug: Easy Run • 45m → Home\r\nInjected")
     hdr.encode("latin-1")
     assert "\r" not in hdr and "\n" not in hdr and "\u2022" not in hdr
 
@@ -378,7 +378,7 @@ def test_v581_frontend_wiring_and_version():
     with open(os.path.join(fe, "js", "calendar.js"), "r", encoding="utf-8") as f:
         cal_js = f.read()
 
-    assert "adaptrun-v5." in sw
+    assert "runbug-v5." in sw
     assert "v5." in html
     assert "dashReqSeq" in app_js
     assert "mobilityReqSeq" in mob_js

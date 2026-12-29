@@ -285,7 +285,7 @@ _NIGGLE_RULES = [
 
 
 _MOBILITY_IGNORE_BRACKETS = {
-    "adaptrun", "treadmill", "indoor", "zwift", "garmin", "strava", "race",
+    "runbug", "adaptrun", "treadmill", "indoor", "zwift", "garmin", "strava", "race",
     "warmup", "cooldown", "wu", "cd", "z1", "z2", "z3", "z4", "z5",
     "easy", "tempo", "threshold", "vo2", "vo2max", "long", "recovery", "hills",
 }
@@ -310,7 +310,7 @@ def _extract_recent_niggles(
         notes = [
             b.strip().lower()
             for b in bracket_re.findall(raw_name)
-            if b.strip() and b.strip().lower() not in _MOBILITY_IGNORE_BRACKETS and not b.strip().lower().startswith("adaptrun")
+            if b.strip() and b.strip().lower() not in _MOBILITY_IGNORE_BRACKETS and not b.strip().lower().startswith(("runbug", "adaptrun"))
         ]
         if a.injury_flag and not notes:
             notes = [raw_name.lower()]

@@ -1,5 +1,5 @@
 /**
- * 2D posable runner figure for AdaptRun stretch / drill diagrams.
+ * 2D posable runner figure for RunBug stretch / drill diagrams.
  *
  * Every body part is a smooth silhouette generated from an anatomical width
  * profile (calf belly, quad sweep, glutes, chest) laid along a bone, so edges are

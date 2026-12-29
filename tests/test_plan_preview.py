@@ -15,7 +15,7 @@ def test_preview_endpoint_changes_nothing(tmp_path, monkeypatch):
     db = str(tmp_path / "t.db")
     monkeypatch.setattr(DB, "DB_PATH", db)
     monkeypatch.setattr(M, "cfg", EngineConfig())
-    monkeypatch.delenv("ADAPTRUN_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("RUNBUG_AUTH_TOKEN", raising=False)
     DB.init_db(db)
     M._invalidate_state_cache()
     before = M.cfg.export_persisted()

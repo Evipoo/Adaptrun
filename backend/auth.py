@@ -1,5 +1,3 @@
-"""Authentication, signed HttpOnly session cookies, proxy-HTTPS helpers, and login rate limiting."""
-
 from __future__ import annotations
 
 import base64
@@ -12,9 +10,12 @@ import time
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import unquote
 
-SESSION_COOKIE_NAME = "adaptrun_session"
-LEGACY_TOKEN_COOKIE_NAME = "adaptrun_token"
-SESSION_MAX_AGE_SEC = 30 * 24 * 3600  # 30 days
+from .env import env_get
+
+SESSION_COOKIE_NAME = "runbug_session"
+LEGACY_TOKEN_COOKIE_NAME = "runbug_token"
+_PREV_LEGACY_TOKEN_COOKIE_NAME = "adaptrun_token"
+SESSION_MAX_AGE_SEC = 30 * 24 * 3600
 
 LOGIN_WINDOW_SEC = 15 * 60
 LOGIN_MAX_FAILURES = 10
@@ -25,7 +26,7 @@ _FAILED_ATTEMPTS: Dict[str, List[float]] = {}
 
 
 def get_auth_token() -> str:
-    return os.getenv("ADAPTRUN_AUTH_TOKEN", "").strip()
+    return env_get("AUTH_TOKEN", "").strip()
 
 
 def is_auth_enabled() -> bool:
@@ -33,11 +34,11 @@ def is_auth_enabled() -> bool:
 
 
 def get_instance_name() -> str:
-    return os.getenv("ADAPTRUN_INSTANCE_NAME", "").strip()
+    return env_get("INSTANCE_NAME", "").strip()
 
 
 def trust_proxy_headers() -> bool:
-    return os.getenv("ADAPTRUN_TRUST_PROXY_HEADERS", "").strip().lower() in (
+    return env_get("TRUST_PROXY_HEADERS", "").strip().lower() in (
         "1",
         "true",
         "yes",
@@ -46,7 +47,6 @@ def trust_proxy_headers() -> bool:
 
 
 def effective_request_scheme(request) -> str:
-    """Returns 'https' or 'http', respecting X-Forwarded-Proto only when ADAPTRUN_TRUST_PROXY_HEADERS=1."""
     if trust_proxy_headers():
         xfp = (request.headers.get("x-forwarded-proto") or "").strip()
         if xfp:
@@ -69,7 +69,7 @@ def client_ip_for_rate_limit(request) -> str:
 
 
 def _session_key(expected_token: str) -> bytes:
-    return hashlib.sha256(b"adaptrun-session-v1:" + expected_token.encode("utf-8")).digest()
+    return hashlib.sha256(b"runbug-session-v1:" + expected_token.encode("utf-8")).digest()
 
 
 def mint_session_cookie(
@@ -113,10 +113,11 @@ def extract_direct_token(request) -> str:
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
-    hdr = request.headers.get("x-adaptrun-token")
+    hdr = request.headers.get("x-runbug-token") or request.headers.get("x-adaptrun-token")
     if hdr:
         return hdr.strip()
-    return unquote(request.cookies.get(LEGACY_TOKEN_COOKIE_NAME) or "").strip()
+    raw_cookie = request.cookies.get(LEGACY_TOKEN_COOKIE_NAME) or request.cookies.get(_PREV_LEGACY_TOKEN_COOKIE_NAME)
+    return unquote(raw_cookie or "").strip()
 
 
 def is_request_authenticated(request, expected_token: Optional[str] = None) -> bool:
@@ -155,7 +156,7 @@ def set_session_cookie(response, expected_token: str, *, secure: bool) -> None:
 
 
 def clear_auth_cookies(response, *, secure: bool) -> None:
-    for name in (SESSION_COOKIE_NAME, LEGACY_TOKEN_COOKIE_NAME):
+    for name in (SESSION_COOKIE_NAME, LEGACY_TOKEN_COOKIE_NAME, _PREV_LEGACY_TOKEN_COOKIE_NAME):
         response.delete_cookie(
             key=name,
             path="/",

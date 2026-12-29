@@ -2,11 +2,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APP_DIR="${APP_DIR:-${ADAPTRUN_DIR:-$(cd "$SCRIPT_DIR/../.." && pwd)}}"
-DEFAULT_PORT="${DEFAULT_PORT:-${ADAPTRUN_PORT:-8000}}"
-PID_FILE="${PID_FILE:-${ADAPTRUN_PID_FILE:-$HOME/.adaptrun.pid}}"
-LOG_FILE="${LOG_FILE:-${ADAPTRUN_LOG_FILE:-$APP_DIR/adaptrun.log}}"
-SERVER_ENV="${SERVER_ENV:-${ADAPTRUN_SERVER_ENV:-$HOME/.adaptrun-server.env}}"
+APP_DIR="${APP_DIR:-${RUNBUG_DIR:-$(cd "$SCRIPT_DIR/../.." && pwd)}}"
+DEFAULT_PORT="${DEFAULT_PORT:-${RUNBUG_PORT:-8000}}"
+PID_FILE="${PID_FILE:-${RUNBUG_PID_FILE:-$HOME/.runbug.pid}}"
+LOG_FILE="${LOG_FILE:-${RUNBUG_LOG_FILE:-$APP_DIR/runbug.log}}"
+SERVER_ENV="${SERVER_ENV:-${RUNBUG_SERVER_ENV:-$HOME/.runbug-server.env}}"
 
 HOST="127.0.0.1"
 PORT="$DEFAULT_PORT"
@@ -15,12 +15,12 @@ if [ -f "$SERVER_ENV" ]; then
   # shellcheck disable=SC1090
   . "$SERVER_ENV"
   set +a
-  HOST="${ADAPTRUN_HOST:-$HOST}"
-  PORT="${ADAPTRUN_PORT:-$PORT}"
+  HOST="${RUNBUG_HOST:-$HOST}"
+  PORT="${RUNBUG_PORT:-$PORT}"
 fi
 LOCAL_URL="http://127.0.0.1:$PORT"
 
-is_adaptrun_pid() {
+is_runbug_pid() {
   local pid="$1"
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
@@ -28,7 +28,7 @@ is_adaptrun_pid() {
     local cmd
     cmd="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)"
     case "$cmd" in
-      *run-adaptrun.sh*--supervise*|*scripts/termux/run-adaptrun.sh*|*uvicorn*backend.main:app*) return 0 ;;
+      *run-runbug.sh*--supervise*|*scripts/termux/run-runbug.sh*|*uvicorn*backend.main:app*) return 0 ;;
       *) return 1 ;;
     esac
   fi
@@ -39,7 +39,7 @@ is_running() {
   [ -f "$PID_FILE" ] || return 1
   local pid
   pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-  is_adaptrun_pid "$pid"
+  is_runbug_pid "$pid"
 }
 
 is_healthy() { curl -fsS -m 10 -o /dev/null "$LOCAL_URL/manifest.json" 2>/dev/null; }
@@ -87,20 +87,20 @@ is_tailscale() {
 
 echo
 echo "=============================================="
-echo " AdaptRun"
+echo " RunBug"
 echo "=============================================="
 if is_running && is_healthy; then
   echo " Status:   RUNNING"
 elif is_running; then
   echo " Status:   STARTING (or not responding yet)"
 else
-  echo " Status:   STOPPED  (start it with ~/run-adaptrun.sh)"
+  echo " Status:   STOPPED  (start it with ~/run-runbug.sh)"
 fi
 echo " On this device:  $LOCAL_URL"
 
 if [ "$HOST" = "127.0.0.1" ]; then
   echo
-  echo " Personal mode: only this device can open AdaptRun."
+  echo " Personal mode: only this device can open RunBug."
   echo " To serve your phone/desktop too, re-run the installer with --server."
   echo
   exit 0
@@ -132,7 +132,7 @@ else
 fi
 echo
 echo " Access token (type it when asked, once per device):"
-echo "   ${ADAPTRUN_AUTH_TOKEN:-<missing: re-run the installer with --server>}"
+echo "   ${RUNBUG_AUTH_TOKEN:-<missing: re-run the installer with --server>}"
 echo
 echo " Log file: $LOG_FILE"
 echo "=============================================="

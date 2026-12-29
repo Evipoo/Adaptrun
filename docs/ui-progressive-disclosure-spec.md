@@ -5,10 +5,10 @@
 
 ## Objective
 
-Reduce default visual density across AdaptRun's daily/core tabs (`Today`, `Calendar`, `Plan`) by hiding secondary data behind collapsed-by-default dropdowns, and add accessible hover/tap info indicators (`ⓘ`) beside non-intuitive running physiology terms across all tabs.
+Reduce default visual density across RunBug's daily/core tabs (`Today`, `Calendar`, `Plan`) by hiding secondary data behind collapsed-by-default dropdowns, and add accessible hover/tap info indicators (`ⓘ`) beside non-intuitive running physiology terms across all tabs.
 
 **Users:**
-- **Primary:** The athlete (repo owner) opening AdaptRun daily before/after a run who wants a fast, uncluttered briefing without a wall of charts and settings.
+- **Primary:** The athlete (repo owner) opening RunBug daily before/after a run who wants a fast, uncluttered briefing without a wall of charts and settings.
 - **Secondary:** Friends shared the app who do not know physiology acronyms (`ACWR`, `CTL/ATL/TSB`, `HRV Z-Score`, `CS/D'`, `Pa:Hr`, `LT1/LT2`, `rTSS`, `EF`) and need plain-English guidance on what a number means and whether it is good or a warning sign.
 
 **Core Goals:**
@@ -152,14 +152,14 @@ Every entry follows the format: **Title**, **1–2 sentence plain-English explan
 | `d_prime` | `D'` (D-Prime) | Your finite anaerobic energy reserve above Critical Speed, measured in meters. **Cue:** Higher D' helps with short surges, hills, and 5K kicks; marathoners rely more on CS and durability. |
 | `lt1` | `LT1` (Aerobic Threshold) | The upper heart-rate ceiling of truly easy, conversational Zone 2 running. **Cue:** Staying at or below LT1 on easy days builds endurance without excess fatigue. |
 | `lt2` | `LT2 / LTHR` | Lactate Threshold Heart Rate — the sustainable ceiling of hard threshold running (top of Zone 4). **Cue:** Anchors your tempo, threshold, and VO2max heart-rate zones. |
-| `wbgt` | `WBGT` (Heat Stress) | Wet-Bulb Globe Temperature — combines heat, humidity, and sun into one feels-like stress score for runners. **Cue:** Under 18°C is cool; above 22°C slows pace and raises heart rate, so AdaptRun scales targets automatically. |
+| `wbgt` | `WBGT` (Heat Stress) | Wet-Bulb Globe Temperature — combines heat, humidity, and sun into one feels-like stress score for runners. **Cue:** Under 18°C is cool; above 22°C slows pace and raises heart rate, so RunBug scales targets automatically. |
 | `monotony` | `Monotony / Strain` | Measures whether every day's training load looks the same instead of alternating hard and easy days. **Cue:** Varying easy and hard days keeps monotony low and cuts overtraining risk. |
 
 ---
 
 ## Code Style
 
-Follow AdaptRun's existing vanilla ES-module and CSS custom-property conventions (`--bg`, `--card`, `--card-elevated`, `--accent`, `--accent-mid`, `--muted`, `--text`, `--cream`).
+Follow RunBug's existing vanilla ES-module and CSS custom-property conventions (`--bg`, `--card`, `--card-elevated`, `--accent`, `--accent-mid`, `--muted`, `--text`, `--cream`).
 
 Example pattern for `frontend/js/glossary.js`:
 ```js

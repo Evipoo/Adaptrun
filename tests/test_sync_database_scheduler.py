@@ -86,7 +86,7 @@ def test_v21_idempotent_intervals_push_updates_existing_event():
     def fake_request(method, path, body=None):
         calls.append((method, path))
         if method == "GET" and "/events?" in path:
-            return [{"id": 98765, "name": "[AdaptRun] Old Threshold"}]
+            return [{"id": 98765, "name": "[RunBug] Old Threshold"}]
         if method == "PUT":
             return {"id": 98765, "name": body["name"]}
         return {"id": 11111, "name": body["name"]}
@@ -374,8 +374,8 @@ def test_v50_multiday_intervals_push_updates_and_prunes_stale_events():
         calls.append((method, path, body))
         if method == "GET" and "/events?" in path:
             return [
-                {"id": 101, "start_date_local": "2026-11-23T06:00:00", "name": "[AdaptRun] Old Day 1"},
-                {"id": 102, "start_date_local": "2026-11-24T06:00:00", "name": "[AdaptRun] Stale Threshold"},
+                {"id": 101, "start_date_local": "2026-11-23T06:00:00", "name": "[RunBug] Old Day 1"},
+                {"id": 102, "start_date_local": "2026-11-24T06:00:00", "name": "[RunBug] Stale Threshold"},
                 {"id": 999, "start_date_local": "2026-11-24T09:00:00", "name": "User Manual Yoga"},
             ]
         if method == "POST":
@@ -398,7 +398,7 @@ def test_v50_multiday_intervals_push_updates_and_prunes_stale_events():
     assert ("PUT", "/athlete/0/events/101") in methods_paths
     assert ("DELETE", "/athlete/0/events/102") in methods_paths
     assert ("POST", "/athlete/0/events") in methods_paths
-    # Never touches non-[AdaptRun] user event 999
+    # Never touches non-[RunBug] user event 999
     assert not any("/events/999" in p for _, p, _ in calls)
 
 
@@ -412,7 +412,7 @@ def test_v50_intervals_race_calendar_import():
             {"id": 5004, "category": "RACE_A", "start_date_local": "2027-06-13T05:30:00", "name": "Comrades Up Run", "distance": 87000, "total_elevation_gain": 1850, "type": "Run"},
             {"id": 5005, "category": "RACE_B", "start_date_local": "2027-09-12T06:00:00", "name": "Otter Classic", "distance": 42000, "total_elevation_gain": 2600, "type": "TrailRun"},
             {"id": 5006, "category": "RACE_C", "start_date_local": "2027-10-10T06:00:00", "name": "Table Mountain Skyrun", "distance": 35000, "total_elevation_gain": 2100, "type": "Run"},
-            {"id": 5003, "category": "WORKOUT", "start_date_local": "2027-01-10T06:00:00", "name": "[AdaptRun] Easy"},
+            {"id": 5003, "category": "WORKOUT", "start_date_local": "2027-01-10T06:00:00", "name": "[RunBug] Easy"},
         ]
 
     client._request = fake_request
@@ -470,7 +470,7 @@ def test_v545_wal_atomic_backup_rolling_pruning_and_seed_check():
     import sqlite3
     from backend.database import create_sqlite_backup, create_rolling_backup, has_only_seed_data
 
-    tmp_dir = tempfile.mkdtemp(prefix="adaptrun_bak_test_")
+    tmp_dir = tempfile.mkdtemp(prefix="runbug_bak_test_")
     db_path = os.path.join(tmp_dir, "live.db")
     snap_path = os.path.join(tmp_dir, "snapshot.db")
     bak_dir = os.path.join(tmp_dir, "backups")
@@ -613,8 +613,8 @@ def test_v560_weekly_rolling_backup_idempotency_and_pruning():
     import time
     from backend.scheduler import maybe_run_weekly_backup, get_backup_status
 
-    tmp_dir = tempfile.mkdtemp(prefix="adaptrun_weekly_bak_")
-    db_path = os.path.join(tmp_dir, "adaptrun.db")
+    tmp_dir = tempfile.mkdtemp(prefix="runbug_weekly_bak_")
+    db_path = os.path.join(tmp_dir, "runbug.db")
     bak_dir = os.path.join(tmp_dir, "backups")
     try:
         init_db(db_path)
@@ -647,7 +647,7 @@ def test_v560_weekly_rolling_backup_idempotency_and_pruning():
 
         st_final = get_backup_status(db_path, backup_dir=bak_dir)
         assert st_final["backup_count"] == 4
-        assert st_final["latest_filename"].startswith("adaptrun-weekly-")
+        assert st_final["latest_filename"].startswith("runbug-weekly-")
         assert st_final["last_backup_at"] is not None
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -658,7 +658,7 @@ def test_v563_focus_delta_sync_pull_only_cooldown_and_change_detection():
     from datetime import datetime
     import backend.scheduler as sched_mod
 
-    tmp_dir = tempfile.mkdtemp(prefix="adaptrun_focus_sync_")
+    tmp_dir = tempfile.mkdtemp(prefix="runbug_focus_sync_")
     db_path = os.path.join(tmp_dir, "focus.db")
     orig_client_cls = sched_mod.IntervalsClient
     push_calls = []

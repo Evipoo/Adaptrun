@@ -23,7 +23,7 @@ Before opening or updating a PR:
 
 1. Run `pytest -q -m "not browser" --tb=short`.
 2. If `frontend/` was touched, also run `pytest -q -m browser --tb=short`.
-3. Check `git status` and `git diff --stat` to ensure no stray DB files (`adaptrun.db*`) or temporary artifacts are staged.
+3. Check `git status` and `git diff --stat` to ensure no stray DB files (`runbug.db*`) or temporary artifacts are staged.
 
 ## 4. Open PR
 

@@ -11,11 +11,12 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import re
 from .config import ENGINE_KEYS
+from .env import env_get
 from .models import ActivityIn, WellnessDay, RaceGoal, PrescriptionRecord, VALID_RUN_SPORTS
 
-logger = logging.getLogger("adaptrun.database")
+logger = logging.getLogger("runbug.database")
 
-DB_PATH = os.getenv("ADAPTRUN_DB_PATH", "adaptrun.db")
+DB_PATH = env_get("DB_PATH", "runbug.db")
 SCHEMA_VERSION = 2
 
 
@@ -182,7 +183,7 @@ def _extract_bracket_niggle(name: str) -> str:
     if not m:
         return ""
     inner = m.group(1)[1:-1].strip().lower()
-    if inner in ("adaptrun", "treadmill", "indoor", "zwift") or inner.startswith("adaptrun"):
+    if inner in ("runbug", "adaptrun", "treadmill", "indoor", "zwift") or inner.startswith(("runbug", "adaptrun")):
         return ""
     return m.group(1)
 

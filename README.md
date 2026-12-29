@@ -1,4 +1,4 @@
-# AdaptRun Engine v5.13.0
+# RunBug Engine v5.13.0
 
 Self-hosted, local-first $N=1$ adaptive running training platform built with **FastAPI**, **SQLite (WAL mode)**, **Docker**, and a **6-tab modular vanilla JavaScript / Chart.js Progressive Web App (PWA)**.
 
@@ -22,7 +22,7 @@ Self-hosted, local-first $N=1$ adaptive running training platform built with **F
 pip install -r requirements.txt
 uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 1
 # Open http://localhost:8000
-# Optional: set ADAPTRUN_DEMO=1 on an empty database to seed a 730-day demo dataset
+# Optional: set RUNBUG_DEMO=1 on an empty database to seed a 730-day demo dataset
 ```
 
 ## Quick Start (Docker)
@@ -32,19 +32,19 @@ docker compose up --build -d
 ```
 
 ## Quick Start (Windows)
-- **Guided Installer:** Double-click `Install-AdaptRun.bat` to detect or install Python 3.11+, set up an isolated `.venv`, and create Desktop/Start Menu shortcuts.
+- **Guided Installer:** Double-click `Install-RunBug.bat` to detect or install Python 3.11+, set up an isolated `.venv`, and create Desktop/Start Menu shortcuts.
 - **Portable Launcher:** Double-click `start-windows.bat` to run directly in-place at `http://127.0.0.1:8000`.
 - See `WINDOWS-INSTALL.md` for updater (`update-windows.bat`), uninstaller (`uninstall-windows.bat`), and `.ps1` shim details.
 
 ## Quick Start (Android / Termux)
 - **Personal (this device only):** `curl -fsSL https://raw.githubusercontent.com/Evipoo/Adaptrun/main/install-termux.sh | bash -s -- --local`
-- **Home server (phone + desktop share one AdaptRun):** run the same line with `--server` on an always-on tablet or phone. It listens on your network with an access token, restarts itself if it crashes, and starts on boot via Termux:Boot. Follow `ANDROID-SERVER.md` for the step-by-step setup, including the Android 13 battery and background-process settings.
+- **Home server (phone + desktop share one RunBug):** run the same line with `--server` on an always-on tablet or phone. It listens on your network with an access token, restarts itself if it crashes, and starts on boot via Termux:Boot. Follow `ANDROID-SERVER.md` for the step-by-step setup, including the Android 13 battery and background-process settings.
 
 ## Security & Environment Variables
-The API has no user accounts. By default both Quick Starts listen on localhost only, enforce `TrustedHostMiddleware`, and validate `Origin`/`Sec-Fetch-Site` on mutating `/api/*` requests even when `ADAPTRUN_AUTH_TOKEN` is unset. If you expose the port to a LAN or the internet, set `ADAPTRUN_AUTH_TOKEN` in `.env` (the UI will prompt for it once).
+The API has no user accounts. By default both Quick Starts listen on localhost only, enforce `TrustedHostMiddleware`, and validate `Origin`/`Sec-Fetch-Site` on mutating `/api/*` requests even when `RUNBUG_AUTH_TOKEN` is unset. If you expose the port to a LAN or the internet, set `RUNBUG_AUTH_TOKEN` in `.env` (the UI will prompt for it once).
 
-- **`ADAPTRUN_DEMO=1`:** Opt-in flag to populate a 730-day synthetic multi-sport demo dataset on an empty database (default startup stays empty).
-- **`ADAPTRUN_ALLOW_LAN_WEBHOOKS=1`:** Opt-in flag allowing outbound notification webhooks to reach RFC1918/ULA/Tailscale (`100.64/10`) private addresses; loopback, metadata, `0.0.0.0/8`, multicast, and 3xx redirects are always blocked.
+- **`RUNBUG_DEMO=1`:** Opt-in flag to populate a 730-day synthetic multi-sport demo dataset on an empty database (default startup stays empty).
+- **`RUNBUG_ALLOW_LAN_WEBHOOKS=1`:** Opt-in flag allowing outbound notification webhooks to reach RFC1918/ULA/Tailscale (`100.64/10`) private addresses; loopback, metadata, `0.0.0.0/8`, multicast, and 3xx redirects are always blocked.
 - **Scrubbed SQLite backups:** Downloaded and rolling SQLite backups (`create_sqlite_backup(..., scrub_secrets=True)`) strip plaintext `intervals_api_key` and `notification_webhook_url` and `VACUUM` freed pages. Restoring a backup onto a new instance preserves live secrets if set; otherwise re-enter your API key (and webhook URL) in **System**.
 
 ## Run Automated Regression Tests

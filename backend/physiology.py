@@ -2470,7 +2470,7 @@ _NIGGLE_AREA_MAP = [
 ]
 
 _NON_NIGGLE_BRACKET_TAGS = {
-    "adaptrun", "treadmill", "indoor", "zwift", "garmin", "strava", "race",
+    "runbug", "adaptrun", "treadmill", "indoor", "zwift", "garmin", "strava", "race",
     "warmup", "cooldown", "wu", "cd", "z1", "z2", "z3", "z4", "z5",
     "easy", "tempo", "threshold", "vo2", "vo2max", "long", "recovery", "hills",
 }
@@ -2497,7 +2497,7 @@ def compute_niggle_correlations(
     """
     Correlates logged [niggle] bracket notes and injury_flag events with 7-day volume,
     mechanical/downhill ACWR, and footwear so athletes spot recurring injury triggers early (v5.8.0).
-    Explicitly ignores [AdaptRun] and non-symptom metadata bracket tags (e.g. [Treadmill], [Z2]).
+    Explicitly ignores [RunBug] and non-symptom metadata bracket tags (e.g. [Treadmill], [Z2]).
     """
     metrics_by_date = {str(m.get("date"))[:10]: m for m in (daily_metrics or []) if m.get("date")}
     shoe_by_id = {str(s.get("gear_id")): s for s in (shoe_mileage or []) if s.get("gear_id")}
@@ -2517,7 +2517,7 @@ def compute_niggle_correlations(
         for raw_br in bracket_re.findall(name_str):
             cand = raw_br.strip()
             low_c = cand.lower()
-            if not cand or low_c in _NON_NIGGLE_BRACKET_TAGS or low_c.startswith("adaptrun") or meta_tag_re.match(low_c):
+            if not cand or low_c in _NON_NIGGLE_BRACKET_TAGS or low_c.startswith(("runbug", "adaptrun")) or meta_tag_re.match(low_c):
                 continue
             has_area = any(_word_match(low_c, kws) for _, kws in _NIGGLE_AREA_MAP)
             has_symptom = _word_match(low_c, _NIGGLE_SYMPTOM_WORDS)

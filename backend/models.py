@@ -59,12 +59,12 @@ def strip_phase_tag(name: Optional[str]) -> str:
 
 
 def is_lthr_calibration_name(name: Optional[str]) -> bool:
-    """True for 30m LTHR calibration / time-trial titles such as '[AdaptRun] 30m LTHR Calibration Test'."""
+    """True for 30m LTHR calibration / time-trial titles such as '[RunBug] 30m LTHR Calibration Test'."""
     return name_has(name, "lthr") and name_has(name, "calibration", "30m", "test")
 
 
 def is_aet_calibration_name(name: Optional[str]) -> bool:
-    """True for AeT drift calibration titles such as '[AdaptRun] 60m AeT Drift Test'."""
+    """True for AeT drift calibration titles such as '[RunBug] 60m AeT Drift Test'."""
     return name_has(name, "aet") and name_has(name, "drift", "60m", "calibration", "test")
 
 class ActivityIn(BaseModel):

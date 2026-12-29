@@ -15,6 +15,7 @@ from collections import deque
 from datetime import date, datetime, timedelta
 from typing import List, Optional
 from .config import EngineConfig, CFG_LOCK, snapshot_config
+from .env import env_get
 from .database import (
     resolve_db_path, load_activities, load_activities_since, load_wellness, load_wellness_since,
     save_activities, save_wellness, save_synced_races, prune_missing_icu_races, save_prescriptions, save_settings,
@@ -30,7 +31,7 @@ from .physiology import compute_weekly_review
 from .planner import build_prescription_record
 from .weather import fetch_weather_for_config, maybe_backfill_activities_weather
 
-logger = logging.getLogger("adaptrun.scheduler")
+logger = logging.getLogger("runbug.scheduler")
 
 BIOMETRIC_RETRY_INTERVAL_MIN = 30
 BIOMETRIC_RETRY_CUTOFF_HOUR = 9
@@ -203,7 +204,7 @@ _CGNAT_TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")
 
 
 def _allow_lan_webhooks() -> bool:
-    return os.getenv("ADAPTRUN_ALLOW_LAN_WEBHOOKS", "").strip() == "1"
+    return env_get("ALLOW_LAN_WEBHOOKS", "").strip() == "1"
 
 
 def _is_blocked_webhook_ip(raw_ip: str, allow_lan: bool = False) -> bool:
@@ -323,7 +324,7 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
 
 def _format_webhook_payload(parsed: urllib.parse.ParseResult, hostname: str, body_text: str, title: str, tags: str) -> tuple:
     path_l = (parsed.path or "").lower()
-    headers = {"User-Agent": "AdaptRun/5.13.0"}
+    headers = {"User-Agent": "RunBug/5.13.0"}
     if hostname in ("discord.com", "discordapp.com") or hostname.endswith(".discord.com") or hostname.endswith(".discordapp.com"):
         payload = json.dumps({"content": body_text}).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -391,7 +392,7 @@ def send_morning_digest_webhook(
 ) -> dict:
     """
     Sends a concise morning digest notification to ntfy.sh, Discord, Slack, Telegram, or any generic HTTP webhook.
-    Enforces SSRF validation (public IPs only unless ADAPTRUN_ALLOW_LAN_WEBHOOKS=1, IP pinning, no redirects).
+    Enforces SSRF validation (public IPs only unless RUNBUG_ALLOW_LAN_WEBHOOKS=1, IP pinning, no redirects).
     """
     wo = adaptation.get("workout") or {}
     status = adaptation.get("status", "AS_PLANNED")
@@ -411,12 +412,12 @@ def send_morning_digest_webhook(
         if isinstance(c_adv, dict) and c_adv.get("advisory_note"):
             heat_line += f" [{c_adv['advisory_note']}]"
     body_text = (
-        f"AdaptRun Morning Brief ({adaptation.get('date', date.today().isoformat())})\n"
+        f"RunBug Morning Brief ({adaptation.get('date', date.today().isoformat())})\n"
         f"Status: {status} | {title} ({dur_m}m)\n"
         f"{summary}\n"
         f"Intervals.icu: {push_action}{heat_line}"
     )
-    return _post_digest(webhook_url, body_text, f"AdaptRun: {title}", "runner", timeout=timeout)
+    return _post_digest(webhook_url, body_text, f"RunBug: {title}", "runner", timeout=timeout)
 
 
 def send_weekly_digest_webhook(
@@ -430,7 +431,7 @@ def send_weekly_digest_webhook(
     delta_ctl = review.get("ctl_delta", 0.0)
     ctl_sign = "+" if float(delta_ctl or 0.0) >= 0 else ""
     body_text = (
-        f"AdaptRun Weekly Review ({review.get('week_start')} → {review.get('week_end')})\n"
+        f"RunBug Weekly Review ({review.get('week_start')} → {review.get('week_end')})\n"
         f"Volume: {review.get('actual_km', 0)} km ({review.get('run_days', 0)} runs) | Vert: +{review.get('actual_vert_m', 0)}m / -{review.get('actual_loss_m', 0)}m\n"
         f"80/20 Split: {tid.get('low_pct', 100)}% Easy / {tid.get('mod_pct', 0)}% Mod / {tid.get('high_pct', 0)}% Hard | Compliance: {comp_str}\n"
         f"Fitness (CTL): {review.get('ctl_start', 0)} → {review.get('ctl_end', 0)} ({ctl_sign}{delta_ctl})\n"
@@ -439,7 +440,7 @@ def send_weekly_digest_webhook(
     return _post_digest(
         webhook_url,
         body_text,
-        f"AdaptRun Weekly Review ({review.get('actual_km', 0)} km)",
+        f"RunBug Weekly Review ({review.get('actual_km', 0)} km)",
         "bar_chart,runner",
         timeout=timeout,
     )
@@ -451,7 +452,7 @@ def maybe_run_weekly_backup(
     now_ts: Optional[float] = None,
 ) -> Optional[str]:
     """
-    Creates an automated WAL-safe rolling weekly backup (`adaptrun-weekly-*.db`) whenever
+    Creates an automated WAL-safe rolling weekly backup (`runbug-weekly-*.db`) whenever
     no weekly backup exists or the latest weekly backup is >= 7 days old.
     """
     db_path = resolve_db_path(db_path)
@@ -463,7 +464,7 @@ def maybe_run_weekly_backup(
         weekly_files = [
             os.path.join(bdir, f)
             for f in os.listdir(bdir)
-            if f.startswith("adaptrun-weekly-") and f.endswith(".db")
+            if f.startswith(("runbug-weekly-", "adaptrun-weekly-")) and f.endswith(".db")
         ]
         if weekly_files:
             mtimes = []
@@ -474,7 +475,7 @@ def maybe_run_weekly_backup(
                     continue
             if mtimes and (check_ts - max(mtimes)) < (7 * 86400):
                 return None
-    created = create_rolling_backup(bdir, keep=keep, prefix="adaptrun-weekly", db_path=db_path)
+    created = create_rolling_backup(bdir, keep=keep, prefix="runbug-weekly", db_path=db_path)
     if created:
         add_system_log("INFO", "backup", f"Created weekly rolling SQLite backup: {os.path.basename(created)}")
     return created
@@ -968,7 +969,7 @@ def start_background_scheduler(cfg: EngineConfig) -> dict:
             target=_scheduler_loop,
             args=(cfg, ev),
             daemon=True,
-            name="adaptrun-auto-sync",
+            name="runbug-auto-sync",
         )
         _scheduler_thread = thread
         thread.start()

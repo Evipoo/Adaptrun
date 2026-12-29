@@ -1,13 +1,13 @@
-# Run AdaptRun on an Android tablet (home server)
+# Run RunBug on an Android tablet (home server)
 
-One always-on tablet runs AdaptRun. Your phone and desktop open it in a browser, so every device
+One always-on tablet runs RunBug. Your phone and desktop open it in a browser, so every device
 sees the same plan, history and settings, and only one copy syncs with Intervals.icu.
 
 This guide is written for **Android 13**. Allow about 30 minutes, most of it waiting for the install.
 
 ```
    phone ──┐
-           ├──► tablet (AdaptRun + your data) ──► Intervals.icu / Open-Meteo
+           ├──► tablet (RunBug + your data) ──► Intervals.icu / Open-Meteo
  desktop ──┘
 ```
 
@@ -19,17 +19,17 @@ This guide is written for **Android 13**. Allow about 30 minutes, most of it wai
 - **Termux from [F-Droid](https://f-droid.org/packages/com.termux/)** on the tablet. Don't use the
   Play Store version: it has no add-ons. The installer offers the two add-ons for you, from the same
   source as your Termux:
-  - **Termux:Boot**: starts AdaptRun again after the tablet restarts.
+  - **Termux:Boot**: starts RunBug again after the tablet restarts.
   - **Termux:Widget** (optional): home-screen buttons for start/stop/update.
-- **Tailscale** (Play Store, free) on the tablet, phone and desktop. You only need it to use AdaptRun
+- **Tailscale** (Play Store, free) on the tablet, phone and desktop. You only need it to use RunBug
   away from home. You can add it later.
 
 ---
 
 ## Step 1: Bring your existing data (skip if you're starting fresh)
 
-1. On the device you use AdaptRun on now, open the **System** tab and tap **Download SQLite DB Backup**.
-   You get a file called `adaptrun-backup-YYYY-MM-DD.db`. *(Downloaded backups scrub plaintext secrets — `intervals_api_key` and `notification_webhook_url` — so you will re-enter them in **System** after importing.)*
+1. On the device you use RunBug on now, open the **System** tab and tap **Download SQLite DB Backup**.
+   You get a file called `runbug-backup-YYYY-MM-DD.db`. *(Downloaded backups scrub plaintext secrets — `intervals_api_key` and `notification_webhook_url` — so you will re-enter them in **System** after importing.)*
 2. Put that file in the tablet's **Download** folder (USB cable, Google Drive, email or Quick Share
    all work). The installer finds it there and imports it. After the first login, open **System** and
    re-enter your Intervals.icu API key (and webhook URL, if used).
@@ -62,12 +62,12 @@ This guide is written for **Android 13**. Allow about 30 minutes, most of it wai
       k7m2p-x9q4r-h3tnw-a8ycz
    ```
 
-   **Take a screenshot.** You can show this box again at any time by running `~/adaptrun-info.sh`
-   (or tapping **AdaptRun-Info** on the widget).
+   **Take a screenshot.** You can show this box again at any time by running `~/runbug-info.sh`
+   (or tapping **RunBug-Info** on the widget).
 
-## Step 3: Stop Android from shutting AdaptRun down
+## Step 3: Stop Android from shutting RunBug down
 
-Android closes background apps to save battery. Do all four of these, or AdaptRun will stop after
+Android closes background apps to save battery. Do all four of these, or RunBug will stop after
 a few hours.
 
 1. **Check start-at-boot:** the installer opens Termux:Boot once for you. If you skipped it or it
@@ -107,7 +107,7 @@ a few hours.
 1. Install **Tailscale** on the tablet and sign in. Then go to *Settings → Network & internet → VPN*,
    tap the gear next to Tailscale and turn on **Always-on VPN**.
 2. Install Tailscale on your phone and desktop, signed in to the same account.
-3. Run `~/adaptrun-info.sh` on the tablet again. The **Anywhere** line now shows the tablet's
+3. Run `~/runbug-info.sh` on the tablet again. The **Anywhere** line now shows the tablet's
    `100.x.x.x` address. The Tailscale app shows the same address.
 
 **Use the Tailscale address on every device, even at home.** It works everywhere, never changes, and
@@ -120,13 +120,13 @@ browser, so each would ask for the token again.
 
 ### Stop the old copies
 
-If AdaptRun used to run on your phone (Termux) or desktop, stop it there (the **Stop-AdaptRun**
+If RunBug used to run on your phone (Termux) or desktop, stop it there (the **Stop-RunBug**
 widget, or close the desktop server). Two running copies would both push workouts to your
 Intervals.icu calendar.
 
 ## Step 5: Check it survives a restart
 
-Restart the tablet, wait two minutes, then open AdaptRun on your phone. If it loads, you're done.
+Restart the tablet, wait two minutes, then open RunBug on your phone. If it loads, you're done.
 
 ---
 
@@ -136,20 +136,20 @@ To get the widget buttons, long-press your home screen, choose **Widgets → Ter
 
 | Task | Widget button | Termux command |
 | --- | --- | --- |
-| Show status, addresses and token | AdaptRun-Info | `~/adaptrun-info.sh` |
-| Start (and open on the tablet) | AdaptRun | `~/run-adaptrun.sh` |
-| Stop | Stop-AdaptRun | `~/stop-adaptrun.sh` |
-| Update to the latest version | Update-AdaptRun | `~/update-adaptrun.sh` |
+| Show status, addresses and token | RunBug-Info | `~/runbug-info.sh` |
+| Start (and open on the tablet) | RunBug | `~/run-runbug.sh` |
+| Stop | Stop-RunBug | `~/stop-runbug.sh` |
+| Update to the latest version | Update-RunBug | `~/update-runbug.sh` |
 
-- **Updating** restarts AdaptRun automatically. Your data and token are kept. Launcher scripts live under `~/adaptrun/scripts/termux/` with thin stubs in `~/` and `~/.shortcuts/`.
-- **Crash protection:** if AdaptRun crashes, it restarts by itself within ~5 seconds (backing off to 60 seconds if it crashes within the first minute). If it freezes, it restarts after 3 failed health checks (~90 seconds).
-- **Backups:** AdaptRun keeps rolling backups in `~/adaptrun/backups` on the tablet. Old tablet
+- **Updating** restarts RunBug automatically. Your data and token are kept. Launcher scripts live under `~/runbug/scripts/termux/` with thin stubs in `~/` and `~/.shortcuts/`.
+- **Crash protection:** if RunBug crashes, it restarts by itself within ~5 seconds (backing off to 60 seconds if it crashes within the first minute). If it freezes, it restarts after 3 failed health checks (~90 seconds).
+- **Backups:** RunBug keeps rolling backups in `~/runbug/backups` on the tablet. Old tablet
   storage can fail, so every few weeks use **System → Download SQLite DB Backup** on your desktop to
   keep a copy somewhere else. Exported backups omit your Intervals.icu API key and webhook URL, so re-enter them in **System** after restoring onto a new device.
-- **Change the token** (e.g. a device was lost): edit `~/.adaptrun-server.env`, then run
-  `~/stop-adaptrun.sh && ~/run-adaptrun.sh`. Every device asks for the new token.
-- **Host header allow-list (optional pinning):** when `ADAPTRUN_AUTH_TOKEN` is set (as in server mode), AdaptRun accepts requests from your LAN and Tailscale IP addresses automatically. If you want to restrict accepted `Host` headers explicitly, set comma-separated `ADAPTRUN_ALLOWED_HOSTS=100.x.x.x,192.168.1.23` in `~/.adaptrun-server.env` (or `*` to allow any host).
-- **Turn off server mode:** re-run `bash ~/adaptrun/install-termux.sh --local` (only after stopping any running instance if changing launch mode).
+- **Change the token** (e.g. a device was lost): edit `~/.runbug-server.env`, then run
+  `~/stop-runbug.sh && ~/run-runbug.sh`. Every device asks for the new token.
+- **Host header allow-list (optional pinning):** when `RUNBUG_AUTH_TOKEN` is set (as in server mode), RunBug accepts requests from your LAN and Tailscale IP addresses automatically. If you want to restrict accepted `Host` headers explicitly, set comma-separated `RUNBUG_ALLOWED_HOSTS=100.x.x.x,192.168.1.23` in `~/.runbug-server.env` (or `*` to allow any host).
+- **Turn off server mode:** re-run `bash ~/runbug/install-termux.sh --local` (only after stopping any running instance if changing launch mode).
 
 ## Battery safety
 
@@ -164,8 +164,8 @@ to bulge.
 
 | Problem | What to try |
 | --- | --- |
-| Phone can't reach the tablet at home | Make sure both are on the same Wi-Fi (not a guest network). Run `~/adaptrun-info.sh`; the address may have changed (see the DHCP tip). |
+| Phone can't reach the tablet at home | Make sure both are on the same Wi-Fi (not a guest network). Run `~/runbug-info.sh`; the address may have changed (see the DHCP tip). |
 | Tailscale address doesn't load | Check that Tailscale says *Connected* on both devices and that Always-on VPN is set on the tablet. |
-| It keeps asking for the token | The token was mistyped. Copy it exactly from `~/adaptrun-info.sh`. |
-| Works for a while, then stops | Re-check Step 3, especially the battery setting and the child process limit. Look at the log: `tail -n 50 ~/adaptrun/adaptrun.log`. |
-| Not running after a restart | Open the Termux:Boot app once, then check that `~/.termux/boot/start-adaptrun` exists (re-run the installer with `--server` if it doesn't). |
+| It keeps asking for the token | The token was mistyped. Copy it exactly from `~/runbug-info.sh`. |
+| Works for a while, then stops | Re-check Step 3, especially the battery setting and the child process limit. Look at the log: `tail -n 50 ~/runbug/runbug.log`. |
+| Not running after a restart | Open the Termux:Boot app once, then check that `~/.termux/boot/start-runbug` exists (re-run the installer with `--server` if it doesn't). |

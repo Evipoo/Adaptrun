@@ -1,4 +1,4 @@
-"""Regression tests for all 5 ranked Functionality Improvements shipped in AdaptRun Engine v5.9.0."""
+"""Regression tests for all 5 ranked Functionality Improvements shipped in RunBug Engine v5.9.0."""
 
 import os
 import tempfile
@@ -139,7 +139,7 @@ def test_v590_version_and_frontend_wiring():
     html = open(os.path.join(fe, "index.html"), encoding="utf-8").read()
     charts_js = open(os.path.join(fe, "js", "charts.js"), encoding="utf-8").read()
     lab_js = open(os.path.join(fe, "js", "lab.js"), encoding="utf-8").read()
-    assert "adaptrun-v5." in sw
+    assert "runbug-v5." in sw
     assert "v5." in html
     assert "sw-ef-svg" in charts_js
     assert "heat_adj_ef" in lab_js

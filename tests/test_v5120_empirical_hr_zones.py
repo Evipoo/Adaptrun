@@ -564,7 +564,7 @@ def test_api_zone_governance_sync_preservation_and_frontend_wiring(monkeypatch):
             assert M.cancel_or_dismiss_calibration_test()["status"] == "UPDATED"
             assert M.cfg.scheduled_calibration_test is None
 
-            # 5. sync_from_intervals never overwrites AdaptRun LTHR ownership
+            # 5. sync_from_intervals never overwrites RunBug LTHR ownership
             M.cfg.lthr_override_bpm = 177
 
             class _MockSyncClient:
@@ -939,7 +939,7 @@ def test_calibration_prompts_workouts_selection_and_auto_detection():
             target_zone="Z4",
             target_quality_min=30.0,
         ),
-        [_san_run("cal_done", today, duration_min=52.0, distance_km=10.5, avg_hr=168.0, is_interval=True, name="[AdaptRun] 30m LTHR Calibration Test")],
+        [_san_run("cal_done", today, duration_min=52.0, distance_km=10.5, avg_hr=168.0, is_interval=True, name="[RunBug] 30m LTHR Calibration Test")],
         zones_info=zones_stale,
     )
     assert comp["compliance_score"] >= 90
@@ -956,7 +956,7 @@ def test_calibration_prompts_workouts_selection_and_auto_detection():
             hr_test.append(178.0)
         else:
             hr_test.append(130.0)
-    cal_act = _san_run("cal_auto_1", today, duration_min=50.0, distance_km=11.0, avg_hr=158.0, is_interval=True, name="[AdaptRun] 30m LTHR Calibration Test")
+    cal_act = _san_run("cal_auto_1", today, duration_min=50.0, distance_km=11.0, avg_hr=158.0, is_interval=True, name="[RunBug] 30m LTHR Calibration Test")
     detected = detect_completed_calibration_tests([cal_act], {"cal_auto_1": {"time": t_test, "heartrate": hr_test}})
     assert len(detected) == 1
     assert detected[0]["test_type"] == "LTHR_30M"
@@ -1029,7 +1029,7 @@ def test_s6_lt1_bracket_edge_lt2_maximality_regression_pahr_and_edge_peaks():
     assert peaks_10s[15] == pytest.approx(186.7, abs=0.1)
 
     # 1s GPS blip (max_speed_spike_flagged=True, avg_speed_corrupted_flagged=False) preserves LTHR test detection
-    cal_blip = _san_run("cal_blip", today, duration_min=32.0, distance_km=7.0, avg_hr=174.0, is_interval=True, name="[AdaptRun] 30m LTHR Calibration Test")
+    cal_blip = _san_run("cal_blip", today, duration_min=32.0, distance_km=7.0, avg_hr=174.0, is_interval=True, name="[RunBug] 30m LTHR Calibration Test")
     cal_blip = cal_blip.model_copy(update={"gps_spike_flagged": True, "max_speed_spike_flagged": True, "avg_speed_corrupted_flagged": False})
     det_blip = detect_completed_calibration_tests([cal_blip], {})
     assert len(det_blip) == 1

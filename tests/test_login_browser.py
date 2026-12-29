@@ -30,13 +30,13 @@ def _free_port():
 @pytest.fixture(scope="module")
 def auth_server():
     port = _free_port()
-    td = tempfile.mkdtemp(prefix="adaptrun-auth-browser-")
+    td = tempfile.mkdtemp(prefix="runbug-auth-browser-")
     env = dict(
         os.environ,
-        ADAPTRUN_DB_PATH=os.path.join(td, "test.db"),
-        ADAPTRUN_DEMO="1",
-        ADAPTRUN_AUTH_TOKEN="browser-e2e-passphrase",
-        ADAPTRUN_INSTANCE_NAME="Evan",
+        RUNBUG_DB_PATH=os.path.join(td, "test.db"),
+        RUNBUG_DEMO="1",
+        RUNBUG_AUTH_TOKEN="browser-e2e-passphrase",
+        RUNBUG_INSTANCE_NAME="Evan",
     )
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "backend.main:app", "--port", str(port), "--log-level", "warning"],
@@ -79,7 +79,7 @@ def test_mobile_login_flow_and_sign_out(auth_server):
         # Visiting / unauthenticated redirects to /login
         page.goto(auth_server + "/", wait_until="networkidle")
         assert page.url.endswith("/login")
-        assert "ADAPTRUN // EVAN" in page.text_content("body")
+        assert "RUNBUG // EVAN" in page.text_content("body")
 
         # Show/Hide toggle works
         pw_input = page.locator("#loginPassword")
@@ -104,7 +104,7 @@ def test_mobile_login_flow_and_sign_out(auth_server):
 
         # Session cookie is HttpOnly (not exposed to document.cookie)
         js_cookies = page.evaluate("document.cookie")
-        assert "adaptrun_session" not in js_cookies
+        assert "runbug_session" not in js_cookies
         assert "browser-e2e-passphrase" not in js_cookies
 
         # Sign Out button is visible in System tab and logs out cleanly

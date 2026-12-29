@@ -7,7 +7,7 @@
 
 ## Context
 
-The Phase 1–4 rework was meant to move AdaptRun from a 3:1 train/deload calendar towards TrainAsONE-style planning. No document said that the 3:1 cadence had to go. ADR-0007 replaced only the deload *depth* (`0.78×` became `0.72–0.84×`), so the cadence survived:
+The Phase 1–4 rework was meant to move RunBug from a 3:1 train/deload calendar towards TrainAsONE-style planning. No document said that the 3:1 cadence had to go. ADR-0007 replaced only the deload *depth* (`0.78×` became `0.72–0.84×`), so the cadence survived:
 
 1. **Fixed trigger.** `build_periodization_plan()` deloads when `build_weeks_in_cycle >= 3`. With no race, that is weeks 4, 8, 12 … 52 at every `risk_tolerance`.
 2. **Observed strain is ignored.** Fresh and badly strained histories with equal mileage give identical weekly targets. `compute_adaptive_deload_status()` reaches only the daily selector, and the simulated days after today reset its flag to `False`.

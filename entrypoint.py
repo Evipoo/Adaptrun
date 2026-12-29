@@ -1,4 +1,3 @@
-"""Container entrypoint: safely ensures /app/data is writable by non-root user, then drops root privileges."""
 import os
 import pwd
 import stat
@@ -63,8 +62,18 @@ def _parse_id(env_name: str, default: int) -> int:
 DEFAULT_FORWARDED_ALLOW_IPS = "127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1,fc00::/7"
 
 
+def _env(suffix: str, default: str = "") -> str:
+    primary = f"RUNBUG_{suffix}"
+    if primary in os.environ:
+        return os.environ[primary]
+    legacy = f"ADAPTRUN_{suffix}"
+    if legacy in os.environ:
+        return os.environ[legacy]
+    return default
+
+
 def _apply_proxy_header_flags(cmd: list[str]) -> list[str]:
-    trust = os.getenv("ADAPTRUN_TRUST_PROXY_HEADERS", "").strip().lower() in ("1", "true", "yes", "on")
+    trust = _env("TRUST_PROXY_HEADERS", "").strip().lower() in ("1", "true", "yes", "on")
     if not trust or not cmd:
         return cmd
     exe = os.path.basename(cmd[0])
@@ -74,7 +83,7 @@ def _apply_proxy_header_flags(cmd: list[str]) -> list[str]:
     if "--proxy-headers" not in out:
         out.append("--proxy-headers")
     if not any(arg == "--forwarded-allow-ips" or arg.startswith("--forwarded-allow-ips=") for arg in out):
-        allow_ips = os.getenv("ADAPTRUN_FORWARDED_ALLOW_IPS", "").strip() or DEFAULT_FORWARDED_ALLOW_IPS
+        allow_ips = _env("FORWARDED_ALLOW_IPS", "").strip() or DEFAULT_FORWARDED_ALLOW_IPS
         out.extend(["--forwarded-allow-ips", allow_ips])
     return out
 
@@ -84,7 +93,7 @@ def main() -> None:
         sys.argv[1:] or ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
     )
     if os.geteuid() == 0:
-        pw = pwd.getpwnam("adaptrun")
+        pw = pwd.getpwnam("runbug")
         uid = _parse_id("PUID", pw.pw_uid)
         gid = _parse_id("PGID", pw.pw_gid)
         if os.path.islink(DATA_DIR):

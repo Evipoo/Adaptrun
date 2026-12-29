@@ -2,13 +2,13 @@
 set -euo pipefail
 
 # ==============================================================================
-# AdaptRun — Termux Automated Installer
+# RunBug — Termux Automated Installer
 # Repo: https://github.com/Evipoo/Adaptrun
 #
 # Usage:
 #   bash install-termux.sh            # asks which mode you want
 #   bash install-termux.sh --server   # home server: other devices connect to this one
-#   bash install-termux.sh --local    # personal: only this device uses AdaptRun
+#   bash install-termux.sh --local    # personal: only this device uses RunBug
 #
 # Via curl:
 #   curl -fsSL https://raw.githubusercontent.com/Evipoo/Adaptrun/main/install-termux.sh | bash -s -- --server
@@ -17,28 +17,28 @@ set -euo pipefail
 # and (in server mode) your existing access token.
 # ==============================================================================
 
-REPO_URL="${ADAPTRUN_REPO_URL:-https://github.com/Evipoo/Adaptrun.git}"
-APP_DIR="${ADAPTRUN_DIR:-$HOME/adaptrun}"
+REPO_URL="${RUNBUG_REPO_URL:-https://github.com/Evipoo/Adaptrun.git}"
+APP_DIR="${RUNBUG_DIR:-$HOME/runbug}"
 VENV_DIR="$APP_DIR/.venv"
 DOWNLOADS_DIR="$HOME/storage/downloads"
 SHORTCUTS_DIR="$HOME/.shortcuts"
 BOOT_DIR="$HOME/.termux/boot"
-PORT="${ADAPTRUN_PORT:-8000}"
-PID_FILE="$HOME/.adaptrun.pid"
-LOG_FILE="$APP_DIR/adaptrun.log"
-SERVER_ENV="$HOME/.adaptrun-server.env"
+PORT="${RUNBUG_PORT:-8000}"
+PID_FILE="$HOME/.runbug.pid"
+LOG_FILE="$APP_DIR/runbug.log"
+SERVER_ENV="$HOME/.runbug-server.env"
 
-log()  { printf '\n\033[1;32m[AdaptRun]\033[0m %s\n' "$*"; }
+log()  { printf '\n\033[1;32m[RunBug]\033[0m %s\n' "$*"; }
 warn() { printf '\n\033[1;33m[Warning]\033[0m %s\n' "$*"; }
 err()  { printf '\n\033[1;31m[Error]\033[0m %s\n' "$*" >&2; }
 
 usage() {
   cat <<'EOF'
-AdaptRun Termux installer
+RunBug Termux installer
 
   bash install-termux.sh            asks which mode you want
   bash install-termux.sh --server   home server: your phone/desktop connect to this device
-  bash install-termux.sh --local    personal: only this device uses AdaptRun
+  bash install-termux.sh --local    personal: only this device uses RunBug
 
 Re-running is safe: your database and access token are kept.
 EOF
@@ -64,14 +64,14 @@ find_newest_db() {
     return 1
   fi
   shopt -s nullglob
-  matches=("$DOWNLOADS_DIR"/adaptrun-backup-*.db)
+  matches=("$DOWNLOADS_DIR"/runbug-backup-*.db)
   shopt -u nullglob
   if [ "${#matches[@]}" -gt 0 ]; then
     ls -1t -- "${matches[@]}" | head -n 1
     return 0
   fi
-  if [ -f "$DOWNLOADS_DIR/adaptrun.db" ]; then
-    printf '%s\n' "$DOWNLOADS_DIR/adaptrun.db"
+  if [ -f "$DOWNLOADS_DIR/runbug.db" ]; then
+    printf '%s\n' "$DOWNLOADS_DIR/runbug.db"
     return 0
   fi
   return 1
@@ -89,7 +89,7 @@ PY
 # --- Termux add-on apps (Termux:Boot, Termux:Widget) ---------------------------
 # Android only accepts add-ons signed by the same source as the Termux app itself,
 # so download from wherever Termux came from (Termux exports TERMUX_APK_RELEASE).
-ADDON_DIR="$HOME/.cache/adaptrun-apks"
+ADDON_DIR="$HOME/.cache/runbug-apks"
 
 addon_installed() {
   # Best effort: `pm` can fail or be filtered on some devices; treat that as "not installed".
@@ -233,7 +233,7 @@ install_addons() {
   fi
 
   if [ "$SERVER_MODE" = "1" ]; then
-    if offer_addon com.termux.boot termux-boot "Termux:Boot" "restarts AdaptRun when the device reboots"; then
+    if offer_addon com.termux.boot termux-boot "Termux:Boot" "restarts RunBug when the device reboots"; then
       # Termux:Boot only runs boot scripts after it has been opened once.
       log "Opening Termux:Boot once so Android lets it run at startup..."
       if timeout 20 am start -n com.termux.boot/.BootActivity >/dev/null 2>&1; then
@@ -250,7 +250,7 @@ install_addons() {
 }
 
 # 0. Pick a mode before the long install, so the rest can run unattended
-SERVER_MODE="${ADAPTRUN_SERVER_MODE:-}"
+SERVER_MODE="${RUNBUG_SERVER_MODE:-}"
 for arg in "$@"; do
   case "$arg" in
     --server) SERVER_MODE=1 ;;
@@ -265,8 +265,8 @@ if [ -z "$SERVER_MODE" ]; then
     SERVER_MODE=1
     log "Existing home-server setup found; keeping server mode (re-run with --local to switch it off)."
   else
-    printf '\nHow will you use AdaptRun on this device?\n'
-    printf '  Personal:    only this device opens AdaptRun.\n'
+    printf '\nHow will you use RunBug on this device?\n'
+    printf '  Personal:    only this device opens RunBug.\n'
     printf '  Home server: this device stays on, and your phone/desktop connect to it.\n'
     if ask_yes_no "Set this device up as a home server? [y/N]" "N"; then
       SERVER_MODE=1
@@ -313,7 +313,7 @@ if [ ! -d "$DOWNLOADS_DIR" ]; then
   fi
 fi
 
-# 4. Clone or update repository (preserving adaptrun.db)
+# 4. Clone or update repository (preserving runbug.db)
 if [ -d "$APP_DIR/.git" ]; then
   log "Updating existing repo in $APP_DIR..."
   git -C "$APP_DIR" fetch --all --prune
@@ -351,8 +351,8 @@ PIP_CONSTRAINTS="$VENV_DIR/termux-constraints.txt"
 # so pip picks a pydantic release that matches it instead of compiling a new core.
 install_python_deps() {
   local pip_args=(install --prefer-binary)
-  if [ -n "${ADAPTRUN_WHEEL_INDEX:-}" ]; then
-    pip_args+=(--extra-index-url "$ADAPTRUN_WHEEL_INDEX")
+  if [ -n "${RUNBUG_WHEEL_INDEX:-}" ]; then
+    pip_args+=(--extra-index-url "$RUNBUG_WHEEL_INDEX")
   fi
   if [ "${1:-}" = "pin" ]; then
     local core_version
@@ -394,7 +394,7 @@ PY
 
 # 6. Guarded database import from Android Downloads
 if NEWEST_DB="$(find_newest_db)"; then
-  TARGET_DB="$APP_DIR/adaptrun.db"
+  TARGET_DB="$APP_DIR/runbug.db"
   CANDIDATE_DESC="$(describe_file "$NEWEST_DB")"
   log "Found database in Downloads: $(basename "$NEWEST_DB") ($CANDIDATE_DESC)"
   SHOULD_IMPORT=0
@@ -413,7 +413,7 @@ if NEWEST_DB="$(find_newest_db)"; then
 
   if [ "$SHOULD_IMPORT" -eq 1 ]; then
     # Never swap the database underneath a running server
-    [ -x "$HOME/stop-adaptrun.sh" ] && "$HOME/stop-adaptrun.sh" >/dev/null 2>&1 || true
+    [ -x "$HOME/stop-runbug.sh" ] && "$HOME/stop-runbug.sh" >/dev/null 2>&1 || true
 
     BACKUP_DIR="$APP_DIR/backups"
     mkdir -p "$BACKUP_DIR"
@@ -440,14 +440,14 @@ PY
     fi
   fi
 else
-  log "No adaptrun-backup-*.db or adaptrun.db found in Downloads. Skipping DB import."
+  log "No runbug-backup-*.db or runbug.db found in Downloads. Skipping DB import."
 fi
 
 # 7. Server-mode settings (preserving unknown keys in $SERVER_ENV) and start-on-boot
 if [ "$SERVER_MODE" = "1" ]; then
   TOKEN=""
   if [ -f "$SERVER_ENV" ]; then
-    TOKEN="$(sed -n 's/^ADAPTRUN_AUTH_TOKEN=//p' "$SERVER_ENV" | head -n 1)"
+    TOKEN="$(sed -n 's/^RUNBUG_AUTH_TOKEN=//p' "$SERVER_ENV" | head -n 1)"
   fi
   if [ -z "$TOKEN" ]; then
     TOKEN="$(generate_token)"
@@ -461,9 +461,9 @@ if [ "$SERVER_MODE" = "1" ]; then
 import os, sys
 src, dst, port, token = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 updates = {
-    "ADAPTRUN_HOST": "0.0.0.0",
-    "ADAPTRUN_PORT": port,
-    "ADAPTRUN_AUTH_TOKEN": token,
+    "RUNBUG_HOST": "0.0.0.0",
+    "RUNBUG_PORT": port,
+    "RUNBUG_AUTH_TOKEN": token,
 }
 seen = set()
 lines = []
@@ -481,12 +481,12 @@ if os.path.exists(src):
             lines.append(line)
 else:
     lines.extend([
-        "# AdaptRun home-server settings (read by ~/run-adaptrun.sh). Keep this file private.",
+        "# RunBug home-server settings (read by ~/run-runbug.sh). Keep this file private.",
         "# 0.0.0.0 = reachable from other devices on your Wi-Fi / Tailscale network.",
     ])
 for key, val in updates.items():
     if key not in seen:
-        if key == "ADAPTRUN_AUTH_TOKEN":
+        if key == "RUNBUG_AUTH_TOKEN":
             lines.append("# Every device asks for this once. Change it here and restart to revoke old devices.")
         lines.append(f"{key}={val}")
 with open(dst, "w", encoding="utf-8") as fh:
@@ -498,21 +498,21 @@ PY
   umask 022
 
   mkdir -p "$BOOT_DIR"
-  cat > "$BOOT_DIR/start-adaptrun" <<'EOF'
+  cat > "$BOOT_DIR/start-runbug" <<'EOF'
 #!/usr/bin/env sh
 # Run by the Termux:Boot app when the device starts.
 termux-wake-lock
-exec "$HOME/run-adaptrun.sh" --no-open
+exec "$HOME/run-runbug.sh" --no-open
 EOF
-  chmod +x "$BOOT_DIR/start-adaptrun"
-  log "Start-on-boot script written to $BOOT_DIR/start-adaptrun (needs the Termux:Boot app)."
+  chmod +x "$BOOT_DIR/start-runbug"
+  log "Start-on-boot script written to $BOOT_DIR/start-runbug (needs the Termux:Boot app)."
 else
-  if [ -x "$HOME/stop-adaptrun.sh" ]; then
-    "$HOME/stop-adaptrun.sh" >/dev/null 2>&1 || true
+  if [ -x "$HOME/stop-runbug.sh" ]; then
+    "$HOME/stop-runbug.sh" >/dev/null 2>&1 || true
   fi
-  if [ -f "$SERVER_ENV" ] || [ -f "$BOOT_DIR/start-adaptrun" ]; then
+  if [ -f "$SERVER_ENV" ] || [ -f "$BOOT_DIR/start-runbug" ]; then
     log "Switching off home-server mode (removing access token and start-on-boot script)."
-    rm -f "$SERVER_ENV" "$BOOT_DIR/start-adaptrun"
+    rm -f "$SERVER_ENV" "$BOOT_DIR/start-runbug"
   fi
 fi
 
@@ -536,54 +536,54 @@ write_home_stub() {
   chmod +x "$stub_path"
 }
 
-write_home_stub "run-adaptrun.sh"
-write_home_stub "stop-adaptrun.sh"
-write_home_stub "update-adaptrun.sh"
-write_home_stub "adaptrun-info.sh"
+write_home_stub "run-runbug.sh"
+write_home_stub "stop-runbug.sh"
+write_home_stub "update-runbug.sh"
+write_home_stub "runbug-info.sh"
 
 # 9. Create Termux:Widget home-screen shortcuts (thin non-symlink stubs)
 log "Creating Termux:Widget shortcuts in $SHORTCUTS_DIR..."
 mkdir -p "$SHORTCUTS_DIR"
 chmod 700 "$SHORTCUTS_DIR"
 
-rm -f "$SHORTCUTS_DIR/AdaptRun" "$SHORTCUTS_DIR/Stop-AdaptRun" "$SHORTCUTS_DIR/Update-AdaptRun" "$SHORTCUTS_DIR/AdaptRun-Info"
+rm -f "$SHORTCUTS_DIR/RunBug" "$SHORTCUTS_DIR/Stop-RunBug" "$SHORTCUTS_DIR/Update-RunBug" "$SHORTCUTS_DIR/RunBug-Info"
 
-cat > "$SHORTCUTS_DIR/AdaptRun" <<'EOF'
+cat > "$SHORTCUTS_DIR/RunBug" <<'EOF'
 #!/usr/bin/env bash
-exec "$HOME/run-adaptrun.sh"
+exec "$HOME/run-runbug.sh"
 EOF
 
-cat > "$SHORTCUTS_DIR/Stop-AdaptRun" <<'EOF'
+cat > "$SHORTCUTS_DIR/Stop-RunBug" <<'EOF'
 #!/usr/bin/env bash
-exec "$HOME/stop-adaptrun.sh"
+exec "$HOME/stop-runbug.sh"
 EOF
 
-cat > "$SHORTCUTS_DIR/Update-AdaptRun" <<'EOF'
+cat > "$SHORTCUTS_DIR/Update-RunBug" <<'EOF'
 #!/usr/bin/env bash
-"$HOME/update-adaptrun.sh"
+"$HOME/update-runbug.sh"
 read -r -p "Press Enter to close..." _
 EOF
 
-cat > "$SHORTCUTS_DIR/AdaptRun-Info" <<'EOF'
+cat > "$SHORTCUTS_DIR/RunBug-Info" <<'EOF'
 #!/usr/bin/env bash
-"$HOME/adaptrun-info.sh"
+"$HOME/runbug-info.sh"
 read -r -p "Press Enter to close..." _
 EOF
 
-chmod +x "$SHORTCUTS_DIR/AdaptRun" "$SHORTCUTS_DIR/Stop-AdaptRun" "$SHORTCUTS_DIR/Update-AdaptRun" "$SHORTCUTS_DIR/AdaptRun-Info"
+chmod +x "$SHORTCUTS_DIR/RunBug" "$SHORTCUTS_DIR/Stop-RunBug" "$SHORTCUTS_DIR/Update-RunBug" "$SHORTCUTS_DIR/RunBug-Info"
 
 if command -v termux-fix-shebang >/dev/null 2>&1; then
   fix_targets=(
-    "$HOME/run-adaptrun.sh"
-    "$HOME/stop-adaptrun.sh"
-    "$HOME/update-adaptrun.sh"
-    "$HOME/adaptrun-info.sh"
-    "$SHORTCUTS_DIR/AdaptRun"
-    "$SHORTCUTS_DIR/Stop-AdaptRun"
-    "$SHORTCUTS_DIR/Update-AdaptRun"
-    "$SHORTCUTS_DIR/AdaptRun-Info"
+    "$HOME/run-runbug.sh"
+    "$HOME/stop-runbug.sh"
+    "$HOME/update-runbug.sh"
+    "$HOME/runbug-info.sh"
+    "$SHORTCUTS_DIR/RunBug"
+    "$SHORTCUTS_DIR/Stop-RunBug"
+    "$SHORTCUTS_DIR/Update-RunBug"
+    "$SHORTCUTS_DIR/RunBug-Info"
   )
-  [ -f "$BOOT_DIR/start-adaptrun" ] && fix_targets+=("$BOOT_DIR/start-adaptrun")
+  [ -f "$BOOT_DIR/start-runbug" ] && fix_targets+=("$BOOT_DIR/start-runbug")
   termux-fix-shebang "${fix_targets[@]}"
 fi
 
@@ -596,20 +596,20 @@ log "Almost done: optional Termux add-on apps."
 install_addons
 
 log "Setup complete."
-printf '  Start:  ~/run-adaptrun.sh  (add --fg for foreground logs)\n'
-printf '  Stop:   ~/stop-adaptrun.sh\n'
-printf '  Update: ~/update-adaptrun.sh\n'
-printf '  Info:   ~/adaptrun-info.sh  (status, addresses, access token)\n'
+printf '  Start:  ~/run-runbug.sh  (add --fg for foreground logs)\n'
+printf '  Stop:   ~/stop-runbug.sh\n'
+printf '  Update: ~/update-runbug.sh\n'
+printf '  Info:   ~/runbug-info.sh  (status, addresses, access token)\n'
 
 if [ "$SERVER_MODE" = "1" ]; then
   # Restart so a re-run picks up new code and settings.
-  "$HOME/stop-adaptrun.sh" >/dev/null 2>&1 || true
-  if "$HOME/run-adaptrun.sh" --no-open; then
-    "$HOME/adaptrun-info.sh"
+  "$HOME/stop-runbug.sh" >/dev/null 2>&1 || true
+  if "$HOME/run-runbug.sh" --no-open; then
+    "$HOME/runbug-info.sh"
   fi
   printf 'Finish the Android settings in ANDROID-SERVER.md (battery, Termux:Boot, process limit)\n'
-  printf 'so Android does not stop AdaptRun in the background:\n'
+  printf 'so Android does not stop RunBug in the background:\n'
   printf '  https://github.com/Evipoo/Adaptrun/blob/main/ANDROID-SERVER.md\n\n'
-elif ask_yes_no "Launch AdaptRun now on http://127.0.0.1:$PORT? [Y/n]" "Y"; then
-  "$HOME/run-adaptrun.sh"
+elif ask_yes_no "Launch RunBug now on http://127.0.0.1:$PORT? [Y/n]" "Y"; then
+  "$HOME/run-runbug.sh"
 fi

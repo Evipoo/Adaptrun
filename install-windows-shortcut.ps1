@@ -4,7 +4,7 @@ $StartTarget = Join-Path $AppDir "start-windows.bat"
 $UpdateTarget = Join-Path $AppDir "update-windows.bat"
 $UninstallTarget = Join-Path $AppDir "uninstall-windows.bat"
 
-function Get-AdaptRunVersion([string]$Root) {
+function Get-RunBugVersion([string]$Root) {
     $mainPy = Join-Path $Root "backend\main.py"
     if (Test-Path -LiteralPath $mainPy) {
         $content = Get-Content -LiteralPath $mainPy -Raw -ErrorAction SilentlyContinue
@@ -15,7 +15,7 @@ function Get-AdaptRunVersion([string]$Root) {
     return "5.13.0"
 }
 
-$AppVersion = Get-AdaptRunVersion $AppDir
+$AppVersion = Get-RunBugVersion $AppDir
 $WshShell = New-Object -ComObject WScript.Shell
 
 function New-AppShortcut([string]$Path, [string]$Target, [string]$Description) {
@@ -32,17 +32,17 @@ function New-AppShortcut([string]$Path, [string]$Target, [string]$Description) {
 
 # Desktop shortcut
 $Desktop = [Environment]::GetFolderPath("Desktop")
-$DesktopShortcut = Join-Path $Desktop "AdaptRun Engine.lnk"
-New-AppShortcut $DesktopShortcut $StartTarget "Launch AdaptRun Engine v$AppVersion"
+$DesktopShortcut = Join-Path $Desktop "RunBug Engine.lnk"
+New-AppShortcut $DesktopShortcut $StartTarget "Launch RunBug Engine v$AppVersion"
 
 # Start Menu folder & shortcuts
-$StartMenuDir = Join-Path ([Environment]::GetFolderPath("Programs")) "AdaptRun Engine"
-New-AppShortcut (Join-Path $StartMenuDir "AdaptRun Engine.lnk") $StartTarget "Launch AdaptRun Engine v$AppVersion"
+$StartMenuDir = Join-Path ([Environment]::GetFolderPath("Programs")) "RunBug Engine"
+New-AppShortcut (Join-Path $StartMenuDir "RunBug Engine.lnk") $StartTarget "Launch RunBug Engine v$AppVersion"
 if (Test-Path -LiteralPath $UpdateTarget) {
-    New-AppShortcut (Join-Path $StartMenuDir "Update AdaptRun.lnk") $UpdateTarget "Update AdaptRun Engine from Git"
+    New-AppShortcut (Join-Path $StartMenuDir "Update RunBug.lnk") $UpdateTarget "Update RunBug Engine from Git"
 }
 if (Test-Path -LiteralPath $UninstallTarget) {
-    New-AppShortcut (Join-Path $StartMenuDir "Uninstall AdaptRun.lnk") $UninstallTarget "Uninstall AdaptRun Engine"
+    New-AppShortcut (Join-Path $StartMenuDir "Uninstall RunBug.lnk") $UninstallTarget "Uninstall RunBug Engine"
 }
 
 Write-Host "Desktop shortcut created: $DesktopShortcut" -ForegroundColor Green

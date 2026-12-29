@@ -1,4 +1,4 @@
-// AdaptRun Glossary & Accessible Info-Indicator Popover Controller
+// RunBug Glossary & Accessible Info-Indicator Popover Controller
 import { escHtml } from "./state.js";
 
 export const GLOSSARY = {

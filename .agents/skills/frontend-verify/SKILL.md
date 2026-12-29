@@ -8,7 +8,7 @@ description: >-
 
 # Frontend & Browser Verification Workflow
 
-## 1. Follow AdaptRun frontend conventions
+## 1. Follow RunBug frontend conventions
 
 - **Vanilla ES modules, no build step**: keep imports browser-native and never edit `frontend/vendor/`.
 - **Service Worker cache bump**: bump the `CACHE_NAME` revision in `frontend/sw.js` (e.g., `-r5` → `-r6`) whenever editing `frontend/` files so browsers install the updated worker and purge stale cached assets.

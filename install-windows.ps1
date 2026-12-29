@@ -6,10 +6,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 $SourceDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$AppName = "AdaptRun Engine"
-$DefaultDir = Join-Path $env:LOCALAPPDATA "AdaptRun Engine"
+$AppName = "RunBug Engine"
+$DefaultDir = Join-Path $env:LOCALAPPDATA "RunBug Engine"
 
-function Get-AdaptRunVersion([string]$Root) {
+function Get-RunBugVersion([string]$Root) {
     $mainPy = Join-Path $Root "backend\main.py"
     if (Test-Path -LiteralPath $mainPy) {
         $content = Get-Content -LiteralPath $mainPy -Raw -ErrorAction SilentlyContinue
@@ -48,7 +48,7 @@ function Sync-Tree {
     foreach ($item in $srcItems) {
         $srcNames[$item.Name] = $true
         if ($preserveNames -contains $item.Name) { continue }
-        if ($item.Name -like "adaptrun.db*") { continue }
+        if ($item.Name -like "runbug.db*") { continue }
         $dest = Join-Path $Destination $item.Name
         if ($item.PSIsContainer) {
             if (Test-Path -LiteralPath $dest) {
@@ -63,7 +63,7 @@ function Sync-Tree {
     if ($Prune) {
         Get-ChildItem -LiteralPath $Destination -Force | ForEach-Object {
             if ($preserveNames -contains $_.Name) { return }
-            if ($_.Name -like "adaptrun.db*") { return }
+            if ($_.Name -like "runbug.db*") { return }
             if (-not $srcNames.ContainsKey($_.Name)) {
                 Remove-Item -LiteralPath $_.FullName -Recurse -Force
             }
@@ -71,11 +71,11 @@ function Sync-Tree {
     }
 }
 
-$AppVersion = Get-AdaptRunVersion $SourceDir
+$AppVersion = Get-RunBugVersion $SourceDir
 
 function Write-Banner {
     Write-Host "==========================================================" -ForegroundColor Green
-    Write-Host "  AdaptRun Engine v$AppVersion - Guided Windows Installer" -ForegroundColor Green
+    Write-Host "  RunBug Engine v$AppVersion - Guided Windows Installer" -ForegroundColor Green
     Write-Host "==========================================================" -ForegroundColor Green
     Write-Host ""
 }
@@ -134,7 +134,7 @@ if (-not $PyExe) {
         Write-Host ""
         Write-Host "[ERROR] Python 3.11+ is required (Starlette 1.10+)." -ForegroundColor Red
         Write-Host "Download Python 3.12 from: https://www.python.org/downloads/windows/"
-        Write-Host "During setup, check 'Add python.exe to PATH', then run Install-AdaptRun.bat again."
+        Write-Host "During setup, check 'Add python.exe to PATH', then run Install-RunBug.bat again."
         exit 1
     }
 }
@@ -184,7 +184,7 @@ if (-not (Test-Path -LiteralPath $VenvPython)) {
     Write-Host "[3/6] Reusing existing virtual environment (.venv)..."
 }
 
-Write-Host "[4/6] Installing / updating AdaptRun dependencies..."
+Write-Host "[4/6] Installing / updating RunBug dependencies..."
 $ReqPath = Join-Path $InstallDir "requirements.txt"
 $null = Invoke-NativeQuiet $VenvPython @("-m", "pip", "install", "--upgrade", "pip")
 $prevEAP = $ErrorActionPreference
@@ -206,44 +206,44 @@ $ReqHash = (Get-FileHash -LiteralPath $ReqPath -Algorithm SHA256).Hash.ToLowerIn
 Set-Content -LiteralPath (Join-Path $InstallDir ".venv\.deps_sha256") -Value $ReqHash -Encoding ASCII
 
 # 5. Create Desktop & Start Menu shortcuts + Register Add/Remove Programs
-Write-Host "[5/6] Creating shortcuts and registering AdaptRun Engine..."
+Write-Host "[5/6] Creating shortcuts and registering RunBug Engine..."
 & (Join-Path $InstallDir "install-windows-shortcut.ps1")
 
-$RegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\AdaptRunEngine"
+$RegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RunBugEngine"
 New-Item -Path $RegPath -Force | Out-Null
 New-ItemProperty -Path $RegPath -Name "DisplayName" -Value "$AppName" -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $RegPath -Name "DisplayVersion" -Value "$AppVersion" -PropertyType String -Force | Out-Null
-New-ItemProperty -Path $RegPath -Name "Publisher" -Value "AdaptRun" -PropertyType String -Force | Out-Null
+New-ItemProperty -Path $RegPath -Name "Publisher" -Value "RunBug" -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $RegPath -Name "InstallLocation" -Value "$InstallDir" -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $RegPath -Name "UninstallString" -Value "`"$InstallDir\uninstall-windows.bat`"" -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $RegPath -Name "NoModify" -Value 1 -PropertyType DWord -Force | Out-Null
 New-ItemProperty -Path $RegPath -Name "NoRepair" -Value 1 -PropertyType DWord -Force | Out-Null
 
 # Optional Windows Startup shortcut
-$StartupLink = Join-Path ([Environment]::GetFolderPath("Startup")) "AdaptRun Engine.lnk"
+$StartupLink = Join-Path ([Environment]::GetFolderPath("Startup")) "RunBug Engine.lnk"
 if (-not $Silent) {
-    $ansStartup = Read-Host "Launch AdaptRun Engine automatically when signing in to Windows? [y/N]"
+    $ansStartup = Read-Host "Launch RunBug Engine automatically when signing in to Windows? [y/N]"
     if ($ansStartup -match "^[yY]") {
         $Wsh = New-Object -ComObject WScript.Shell
         $sc = $Wsh.CreateShortcut($StartupLink)
         $sc.TargetPath = Join-Path $InstallDir "start-windows.bat"
         $sc.WorkingDirectory = $InstallDir
-        $sc.Description = "Auto-start AdaptRun Engine v$AppVersion"
+        $sc.Description = "Auto-start RunBug Engine v$AppVersion"
         $sc.WindowStyle = 7
         $sc.Save()
         Write-Host "Added Windows sign-in Startup shortcut." -ForegroundColor Green
     }
 }
 
-Write-Host "[6/6] AdaptRun Engine v$AppVersion installed successfully!" -ForegroundColor Green
+Write-Host "[6/6] RunBug Engine v$AppVersion installed successfully!" -ForegroundColor Green
 Write-Host "      Install path : $InstallDir"
 Write-Host "      Data folder  : $InstallDir\data"
-Write-Host "      Desktop icon : AdaptRun Engine"
+Write-Host "      Desktop icon : RunBug Engine"
 Write-Host ""
 
 $shouldLaunch = $LaunchAfterInstall.IsPresent
 if (-not $Silent -and -not $shouldLaunch) {
-    $ansLaunch = Read-Host "Start AdaptRun Engine now? [Y/n]"
+    $ansLaunch = Read-Host "Start RunBug Engine now? [Y/n]"
     $shouldLaunch = ([string]::IsNullOrWhiteSpace($ansLaunch) -or $ansLaunch -match "^[yY]")
 }
 if ($shouldLaunch) {

@@ -7,7 +7,7 @@ import { renderWorkoutStepBar, renderRepDebriefBox } from "./today.js";
 // Desktop keeps the Mon–Sun grid below. Layout is chosen in JS because the markup differs.
 // ---------------------------------------------------------------------------
 export const CAL_MOBILE_QUERY = "(max-width: 640px)";
-const CAL_MODE_KEY = "adaptrun.calMobileMode";
+const CAL_MODE_KEY = "runbug.calMobileMode";
 const ROLLING_WEEKS = 2;
 const ROLLING_PAST_WEEKS = 1;
 

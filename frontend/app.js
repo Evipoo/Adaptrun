@@ -1,4 +1,4 @@
-// AdaptRun Engine v5.13.0 — ES Module Entrypoint & Coordinator
+// RunBug Engine v5.13.0 — ES Module Entrypoint & Coordinator
 import {
   state, FOCUS_SYNC_COOLDOWN_MS, localIsoDate, escHtml, showToast,
   updateActivePreset, updateOverridePill, suggestExpectedRpe,

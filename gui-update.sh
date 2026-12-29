@@ -2,7 +2,7 @@
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PORT="${ADAPTRUN_PORT:-8000}"
+PORT="${RUNBUG_PORT:-8000}"
 
 for cmd in zenity bash; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -25,7 +25,7 @@ export TMPDIR="$TMP_DIR"
 
 set +e
 (
-  echo "# Running AdaptRun update..."
+  echo "# Running RunBug update..."
   "$APP_DIR/update.sh" "$@" >"$LOG_FILE" 2>&1
   RC=$?
   if [[ "$RC" -eq 0 ]]; then
@@ -33,15 +33,15 @@ set +e
   fi
   exit "$RC"
 ) | zenity --progress --pulsate --auto-close --no-cancel \
-  --title="Updating AdaptRun Engine" \
-  --text="Updating AdaptRun Engine..."
+  --title="Updating RunBug Engine" \
+  --text="Updating RunBug Engine..."
 STATUS="${PIPESTATUS[0]}"
 set -e
 
 if [[ "$STATUS" -eq 0 ]]; then
   SUMMARY=$(tail -n 3 "$LOG_FILE" 2>/dev/null || echo "Update completed.")
-  zenity --info --no-markup --title="AdaptRun Updated" \
-    --text="AdaptRun Engine has been updated and restarted.\n\n$SUMMARY\nOpen http://localhost:$PORT"
+  zenity --info --no-markup --title="RunBug Updated" \
+    --text="RunBug Engine has been updated and restarted.\n\n$SUMMARY\nOpen http://localhost:$PORT"
 else
   ERR_TAIL=$(tail -n 20 "$LOG_FILE" 2>/dev/null || echo "Unknown error")
   zenity --error --no-markup --title="Update Failed" \

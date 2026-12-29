@@ -1,11 +1,11 @@
-# AdaptRun
+# RunBug
 
 FastAPI + SQLite + vanilla ES-module running coach (`Evipoo/Adaptrun`) synced with Intervals.icu and Open-Meteo.
 
 ## Run & test
 
 - Local server: `uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 1`
-- Live Docker container: `docker compose up --build -d` (`backend/` and `frontend/` are baked into `adaptrun-engine` on `127.0.0.1:8000`; rebuild after verified changes)
+- Live Docker container: `docker compose up --build -d` (`backend/` and `frontend/` are baked into `runbug-engine` on `127.0.0.1:8000`; rebuild after verified changes)
 - Tests: run the full non-browser suite (`pytest -q -m "not browser" --tb=short`, ~75s) rather than guessing a subset; add `pytest -q -m browser --tb=short` (~18s) after `frontend/` changes.
 
 ## Codebase map

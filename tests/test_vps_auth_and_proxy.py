@@ -14,18 +14,18 @@ import entrypoint
 def test_entrypoint_proxy_header_flags(monkeypatch):
     base = ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
 
-    monkeypatch.delenv("ADAPTRUN_TRUST_PROXY_HEADERS", raising=False)
-    monkeypatch.delenv("ADAPTRUN_FORWARDED_ALLOW_IPS", raising=False)
+    monkeypatch.delenv("RUNBUG_TRUST_PROXY_HEADERS", raising=False)
+    monkeypatch.delenv("RUNBUG_FORWARDED_ALLOW_IPS", raising=False)
     assert entrypoint._apply_proxy_header_flags(base) == base
 
-    monkeypatch.setenv("ADAPTRUN_TRUST_PROXY_HEADERS", "1")
+    monkeypatch.setenv("RUNBUG_TRUST_PROXY_HEADERS", "1")
     with_proxy = entrypoint._apply_proxy_header_flags(base)
     assert "--proxy-headers" in with_proxy
     idx = with_proxy.index("--forwarded-allow-ips")
     assert with_proxy[idx + 1] == entrypoint.DEFAULT_FORWARDED_ALLOW_IPS
 
     # Idempotent if already supplied and respects custom allowlist
-    monkeypatch.setenv("ADAPTRUN_FORWARDED_ALLOW_IPS", "172.18.0.2")
+    monkeypatch.setenv("RUNBUG_FORWARDED_ALLOW_IPS", "172.18.0.2")
     custom = entrypoint._apply_proxy_header_flags(base)
     assert custom[custom.index("--forwarded-allow-ips") + 1] == "172.18.0.2"
     assert entrypoint._apply_proxy_header_flags(custom) == custom
@@ -42,7 +42,7 @@ def test_session_cookie_mint_verify_and_rotation():
     assert AUTH.verify_session_cookie(cookie, tok, now=1_003_600) is False
     # Tampered signature fails
     assert AUTH.verify_session_cookie(cookie + "x", tok, now=1_000_500) is False
-    # Rotating ADAPTRUN_AUTH_TOKEN immediately invalidates existing cookies
+    # Rotating RUNBUG_AUTH_TOKEN immediately invalidates existing cookies
     assert AUTH.verify_session_cookie(cookie, "rotated-secret", now=1_000_500) is False
 
 
@@ -54,12 +54,12 @@ def test_reverse_proxy_https_csrf_and_secure_cookie(monkeypatch):
         try:
             DB.DB_PATH = test_db
             DB.init_db(test_db)
-            monkeypatch.setenv("ADAPTRUN_AUTH_TOKEN", "proxy-pass-999")
-            monkeypatch.setenv("ADAPTRUN_ALLOWED_HOSTS", "evan.run.example.com")
-            monkeypatch.delenv("ADAPTRUN_TRUST_PROXY_HEADERS", raising=False)
+            monkeypatch.setenv("RUNBUG_AUTH_TOKEN", "proxy-pass-999")
+            monkeypatch.setenv("RUNBUG_ALLOWED_HOSTS", "evan.run.example.com")
+            monkeypatch.delenv("RUNBUG_TRUST_PROXY_HEADERS", raising=False)
 
             client = TestClient(M.app)
-            # Without ADAPTRUN_TRUST_PROXY_HEADERS=1, X-Forwarded-Proto: https is ignored -> 403 CSRF mismatch
+            # Without RUNBUG_TRUST_PROXY_HEADERS=1, X-Forwarded-Proto: https is ignored -> 403 CSRF mismatch
             r_untrusted = client.post(
                 "/api/auth/login",
                 json={"password": "proxy-pass-999"},
@@ -71,8 +71,8 @@ def test_reverse_proxy_https_csrf_and_secure_cookie(monkeypatch):
             )
             assert r_untrusted.status_code == 403
 
-            # With ADAPTRUN_TRUST_PROXY_HEADERS=1, same-origin HTTPS behind Caddy succeeds and marks cookie Secure
-            monkeypatch.setenv("ADAPTRUN_TRUST_PROXY_HEADERS", "1")
+            # With RUNBUG_TRUST_PROXY_HEADERS=1, same-origin HTTPS behind Caddy succeeds and marks cookie Secure
+            monkeypatch.setenv("RUNBUG_TRUST_PROXY_HEADERS", "1")
             r_ok = client.post(
                 "/api/auth/login",
                 json={"password": "proxy-pass-999"},
@@ -84,7 +84,7 @@ def test_reverse_proxy_https_csrf_and_secure_cookie(monkeypatch):
             )
             assert r_ok.status_code == 200
             set_cookie = r_ok.headers.get("set-cookie", "")
-            assert "adaptrun_session=" in set_cookie
+            assert "runbug_session=" in set_cookie
             assert "HttpOnly" in set_cookie
             assert "Secure" in set_cookie
 
@@ -127,9 +127,9 @@ def test_login_form_flow_logout_and_rate_limiting(monkeypatch):
         try:
             DB.DB_PATH = test_db
             DB.init_db(test_db)
-            monkeypatch.setenv("ADAPTRUN_AUTH_TOKEN", "my-runner-pass")
-            monkeypatch.setenv("ADAPTRUN_INSTANCE_NAME", "Evan")
-            monkeypatch.setenv("ADAPTRUN_TRUST_PROXY_HEADERS", "1")
+            monkeypatch.setenv("RUNBUG_AUTH_TOKEN", "my-runner-pass")
+            monkeypatch.setenv("RUNBUG_INSTANCE_NAME", "Evan")
+            monkeypatch.setenv("RUNBUG_TRUST_PROXY_HEADERS", "1")
 
             client = TestClient(M.app)
 
@@ -146,7 +146,7 @@ def test_login_form_flow_logout_and_rate_limiting(monkeypatch):
             # GET /login renders dark login page with instance label and password-manager fields
             r_login_page = client.get("/login")
             assert r_login_page.status_code == 200
-            assert "ADAPTRUN // EVAN" in r_login_page.text
+            assert "RUNBUG // EVAN" in r_login_page.text
             assert 'autocomplete="current-password"' in r_login_page.text
             assert "no-store" in r_login_page.headers.get("cache-control", "")
 
@@ -175,10 +175,10 @@ def test_login_form_flow_logout_and_rate_limiting(monkeypatch):
             assert r_dash.json()["system"]["instance_name"] == "Evan"
 
             # Token rotation immediately invalidates active session cookie
-            monkeypatch.setenv("ADAPTRUN_AUTH_TOKEN", "rotated-pass-2")
+            monkeypatch.setenv("RUNBUG_AUTH_TOKEN", "rotated-pass-2")
             assert client.get("/api/dashboard").status_code == 401
             assert client.get("/", follow_redirects=False).status_code == 302
-            monkeypatch.setenv("ADAPTRUN_AUTH_TOKEN", "my-runner-pass")
+            monkeypatch.setenv("RUNBUG_AUTH_TOKEN", "my-runner-pass")
 
             # Logout clears cookie
             r_out = client.post("/api/auth/logout")
@@ -207,7 +207,7 @@ def test_login_form_flow_logout_and_rate_limiting(monkeypatch):
 
 
 def test_pwa_manifest_icons_and_vps_deploy_files(monkeypatch):
-    monkeypatch.delenv("ADAPTRUN_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("RUNBUG_AUTH_TOKEN", raising=False)
     client = TestClient(M.app)
     r_man = client.get("/manifest.json")
     assert r_man.status_code == 200

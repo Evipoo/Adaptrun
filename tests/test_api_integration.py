@@ -27,11 +27,11 @@ def test_api_smoke_dashboard_cold_start_swaps_shoes_and_backup_restore():
     with tempfile.TemporaryDirectory() as td:
         test_db = os.path.join(td, "smoke.db")
         orig_db_path = DB.DB_PATH
-        orig_token = os.environ.get("ADAPTRUN_AUTH_TOKEN")
+        orig_token = os.environ.get("RUNBUG_AUTH_TOKEN")
         try:
             DB.DB_PATH = test_db
             DB.init_db(test_db)
-            os.environ["ADAPTRUN_AUTH_TOKEN"] = "smoke-secret-token"
+            os.environ["RUNBUG_AUTH_TOKEN"] = "smoke-secret-token"
 
             client = TestClient(M.app)
 
@@ -152,9 +152,9 @@ def test_api_smoke_dashboard_cold_start_swaps_shoes_and_backup_restore():
         finally:
             DB.DB_PATH = orig_db_path
             if orig_token is None:
-                os.environ.pop("ADAPTRUN_AUTH_TOKEN", None)
+                os.environ.pop("RUNBUG_AUTH_TOKEN", None)
             else:
-                os.environ["ADAPTRUN_AUTH_TOKEN"] = orig_token
+                os.environ["RUNBUG_AUTH_TOKEN"] = orig_token
 
 
 def test_s9_security_bounds_demo_seed_and_pruning(monkeypatch):
@@ -168,14 +168,14 @@ def test_s9_security_bounds_demo_seed_and_pruning(monkeypatch):
     with tempfile.TemporaryDirectory() as td:
         test_db = os.path.join(td, "s9.db")
         orig_db_path = DB.DB_PATH
-        orig_token = os.environ.pop("ADAPTRUN_AUTH_TOKEN", None)
-        orig_demo = os.environ.pop("ADAPTRUN_DEMO", None)
-        orig_lan = os.environ.pop("ADAPTRUN_ALLOW_LAN_WEBHOOKS", None)
+        orig_token = os.environ.pop("RUNBUG_AUTH_TOKEN", None)
+        orig_demo = os.environ.pop("RUNBUG_DEMO", None)
+        orig_lan = os.environ.pop("RUNBUG_ALLOW_LAN_WEBHOOKS", None)
         try:
             DB.DB_PATH = test_db
             DB.init_db(test_db)
 
-            # 1. Default empty DB startup does NOT auto-seed 730 synthetic days unless ADAPTRUN_DEMO=1
+            # 1. Default empty DB startup does NOT auto-seed 730 synthetic days unless RUNBUG_DEMO=1
             with TestClient(M.app) as client:
                 assert DB.load_activities(test_db) == []
                 assert DB.load_wellness(test_db) == []
@@ -195,7 +195,7 @@ def test_s9_security_bounds_demo_seed_and_pruning(monkeypatch):
                 assert r_sfs.status_code == 403
 
                 # 3. Dynamic host guard: rejects rogue/LAN Host without token, allows LAN/Tailscale with token,
-                #    and respects explicit ADAPTRUN_ALLOWED_HOSTS pinning.
+                #    and respects explicit RUNBUG_ALLOWED_HOSTS pinning.
                 assert client.get("/api/dashboard", headers={"Host": "evil.example"}).status_code == 400
                 assert client.get("/api/dashboard", headers={"Host": "100.101.102.103:8000"}).status_code == 400
                 assert client.get("/api/dashboard", headers={"Host": "192.168.1.20:8000"}).status_code == 400
@@ -207,9 +207,9 @@ def test_s9_security_bounds_demo_seed_and_pruning(monkeypatch):
                 )
                 assert r_host_first.status_code == 400
                 assert "host" in r_host_first.text.lower()
-                # With ADAPTRUN_AUTH_TOKEN and no ADAPTRUN_ALLOWED_HOSTS, Tailscale/LAN hosts are allowed (still auth-guarded)
-                monkeypatch.setenv("ADAPTRUN_AUTH_TOKEN", "secret-tok-123")
-                monkeypatch.delenv("ADAPTRUN_ALLOWED_HOSTS", raising=False)
+                # With RUNBUG_AUTH_TOKEN and no RUNBUG_ALLOWED_HOSTS, Tailscale/LAN hosts are allowed (still auth-guarded)
+                monkeypatch.setenv("RUNBUG_AUTH_TOKEN", "secret-tok-123")
+                monkeypatch.delenv("RUNBUG_ALLOWED_HOSTS", raising=False)
                 assert client.get(
                     "/api/dashboard",
                     headers={"Host": "100.101.102.103:8000", "Authorization": "Bearer secret-tok-123"},
@@ -218,8 +218,8 @@ def test_s9_security_bounds_demo_seed_and_pruning(monkeypatch):
                     "/api/dashboard",
                     headers={"Host": "100.101.102.103:8000"},
                 ).status_code == 401
-                # With explicit ADAPTRUN_ALLOWED_HOSTS, non-listed hosts are rejected even with a valid token
-                monkeypatch.setenv("ADAPTRUN_ALLOWED_HOSTS", "home.local")
+                # With explicit RUNBUG_ALLOWED_HOSTS, non-listed hosts are rejected even with a valid token
+                monkeypatch.setenv("RUNBUG_ALLOWED_HOSTS", "home.local")
                 assert client.get(
                     "/api/dashboard",
                     headers={"Host": "100.101.102.103:8000", "Authorization": "Bearer secret-tok-123"},
@@ -229,13 +229,13 @@ def test_s9_security_bounds_demo_seed_and_pruning(monkeypatch):
                     headers={"Host": "home.local:8000", "Authorization": "Bearer secret-tok-123"},
                 ).status_code == 200
                 # Wildcard '*' allowed explicitly
-                monkeypatch.setenv("ADAPTRUN_ALLOWED_HOSTS", "*")
+                monkeypatch.setenv("RUNBUG_ALLOWED_HOSTS", "*")
                 assert client.get(
                     "/api/dashboard",
                     headers={"Host": "100.101.102.103:8000", "Authorization": "Bearer secret-tok-123"},
                 ).status_code == 200
-                monkeypatch.delenv("ADAPTRUN_AUTH_TOKEN", raising=False)
-                monkeypatch.delenv("ADAPTRUN_ALLOWED_HOSTS", raising=False)
+                monkeypatch.delenv("RUNBUG_AUTH_TOKEN", raising=False)
+                monkeypatch.delenv("RUNBUG_ALLOWED_HOSTS", raising=False)
 
                 # 4. POST /api/thresholds with NaN returns 400; tolerance-only never resets thresholds
                 with M.CFG_LOCK:
@@ -293,7 +293,7 @@ def test_s9_security_bounds_demo_seed_and_pruning(monkeypatch):
                 r_rep = client.post("/api/intervals/sync", json={"api_key": "k", "lookback_days": 30, "replace_existing": True})
                 assert r_rep.status_code == 400
 
-                # 9. Webhook SSRF blocks loopback, metadata, RFC1918 (unless ADAPTRUN_ALLOW_LAN_WEBHOOKS=1), and redirects
+                # 9. Webhook SSRF blocks loopback, metadata, RFC1918 (unless RUNBUG_ALLOW_LAN_WEBHOOKS=1), and redirects
                 with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 80))]):
                     with pytest.raises(ValueError):
                         SCH.validate_webhook_url("http://127.0.0.1:9999/hook")
@@ -303,7 +303,7 @@ def test_s9_security_bounds_demo_seed_and_pruning(monkeypatch):
                 with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("192.168.1.50", 8080))]):
                     with pytest.raises(ValueError):
                         SCH.validate_webhook_url("http://192.168.1.50:8080/hook")
-                    os.environ["ADAPTRUN_ALLOW_LAN_WEBHOOKS"] = "1"
+                    os.environ["RUNBUG_ALLOW_LAN_WEBHOOKS"] = "1"
                     _, _, pinned, _ = SCH.validate_webhook_url("http://192.168.1.50:8080/hook")
                     assert pinned == "192.168.1.50"
                 # Redirect handler refuses 302
@@ -326,24 +326,24 @@ def test_s9_security_bounds_demo_seed_and_pruning(monkeypatch):
                 assert client.post("/api/system/settings", json={"body_weight_kg": 72.5}).status_code == 200
                 assert M.cfg.weight_source == "MANUAL"
 
-                # 11. ADAPTRUN_DEMO=1 seeds an empty DB on startup
-                os.environ["ADAPTRUN_DEMO"] = "1"
+                # 11. RUNBUG_DEMO=1 seeds an empty DB on startup
+                os.environ["RUNBUG_DEMO"] = "1"
                 with TestClient(M.app):
                     assert len(DB.load_activities(test_db)) > 0
         finally:
             DB.DB_PATH = orig_db_path
             if orig_token is None:
-                os.environ.pop("ADAPTRUN_AUTH_TOKEN", None)
+                os.environ.pop("RUNBUG_AUTH_TOKEN", None)
             else:
-                os.environ["ADAPTRUN_AUTH_TOKEN"] = orig_token
+                os.environ["RUNBUG_AUTH_TOKEN"] = orig_token
             if orig_demo is None:
-                os.environ.pop("ADAPTRUN_DEMO", None)
+                os.environ.pop("RUNBUG_DEMO", None)
             else:
-                os.environ["ADAPTRUN_DEMO"] = orig_demo
+                os.environ["RUNBUG_DEMO"] = orig_demo
             if orig_lan is None:
-                os.environ.pop("ADAPTRUN_ALLOW_LAN_WEBHOOKS", None)
+                os.environ.pop("RUNBUG_ALLOW_LAN_WEBHOOKS", None)
             else:
-                os.environ["ADAPTRUN_ALLOW_LAN_WEBHOOKS"] = orig_lan
+                os.environ["RUNBUG_ALLOW_LAN_WEBHOOKS"] = orig_lan
 
 
 def test_s10_cache_isolation_plan_writes_uploads_and_future_dates():
@@ -433,7 +433,7 @@ def test_static_assets_and_sw_send_no_cache_revalidation_headers():
         assert "no-cache" in (r.headers.get("cache-control") or "").lower(), (url, r.headers.get("cache-control"))
 
     sw_src = (Path(__file__).resolve().parent.parent / "frontend" / "sw.js").read_text(encoding="utf-8")
-    assert re.search(r'const CACHE_NAME = "adaptrun-v\d+\.\d+\.\d+-swiss-broadsheet-r\d+";', sw_src)
+    assert re.search(r'const CACHE_NAME = "runbug-v\d+\.\d+\.\d+-swiss-broadsheet-r\d+";', sw_src)
     assert '"/static/js/hr_zones.js"' in sw_src
     assert 'cache: "no-cache"' in sw_src
 
