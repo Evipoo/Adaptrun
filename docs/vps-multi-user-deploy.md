@@ -1,6 +1,6 @@
-# Deploying AdaptRun on a VPS (Multi-Person, Auto-HTTPS & Android PWA)
+# Deploying RunBug on a VPS (Multi-Person, Auto-HTTPS & Android PWA)
 
-Run one isolated AdaptRun container per person behind Caddy on a single cheap or free Linux VPS. Each person gets:
+Run one isolated RunBug container per person behind Caddy on a single cheap or free Linux VPS. Each person gets:
 
 - Their own HTTPS URL (`https://evan.run.yourdomain.com`, `https://alex.run.yourdomain.com`)
 - A dedicated SQLite database, timezone (`TZ`), Intervals.icu credentials, and morning auto-sync schedule
@@ -11,7 +11,7 @@ Run one isolated AdaptRun container per person behind Caddy on a single cheap or
 
 ## 1. Pick a VPS & Point DNS
 
-AdaptRun uses ~80 MB RAM per container. Five isolated instances run comfortably on the smallest VPS tier:
+RunBug uses ~80 MB RAM per container. Five isolated instances run comfortably on the smallest VPS tier:
 
 - **Hetzner Cloud CAX11** (ARM, 2 vCPU, 4 GB RAM, 40 GB SSD): ~€4/month
 - **Oracle Cloud Always Free** (ARM Ampere A1): \$0/month
@@ -46,9 +46,9 @@ sudo ufw allow 443/tcp
 sudo ufw allow 443/udp
 sudo ufw enable
 
-# Clone AdaptRun
-git clone https://github.com/Evipoo/Adaptrun.git ~/adaptrun
-cd ~/adaptrun/deploy/vps
+# Clone RunBug
+git clone https://github.com/Evipoo/RunBug.git ~/runbug
+cd ~/runbug/deploy/vps
 ```
 
 ---
@@ -57,7 +57,7 @@ cd ~/adaptrun/deploy/vps
 
 ```bash
 cp .env.example .env
-nano .env   # set ADAPTRUN_DOMAIN=run.yourdomain.com
+nano .env   # set RUNBUG_DOMAIN=run.yourdomain.com
 
 # Create your personal instance (generates a strong passphrase & .env with chmod 600)
 ./add-instance.sh evan Europe/Athens
@@ -65,21 +65,21 @@ nano .env   # set ADAPTRUN_DOMAIN=run.yourdomain.com
 
 Save the printed passphrase into your password manager.
 
-### Optional: Migrate your existing local `adaptrun.db`
+### Optional: Migrate your existing local `runbug.db`
 
 Before starting the container (or anytime via **System → Import DB** in the browser), copy your existing SQLite database from your computer:
 
 ```bash
 # From your local machine:
-scp ./data/adaptrun.db user@<VPS_IP>:~/adaptrun/deploy/vps/instances/evan/data/adaptrun.db
+scp ./data/runbug.db user@<VPS_IP>:~/runbug/deploy/vps/instances/evan/data/runbug.db
 ```
 
-*(If running locally without Docker, your DB is `./adaptrun.db` in the repo root.)*
+*(If running locally without Docker, your DB is `./runbug.db` in the repo root.)*
 
 ### Launch
 
 ```bash
-cd ~/adaptrun/deploy/vps
+cd ~/runbug/deploy/vps
 docker compose up --build -d
 docker compose logs -f caddy   # confirm Let's Encrypt TLS certificate issued
 ```
@@ -93,14 +93,14 @@ Visit `https://evan.run.yourdomain.com`, sign in with your passphrase, and save 
 1. Open `https://evan.run.yourdomain.com` in **Chrome on Android**.
 2. Sign in on the login page (tap **Save** when Chrome offers to save the passphrase).
 3. Tap Chrome's **⋮ menu → Add to Home screen → Install**.
-4. AdaptRun now launches full-screen from your home screen like a native app and stays signed in for 30 days.
+4. RunBug now launches full-screen from your home screen like a native app and stays signed in for 30 days.
 
 ---
 
 ## 5. Adding Friends or Family (60 Seconds)
 
 ```bash
-cd ~/adaptrun/deploy/vps
+cd ~/runbug/deploy/vps
 ./add-instance.sh alex America/New_York
 ```
 
@@ -122,32 +122,32 @@ Send your friend their URL (`https://alex.run.yourdomain.com`) and passphrase. T
 ## 6. Updating All Instances
 
 ```bash
-cd ~/adaptrun
+cd ~/runbug
 git pull
 cd deploy/vps
 docker compose up --build -d
 ```
 
-All `adaptrun-*` containers share the `adaptrun-engine:latest` image, so one build updates every person's instance while keeping every `instances/<name>/data/` volume untouched.
+All `runbug-*` containers share the `runbug-engine:latest` image, so one build updates every person's instance while keeping every `instances/<name>/data/` volume untouched.
 
 ---
 
 ## 7. Automated Daily Backups
 
-`backup-instances.sh` takes WAL-safe online SQLite snapshots of every running `adaptrun-*` container without stopping the app, keeps 14 days locally, and optionally syncs off-box via `rclone` (Cloudflare R2, Backblaze B2, Google Drive, S3):
+`backup-instances.sh` takes WAL-safe online SQLite snapshots of every running `runbug-*` container without stopping the app, keeps 14 days locally, and optionally syncs off-box via `rclone` (Cloudflare R2, Backblaze B2, Google Drive, S3):
 
 ```bash
 # Test manually
 ./backup-instances.sh
 
 # Schedule daily at 03:30 UTC via crontab -e:
-30 3 * * * RCLONE_REMOTE=r2:adaptrun-backups /home/ubuntu/adaptrun/deploy/vps/backup-instances.sh >> /var/log/adaptrun-backup.log 2>&1
+30 3 * * * RCLONE_REMOTE=r2:runbug-backups /home/ubuntu/runbug/deploy/vps/backup-instances.sh >> /var/log/runbug-backup.log 2>&1
 ```
 
 ---
 
 ## Security Notes
 
-- AdaptRun containers are attached only to the private `adaptrun_net` Docker bridge and publish **no host ports**—all traffic enters through Caddy HTTPS.
-- `ADAPTRUN_TRUST_PROXY_HEADERS=1` tells `entrypoint.py` to pass `--proxy-headers` (restricted to private Docker/loopback CIDRs) so `X-Forwarded-Proto: https` and real client IPs work accurately for CSRF protection, `Secure` cookies, and login rate limiting (10 failed attempts / 15 min per IP).
-- Rotating `ADAPTRUN_AUTH_TOKEN` in an instance's `.env` and restarting that container immediately invalidates all active browser sessions for that instance.
+- RunBug containers are attached only to the private `runbug_net` Docker bridge and publish **no host ports**—all traffic enters through Caddy HTTPS.
+- `RUNBUG_TRUST_PROXY_HEADERS=1` tells `entrypoint.py` to pass `--proxy-headers` (restricted to private Docker/loopback CIDRs) so `X-Forwarded-Proto: https` and real client IPs work accurately for CSRF protection, `Secure` cookies, and login rate limiting (10 failed attempts / 15 min per IP).
+- Rotating `RUNBUG_AUTH_TOKEN` in an instance's `.env` and restarting that container immediately invalidates all active browser sessions for that instance.

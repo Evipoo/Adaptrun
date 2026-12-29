@@ -42,6 +42,7 @@ from .config import (
     MAX_WEEKLY_RUN_HOURS_MIN, MAX_WEEKLY_RUN_HOURS_MAX, normalize_mobility_prefs,
     normalize_risk_tolerance,
 )
+from .env import env_get
 from .models import DailyOverride, BacktestRequest, WellnessDay, RaceGoal, VALID_STATE_TAGS
 from . import database
 from .database import (
@@ -102,12 +103,12 @@ async def lifespan(app: FastAPI):
     os.makedirs(os.path.dirname(database.resolve_db_path()) or ".", exist_ok=True)
     init_db()
     if (
-        os.getenv("ADAPTRUN_DEMO", "").strip() == "1"
+        env_get("DEMO", "").strip() == "1"
         and not load_wellness()
         and not load_activities()
     ):
         seed_realistic_dataset()
-        add_system_log("INFO", "startup", "ADAPTRUN_DEMO=1: initialized 730-day deterministic multi-sport seed dataset.")
+        add_system_log("INFO", "startup", "RUNBUG_DEMO=1: initialized 730-day deterministic multi-sport seed dataset.")
     persisted = load_settings()
     if persisted:
         with CFG_LOCK:
@@ -121,7 +122,7 @@ async def lifespan(app: FastAPI):
     finally:
         stop_background_scheduler()
 
-app = FastAPI(title="AdaptRun Engine v5.13.0", version="5.13.0", lifespan=lifespan)
+app = FastAPI(title="RunBug Engine v5.13.0", version="5.13.0", lifespan=lifespan)
 
 
 def _strip_host_port(host_hdr: str) -> str:
@@ -138,12 +139,12 @@ def _strip_host_port(host_hdr: str) -> str:
 
 def _is_host_allowed(host_hdr: str) -> bool:
     """Dynamic per-request Host validation:
-    - If ADAPTRUN_ALLOWED_HOSTS is explicitly set (comma-separated, supports '*'), enforce localhost + allowlist.
-    - Else if ADAPTRUN_AUTH_TOKEN is non-empty, allow any Host (token defends against DNS rebinding on LAN/Tailscale).
+    - If RUNBUG_ALLOWED_HOSTS is explicitly set (comma-separated, supports '*'), enforce localhost + allowlist.
+    - Else if RUNBUG_AUTH_TOKEN is non-empty, allow any Host (token defends against DNS rebinding on LAN/Tailscale).
     - Else enforce strict localhost-only hosts.
     """
-    extra_raw = os.getenv("ADAPTRUN_ALLOWED_HOSTS", "").strip()
-    token = os.getenv("ADAPTRUN_AUTH_TOKEN", "").strip()
+    extra_raw = env_get("ALLOWED_HOSTS", "").strip()
+    token = env_get("AUTH_TOKEN", "").strip()
     if not extra_raw and token:
         return True
     base = {"localhost", "127.0.0.1", "[::1]", "::1"}
@@ -264,7 +265,7 @@ def _intervals_http_exception(exc: IntervalsAPIError) -> HTTPException:
 async def api_token_guard(request, call_next):
     """
     Cross-origin CSRF guard (always active on mutating /api/* and auth endpoints) plus optional
-    shared-secret / signed HttpOnly session guard when ADAPTRUN_AUTH_TOKEN is set. Also rejects
+    shared-secret / signed HttpOnly session guard when RUNBUG_AUTH_TOKEN is set. Also rejects
     non-finite JSON numbers (NaN/Infinity) with HTTP 400.
     """
     expected = get_auth_token()
@@ -280,7 +281,7 @@ async def api_token_guard(request, call_next):
             return JSONResponse({"detail": "Forbidden: cross-origin request rejected."}, status_code=403)
     if expected and is_protected:
         if not is_request_authenticated(request, expected):
-            return JSONResponse({"detail": "Unauthorized: missing or invalid AdaptRun access token."}, status_code=401)
+            return JSONResponse({"detail": "Unauthorized: missing or invalid RunBug access token."}, status_code=401)
     if is_api and request.method.upper() in ("POST", "PUT", "PATCH"):
         ctype = (request.headers.get("content-type") or "").lower()
         if "application/json" in ctype:
@@ -1156,7 +1157,7 @@ def trigger_rolling_backup_now():
         raise HTTPException(status_code=404, detail="Database file not found.")
     backup_dir = os.path.join(os.path.dirname(os.path.abspath(db_path)) or ".", "backups")
     try:
-        bak_path = create_rolling_backup(backup_dir, keep=4, prefix="adaptrun-weekly", db_path=db_path)
+        bak_path = create_rolling_backup(backup_dir, keep=4, prefix="runbug-weekly", db_path=db_path)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Backup failed: {exc}")
     fname = os.path.basename(bak_path) if bak_path else None
@@ -1229,9 +1230,9 @@ async def import_db_backup(file: UploadFile = File(...)):
         await file.close()
         raise HTTPException(
             status_code=400,
-            detail="Unsupported file type. Upload an AdaptRun SQLite backup (.db, .sqlite, or .sqlite3).",
+            detail="Unsupported file type. Upload a RunBug SQLite backup (.db, .sqlite, or .sqlite3).",
         )
-    fd, tmp_path = tempfile.mkstemp(prefix="adaptrun-import-", suffix=".db")
+    fd, tmp_path = tempfile.mkstemp(prefix="runbug-import-", suffix=".db")
     os.close(fd)
     try:
         total_bytes = 0
@@ -1322,8 +1323,8 @@ def download_db_backup():
     db_path = database.resolve_db_path()
     if not os.path.exists(db_path):
         raise HTTPException(status_code=404, detail="Database file not found.")
-    filename = f"adaptrun-backup-{date.today().isoformat()}.db"
-    fd, tmp_path = tempfile.mkstemp(prefix="adaptrun-backup-", suffix=".db")
+    filename = f"runbug-backup-{date.today().isoformat()}.db"
+    fd, tmp_path = tempfile.mkstemp(prefix="runbug-backup-", suffix=".db")
     os.close(fd)
     try:
         create_sqlite_backup(tmp_path, db_path=db_path)
@@ -2062,7 +2063,7 @@ def sync_from_intervals(req: IntervalsSyncRequest):
             hr_prof = client.fetch_athlete_hr_profile()
             with CFG_LOCK:
                 settings_changed = False
-                # Intervals.icu Max HR only seeds onboarding; confirmed or manually-set Max HR is AdaptRun-owned
+                # Intervals.icu Max HR only seeds onboarding; confirmed or manually-set Max HR is RunBug-owned
                 if (
                     hr_prof.get("max_hr")
                     and int(cfg.confirmed_max_hr_bpm or 0) == 0
@@ -2087,7 +2088,7 @@ def sync_from_intervals(req: IntervalsSyncRequest):
                     settings_changed = True
                 if settings_changed:
                     save_settings(cfg.export_persisted())
-                    hr_synced_note = f" | Profile synced (MaxHR={cfg.max_hr_default}, RHR={cfg.resting_hr_default}, Wt={cfg.body_weight_kg}kg; AdaptRun owns LTHR)"
+                    hr_synced_note = f" | Profile synced (MaxHR={cfg.max_hr_default}, RHR={cfg.resting_hr_default}, Wt={cfg.body_weight_kg}kg; RunBug owns LTHR)"
         except Exception:
             pass
         with CFG_LOCK:
@@ -2427,7 +2428,7 @@ def _render_login_html(error_msg: str = "") -> str:
         raw = fh.read()
     inst = get_instance_name()
     inst_label = html_lib.escape(inst.upper()) if inst else "PRIVATE ENGINE"
-    username_hint = html_lib.escape(inst.lower().replace(" ", "-")) if inst else "adaptrun"
+    username_hint = html_lib.escape(inst.lower().replace(" ", "-")) if inst else "runbug"
     err_html = (
         f'<div class="login-error" role="alert">{html_lib.escape(error_msg)}</div>'
         if error_msg

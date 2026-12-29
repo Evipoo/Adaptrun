@@ -8,7 +8,7 @@ from backend.models import RaceGoal, WellnessDay
 
 
 def test_api_dashboard_calendar_and_simulate_share_one_plan(tmp_path, monkeypatch):
-    db_file = tmp_path / "adaptrun_test.db"
+    db_file = tmp_path / "runbug_test.db"
     monkeypatch.setattr(db_mod, "DB_PATH", str(db_file))
     init_db()
     today = date.today()

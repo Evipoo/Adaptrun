@@ -5,7 +5,7 @@
 
 Supersedes [ADR-0001](0001-heat-acclimation-kinetics-and-dampening.md).
 
-AdaptRun originally replaced the warm-climate-shifted metric curve with the Mark Hadley `Temp+Dew (°F)` pace curve and shade WBGT risk bands (2026-12-08). Following the 2026-12-25 backend audit (Split 4a), thermal pace slowdowns, risk bands, and HR fallback are **unified onto solar outdoor WBGT** in pure Python stdlib math:
+RunBug originally replaced the warm-climate-shifted metric curve with the Mark Hadley `Temp+Dew (°F)` pace curve and shade WBGT risk bands (2026-12-08). Following the 2026-12-25 backend audit (Split 4a), thermal pace slowdowns, risk bands, and HR fallback are **unified onto solar outdoor WBGT** in pure Python stdlib math:
 
 - **Solar outdoor WBGT (`compute_wbgt_outdoor_c()`):** Computes `0.7*Tnwb + 0.2*Tg + 0.1*Ta` using a 150 mm black-globe energy balance and Stull/Magnus wet-bulb from Open-Meteo `shortwave_radiation` and `wind_speed_10m` (`wbgt_variant = 'solar'`), falling back to `compute_wbgt_shade_c()` (`wbgt_variant = 'shade'`) for pre-dawn/night, indoor, or radiation-missing slots.
 - **Piecewise-linear WBGT pace slowdown (`compute_wbgt_pace_penalty_pct()`):** Replaces the Hadley `Temp+Dew` curve with an Ely (2007) / Mantzios (2022)-anchored WBGT curve: `0%` at `<= 15°C`, `+0.25%/°C` for `15–20°C`, `+0.45%/°C` for `20–25°C`, and `+0.70%/°C` above `25°C`, capped at `10%` and dampened up to `EngineConfig.max_heat_dampening_pct` (default `45%`, heuristic cap).

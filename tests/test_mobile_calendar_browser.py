@@ -23,7 +23,7 @@ sync_api = pytest.importorskip("playwright.sync_api", reason="Playwright for Pyt
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MOBILE = {"width": 390, "height": 844}
 DESKTOP = {"width": 1280, "height": 900}
-MODE_KEY = "adaptrun.calMobileMode"
+MODE_KEY = "runbug.calMobileMode"
 
 pytestmark = pytest.mark.browser
 
@@ -37,9 +37,9 @@ def _free_port():
 @pytest.fixture(scope="module")
 def server():
     port = _free_port()
-    td = tempfile.mkdtemp(prefix="adaptrun-browser-")
-    env = dict(os.environ, ADAPTRUN_DB_PATH=os.path.join(td, "test.db"), ADAPTRUN_DEMO="1")
-    env.pop("ADAPTRUN_AUTH_TOKEN", None)
+    td = tempfile.mkdtemp(prefix="runbug-browser-")
+    env = dict(os.environ, RUNBUG_DB_PATH=os.path.join(td, "test.db"), RUNBUG_DEMO="1")
+    env.pop("RUNBUG_AUTH_TOKEN", None)
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "backend.main:app", "--port", str(port), "--log-level", "warning"],
         cwd=REPO, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
@@ -68,7 +68,7 @@ def browser():
         try:
             b = p.chromium.launch()
         except Exception as exc:
-            exe = os.environ.get("ADAPTRUN_CHROMIUM", "/opt/pw-browsers/chromium")
+            exe = os.environ.get("RUNBUG_CHROMIUM", "/opt/pw-browsers/chromium")
             if not os.path.exists(exe):
                 pytest.skip(f"No Chromium for Playwright (run `python -m playwright install chromium`): {exc}")
             b = p.chromium.launch(executable_path=exe)

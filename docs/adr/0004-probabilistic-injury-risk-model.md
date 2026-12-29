@@ -6,7 +6,7 @@ Accepted (2026-12-21; amended 2026-12-25 per Split 4b) — replaces legacy addit
 
 ## Context
 
-AdaptRun previously aggregated heterogeneous load, autonomic, sleep, neuromuscular, and subjective triggers into equal-weight additive `+1` strain points (`>= 1` Caution, `>= 3` Rest) with a collinearity cap of `2/2` on load flags and a 4-day OR-flag adaptive deload streak. That design treated a mild ramp warning identically to suppressed `ln(RMSSD)` HRV, created brittle binary cliffs around single cutoffs, offered no athlete-facing risk-tolerance control, and lacked probabilistic evaluation (ROC-AUC / Brier score) in the walk-forward backtester.
+RunBug previously aggregated heterogeneous load, autonomic, sleep, neuromuscular, and subjective triggers into equal-weight additive `+1` strain points (`>= 1` Caution, `>= 3` Rest) with a collinearity cap of `2/2` on load flags and a 4-day OR-flag adaptive deload streak. That design treated a mild ramp warning identically to suppressed `ln(RMSSD)` HRV, created brittle binary cliffs around single cutoffs, offered no athlete-facing risk-tolerance control, and lacked probabilistic evaluation (ROC-AUC / Brier score) in the walk-forward backtester.
 
 ## Decision
 

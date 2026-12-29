@@ -2,12 +2,12 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APP_DIR="${APP_DIR:-${ADAPTRUN_DIR:-$(cd "$SCRIPT_DIR/../.." && pwd)}}"
-DEFAULT_PORT="${DEFAULT_PORT:-${ADAPTRUN_PORT:-8000}}"
-PID_FILE="${PID_FILE:-${ADAPTRUN_PID_FILE:-$HOME/.adaptrun.pid}}"
-LOG_FILE="${LOG_FILE:-${ADAPTRUN_LOG_FILE:-$APP_DIR/adaptrun.log}}"
-SERVER_ENV="${SERVER_ENV:-${ADAPTRUN_SERVER_ENV:-$HOME/.adaptrun-server.env}}"
-SELF="$APP_DIR/scripts/termux/run-adaptrun.sh"
+APP_DIR="${APP_DIR:-${RUNBUG_DIR:-$(cd "$SCRIPT_DIR/../.." && pwd)}}"
+DEFAULT_PORT="${DEFAULT_PORT:-${RUNBUG_PORT:-8000}}"
+PID_FILE="${PID_FILE:-${RUNBUG_PID_FILE:-$HOME/.runbug.pid}}"
+LOG_FILE="${LOG_FILE:-${RUNBUG_LOG_FILE:-$APP_DIR/runbug.log}}"
+SERVER_ENV="${SERVER_ENV:-${RUNBUG_SERVER_ENV:-$HOME/.runbug-server.env}}"
+SELF="$APP_DIR/scripts/termux/run-runbug.sh"
 
 HOST="127.0.0.1"
 PORT="$DEFAULT_PORT"
@@ -16,12 +16,12 @@ if [ -f "$SERVER_ENV" ]; then
   # shellcheck disable=SC1090
   . "$SERVER_ENV"
   set +a
-  HOST="${ADAPTRUN_HOST:-$HOST}"
-  PORT="${ADAPTRUN_PORT:-$PORT}"
+  HOST="${RUNBUG_HOST:-$HOST}"
+  PORT="${RUNBUG_PORT:-$PORT}"
 fi
 LOCAL_URL="http://127.0.0.1:$PORT"
 
-is_adaptrun_pid() {
+is_runbug_pid() {
   local pid="$1"
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
@@ -29,7 +29,7 @@ is_adaptrun_pid() {
     local cmd
     cmd="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)"
     case "$cmd" in
-      *run-adaptrun.sh*--supervise*|*scripts/termux/run-adaptrun.sh*|*uvicorn*backend.main:app*) return 0 ;;
+      *run-runbug.sh*--supervise*|*scripts/termux/run-runbug.sh*|*uvicorn*backend.main:app*) return 0 ;;
       *) return 1 ;;
     esac
   fi
@@ -40,7 +40,7 @@ is_running() {
   [ -f "$PID_FILE" ] || return 1
   local pid
   pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-  is_adaptrun_pid "$pid"
+  is_runbug_pid "$pid"
 }
 
 is_healthy() { curl -fsS -m 10 -o /dev/null "$LOCAL_URL/manifest.json" 2>/dev/null; }
@@ -56,8 +56,8 @@ for arg in "$@"; do
   esac
 done
 
-if [ "$HOST" != "127.0.0.1" ] && [ -z "${ADAPTRUN_AUTH_TOKEN:-}" ]; then
-  echo "Refusing to listen on $HOST without ADAPTRUN_AUTH_TOKEN. Set it in $SERVER_ENV." >&2
+if [ "$HOST" != "127.0.0.1" ] && [ -z "${RUNBUG_AUTH_TOKEN:-}" ]; then
+  echo "Refusing to listen on $HOST without RUNBUG_AUTH_TOKEN. Set it in $SERVER_ENV." >&2
   exit 1
 fi
 
@@ -93,7 +93,7 @@ supervise() {
   cd "$APP_DIR"
   while true; do
     trim_log
-    say "starting AdaptRun on $HOST:$PORT"
+    say "starting RunBug on $HOST:$PORT"
     "$UVICORN" backend.main:app --host "$HOST" --port "$PORT" --workers 1 --no-access-log >>"$LOG_FILE" 2>&1 &
     child=$!
     started=$(date +%s)
@@ -118,7 +118,7 @@ supervise() {
     wait "$child" 2>/dev/null || true
     # Crashing straight away usually means a config/code problem: back off instead of spinning.
     if [ $(( $(date +%s) - started )) -lt 60 ]; then delay=60; else delay=5; fi
-    say "AdaptRun stopped; restarting in ${delay}s"
+    say "RunBug stopped; restarting in ${delay}s"
     sleep "$delay" &
     wait $! || true
   done
@@ -135,7 +135,7 @@ case "$MODE" in
 esac
 
 if is_running; then
-  echo "AdaptRun is already running at $LOCAL_URL"
+  echo "RunBug is already running at $LOCAL_URL"
   open_browser
   exit 0
 fi
@@ -145,11 +145,11 @@ mkdir -p "$(dirname "$LOG_FILE")"
 nohup "$SELF" --supervise >/dev/null 2>&1 &
 echo $! >"$PID_FILE"
 
-echo "Starting AdaptRun (this can take up to a minute on older devices)..."
+echo "Starting RunBug (this can take up to a minute on older devices)..."
 for _ in $(seq 1 60); do
   if is_healthy; then
-    echo "AdaptRun is running at $LOCAL_URL"
-    [ "$HOST" != "127.0.0.1" ] && echo "Run ~/adaptrun-info.sh to see the address and token for your other devices."
+    echo "RunBug is running at $LOCAL_URL"
+    [ "$HOST" != "127.0.0.1" ] && echo "Run ~/runbug-info.sh to see the address and token for your other devices."
     open_browser
     exit 0
   fi
@@ -158,10 +158,10 @@ for _ in $(seq 1 60); do
 done
 
 if is_running; then
-  echo "AdaptRun is still starting. Check again in a minute with ~/adaptrun-info.sh"
+  echo "RunBug is still starting. Check again in a minute with ~/runbug-info.sh"
   exit 0
 fi
-echo "AdaptRun failed to start. Last log lines:"
+echo "RunBug failed to start. Last log lines:"
 tail -n 20 "$LOG_FILE" 2>/dev/null || true
 rm -f "$PID_FILE"
 exit 1

@@ -250,11 +250,11 @@ def test_api_import_backup_round_trip_auth_and_validation():
     with tempfile.TemporaryDirectory() as td:
         test_db = os.path.join(td, "api_import.db")
         orig_db_path = DB.DB_PATH
-        orig_token = os.environ.get("ADAPTRUN_AUTH_TOKEN")
+        orig_token = os.environ.get("RUNBUG_AUTH_TOKEN")
         try:
             DB.DB_PATH = test_db
             DB.init_db(test_db)
-            os.environ["ADAPTRUN_AUTH_TOKEN"] = "import-secret-token"
+            os.environ["RUNBUG_AUTH_TOKEN"] = "import-secret-token"
             headers = {"Authorization": "Bearer import-secret-token"}
 
             client = TestClient(M.app)
@@ -371,9 +371,9 @@ def test_api_import_backup_round_trip_auth_and_validation():
         finally:
             DB.DB_PATH = orig_db_path
             if orig_token is None:
-                os.environ.pop("ADAPTRUN_AUTH_TOKEN", None)
+                os.environ.pop("RUNBUG_AUTH_TOKEN", None)
             else:
-                os.environ["ADAPTRUN_AUTH_TOKEN"] = orig_token
+                os.environ["RUNBUG_AUTH_TOKEN"] = orig_token
 
 
 def test_fastapi_import_backup_endpoint_direct():

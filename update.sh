@@ -4,11 +4,11 @@ set -euo pipefail
 ORIG_PWD="$(pwd)"
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-REPO_URL="${ADAPTRUN_GIT_REPO:-https://github.com/Evipoo/Adaptrun.git}"
-FALLBACK_REPO="${ADAPTRUN_GIT_FALLBACK_REPO:-git@github.com:Evipoo/Adaptrun.git}"
-REMOTE="${ADAPTRUN_GIT_REMOTE:-origin}"
-BRANCH="${ADAPTRUN_GIT_BRANCH:-main}"
-PORT="${ADAPTRUN_PORT:-8000}"
+REPO_URL="${RUNBUG_GIT_REPO:-${ADAPTRUN_GIT_REPO:-https://github.com/Evipoo/RunBug.git}}"
+FALLBACK_REPO="${RUNBUG_GIT_FALLBACK_REPO:-${ADAPTRUN_GIT_FALLBACK_REPO:-git@github.com:Evipoo/RunBug.git}}"
+REMOTE="${RUNBUG_GIT_REMOTE:-${ADAPTRUN_GIT_REMOTE:-origin}}"
+BRANCH="${RUNBUG_GIT_BRANCH:-${ADAPTRUN_GIT_BRANCH:-main}}"
+PORT="${RUNBUG_PORT:-${ADAPTRUN_PORT:-8000}}"
 ARG="${1:-}"
 ZIP_FILE=""
 
@@ -40,6 +40,7 @@ RSYNC_EXCLUDES=(
   --exclude='.env'
   --exclude='data/'
   --exclude='backups/'
+  --exclude='runbug.db*'
   --exclude='adaptrun.db*'
   --exclude='.git/'
   --exclude='.venv/'
@@ -53,16 +54,16 @@ if [[ -n "$ZIP_FILE" ]]; then
       exit 1
     fi
   done
-  echo "[1/3] Extracting $ZIP_FILE (preserving .env, ./data, ./backups, and adaptrun.db*)..."
+  echo "[1/3] Extracting $ZIP_FILE (preserving .env, ./data, ./backups, and runbug.db*)..."
   TMP_DIR=$(mktemp -d)
   trap 'rm -rf "${TMP_DIR:-}"' EXIT
   unzip -q "$ZIP_FILE" -d "$TMP_DIR"
-  SRC_DIR="$TMP_DIR/adaptrun-engine"
+  SRC_DIR="$TMP_DIR/runbug-engine"
   if [[ ! -d "$SRC_DIR" ]]; then
     SRC_DIR=$(find "$TMP_DIR" -mindepth 1 -maxdepth 2 -type d -name 'backend' -printf '%h\n' | head -n 1)
   fi
   if [[ -z "$SRC_DIR" || ! -d "$SRC_DIR" ]]; then
-    echo "Error: could not locate AdaptRun project root inside $ZIP_FILE" >&2
+    echo "Error: could not locate RunBug project root inside $ZIP_FILE" >&2
     exit 1
   fi
   rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$SRC_DIR/" "$APP_DIR/"
@@ -92,7 +93,7 @@ else
       echo "Error: required command 'rsync' is not installed." >&2
       exit 1
     fi
-    echo "[1/3] Cloning latest Git revision ($BRANCH) from $REPO_URL (preserving .env, ./data, ./backups, and adaptrun.db*)..."
+    echo "[1/3] Cloning latest Git revision ($BRANCH) from $REPO_URL (preserving .env, ./data, ./backups, and runbug.db*)..."
     TMP_DIR=$(mktemp -d)
     trap 'rm -rf "${TMP_DIR:-}"' EXIT
     if ! git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$TMP_DIR/repo"; then
@@ -113,4 +114,4 @@ chmod +x "$APP_DIR/gui-update.sh" "$APP_DIR/update.sh" "$APP_DIR/install-shortcu
 echo "[2/3] Rebuilding and restarting Docker container..."
 docker compose up --build -d
 
-echo "[3/3] Done (revision: $COMMIT_SHA). AdaptRun is live at http://localhost:$PORT"
+echo "[3/3] Done (revision: $COMMIT_SHA). RunBug is live at http://localhost:$PORT"

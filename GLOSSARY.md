@@ -1,4 +1,4 @@
-# AdaptRun Engine
+# RunBug Engine
 
 An N=1 adaptive running training system that adjusts daily workouts, pacing, and macrocycle load from physiological, environmental, and execution signals.
 

@@ -176,11 +176,11 @@ def test_v580_niggle_correlations_durability_log_and_weekly_review():
 
     dm = compute_daily_metrics(wells, acts, cfg)
 
-    # 1. Niggle detector links Achilles to shoe & load, AND ignores [AdaptRun] / [Treadmill] / non-niggle titles
+    # 1. Niggle detector links Achilles to shoe & load, AND ignores [RunBug] / [Treadmill] / non-niggle titles
     extra_false = [
         sanitize_activity(ActivityIn(
             activity_id="ar_1", activity_date=today - timedelta(days=2), sport_type="Run",
-            name="[AdaptRun] Easy Aerobic Run", duration_min=45.0, distance_km=8.0,
+            name="[RunBug] Easy Aerobic Run", duration_min=45.0, distance_km=8.0,
             gear_id="shoe_1", gear_name="Daily Trainer X",
         ), cfg),
         sanitize_activity(ActivityIn(
@@ -190,12 +190,12 @@ def test_v580_niggle_correlations_durability_log_and_weekly_review():
         ), cfg),
         sanitize_activity(ActivityIn(
             activity_id="ar_3", activity_date=today - timedelta(days=1), sport_type="Run",
-            name="[AdaptRun] Easy Run [tight calf]", duration_min=40.0, distance_km=7.0,
+            name="[RunBug] Easy Run [tight calf]", duration_min=40.0, distance_km=7.0,
             gear_id="shoe_1", gear_name="Daily Trainer X",
         ), cfg),
     ]
     nig = compute_niggle_correlations(dm, acts + extra_false)
-    assert nig["total_events"] == 3  # 2 Achilles + 1 real [tight calf]; [AdaptRun] & [Treadmill] ignored
+    assert nig["total_events"] == 3  # 2 Achilles + 1 real [tight calf]; [RunBug] & [Treadmill] ignored
     area_names = {p["area"] for p in nig["patterns"]}
     assert "General / Unspecified" not in area_names
     assert "Achilles / Lower Calf" in area_names and "Calf / Gastroc" in area_names
@@ -254,7 +254,7 @@ def test_v580_niggle_correlations_durability_log_and_weekly_review():
     with patch("backend.scheduler.socket.getaddrinfo", return_value=fake_addrinfo), patch(
         "backend.scheduler.urllib.request.build_opener", return_value=fake_opener
     ):
-        res_ok = send_weekly_digest_webhook("https://ntfy.sh/adaptrun-test", wk)
+        res_ok = send_weekly_digest_webhook("https://ntfy.sh/runbug-test", wk)
         assert res_ok["status"] == "SENT" and res_ok["http_status"] == 200
         assert fake_opener.called
 
@@ -411,7 +411,7 @@ def test_v580_frontend_ui_wiring_and_sw_version():
     with open(os.path.join(fe, "app.js"), "r", encoding="utf-8") as f:
         app_js = f.read()
 
-    assert "adaptrun-v5." in sw
+    assert "runbug-v5." in sw
     for dom_id in (
         "raceWeekCountdownCard",
         "todaySpecMatrix",

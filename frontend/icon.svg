@@ -1,6 +1,106 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#455230"/>
-  <rect x="3" y="3" width="58" height="58" rx="11" fill="none" stroke="#9ba685" stroke-width="3"/>
-  <path d="M14 44 L26 20 L35 36 L42 26 L50 44" fill="none" stroke="#ebebd8" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="50" cy="44" r="4" fill="#9ba685"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="pitviper" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#38d4d8"/>
+      <stop offset="22%" stop-color="#60d97a"/>
+      <stop offset="46%" stop-color="#e84cb8"/>
+      <stop offset="68%" stop-color="#ff7a3d"/>
+      <stop offset="86%" stop-color="#f2d64b"/>
+      <stop offset="100%" stop-color="#34c8d8"/>
+    </linearGradient>
+    <clipPath id="lens-clip">
+      <path d="M200 162 C230 156 282 156 312 162 L312 192 C310 206 292 212 276 206 L264 191 C260 186 252 186 248 191 L236 206 C220 212 202 206 200 192 Z"/>
+    </clipPath>
+    <!-- Single reusable right-facing sneaker (origin at ankle socket 0,0) -->
+    <g id="sneaker">
+      <!-- Outsole -->
+      <path d="M-28 14 C-14 20 14 21 30 15 L31 19 C14 25 -15 24 -30 18 Z" fill="#eaebe6"/>
+      <!-- Upper body (orange) -->
+      <path d="M-27 14 L-26 -4 C-26 -10 -18 -13 -12 -10 L-4 -5 C4 -10 14 -6 22 2 C27 6 30 10 30 15 C14 21 -14 20 -27 14 Z" fill="#ff541f"/>
+      <!-- Charcoal heel + toe accents -->
+      <path d="M-27 14 L-26 3 L-16 6 L-14 16 C-19 16 -24 15 -27 14 Z" fill="#232c28"/>
+      <path d="M18 17 C23 17 27 16 30 15 C30 11 27 7 23 5 L17 11 Z" fill="#eaebe6"/>
+      <!-- White chevron racing stripe -->
+      <path d="M-12 16 L-4 -3 L6 -1 L0 17 Z" fill="#eaebe6"/>
+      <!-- Collar + laces -->
+      <path d="M-20 -7 L4 -5" stroke="#232c28" stroke-width="5" stroke-linecap="round"/>
+      <g stroke="#eaebe6" stroke-width="2.2" stroke-linecap="round">
+        <line x1="-14" y1="-9" x2="-12" y2="-4"/>
+        <line x1="-8" y1="-9" x2="-6" y2="-4"/>
+        <line x1="-2" y1="-8" x2="0" y2="-3"/>
+      </g>
+    </g>
+  </defs>
+
+  <!-- Dark rounded squircle backdrop -->
+  <rect width="512" height="512" rx="112" fill="#111514"/>
+
+  <!-- Concentric GPS telemetry rings -->
+  <circle cx="256" cy="264" r="196" fill="none" stroke="#233029" stroke-width="8"/>
+  <circle cx="256" cy="264" r="148" fill="none" stroke="#233029" stroke-width="5" stroke-dasharray="10 14"/>
+
+  <!-- Six symmetrical sage legs -->
+  <g fill="none" stroke="#8fa28e" stroke-width="15" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Front pair -->
+    <path d="M214 218 L158 188 L130 140"/>
+    <path d="M298 218 L354 188 L382 140"/>
+    <!-- Middle pair -->
+    <path d="M196 274 L134 270 L106 304"/>
+    <path d="M316 274 L378 270 L406 304"/>
+    <!-- Hind pair -->
+    <path d="M204 334 L152 368 L138 414"/>
+    <path d="M308 334 L360 368 L374 414"/>
+  </g>
+
+  <!-- Six symmetrical running sneakers -->
+  <use href="#sneaker" transform="translate(116,134) rotate(-18) scale(-1,-1)"/>
+  <use href="#sneaker" transform="translate(396,134) rotate(18) scale(1,-1)"/>
+  <use href="#sneaker" transform="translate(90,308) rotate(32) scale(-1,1)"/>
+  <use href="#sneaker" transform="translate(422,308) rotate(-32)"/>
+  <use href="#sneaker" transform="translate(124,422) scale(-1,1)"/>
+  <use href="#sneaker" transform="translate(388,422)"/>
+
+  <!-- Upward ivory rostrum (snoot) -->
+  <path d="M245 160 L248 80 C249 72 263 72 264 80 L267 160 Z" fill="#eaebe6"/>
+
+  <!-- Elbowed orange antennae -->
+  <g fill="none" stroke="#ff541f" stroke-width="11" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M250 112 L212 104 L194 74"/>
+    <path d="M262 112 L300 104 L318 74"/>
+  </g>
+  <circle cx="192" cy="72" r="9" fill="#ff541f"/>
+  <circle cx="320" cy="72" r="9" fill="#ff541f"/>
+
+  <!-- Head cap -->
+  <circle cx="256" cy="176" r="28" fill="#ccd2c7"/>
+
+  <!-- Blaze-orange pronotum (thorax) -->
+  <path d="M208 240 C208 196 226 178 256 178 C286 178 304 196 304 240 Z" fill="#ff4f1d"/>
+
+  <!-- Split ivory elytra (wing-cases) -->
+  <path d="M180 250 C176 340 206 418 250 428 L250 246 C220 242 192 244 180 250 Z" fill="#eaebe6"/>
+  <path d="M332 250 C336 340 306 418 262 428 L262 246 C292 242 320 244 332 250 Z" fill="#eaebe6"/>
+
+  <!-- Subtle topographic / stride ribs -->
+  <g fill="none" stroke="#111514" stroke-width="6" stroke-linecap="round" opacity="0.55">
+    <path d="M200 286 C202 332 216 372 238 394"/>
+    <path d="M312 286 C310 332 296 372 274 394"/>
+    <path d="M222 274 C222 318 230 352 242 372"/>
+    <path d="M290 274 C290 318 282 352 270 372"/>
+  </g>
+
+  <!-- Pit Viper rainbow wraparound running shades -->
+  <!-- Orange top frame & temples -->
+  <path d="M196 164 C226 154 286 154 316 164 L316 176 L196 176 Z" fill="#ff4f1d"/>
+  <!-- Neon lime top brow bar -->
+  <rect x="236" y="154" width="40" height="8" rx="4" fill="#d9f230"/>
+  <!-- Rainbow iridescent shield lens -->
+  <path d="M200 164 C230 158 282 158 312 164 L312 192 C310 206 292 212 276 206 L264 191 C260 186 252 186 248 191 L236 206 C220 212 202 206 200 192 Z" fill="url(#pitviper)"/>
+  <!-- Diagonal white specular reflections -->
+  <g clip-path="url(#lens-clip)" fill="#ffffff" opacity="0.88">
+    <polygon points="222,154 234,154 214,214 202,214"/>
+    <polygon points="240,154 246,154 226,214 220,214"/>
+  </g>
+  <!-- Neon lime nose bridge -->
+  <path d="M244 197 L253 181 C255 178 257 178 259 181 L268 197" fill="none" stroke="#d9f230" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

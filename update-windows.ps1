@@ -24,7 +24,7 @@ if (-not [string]::IsNullOrWhiteSpace($ZipFile)) {
 
 Set-Location $AppDir
 
-function Get-AdaptRunVersion([string]$Root) {
+function Get-RunBugVersion([string]$Root) {
     $mainPy = Join-Path $Root "backend\main.py"
     if (Test-Path -LiteralPath $mainPy) {
         $content = Get-Content -LiteralPath $mainPy -Raw -ErrorAction SilentlyContinue
@@ -49,8 +49,8 @@ function Invoke-NativeQuiet([string]$FilePath, [string[]]$Arguments) {
     }
 }
 
-function Stop-AdaptRunProcesses([string]$InstallDir) {
-    # Trailing backslash prevents matching sibling folders like "AdaptRun Engine 2"
+function Stop-RunBugProcesses([string]$InstallDir) {
+    # Trailing backslash prevents matching sibling folders like "RunBug Engine 2"
     $normDir = ([System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\') + '\').ToLowerInvariant()
     $selfPid = $PID
     Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" -ErrorAction SilentlyContinue | ForEach-Object {
@@ -58,7 +58,7 @@ function Stop-AdaptRunProcesses([string]$InstallDir) {
         $cmd = ([string]$_.CommandLine).ToLowerInvariant()
         $exe = ([string]$_.ExecutablePath).ToLowerInvariant()
         if ($exe.StartsWith($normDir) -or $cmd.Contains($normDir)) {
-            Write-Host "Stopping running AdaptRun process (PID $($_.ProcessId))..."
+            Write-Host "Stopping running RunBug process (PID $($_.ProcessId))..."
             try {
                 Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop
             } catch {
@@ -82,7 +82,7 @@ function Sync-Tree {
     foreach ($item in $srcItems) {
         $srcNames[$item.Name] = $true
         if ($preserveNames -contains $item.Name) { continue }
-        if ($item.Name -like "adaptrun.db*") { continue }
+        if ($item.Name -like "runbug.db*" -or $item.Name -like "adaptrun.db*") { continue }
         $dest = Join-Path $Destination $item.Name
         if ($item.PSIsContainer) {
             if (Test-Path -LiteralPath $dest) {
@@ -97,7 +97,7 @@ function Sync-Tree {
     if ($Prune) {
         Get-ChildItem -LiteralPath $Destination -Force | ForEach-Object {
             if ($preserveNames -contains $_.Name) { return }
-            if ($_.Name -like "adaptrun.db*") { return }
+            if ($_.Name -like "runbug.db*" -or $_.Name -like "adaptrun.db*") { return }
             if (-not $srcNames.ContainsKey($_.Name)) {
                 Write-Host "Pruning removed item: $($_.Name)"
                 Remove-Item -LiteralPath $_.FullName -Recurse -Force
@@ -108,26 +108,26 @@ function Sync-Tree {
 
 $PrimaryRepo = if (-not [string]::IsNullOrWhiteSpace($RepoUrl)) {
     $RepoUrl
-} elseif (-not [string]::IsNullOrWhiteSpace($env:ADAPTRUN_GIT_REPO)) {
-    $env:ADAPTRUN_GIT_REPO
+} elseif (-not [string]::IsNullOrWhiteSpace($env:RUNBUG_GIT_REPO)) {
+    $env:RUNBUG_GIT_REPO
 } else {
-    "https://github.com/Evipoo/Adaptrun.git"
+    "https://github.com/Evipoo/RunBug.git"
 }
-$FallbackRepo = "git@github.com:Evipoo/Adaptrun.git"
+$FallbackRepo = "git@github.com:Evipoo/RunBug.git"
 
-$AppVersion = Get-AdaptRunVersion $AppDir
-$Host.UI.RawUI.WindowTitle = "AdaptRun Engine v$AppVersion - Updater"
+$AppVersion = Get-RunBugVersion $AppDir
+$Host.UI.RawUI.WindowTitle = "RunBug Engine v$AppVersion - Updater"
 
 $GitCmd = Get-Command git -ErrorAction SilentlyContinue
-$TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("adaptrun-update-" + [System.Guid]::NewGuid().ToString("N"))
+$TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("runbug-update-" + [System.Guid]::NewGuid().ToString("N"))
 
 $updateExit = 0
 try {
-    Stop-AdaptRunProcesses -InstallDir $AppDir
+    Stop-RunBugProcesses -InstallDir $AppDir
 
     if (-not $ZipFile -and $GitCmd) {
         if (Test-Path -LiteralPath (Join-Path $AppDir ".git")) {
-            Write-Host "[1/3] Pulling latest AdaptRun changes from Git (origin/$Branch)..."
+            Write-Host "[1/3] Pulling latest RunBug changes from Git (origin/$Branch)..."
             $prevEAP = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
             try {
@@ -184,7 +184,7 @@ try {
             Write-Host "Falling back to manual ZIP file selection..."
             Add-Type -AssemblyName System.Windows.Forms
             $dlg = New-Object System.Windows.Forms.OpenFileDialog
-            $dlg.Title = "Select AdaptRun Update ZIP"
+            $dlg.Title = "Select RunBug Update ZIP"
             $dlg.Filter = "ZIP archives (*.zip)|*.zip"
             $dlg.InitialDirectory = Join-Path $env:USERPROFILE "Downloads"
             if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) {
@@ -202,11 +202,11 @@ try {
         Write-Host "[1/3] Extracting $(Split-Path -Leaf $ZipFile) (preserving .env, data\, backups\, and .venv\)..."
         Expand-Archive -LiteralPath $ZipFile -DestinationPath $TmpDir -Force
 
-        $SrcDir = Join-Path $TmpDir "adaptrun-engine"
+        $SrcDir = Join-Path $TmpDir "runbug-engine"
         if (-not (Test-Path -LiteralPath (Join-Path $SrcDir "backend"))) {
             $backendHit = Get-ChildItem -Path $TmpDir -Directory -Recurse -Depth 2 | Where-Object { $_.Name -eq "backend" } | Select-Object -First 1
             if (-not $backendHit) {
-                throw "Could not locate AdaptRun project root inside $ZipFile"
+                throw "Could not locate RunBug project root inside $ZipFile"
             }
             $SrcDir = $backendHit.Parent.FullName
         }
@@ -239,7 +239,7 @@ try {
     }
 
     Write-Host ""
-    Write-Host "Update complete! Double-click start-windows.bat or the Desktop shortcut to launch AdaptRun Engine." -ForegroundColor Green
+    Write-Host "Update complete! Double-click start-windows.bat or the Desktop shortcut to launch RunBug Engine." -ForegroundColor Green
 } catch {
     $updateExit = 1
     Write-Host ""

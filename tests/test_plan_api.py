@@ -20,7 +20,7 @@ def client(tmp_path, monkeypatch):
     path = str(tmp_path / "t.db")
     monkeypatch.setattr(db, "DB_PATH", path)
     monkeypatch.setattr(main, "cfg", EngineConfig(weather_enabled=False))
-    monkeypatch.delenv("ADAPTRUN_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("RUNBUG_AUTH_TOKEN", raising=False)
     db.init_db(path)
     today = date.today()
     db.save_activities([a.model_copy() for a in history(today)])

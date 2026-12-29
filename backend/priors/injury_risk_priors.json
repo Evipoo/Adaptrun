@@ -249,7 +249,7 @@
       "clip_max": 1.3,
       "domain": "load",
       "label": "Chronic Volume vs 365d Peak",
-      "source": "adaptrun_goodhart_guardrail"
+      "source": "runbug_goodhart_guardrail"
     }
   }
 }

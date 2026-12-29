@@ -1,4 +1,4 @@
-"""Comprehensive regression suite for the AdaptRun Physiology & Model Evidence Audit (Models 1-8)."""
+"""Comprehensive regression suite for the RunBug Physiology & Model Evidence Audit (Models 1-8)."""
 from datetime import date, timedelta
 import math
 import os

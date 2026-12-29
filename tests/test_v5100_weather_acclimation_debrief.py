@@ -1,4 +1,4 @@
-"""Regression tests for AdaptRun Engine v5.10.0:
+"""Regression tests for RunBug Engine v5.10.0:
 1. Non-Destructive Wind & Rain Condition Advisories
 2. Research-Backed Heat Acclimation Kinetics & Dynamic Pace Dampening
 3. Interval Rep-Split Coaching Debrief & One-Shot Quality Load Modifier
@@ -346,7 +346,7 @@ def test_v5100_frontend_version_and_docs_wiring():
     main_py = open(os.path.join(base_dir, "backend", "main.py"), encoding="utf-8").read()
     ver = re.search(r'version="([0-9.]+)"', main_py).group(1)
     assert f"v{ver}" in html
-    assert f"adaptrun-v{ver}" in sw
+    assert f"runbug-v{ver}" in sw
     assert f"v{ver}" in css
     assert f"v{ver}" in readme
     assert f"v{ver}" in features

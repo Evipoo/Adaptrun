@@ -1,6 +1,6 @@
 ------------------------- MODULE EngineCacheRestore -------------------------
 (*
- * Formal model of AdaptRun's concurrent engine-state cache, SQLite database
+ * Formal model of RunBug's concurrent engine-state cache, SQLite database
  * restore, and Intervals.icu sync protocol.
  *
  * Covered code (verified at commit 6f48670):

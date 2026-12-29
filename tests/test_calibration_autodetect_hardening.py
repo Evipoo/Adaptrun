@@ -48,7 +48,7 @@ def test_lthr_final20_extracts_from_1795s_clean_segment():
 
 def test_lthr_1795s_test_detected_from_stream_not_avg_hr():
     today = date(2026, 11, 20)
-    act = _san("lthr_1795", today, "[AdaptRun] 30m LTHR Calibration Test", duration_min=45.0, avg_hr=160.0, is_interval=True)
+    act = _san("lthr_1795", today, "[RunBug] 30m LTHR Calibration Test", duration_min=45.0, avg_hr=160.0, is_interval=True)
     det = detect_completed_calibration_tests([act], {"lthr_1795": _lthr_block_with_spike()})
     assert len(det) == 1 and det[0]["lt2_bpm"] == 178
 
@@ -72,7 +72,7 @@ def _aet_stream(wu_sec, steady_sec, cd_sec, wu_hr=110.0, steady_hr=145.0, cd_hr=
 
 def test_full_protocol_aet_trims_15m_warmup_and_5m_cooldown():
     today = date(2026, 11, 20)
-    act = _san("aet_full", today, "[AdaptRun] 60m AeT Drift Test", duration_min=80.0, avg_hr=140.0, pa_hr=None)
+    act = _san("aet_full", today, "[RunBug] 60m AeT Drift Test", duration_min=80.0, avg_hr=140.0, pa_hr=None)
     det = detect_completed_calibration_tests([act], {"aet_full": _aet_stream(900, 3600, 300)})
     assert len(det) == 1
     assert det[0]["test_type"] == "AET_DRIFT_60M"
@@ -92,13 +92,13 @@ def test_standalone_60m_aet_keeps_10m_warmup_trim():
 def test_lthr_calibration_test_parses_as_quality_on_ingestion():
     act = parse_intervals_activity({
         "id": "i900", "start_date_local": "2026-11-20T07:00:00", "type": "Run",
-        "name": "[AdaptRun] 30m LTHR Calibration Test", "moving_time": 3300, "distance": 11000,
+        "name": "[RunBug] 30m LTHR Calibration Test", "moving_time": 3300, "distance": 11000,
         "average_heartrate": 165,
     })
     assert act is not None and act.is_interval_or_race is True
     aet = parse_intervals_activity({
         "id": "i901", "start_date_local": "2026-11-21T07:00:00", "type": "Run",
-        "name": "[AdaptRun] 60m AeT Drift Test", "moving_time": 4800, "distance": 14000,
+        "name": "[RunBug] 60m AeT Drift Test", "moving_time": 4800, "distance": 14000,
         "average_heartrate": 145,
     })
     assert aet is not None and aet.is_interval_or_race is False
@@ -106,7 +106,7 @@ def test_lthr_calibration_test_parses_as_quality_on_ingestion():
 
 def test_lt1_collection_excludes_already_synced_lthr_tests():
     today = date(2026, 11, 20)
-    leak = _san("lthr_old", today - timedelta(days=3), "[AdaptRun] 30m LTHR Calibration Test",
+    leak = _san("lthr_old", today - timedelta(days=3), "[RunBug] 30m LTHR Calibration Test",
                 duration_min=55.0, avg_hr=172.0, pa_hr=1.0, is_interval=False)
     res = estimate_candidate_lt1([leak], None, 180, EngineConfig(), ref_date=today, heat_acclimation_pct=0.0)
     diag = res["filter_diagnostics"]
@@ -124,7 +124,7 @@ def test_should_clear_scheduled_calibration_test_rules():
     assert should_clear_scheduled_calibration_test(sched, [easy], today) is False
     assert should_clear_scheduled_calibration_test(None, [easy], today) is False
     done = ActivityIn(activity_id="d", activity_date=date(2026, 11, 22),
-                      name="[AdaptRun] 30m LTHR Calibration Test", duration_min=55.0)
+                      name="[RunBug] 30m LTHR Calibration Test", duration_min=55.0)
     assert should_clear_scheduled_calibration_test(sched, [done], date(2026, 11, 22)) is True
     assert should_clear_scheduled_calibration_test(sched, [], date(2026, 11, 23)) is True
 
@@ -132,7 +132,7 @@ def test_should_clear_scheduled_calibration_test_rules():
 def test_focus_sync_clears_completed_calibration_schedule():
     import backend.scheduler as sched_mod
 
-    tmp_dir = tempfile.mkdtemp(prefix="adaptrun_cal_focus_")
+    tmp_dir = tempfile.mkdtemp(prefix="runbug_cal_focus_")
     db_path = os.path.join(tmp_dir, "focus.db")
     orig_client_cls = sched_mod.IntervalsClient
     today = date.today()
@@ -144,7 +144,7 @@ def test_focus_sync_clears_completed_calibration_schedule():
         def fetch_multi_year(self, oldest, newest):
             return (
                 [ActivityIn(activity_id="icu_cal", activity_date=today, sport_type="Run",
-                            name="[AdaptRun] 30m LTHR Calibration Test", duration_min=55.0,
+                            name="[RunBug] 30m LTHR Calibration Test", duration_min=55.0,
                             distance_km=11.0, raw_tss=70.0, avg_hr=165.0, temp_c=10.0, dew_point_c=3.0)],
                 [],
             )
@@ -176,7 +176,7 @@ def test_focus_sync_clears_completed_calibration_schedule():
 def test_focus_sync_clears_expired_calibration_schedule():
     import backend.scheduler as sched_mod
 
-    tmp_dir = tempfile.mkdtemp(prefix="adaptrun_cal_focus_exp_")
+    tmp_dir = tempfile.mkdtemp(prefix="runbug_cal_focus_exp_")
     db_path = os.path.join(tmp_dir, "focus.db")
     orig_client_cls = sched_mod.IntervalsClient
     today = date.today()

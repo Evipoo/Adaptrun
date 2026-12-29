@@ -52,4 +52,4 @@ def test_v591_js_markup_and_version_bump():
     assert "lc-week-sheet" in cal_js
     assert 'id="raceGpxInput" accept=".gpx,application/gpx+xml"' in plan_js
     assert "v5." in html
-    assert "adaptrun-v5." in sw
+    assert "runbug-v5." in sw

@@ -1,4 +1,4 @@
-# AdaptRun Engine — Physiology & Model Evidence Audit
+# RunBug Engine — Physiology & Model Evidence Audit
 
 - **Audit date:** 2026-12-06
 - **Audited commit:** `b61ac80` (`main`)
@@ -154,7 +154,7 @@ Replaying `backend/intervals_client.py`, `sanitizer.py`, `physiology.py`, and `s
 
 **Empirical check:**
 - **CS / D′ (with `pace_curves.json`):** `HYPERBOLIC_2P` → `CS = 5:00/km (3.335 m/s)`, **`D' = 93.7 m`** from `2.6 min` (`365d` decayed `0.973`), `6.2 min` (`90d` undecayed `1.0`), `15.2 min` (`365d` decayed `0.973`). Activities-only fallback gave `5:21/km`, `D' = 180.0 m`.
-- **LTHR:** Intervals.icu profile = **`178 bpm`** (`MaxHR 202`, `RHR 53`); AdaptRun auto-LTHR = **`180 bpm`** (`+2 bpm`).
+- **LTHR:** Intervals.icu profile = **`178 bpm`** (`MaxHR 202`, `RHR 53`); RunBug auto-LTHR = **`180 bpm`** (`+2 bpm`).
 
 | Item & Location | Value / Behavior | Rating | Impact | Evidence / Verification | Approved Ruling |
 |---|---|---|---|---|---|
@@ -188,7 +188,7 @@ Comparison of `_grade_pace_multiplier` (`backend/gpx_pacing.py:grade_pace_multip
 
 Evaluated strictly causally on `race_date - 1` across `2024-02-17 → 2026-07-04` (3× 5K, 2× 10K, 3× HM, 3× Knysna Forest Marathon):
 
-| Bucket | n | Riegel 1.06 (flat, 6w best) | Riegel 1.06 + Elev (`0.8 km/100m`) | **AdaptRun Full** | **AdaptRun Ablated** *(zero CTL/vol/Pa:Hr)* |
+| Bucket | n | Riegel 1.06 (flat, 6w best) | Riegel 1.06 + Elev (`0.8 km/100m`) | **RunBug Full** | **RunBug Ablated** *(zero CTL/vol/Pa:Hr)* |
 |---|---:|---:|---:|---:|---:|
 | **All races** | 11 | 18.6 min (11.2%) | 10.2 min (10.9%) | 8.2 min (7.7%) | **7.9 min (7.7%)** |
 | **5K** | 3 | **2.2 min (8.9%)** | 3.6 min (14.7%) | 3.4 min (13.5%) | 3.4 min (13.7%) |
@@ -197,7 +197,7 @@ Evaluated strictly causally on `race_date - 1` across `2024-02-17 → 2026-07-04
 | **Marathon (3× Knysna)** | 3 | 57.2 min (18.7%, bias −18.7%) | 20.9 min (6.8%, bias −6.8%) | 16.2 min (5.4%, bias +3.0%) | **14.8 min (4.9%, bias −3.6%)** |
 
 - **Q11 pass/fail verdict:** Stacked durability terms **failed** — removing them lowered overall MAE (`8.2 → 7.9 min`) and Marathon MAE (`16.2 → 14.8 min`).
-- **Why AdaptRun beat flat Riegel 1.06 on Marathons:** entirely due to elevation equivalence (`0.8 km/100m`, Scarf 2007) and a steeper recreational marathon exponent (`1.11` vs `1.06`, Vickers & Vertosick 2016).
+- **Why RunBug beat flat Riegel 1.06 on Marathons:** entirely due to elevation equivalence (`0.8 km/100m`, Scarf 2007) and a steeper recreational marathon exponent (`1.11` vs `1.06`, Vickers & Vertosick 2016).
 - **Re-validation plan (Q15):** Re-run the causal validation script after **Knysna Head Marathon (2027-02-12)** and **Two Oceans Ultra Marathon (2027-04-04)** once race results are synced to Intervals.icu.
 
 ### Constants & Formulas

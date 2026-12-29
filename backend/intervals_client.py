@@ -15,7 +15,7 @@ from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
 from .models import ActivityIn, WellnessDay, RaceGoal, name_has, STRICT_EASY_NAME_TOKENS, strip_phase_tag, VALID_STATE_TAGS, VALID_RUN_SPORTS, is_lthr_calibration_name
 
-logger = logging.getLogger("adaptrun.intervals")
+logger = logging.getLogger("runbug.intervals")
 
 
 class IntervalsAPIError(Exception):
@@ -969,7 +969,7 @@ class IntervalsClient:
         hdrs = {
             "Authorization": f"Basic {token}",
             "Accept": "application/json",
-            "User-Agent": "AdaptRun/5.13.0",
+            "User-Agent": "RunBug/5.13.0",
         }
         if has_body:
             hdrs["Content-Type"] = "application/json"
@@ -1206,8 +1206,8 @@ class IntervalsClient:
     ) -> dict:
         """
         Idempotent two-way sync: queries GET /events for target_date first and updates (PUT)
-        any existing [AdaptRun] event instead of creating duplicates on repeated pushes.
-        When workout_type == 'REST', deletes any stale [AdaptRun] event instead of pushing a Run workout.
+        any existing [RunBug] event instead of creating duplicates on repeated pushes.
+        When workout_type == 'REST', deletes any stale [RunBug] event instead of pushing a Run workout.
         """
         day_iso = target_date.isoformat()
         hr = max(0, min(23, int(run_hour)))
@@ -1216,7 +1216,8 @@ class IntervalsClient:
         events = self._request("GET", f"/athlete/{self.athlete_id}/events?oldest={day_iso}&newest={day_iso}")
         if isinstance(events, list):
             for ev in events:
-                if isinstance(ev, dict) and str(ev.get("name") or "").startswith("[AdaptRun]"):
+                ev_name = str(ev.get("name") or "") if isinstance(ev, dict) else ""
+                if ev_name.startswith(("[RunBug]", "[AdaptRun]")):
                     if ev.get("id") is not None:
                         existing_ids.append(str(ev["id"]))
 
@@ -1232,7 +1233,7 @@ class IntervalsClient:
             "category": "WORKOUT",
             "start_date_local": f"{day_iso}T{hr:02d}:00:00",
             "type": "Run",
-            "name": f"[AdaptRun] {title}",
+            "name": f"[RunBug] {title}",
             "description": description_syntax,
         }
 
@@ -1255,8 +1256,8 @@ class IntervalsClient:
         """
         Idempotent multi-day Intervals.icu calendar push (v5.0):
         - Queries GET /events once over the target date window.
-        - Updates existing `[AdaptRun]` events via PUT, creates missing run workouts via POST,
-          and DELETEs stale `[AdaptRun]` events on days that shifted to REST.
+        - Updates existing `[RunBug]` events via PUT, creates missing run workouts via POST,
+          and DELETEs stale `[RunBug]` events on days that shifted to REST.
         """
         if not schedule_days:
             return {"created": 0, "updated": 0, "deleted": 0, "skipped": 0, "events": [], "failed_days": []}
@@ -1273,7 +1274,7 @@ class IntervalsClient:
             for ev in events:
                 if not isinstance(ev, dict):
                     continue
-                if not str(ev.get("name") or "").startswith("[AdaptRun]"):
+                if not str(ev.get("name") or "").startswith(("[RunBug]", "[AdaptRun]")):
                     continue
                 ev_day = str(ev.get("start_date_local") or "")[:10]
                 if ev_day and ev.get("id") is not None:
@@ -1312,7 +1313,7 @@ class IntervalsClient:
                 "category": "WORKOUT",
                 "start_date_local": f"{day_iso}T{hr:02d}:00:00",
                 "type": "Run",
-                "name": f"[AdaptRun] {title}",
+                "name": f"[RunBug] {title}",
                 "description": syntax,
             }
             if existing_ids:
@@ -1327,7 +1328,7 @@ class IntervalsClient:
                     failed_days.append({"date": day_iso, "id": primary_id, "action": "UPDATE", "error": str(exc)})
                     logger.warning("Failed to update event %s on %s: %s", primary_id, day_iso, exc)
                     continue
-                # Clean up any duplicate [AdaptRun] events on the same day
+                # Clean up any duplicate [RunBug] events on the same day
                 for extra_id in existing_ids[1:]:
                     try:
                         self._request("DELETE", f"/athlete/{self.athlete_id}/events/{extra_id}")
@@ -1549,7 +1550,7 @@ def _parse_pace_sec_km(val) -> Optional[float]:
 
 def parse_activities_csv(csv_text: str) -> List[ActivityIn]:
     """
-    Parses offline Activities CSV exports from Garmin Connect, Intervals.icu, or AdaptRun.
+    Parses offline Activities CSV exports from Garmin Connect, Intervals.icu, or RunBug.
     Uses a deterministic content hash (SHA-1) when activity_id is omitted so re-importing
     newest-first exports never duplicates rows or inflates CTL/ATL/volume.
     """

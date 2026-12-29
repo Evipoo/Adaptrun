@@ -140,23 +140,23 @@ def test_long_gap_is_not_bridged():
 
 # 6. Optional API token guard -------------------------------------------------------------------------------
 def test_api_token_guard(monkeypatch, tmp_path):
-    monkeypatch.setenv("ADAPTRUN_DB_PATH", str(tmp_path / "t.db"))
+    monkeypatch.setenv("RUNBUG_DB_PATH", str(tmp_path / "t.db"))
     from fastapi.testclient import TestClient
     import importlib
     import backend.database as db
     importlib.reload(db)
     import backend.main as main
     importlib.reload(main)
-    monkeypatch.setenv("ADAPTRUN_AUTH_TOKEN", "s3cret/+token")
+    monkeypatch.setenv("RUNBUG_AUTH_TOKEN", "s3cret/+token")
     with TestClient(main.app) as c:
         assert c.get("/api/system/backup").status_code == 401
         assert c.get("/api/dashboard").status_code == 401
         assert c.get("/api/dashboard", headers={"Authorization": "Bearer wrong"}).status_code == 401
         assert c.get("/api/dashboard", headers={"Authorization": "Bearer s3cret/+token"}).status_code == 200
-        c.cookies.set("adaptrun_token", "s3cret%2F%2Btoken")      # URL-encoded, as written by the UI
+        c.cookies.set("runbug_token", "s3cret%2F%2Btoken")      # URL-encoded, as written by the UI
         assert c.get("/api/system/backup").status_code == 200
         assert c.get("/manifest.json").status_code == 200           # static shell stays reachable
-    monkeypatch.delenv("ADAPTRUN_AUTH_TOKEN")
+    monkeypatch.delenv("RUNBUG_AUTH_TOKEN")
     with TestClient(main.app) as c:
         assert c.get("/api/dashboard").status_code == 200
 
@@ -180,7 +180,7 @@ def test_docker_packaging_files_present():
             return fh.read()
 
     # Windows .bat files are 1-line PowerShell shims; no %ERRORLEVEL% or /api/health
-    for bat in ("Install-AdaptRun.bat", "start-windows.bat", "update-windows.bat", "uninstall-windows.bat"):
+    for bat in ("Install-RunBug.bat", "start-windows.bat", "update-windows.bat", "uninstall-windows.bat"):
         lines = [ln for ln in _read(bat).splitlines() if ln.strip()]
         assert len(lines) == 1, f"{bat} should be a 1-line shim"
         assert "powershell -NoProfile -ExecutionPolicy Bypass -File" in lines[0]
@@ -202,7 +202,7 @@ def test_docker_packaging_files_present():
     assert "scripts/termux/" in termux
     assert 'exec bash "$APP_DIR/scripts/termux/' in termux
     # termux-fix-shebang must never rewrite git-tracked scripts/termux/*.sh
-    for rel_sh in ("install-termux.sh", "scripts/termux/update-adaptrun.sh"):
+    for rel_sh in ("install-termux.sh", "scripts/termux/update-runbug.sh"):
         sh_txt = _read(rel_sh)
         for ln in sh_txt.splitlines():
             if "termux-fix-shebang" in ln:
@@ -212,11 +212,11 @@ def test_docker_packaging_files_present():
         ft_block = termux.split("fix_targets=(", 1)[1].split(")", 1)[0]
         assert "scripts/termux" not in ft_block
     assert 'IMPORTED_RENAMED=""' in termux
-    for s in ("run-adaptrun.sh", "stop-adaptrun.sh", "update-adaptrun.sh", "adaptrun-info.sh"):
+    for s in ("run-runbug.sh", "stop-runbug.sh", "update-runbug.sh", "runbug-info.sh"):
         txt = _read(f"scripts/termux/{s}")
         assert "/proc/$pid/cmdline" in txt
-    assert "kill -9" in _read("scripts/termux/stop-adaptrun.sh")
-    upd_termux = _read("scripts/termux/update-adaptrun.sh")
+    assert "kill -9" in _read("scripts/termux/stop-runbug.sh")
+    upd_termux = _read("scripts/termux/update-runbug.sh")
     assert 'git reset --hard "$prev"' in upd_termux
     assert "git checkout -- scripts/termux/" in upd_termux
 
@@ -235,8 +235,8 @@ def test_docker_packaging_files_present():
 
     # Linux updaters & Docker hygiene
     upd = _read("update.sh")
-    assert "--exclude='adaptrun.db*'" in upd and "--exclude='backups/'" in upd
-    assert "https://github.com/Evipoo/Adaptrun.git" in upd
+    assert "--exclude='runbug.db*'" in upd and "--exclude='backups/'" in upd
+    assert "https://github.com/Evipoo/RunBug.git" in upd
     gui = _read("gui-update.sh")
     assert "--no-markup" in gui and 'PIPESTATUS[0]' in gui and "TMP_DIR" in gui
     dignore = _read(".dockerignore")
@@ -259,10 +259,10 @@ def test_docker_packaging_files_present():
     assert "for f in " in ci_yml and 'bash -n "$f"' in ci_yml
     assert "shellcheck -S warning" in ci_yml
     env_ex = _read(".env.example")
-    for key in ("ADAPTRUN_DB_PATH", "ADAPTRUN_WEBHOOK_URL", "ADAPTRUN_ALLOW_LAN_WEBHOOKS", "ADAPTRUN_DEMO"):
+    for key in ("RUNBUG_DB_PATH", "RUNBUG_WEBHOOK_URL", "RUNBUG_ALLOW_LAN_WEBHOOKS", "RUNBUG_DEMO"):
         assert key in env_ex
-    assert "\nADAPTRUN_DB_PATH=" not in "\n" + env_ex, ".env.example must comment out ADAPTRUN_DB_PATH"
-    assert "ADAPTRUN_ALLOWED_HOSTS" in _read("ANDROID-SERVER.md")
+    assert "\nRUNBUG_DB_PATH=" not in "\n" + env_ex, ".env.example must comment out RUNBUG_DB_PATH"
+    assert "RUNBUG_ALLOWED_HOSTS" in _read("ANDROID-SERVER.md")
 
 
 def test_packaging_behavioral_guards_in_tmp(tmp_path):
@@ -282,16 +282,16 @@ def test_packaging_behavioral_guards_in_tmp(tmp_path):
         "update.sh",
         "gui-update.sh",
         "install-shortcuts.sh",
-        "scripts/termux/run-adaptrun.sh",
-        "scripts/termux/stop-adaptrun.sh",
-        "scripts/termux/update-adaptrun.sh",
-        "scripts/termux/adaptrun-info.sh",
+        "scripts/termux/run-runbug.sh",
+        "scripts/termux/stop-runbug.sh",
+        "scripts/termux/update-runbug.sh",
+        "scripts/termux/runbug-info.sh",
     ]
     for rel in sh_files:
         res = subprocess.run(["bash", "-n", os.path.join(root, rel)], capture_output=True, text=True)
         assert res.returncode == 0, f"bash -n failed for {rel}: {res.stderr}"
 
-    # 2. update.sh rsync excludes preserve .env, adaptrun.db*, backups/, data/
+    # 2. update.sh rsync excludes preserve .env, runbug.db*, backups/, data/
     if shutil.which("rsync"):
         src = tmp_path / "src"
         dst = tmp_path / "dst"
@@ -301,8 +301,8 @@ def test_packaging_behavioral_guards_in_tmp(tmp_path):
         (dst / "backend" / "app.py").write_text("old-content", encoding="utf-8")
         (dst / "obsolete.txt").write_text("rm", encoding="utf-8")
         (dst / ".env").write_text("TOKEN=1", encoding="utf-8")
-        (dst / "adaptrun.db").write_text("db", encoding="utf-8")
-        (dst / "adaptrun.db-wal").write_text("wal", encoding="utf-8")
+        (dst / "runbug.db").write_text("db", encoding="utf-8")
+        (dst / "runbug.db-wal").write_text("wal", encoding="utf-8")
         (dst / "backups").mkdir()
         (dst / "backups" / "b1.db").write_text("bk", encoding="utf-8")
         (dst / "data").mkdir()
@@ -311,14 +311,14 @@ def test_packaging_behavioral_guards_in_tmp(tmp_path):
             [
                 "rsync", "-a", "--delete",
                 "--exclude=.git/", "--exclude=.venv/", "--exclude=.env",
-                "--exclude=data/", "--exclude=backups/", "--exclude=adaptrun.db*",
+                "--exclude=data/", "--exclude=backups/", "--exclude=runbug.db*",
                 f"{src}/", f"{dst}/",
             ],
             capture_output=True, text=True,
         )
         assert res.returncode == 0, res.stderr
         assert (dst / ".env").read_text() == "TOKEN=1"
-        assert (dst / "adaptrun.db").exists() and (dst / "adaptrun.db-wal").exists()
+        assert (dst / "runbug.db").exists() and (dst / "runbug.db-wal").exists()
         assert (dst / "backups" / "b1.db").exists() and (dst / "data" / "d1.db").exists()
         assert (dst / "backend" / "app.py").read_text() == "new"
         assert not (dst / "obsolete.txt").exists()
@@ -535,7 +535,7 @@ def test_intervals_rest_delete_zero_zones_csv_zeros_and_strength_keywords(tmp_pa
     def fake_req(method, path, body=None):
         calls.append((method, path))
         if method == "GET":
-            return [{"id": "ev1", "name": "[AdaptRun] Old Threshold"}]
+            return [{"id": "ev1", "name": "[RunBug] Old Threshold"}]
         return {"id": "ev1"}
     client._request = fake_req
     resp = client.push_daily_workout(date(2026, 3, 1), "Rest", "Rest Day\n- 20m Z1 HR", workout_type="REST")

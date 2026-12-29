@@ -5,7 +5,7 @@
 
 ## Context
 
-AdaptRun originally scored continuous 7-day overload risk (`backend/injury_risk.py`), solved 14-day schedules via the retired beam-search MPC (ADR-0005, removed in ADR-0012), triggered macrocycle recovery by Recovery Debt (`backend/recovery.py`, ADR-0008), planned long runs first for marathon/ultra targets (`backend/long_run.py`, ADR-0009), and held post-race intensity (`backend/post_race.py`, ADR-0010). However, daily/horizon injury risk remained **reactive** rather than inverted into a volume-maximizing budget:
+RunBug originally scored continuous 7-day overload risk (`backend/injury_risk.py`), solved 14-day schedules via the retired beam-search MPC (ADR-0005, removed in ADR-0012), triggered macrocycle recovery by Recovery Debt (`backend/recovery.py`, ADR-0008), planned long runs first for marathon/ultra targets (`backend/long_run.py`, ADR-0009), and held post-race intensity (`backend/post_race.py`, ADR-0010). However, daily/horizon injury risk remained **reactive** rather than inverted into a volume-maximizing budget:
 
 1. The retired beam-search MPC scored candidates on pre-action `node_risk_pct` with a single fixed `est_km` per archetype.
 2. `selector.py:allocate_day_target_km()` ignored Foster Monotony's `<= 1.50` zero-risk free zone and `risk_tolerance`-scaled Frandsen caps when distributing non-long weekly volume.

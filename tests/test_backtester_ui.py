@@ -65,7 +65,7 @@ def test_v15_pwa_manifest_and_assets():
     assert os.path.exists(os.path.join(fe, "icon.svg"))
     with open(manifest_path, "r", encoding="utf-8") as f:
         m = json.load(f)
-    assert m["short_name"] == "AdaptRun"
+    assert m["short_name"] == "RunBug"
     assert m["display"] == "standalone"
 
 
@@ -298,7 +298,7 @@ def test_v551_morning_first_ux_wcag_contrast_and_chart_clarity():
     assert "has_only_seed_data" in js
     assert "rhr_z_alert" in js
     assert "loss_acwr" in js and "sys_acwr" in js and "mech_acwr" in js and "vol_7d_km" in js
-    assert "adaptrun-v5." in sw
+    assert "runbug-v5." in sw
 
     # 4. Sandbox isolation: runSimulation() must not overwrite global Plan & Races schedule
     m_sim = re.search(r"async function runSimulation\(\)\s*\{(.*?)\n\}", js, re.S)
@@ -326,7 +326,7 @@ def test_v560_race_pacing_qualifier_backup_and_shoe_ui_wiring():
     assert 'id="sysShoeAlerts"' in html and 'id="sysShoeAlertKm"' in html
     assert 'id="shoeMileageTable"' in html
     assert 'id="backupStatusReadout"' in html and 'onclick="triggerBackupNow()"' in html
-    assert "adaptrun-v5." in sw
+    assert "runbug-v5." in sw
 
     assert "function renderRacePacingPlan(" in js
     assert "function renderShoeMileage(" in js
@@ -354,7 +354,7 @@ def test_v562_race_day_fitness_and_times_ui_wiring():
     assert 'id="raceDayTimesTable"' in html
     assert "function renderRaceDayProjection(" in js
     assert "race_outlooks" in js and "realistic_85" in js and "ceiling_100" in js
-    assert "adaptrun-v5." in sw
+    assert "runbug-v5." in sw
 
 
 def test_v563_focus_sync_frontend_wiring():
@@ -368,7 +368,7 @@ def test_v563_focus_sync_frontend_wiring():
     assert 'document.addEventListener("visibilitychange"' in js
     assert 'window.addEventListener("focus"' in js
     assert "FOCUS_SYNC_COOLDOWN_MS" in js
-    assert "adaptrun-v5." in sw
+    assert "runbug-v5." in sw
 
 
 def test_v564_completed_today_ui_wiring():
@@ -379,7 +379,7 @@ def test_v564_completed_today_ui_wiring():
 
     assert 'ad.status === "COMPLETED_TODAY"' in js
     assert 'd.workout_type === "COMPLETED_RUN"' in js
-    assert "adaptrun-v5." in sw
+    assert "runbug-v5." in sw
 
 
 def test_phase5_backtester_volume_per_risk_metrics_and_ui_columns():

@@ -1,6 +1,6 @@
 {
-  "name": "AdaptRun Engine",
-  "short_name": "AdaptRun",
+  "name": "RunBug Engine",
+  "short_name": "RunBug",
   "description": "Self-hosted N=1 adaptive running training engine with biometric readiness and Intervals.icu sync.",
   "start_url": "/",
   "scope": "/",

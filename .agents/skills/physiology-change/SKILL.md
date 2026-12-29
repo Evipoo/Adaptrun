@@ -1,7 +1,7 @@
 ---
 name: physiology-change
 description: >-
-  Use when modifying AdaptRun physiology, training load, daily plan, injury risk,
+  Use when modifying RunBug physiology, training load, daily plan, injury risk,
   HR zones, heat/WBGT, workout prescription, or periodization logic.
 ---
 

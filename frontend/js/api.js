@@ -81,7 +81,7 @@ export async function downloadDbBackup() {
       const dlUrl = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = dlUrl;
-      a.download = `adaptrun-backup-${localIsoDate(0)}.db`;
+      a.download = `runbug-backup-${localIsoDate(0)}.db`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);

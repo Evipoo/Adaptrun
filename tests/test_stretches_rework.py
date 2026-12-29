@@ -149,12 +149,12 @@ def test_s10_mobility_dedup_niggles_focus_and_prefs_bounds():
     assert "parasympathetic" not in rec_plan["focus_title"].lower()
     assert "venous" not in rec_plan["rationale"].lower()
 
-    # 2. [AdaptRun] Sunshine Tempo must NOT falsely match 'shin' -> tibialis_raise
+    # 2. [RunBug] Sunshine Tempo must NOT falsely match 'shin' -> tibialis_raise
     sunshine = SanitizedActivity(
         activity_id="sun1",
         activity_date=today,
         sport_type="Run",
-        name="[AdaptRun] Sunshine Tempo",
+        name="[RunBug] Sunshine Tempo",
         duration_min=45.0,
         distance_km=9.0,
         avg_pace_sec_km=300.0,
@@ -200,9 +200,9 @@ def _free_port():
 def _stretches_server():
     pytest.importorskip("playwright.sync_api", reason="Playwright not installed")
     port = _free_port()
-    td = tempfile.mkdtemp(prefix="adaptrun-stretches-")
-    env = dict(os.environ, ADAPTRUN_DB_PATH=os.path.join(td, "test.db"))
-    env.pop("ADAPTRUN_AUTH_TOKEN", None)
+    td = tempfile.mkdtemp(prefix="runbug-stretches-")
+    env = dict(os.environ, RUNBUG_DB_PATH=os.path.join(td, "test.db"))
+    env.pop("RUNBUG_AUTH_TOKEN", None)
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "backend.main:app", "--port", str(port), "--log-level", "warning"],
         cwd=BASE_DIR,

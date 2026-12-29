@@ -1,4 +1,4 @@
-# AdaptRun Engine — Canonical Feature Manifest (v5.13.0)
+# RunBug Engine — Canonical Feature Manifest (v5.13.0)
 
 Every release MUST preserve all active capabilities below and pass the modular regression test suite (`tests/`).
 Historical release logs (`v1.4`–`v5.12.0`, including `v5.10.0` heat acclimation / rep-split debrief and superseded Phases 2–5) are archived in [docs/archive/FEATURES-history.md](docs/archive/FEATURES-history.md).
@@ -23,7 +23,7 @@ Historical release logs (`v1.4`–`v5.12.0`, including `v5.10.0` heat acclimatio
 ## Frontend PWA, Mobility & Operations
 - [x] **6-Tab Progressive-Disclosure PWA (`frontend/index.html`, `frontend/styles.css`, `frontend/app.js`, `frontend/js/*.js`)** — Vanilla ES-module SPA (`Today`, `Calendar`, `Plan & Races`, `Stretches`, `Physiology & Lab`, `Sync, Data & System`) with collapsible drawers, singleton glossary tooltips (`frontend/js/glossary.js`), mobile Calendar Rolling/Block toggle (`frontend/js/calendar.js`), and static/SW cache revalidation.
 - [x] **Stretches, Pre-Run & Strength Hub (`backend/mobility.py`, `frontend/js/mobility.js`, `frontend/js/stretch_diagrams.js`, `frontend/js/stretch_figure.js`)** — 42 drills (`11` post-run + `11` alternatives, `6` pre-run + `6` alternatives, `8` strength exercises) with inline SVG pose diagrams, guided session timer (inline & fullscreen, optional chimes/voice/Wake Lock), body-area focus chips, Add/Swap picker, strength set tracker + rest timer, 14-day completion strip, and key-scoped SQLite `mobility_prefs` that never evict the engine cache.
-- [x] **Intervals.icu Sync, Shared Engine Service & SQLite Hardening (`backend/engine_service.py`, `backend/database.py`, `backend/scheduler.py`, `backend/main.py`)** — 4-entry single-flight LRU engine cache, `PRAGMA user_version = 2` ordered migrations, `BEGIN IMMEDIATE` RMW upserts, `_SYNC_PUSH_LOCK` serialization, `ADAPTRUN_DEMO=1` opt-in seeding, scrubbed atomic SQLite backups/restores, `ADAPTRUN_ALLOW_LAN_WEBHOOKS=1` SSRF gate, and TrustedHost/CSRF guards.
+- [x] **Intervals.icu Sync, Shared Engine Service & SQLite Hardening (`backend/engine_service.py`, `backend/database.py`, `backend/scheduler.py`, `backend/main.py`)** — 4-entry single-flight LRU engine cache, `PRAGMA user_version = 2` ordered migrations, `BEGIN IMMEDIATE` RMW upserts, `_SYNC_PUSH_LOCK` serialization, `RUNBUG_DEMO=1` opt-in seeding, scrubbed atomic SQLite backups/restores, `RUNBUG_ALLOW_LAN_WEBHOOKS=1` SSRF gate, and TrustedHost/CSRF guards.
 - [x] **Packaging & CI (`.github/workflows/ci.yml`, `Dockerfile`, `requirements*.txt`, `scripts/termux/`)** — Python 3.11+, 1-line Windows `.bat` shims to `.ps1`, Termux launchers in `scripts/termux/` with F-Droid SHA-256 verification, and automated pytest + shell-check CI.
 
 ## Removed / Retired in v5.13.0

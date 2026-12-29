@@ -1,4 +1,4 @@
-"""Regression & feature tests for AdaptRun Engine v5.7.0."""
+"""Regression & feature tests for RunBug Engine v5.7.0."""
 import json
 import os
 import re
@@ -174,9 +174,9 @@ def test_v570_webhook_formatting_and_scheme_validation():
         body_d = json.loads(captured["data"].decode("utf-8"))
         assert "Lactate Threshold 4x8m" in body_d["content"]
 
-        res_ntfy = send_morning_digest_webhook("https://ntfy.sh/adaptrun-test", adaptation)
+        res_ntfy = send_morning_digest_webhook("https://ntfy.sh/runbug-test", adaptation)
         assert res_ntfy["status"] == "SENT"
-        assert "AdaptRun: Lactate Threshold 4x8m" in captured["headers"].get("Title", "")
+        assert "RunBug: Lactate Threshold 4x8m" in captured["headers"].get("Title", "")
 
 
 def test_v570_backup_scrubs_webhook_and_restore_preserves_secrets():
@@ -191,7 +191,7 @@ def test_v570_backup_scrubs_webhook_and_restore_preserves_secrets():
         }, db_path=db_path)
         save_activities([ActivityIn(activity_id="a_old", activity_date=date(2026, 6, 1), sport_type="Run", name="Original Run", duration_min=40, distance_km=8.0)], db_path=db_path)
 
-        bak_path = create_rolling_backup(bak_dir, keep=4, prefix="adaptrun-weekly", db_path=db_path)
+        bak_path = create_rolling_backup(bak_dir, keep=4, prefix="runbug-weekly", db_path=db_path)
         assert bak_path and os.path.isfile(bak_path)
 
         # Verify secrets scrubbed from backup
@@ -242,7 +242,7 @@ def test_v570_frontend_modular_self_hosted_chartjs_and_wiring():
     assert "/static/vendor/chart.umd.min.js" in html
     assert "cdn.jsdelivr.net" not in html and "cdn.jsdelivr.net" not in sw
     assert 'type="module" src="/static/app.js"' in html
-    assert "adaptrun-v5." in sw
+    assert "runbug-v5." in sw
 
     # Modular JS files exist and are precached in SW
     expected_mods = ["state.js", "api.js", "charts.js", "today.js", "calendar.js", "plan.js", "mobility.js", "lab.js", "system.js"]
@@ -289,7 +289,7 @@ def test_v570_docker_entrypoint_fixes_legacy_root_data_permissions(tmp_path, mon
     outside = tmp_path / "outside.txt"
     data_dir.mkdir()
     outside.write_text("secret", encoding="utf-8")
-    inside = data_dir / "adaptrun.db"
+    inside = data_dir / "runbug.db"
     inside.write_text("db", encoding="utf-8")
     owned = data_dir / "already_owned.db"
     owned.write_text("db", encoding="utf-8")
@@ -382,4 +382,4 @@ def test_v571_mobility_tab_ui_wiring():
     assert 'data-tab="mobility"' in html
     assert 'id="mobility"' in html and 'id="mobilityTimerCard"' in html and 'id="mobilityCardsGrid"' in html
     assert ".lc-spec-grid" in css and ".mobility-clock" in css
-    assert "/static/js/mobility.js" in sw and "adaptrun-v5." in sw
+    assert "/static/js/mobility.js" in sw and "runbug-v5." in sw

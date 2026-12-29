@@ -36,13 +36,13 @@ def test_v593_aerobic_tempo_climb_downhill_base_quality_and_negative_controls():
     d_yest = date(2026, 12, 1)
     d_today = date(2026, 12, 2)
 
-    assert strip_phase_tag("[AdaptRun] Hill Repeats 5x45s (Base)") == "[AdaptRun] Hill Repeats 5x45s"
+    assert strip_phase_tag("[RunBug] Hill Repeats 5x45s (Base)") == "[RunBug] Hill Repeats 5x45s"
     assert strip_phase_tag("Aerobic Long Run (75m • Base)") == "Aerobic Long Run"
 
     quality_titles = [
-        "[AdaptRun] Aerobic Tempo 15m Z3 (Base)",
-        "[AdaptRun] Sustained Road Climbs 3x6m (Base)",
-        "[AdaptRun] Downhill Eccentric Conditioning 4x4m (Base)",
+        "[RunBug] Aerobic Tempo 15m Z3 (Base)",
+        "[RunBug] Sustained Road Climbs 3x6m (Base)",
+        "[RunBug] Downhill Eccentric Conditioning 4x4m (Base)",
     ]
     for idx, title in enumerate(quality_titles):
         parsed = parse_intervals_activity(
@@ -118,4 +118,4 @@ def test_v593_version_strings():
     html = open(os.path.join(base_dir, "frontend", "index.html"), encoding="utf-8").read()
     sw = open(os.path.join(base_dir, "frontend", "sw.js"), encoding="utf-8").read()
     assert "v5." in html
-    assert "adaptrun-v5." in sw
+    assert "runbug-v5." in sw

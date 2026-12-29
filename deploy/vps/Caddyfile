@@ -1,4 +1,4 @@
-(adaptrun_headers) {
+(runbug_headers) {
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
@@ -8,13 +8,13 @@
 	}
 }
 
-evan.{$ADAPTRUN_DOMAIN} {
-	import adaptrun_headers
-	reverse_proxy adaptrun-evan:8000
+evan.{$RUNBUG_DOMAIN} {
+	import runbug_headers
+	reverse_proxy runbug-evan:8000
 }
 
 # Add one 4-line block per friend/family instance:
-# alex.{$ADAPTRUN_DOMAIN} {
-# 	import adaptrun_headers
-# 	reverse_proxy adaptrun-alex:8000
+# alex.{$RUNBUG_DOMAIN} {
+# 	import runbug_headers
+# 	reverse_proxy runbug-alex:8000
 # }

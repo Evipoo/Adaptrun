@@ -854,7 +854,7 @@ def enrich_activities_with_stream_pahr(
 
 
 def compute_stream_time_in_zones(stream: dict, zones: List[dict]) -> Optional[Dict[str, float]]:
-    """Bins clean stream HR durations into AdaptRun's active Z1..Z5 boundaries (minutes)."""
+    """Bins clean stream HR durations into RunBug's active Z1..Z5 boundaries (minutes)."""
     if not stream or not zones:
         return None
     z_map = {str(z.get("zone") or "").upper(): z for z in zones if isinstance(z, dict)}
@@ -900,7 +900,7 @@ def apply_local_stream_time_in_zones(
     zones_info: Optional[dict],
 ) -> int:
     """
-    Recomputes `time_in_zones_min` locally from cached streams against AdaptRun's active zones
+    Recomputes `time_in_zones_min` locally from cached streams against RunBug's active zones
     so workout compliance and 80/20 TID never grade against stale Intervals.icu zones.
     """
     if not sanitized_activities or not activity_streams or not zones_info:
@@ -1005,7 +1005,7 @@ AET_FULL_PROTOCOL_MIN_SEC = 72 * 60.0
 
 def _aet_test_trim_sec(stream: dict) -> Tuple[float, float]:
     """
-    Warmup/cooldown trim for a 60m AeT Drift Test stream. A full AdaptRun protocol stream (>= 72m:
+    Warmup/cooldown trim for a 60m AeT Drift Test stream. A full RunBug protocol stream (>= 72m:
     15m warmup + 60m steady + 5m cooldown) trims 15m/5m; standalone ~60m tests keep a 10m warmup trim.
     """
     times = [t for t in (stream.get("time") or []) if t is not None]
@@ -1043,8 +1043,8 @@ def detect_completed_calibration_tests(
     prescriptions: Optional[List[PrescriptionRecord]] = None,
 ) -> List[dict]:
     """
-    Automatically recognizes completed `[AdaptRun] 30m LTHR Calibration Test` and
-    `[AdaptRun] 60m AeT Drift Test` activities from title tags or locked calibration prescriptions.
+    Automatically recognizes completed `[RunBug] 30m LTHR Calibration Test` and
+    `[RunBug] 60m AeT Drift Test` activities from title tags or locked calibration prescriptions.
     """
     rx_by_day = {p.day: p.workout_type.upper() for p in (prescriptions or [])}
     detected: List[dict] = []

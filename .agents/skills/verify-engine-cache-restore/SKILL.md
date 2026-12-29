@@ -1,7 +1,7 @@
 ---
 name: verify-engine-cache-restore
 description: >-
-  Formally verify AdaptRun's concurrent engine-state cache, SQLite backup/restore,
+  Formally verify RunBug's concurrent engine-state cache, SQLite backup/restore,
   and Intervals.icu sync protocol with TLA+ (TLC) when editing backend/engine_service.py,
   backend/database.py (versioning, upserts, restore), backend/main.py (restore/sync/bundle
   endpoints), or backend/scheduler.py (_SYNC_PUSH_LOCK sync paths).

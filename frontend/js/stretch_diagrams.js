@@ -1,5 +1,5 @@
 /**
- * Pose library for AdaptRun's Stretches tab: one diagram per drill (42 total).
+ * Pose library for RunBug's Stretches tab: one diagram per drill (42 total).
  *
  * Each entry is a compact pose spec for the 2D figure engine in ./stretch_figure.js
  * (joint angles in absolute screen degrees: 0 = right, 90 = down, -90 = up; world

@@ -69,7 +69,7 @@ def test_legacy_stored_rows_without_start_hour_still_load():
 # ---------------------------------------------------------------- upsert preservation
 
 def test_upsert_preserves_stored_ambient_weather_and_start_hour_when_incoming_omits_them():
-    tmp_dir = tempfile.mkdtemp(prefix="adaptrun_wx_upsert_")
+    tmp_dir = tempfile.mkdtemp(prefix="runbug_wx_upsert_")
     db_path = os.path.join(tmp_dir, "wx.db")
     try:
         init_db(db_path)
@@ -175,7 +175,7 @@ def test_backfill_splits_recent_vs_archive_uses_start_coords_and_duration_weight
 def test_focus_sync_backfills_new_outdoor_runs_and_preserves_weather_with_changed_false():
     import backend.scheduler as sched_mod
 
-    tmp_dir = tempfile.mkdtemp(prefix="adaptrun_wx_focus_")
+    tmp_dir = tempfile.mkdtemp(prefix="runbug_wx_focus_")
     db_path = os.path.join(tmp_dir, "focus.db")
     orig_client_cls = sched_mod.IntervalsClient
     today = date.today()
