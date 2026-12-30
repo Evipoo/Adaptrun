@@ -138,7 +138,7 @@ async function refreshDashboard() {
   } catch (err) {
     if (reqId !== dashReqSeq) return;
     const heroEl = document.getElementById("heroTodayCard");
-    if (heroEl) heroEl.innerHTML = `<div class="sw-hero-left"><div class="empty-state"><strong>Unable to load Today&apos;s Plan</strong>${escHtml(err.message)}. Check 06 System to sync your data.</div></div>`;
+    if (heroEl) heroEl.innerHTML = `<div class="sw-hero-left"><div class="empty-state"><strong>Unable to load Today&apos;s Plan</strong>${escHtml(err.message)}. Check System to sync your data.</div></div>`;
     const vitalsEl = document.getElementById("todayVitalsRow");
     if (vitalsEl) vitalsEl.innerHTML = "";
     setChartVisibility("loadChart", "loadChartEmpty", false, "<strong>Chart unavailable</strong>Waiting for backend data.");
@@ -159,12 +159,12 @@ async function refreshDashboard() {
   state.lastDashboardData = data;
 
   const phaseEl = document.getElementById("phaseBadge");
-  if (phaseEl) phaseEl.innerText = String((data.periodization && data.periodization.active_phase) || "BUILD").toUpperCase();
+  if (phaseEl) phaseEl.innerText = String((data.periodization && data.periodization.active_phase) || "Build");
   const gapBadge = document.getElementById("gapBadge");
   if (gapBadge) {
     const gc = Array.isArray(data.gaps) ? data.gaps.length : 0;
     gapBadge.style.display = gc > 0 ? "" : "none";
-    gapBadge.innerText = `${gc} GAP${gc === 1 ? "" : "S"}`;
+    gapBadge.innerText = `${gc} gap${gc === 1 ? "" : "s"}`;
   }
 
   if (data.system) {
@@ -235,6 +235,7 @@ async function refreshDashboard() {
   renderTodayWeatherBand(data.weather);
   renderTodaySpecMatrix(data);
   renderTodayInspector(data);
+  renderFieldbookMargin(data);
   renderWeatherForecastStrip((data.weather && Array.isArray(data.weather.forecast_5d)) ? data.weather.forecast_5d : []);
   updateActivePreset("data-viewport", state.currentDays);
   updateActivePreset("data-horizon", state.currentHorizon);
@@ -746,6 +747,64 @@ document.getElementById("indoorTreadmillToggle")?.addEventListener("change", () 
   refreshDashboard();
   if (state.lastCalendarData) refreshCalendar();
 });
+
+function renderFieldbookMargin(data) {
+  const ad = data.adaptation || {};
+  const ir = ad.injury_risk || {};
+  const stamp = document.getElementById("marginReadinessStamp");
+  if (stamp) {
+    const statusWord = ad.status === "COMPLETED_TODAY"
+      ? "DONE"
+      : (ad.severity === 0 ? "GO" : (ad.severity === 1 ? "CAUTION" : "REST"));
+    const tone = ad.status === "COMPLETED_TODAY" || ad.severity === 0 ? "go" : (ad.severity === 1 ? "caution" : "rest");
+    const riskPct = ir.risk_pct != null ? `${Math.round(Number(ir.risk_pct))}/100 risk` : (ir.band || "Ready");
+    stamp.setAttribute("data-tone", tone);
+    stamp.innerHTML = `<span class="fb-ms-k">Readiness</span><strong class="fb-ms-v">${escHtml(statusWord)}</strong><small class="fb-ms-s">${escHtml(riskPct)}</small>`;
+  }
+
+  const wxNote = document.getElementById("marginWeatherNote");
+  const canopyCue = document.getElementById("canopyWeatherCue");
+  const dc = data.weather && data.weather.day_curve;
+  if (dc && Array.isArray(dc.slots) && dc.slots.length) {
+    const sr = Math.floor(dc.sunrise_hour ?? 6);
+    const ss = Math.floor(dc.sunset_hour ?? 20);
+    const daylight = dc.slots.filter(s => s.hour >= sr && s.hour <= ss - 1);
+    let best = null;
+    for (let i = 0; i <= daylight.length - 3; i++) {
+      const win = daylight.slice(i, i + 3);
+      const avg = Math.round(win.reduce((a, b) => a + (b.score ?? 0), 0) / win.length);
+      if (!best || avg > best.avg + 1) best = { start: win[0].hour, end: win[win.length - 1].hour + 1, avg };
+    }
+    const pad = h => `${String(Math.min(24, h)).padStart(2, "0")}:00`;
+    const cur = dc.slots.find(s => s.hour === dc.now_hour) || dc.slots[0];
+    const winLabel = best ? `${pad(best.start)}–${pad(best.end)}` : (cur ? cur.hour_fmt : "—");
+    if (wxNote) {
+      wxNote.innerHTML = `<em>Best daylight</em><strong>${escHtml(winLabel)}</strong><span>Now ${Number(cur.wbgt_c ?? cur.temp_c ?? 0).toFixed(1)}&deg;C WBGT &middot; ${escHtml(cur.summary_text || cur.tier || "Check curve")}</span>`;
+    }
+    if (canopyCue) {
+      canopyCue.style.display = "";
+      canopyCue.innerHTML = `Best light <strong>${escHtml(winLabel)}</strong> &middot; ${Number(cur.wbgt_c ?? cur.temp_c ?? 0).toFixed(1)}&deg;C WBGT`;
+    }
+  } else {
+    if (wxNote) wxNote.innerHTML = `<em>Best daylight</em><strong>Weather off</strong><span>Enable Open-Meteo in System for live runability.</span>`;
+    if (canopyCue) canopyCue.style.display = "none";
+  }
+
+  const coachEl = document.getElementById("marginCoachNote");
+  if (coachEl) {
+    const trig = (Array.isArray(ad.triggers) && ad.triggers[0]) || (ad.selection_rationale && ad.selection_rationale.summary) || "Follow today's effort cues and keep easy days relaxed.";
+    coachEl.innerHTML = `<em>Field note</em><span>${escHtml(trig)}</span>`;
+  }
+
+  const wp = data.week_progress || (ad && ad.week_progress);
+  const wkNote = document.getElementById("marginWeekNote");
+  if (wkNote && wp) {
+    const done = Number(wp.completed_km || 0).toFixed(1);
+    const tgt = Number(wp.target_km || 0).toFixed(0);
+    const pct = Math.max(0, Math.min(100, Math.round(Number(wp.pct_complete || 0))));
+    wkNote.innerHTML = `<em>Week progress</em><strong>${done} / ${tgt} km (${pct}%)</strong><div class="fb-mini-bar"><i id="marginWeekBar" style="width:${pct}%"></i></div>`;
+  }
+}
 
 initLabListeners();
 initRaceNeed();

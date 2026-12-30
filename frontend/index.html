@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#0f1411" />
+  <meta name="theme-color" content="#0d1510" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -11,55 +11,176 @@
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
   <title>RunBug Engine v5.13.0</title>
-  <link rel="stylesheet" href="/static/styles.css?v=5.13.0-r4" />
+  <link rel="stylesheet" href="/static/styles.css?v=5.13.0-forest-fieldbook-r1" />
   <script src="/static/vendor/chart.umd.min.js"></script>
 </head>
 <body>
-  <div class="sw-frame">
-    <!-- GLOBAL TOP HAIRLINE INDEX BAR -->
-    <header class="sw-topbar">
-      <div class="sw-brand">RUNBUG // <span id="phaseBadge">LOADING</span><span class="ver">v5.13.0</span></div>
-      <nav class="sw-nav-group" role="tablist" aria-label="Main views">
-        <button type="button" class="tab-btn sw-nav-item active" data-tab="today" role="tab">01 Today</button>
-        <button type="button" class="tab-btn sw-nav-item" data-tab="calendar" role="tab">02 Calendar</button>
-        <button type="button" class="tab-btn sw-nav-item" data-tab="plan" role="tab">03 Plan</button>
-        <button type="button" class="tab-btn sw-nav-item" data-tab="mobility" role="tab">04 Stretches</button>
-        <button type="button" class="tab-btn sw-nav-item" data-tab="lab" role="tab">05 Lab</button>
-        <button type="button" class="tab-btn sw-nav-item" data-tab="system" role="tab">06 System</button>
-        <button type="button" id="gapBadge" class="sw-nav-item" style="display:none;color:var(--s-warn);" onclick="switchTab('system')">0 GAPS</button>
-        <button type="button" class="sw-sync-btn" data-action="quick-sync">SYNC &#8635;</button>
-      </nav>
+  <!-- ORGANIC FOREST-ALPINE SKY PANORAMA HEADER -->
+  <section class="fb-canopy-hero" aria-label="RunBug canopy header">
+    <svg class="fb-forest-sky-svg" viewBox="0 0 1440 216" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
+      <defs>
+        <linearGradient id="fbSkyGrad" x1="0" y1="0" x2="0.88" y2="1">
+          <stop offset="0%" stop-color="#08110c" />
+          <stop offset="44%" stop-color="#12281d" />
+          <stop offset="80%" stop-color="#1e3c2b" />
+          <stop offset="100%" stop-color="#2d4c36" />
+        </linearGradient>
+        <radialGradient id="fbDawnGlow" cx="76%" cy="30%" r="36%">
+          <stop offset="0%" stop-color="#f2c46d" stop-opacity="0.30" />
+          <stop offset="52%" stop-color="#5cc9a7" stop-opacity="0.10" />
+          <stop offset="100%" stop-color="#12281d" stop-opacity="0" />
+        </radialGradient>
+        <linearGradient id="fbFarRidge" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#1c3a2b" />
+          <stop offset="100%" stop-color="#12261c" />
+        </linearGradient>
+        <linearGradient id="fbMidRidge" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#142b1f" />
+          <stop offset="100%" stop-color="#0d1b14" />
+        </linearGradient>
+      </defs>
+      <rect width="1440" height="216" fill="url(#fbSkyGrad)" />
+      <rect width="1440" height="216" fill="url(#fbDawnGlow)" />
+      <!-- Irregular twilight stars -->
+      <g fill="#e9f2e8">
+        <circle cx="96" cy="30" r="1.2" opacity="0.50" />
+        <circle cx="218" cy="52" r="0.9" opacity="0.36" />
+        <circle cx="348" cy="24" r="1.3" opacity="0.55" />
+        <circle cx="492" cy="46" r="0.8" opacity="0.32" />
+        <circle cx="660" cy="22" r="1.0" opacity="0.38" />
+        <circle cx="1188" cy="28" r="1.1" opacity="0.45" />
+        <circle cx="1312" cy="48" r="0.9" opacity="0.35" />
+        <circle cx="1392" cy="24" r="1.2" opacity="0.42" />
+      </g>
+      <!-- Subtle solar arc & glowing sun disc -->
+      <path d="M 150 194 Q 730 2 1310 194" fill="none" stroke="#f2cc74" stroke-width="1.35" stroke-dasharray="4 6" opacity="0.42" />
+      <circle cx="1078" cy="66" r="22" fill="#f5d37a" opacity="0.14" />
+      <circle cx="1078" cy="66" r="7.5" fill="#f5d37a" opacity="0.92" />
+      <!-- Distant jagged alpine peaks -->
+      <path d="M0 216 L0 144 L95 112 L172 130 L284 78 L368 106 L448 92 L574 134 L692 84 L790 116 L912 66 L1018 102 L1144 74 L1264 114 L1366 90 L1440 112 L1440 216 Z" fill="url(#fbFarRidge)" opacity="0.86" />
+      <!-- Subtle rim highlight along highest distant ridge -->
+      <path d="M284 78 L368 106 M692 84 L790 116 M912 66 L1018 102 M1144 74 L1264 114" fill="none" stroke="#78b896" stroke-width="1" opacity="0.22" />
+      <!-- Midground rolling spruce hills with natural clearings -->
+      <path d="M0 216 L0 162 C90 150, 165 138, 255 154 C355 170, 440 128, 558 144 C670 160, 755 130, 868 148 C980 166, 1085 124, 1210 142 C1310 156, 1380 140, 1440 152 L1440 216 Z" fill="url(#fbMidRidge)" opacity="0.92" />
+      <!-- Midground organic conifer clusters (irregular spacing, varied heights & clearings) -->
+      <g fill="#102218" opacity="0.85">
+        <path d="M28 170 L36 132 L41 144 L45 126 L53 166 Z" />
+        <path d="M62 168 L71 122 L77 136 L83 118 L92 168 Z" />
+        <path d="M188 164 L196 136 L203 148 L211 130 L218 164 Z" />
+        <path d="M466 154 L476 112 L483 128 L491 106 L500 154 Z" />
+        <path d="M510 156 L518 124 L524 134 L531 118 L539 156 Z" />
+        <path d="M756 154 L765 114 L773 130 L780 112 L790 154 Z" />
+        <path d="M798 158 L806 132 L813 142 L820 126 L828 158 Z" />
+        <path d="M1112 152 L1122 108 L1130 126 L1138 104 L1148 152 Z" />
+        <path d="M1156 154 L1164 126 L1171 136 L1178 120 L1187 154 Z" />
+        <path d="M1332 160 L1342 120 L1349 136 L1358 114 L1368 160 Z" />
+      </g>
+      <!-- Foreground organic non-uniform treeline (clustered old-growth firs, saplings & open saddles) blending into #0d1510 -->
+      <path d="M0 216 L0 176
+        L12 170 L18 154 L23 162 L30 132 L36 150 L40 144 L48 168
+        L60 166 L68 144 L73 152 L82 118 L89 144 L94 138 L103 168 L110 156 L118 178
+        C142 184, 174 186, 206 178
+        L216 164 L222 170 L231 142 L238 158 L244 152 L252 176
+        L264 170 L272 150 L279 162 L288 128 L296 152 L303 146 L312 174 L320 160 L328 178
+        C358 186, 396 188, 434 178
+        L444 166 L451 172 L460 146 L468 162 L475 154 L485 178
+        C524 186, 562 184, 598 176
+        L608 162 L615 168 L626 134 L634 154 L640 146 L650 174
+        L662 164 L670 148 L677 156 L688 124 L696 150 L703 144 L714 176
+        C752 186, 804 186, 846 176
+        L856 164 L864 170 L874 140 L882 158 L890 152 L900 176
+        C932 185, 976 188, 1022 178
+        L1034 162 L1042 170 L1052 132 L1060 154 L1067 148 L1076 174
+        L1088 160 L1096 144 L1104 154 L1116 116 L1125 144 L1132 138 L1143 172 L1152 156 L1162 178
+        C1198 186, 1236 186, 1272 176
+        L1284 162 L1292 168 L1303 136 L1311 154 L1318 148 L1328 174
+        L1342 158 L1352 138 L1360 152 L1372 120 L1382 148 L1390 142 L1402 172 L1414 156 L1426 174 L1440 168
+        L1440 216 Z" fill="#0d1510" />
+    </svg>
+
+    <header class="sw-topbar fb-canopy-bar">
+      <div class="sw-brand fb-brand-wrap">
+        <img src="/static/icon.svg" alt="" class="fb-brand-icon" width="28" height="28" />
+        <span class="fb-brand-title">RunBug</span>
+        <span class="fb-brand-sep" aria-hidden="true">&middot;</span>
+        <span id="phaseBadge" class="fb-phase-pill">LOADING</span>
+        <span class="ver">v5.13.0</span>
+      </div>
+      <div class="fb-top-actions">
+        <span id="canopyWeatherCue" class="fb-canopy-cue" style="display:none;"></span>
+        <button type="button" id="gapBadge" class="sw-nav-item fb-gap-pill" style="display:none;color:var(--s-warn);" onclick="switchTab('system')">0 gaps</button>
+        <button type="button" class="sw-sync-btn fb-sync-pill" data-action="quick-sync">Sync &#8635;</button>
+      </div>
     </header>
+  </section>
 
-    <main>
-      <!-- VIEW 1: TODAY — SWISS BROADSHEET × SEGMENT GRAPH -->
-      <section id="today" class="tab-panel active">
-        <div id="onboardingBanner" class="sw-banner" style="display:none;"></div>
-        <div id="raceWeekCountdownCard" class="sw-banner countdown-card" style="display:none;"></div>
-        <div id="calibrationPromptBannerToday" class="sw-banner" style="display:none;"></div>
+  <!-- OPEN DARK-FOREST FIELD NOTEBOOK + VERTICAL BINDER TABS -->
+  <div class="fb-book-shell">
+    <div class="sw-frame fb-notebook">
+      <!-- Mobile bookmark tabs live cleanly inside top of notebook on narrow screens;
+           desktop uses the vertical right-spine binder rail below -->
+      <main>
+        <!-- VIEW 1: TODAY — FOREST FIELD NOTEBOOK -->
+        <section id="today" class="tab-panel active">
+          <div id="onboardingBanner" class="sw-banner" style="display:none;"></div>
+          <div id="raceWeekCountdownCard" class="sw-banner countdown-card" style="display:none;"></div>
+          <div id="calibrationPromptBannerToday" class="sw-banner" style="display:none;"></div>
 
-        <!-- Row 1: 8/4 Hero Split -->
-        <section id="heroTodayCard" class="sw-row1">
-          <div class="sw-hero-left">
-            <div class="sw-kicker">LOADING TODAY&apos;S PLAN&hellip;</div>
-          </div>
-          <div class="sw-hero-right">
-            <div class="sw-kicker">READINESS INDEX</div>
-            <div class="sw-readiness-row"><span class="sw-readiness-num">&mdash;</span></div>
-          </div>
-        </section>
+          <div class="fb-today-spread">
+            <aside id="todayMarginGutter" class="fb-margin-gutter" aria-label="Field notebook margin summary">
+              <div class="fb-margin-stamp" id="marginReadinessStamp">
+                <span class="fb-ms-k">Readiness</span>
+                <strong class="fb-ms-v">&mdash;</strong>
+                <small class="fb-ms-s">Loading&hellip;</small>
+              </div>
+              <div class="fb-margin-note" id="marginWeatherNote">
+                <em>Best daylight</em>
+                <strong>&mdash;</strong>
+                <span>Checking local sky&hellip;</span>
+              </div>
+              <div class="fb-margin-note" id="marginCoachNote">
+                <em>Field note</em>
+                <span>Syncing daily prescription&hellip;</span>
+              </div>
+              <div class="fb-margin-note" id="marginWeekNote">
+                <em>Week progress</em>
+                <strong>&mdash;</strong>
+                <div class="fb-mini-bar"><i id="marginWeekBar" style="width:0%"></i></div>
+              </div>
+            </aside>
 
-        <!-- Row 1.5: 3-Column Vitals Personal Distribution Strip -->
-        <section id="todayVitalsRow" class="sw-vitals-row" aria-label="Today vitals personal distributions"></section>
+            <div class="fb-today-sheet">
+              <!-- Row 1: Hero Workout Entry -->
+              <section id="heroTodayCard" class="sw-row1">
+                <div class="sw-hero-left">
+                  <div class="sw-kicker">Loading today&apos;s plan&hellip;</div>
+                </div>
+                <div class="sw-hero-right">
+                  <div class="sw-kicker">Readiness Index</div>
+                  <div class="sw-readiness-row"><span class="sw-readiness-num">&mdash;</span></div>
+                </div>
+              </section>
 
-        <!-- Row 1.75: Full-Day Weather & Runability Curve (Variant B) -->
-        <section id="todayWeatherBand" class="sw-wx-band" aria-label="Full-day weather and runability"></section>
+              <div class="fb-sprig-divider" aria-hidden="true">
+                <svg viewBox="0 0 240 20" width="220" height="18" fill="none">
+                  <path d="M8 10 L232 10" stroke="currentColor" stroke-width="0.9" opacity="0.35" />
+                  <path d="M120 10 C112 3 102 4 95 9.5 C103 13.5 112 14.5 120 10 Z" fill="currentColor" opacity="0.35" />
+                  <path d="M120 10 C128 3 138 4 145 9.5 C137 13.5 128 14.5 120 10 Z" fill="currentColor" opacity="0.35" />
+                  <circle cx="120" cy="10" r="2.2" fill="currentColor" opacity="0.8" />
+                </svg>
+              </div>
 
-        <!-- Row 2: 2-Column Spec Matrix -->
-        <section id="todaySpecMatrix" class="sw-row2"></section>
+              <!-- Full-Day Terrain Cross-Section Weather & Runability -->
+              <section id="todayWeatherBand" class="sw-wx-band" aria-label="Full-day weather and runability"></section>
 
-        <!-- Row 3: Unified Collapsible Bottom Inspector -->
-        <section id="todayInspector">
+              <!-- 60-Day Personal Normal-Distribution Wellness Graphs -->
+              <section id="todayVitalsRow" class="sw-vitals-row" aria-label="Today vitals personal distributions"></section>
+
+              <!-- 2-Column Spec Matrix -->
+              <section id="todaySpecMatrix" class="sw-row2"></section>
+
+              <!-- Unified Collapsible Bottom Inspector -->
+              <section id="todayInspector">
           <div class="sw-tabbar" role="tablist" aria-label="Today inspector">
             <div class="sw-tab-group">
               <button type="button" class="sw-tab-btn" data-today-tab="why">Why &amp; Gates</button>
@@ -181,6 +302,8 @@
             </div>
           </div>
         </section>
+            </div>
+          </div>
       </section>
 
       <!-- VIEW 2: CALENDAR — LAYOUT C (LINE/DOT WAVE + 7-COL WEEK SHEETS) -->
@@ -270,10 +393,10 @@
 
         <section>
           <div class="la-tabbar" role="tablist" aria-label="Plan workspace">
-            <button type="button" class="la-tab active" data-plan-tab="strategy">01 Race Strategy &amp; Splits</button>
-            <button type="button" class="la-tab" data-plan-tab="fitness">02 Fitness &amp; Times</button>
-            <button type="button" class="la-tab" data-plan-tab="goals">03 Race Goals (<span id="planRaceCountBadge">0</span>)</button>
-            <button type="button" class="la-tab" data-plan-tab="constraints">04 Weekly Constraints</button>
+            <button type="button" class="la-tab active" data-plan-tab="strategy">Race Strategy &amp; Splits</button>
+            <button type="button" class="la-tab" data-plan-tab="fitness">Fitness &amp; Times</button>
+            <button type="button" class="la-tab" data-plan-tab="goals">Race Goals (<span id="planRaceCountBadge">0</span>)</button>
+            <button type="button" class="la-tab" data-plan-tab="constraints">Weekly Constraints</button>
           </div>
 
           <div id="raceBar">
@@ -417,11 +540,11 @@
           <aside class="lb-rail" aria-label="Lab instruments">
             <div>
               <div class="sw-kicker" style="padding:0 16px 10px;">Instruments</div>
-              <button type="button" class="lb-inst-btn lab-rail-btn active" data-lab-pane="zones">01 Zones &amp; Diagnostics</button>
-              <button type="button" class="lb-inst-btn lab-rail-btn" data-lab-pane="efficiency">02 Efficiency &amp; Durability</button>
-              <button type="button" class="lb-inst-btn lab-rail-btn" data-lab-pane="calibration">03 Calibration &amp; Risk</button>
-              <button type="button" class="lb-inst-btn lab-rail-btn" data-lab-pane="sandbox">04 What-If Sandbox</button>
-              <button type="button" class="lb-inst-btn lab-rail-btn" data-lab-pane="backtest">05 Backtester (CV)</button>
+              <button type="button" class="lb-inst-btn lab-rail-btn active" data-lab-pane="zones">Zones &amp; Diagnostics</button>
+              <button type="button" class="lb-inst-btn lab-rail-btn" data-lab-pane="efficiency">Efficiency &amp; Durability</button>
+              <button type="button" class="lb-inst-btn lab-rail-btn" data-lab-pane="calibration">Calibration &amp; Risk</button>
+              <button type="button" class="lb-inst-btn lab-rail-btn" data-lab-pane="sandbox">What-If Sandbox</button>
+              <button type="button" class="lb-inst-btn lab-rail-btn" data-lab-pane="backtest">Backtester (CV)</button>
             </div>
             <div id="labRailBaselines" class="lb-baselines">
               <div class="sw-kicker" style="margin-bottom:4px;">Live Baselines</div>
@@ -760,7 +883,18 @@
           </div>
         </details>
       </section>
-    </main>
+      </main>
+    </div>
+
+    <!-- VERTICAL PHYSICAL BINDER TABS (right spine on desktop, top bookmark strip on mobile) -->
+    <nav class="sw-nav-group fb-binder-tabs" role="tablist" aria-label="Main views">
+      <button type="button" class="tab-btn sw-nav-item fb-binder-tab active" data-tab="today" role="tab">Today</button>
+      <button type="button" class="tab-btn sw-nav-item fb-binder-tab" data-tab="calendar" role="tab">Calendar</button>
+      <button type="button" class="tab-btn sw-nav-item fb-binder-tab" data-tab="plan" role="tab">Plan</button>
+      <button type="button" class="tab-btn sw-nav-item fb-binder-tab" data-tab="mobility" role="tab">Stretches</button>
+      <button type="button" class="tab-btn sw-nav-item fb-binder-tab" data-tab="lab" role="tab">Lab</button>
+      <button type="button" class="tab-btn sw-nav-item fb-binder-tab" data-tab="system" role="tab">System</button>
+    </nav>
   </div>
 
   <div id="toastBanner" class="toast-stack" role="status" aria-live="polite"></div>

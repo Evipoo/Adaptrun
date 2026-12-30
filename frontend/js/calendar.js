@@ -398,7 +398,7 @@ export function renderWeatherForecastStrip(days) {
   const el = document.getElementById("weatherForecastStrip");
   if (!el) return;
   if (!Array.isArray(days) || !days.length) {
-    el.innerHTML = `<div class="sw-pad kpi-sub">No 5-day weather forecast available. Enable Open-Meteo in 06 System.</div>`;
+    el.innerHTML = `<div class="sw-pad kpi-sub">No 5-day weather forecast available. Enable Open-Meteo in System.</div>`;
     return;
   }
   el.innerHTML = `

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#0f1411" />
+  <meta name="theme-color" content="#0d1510" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -11,7 +11,7 @@
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
   <title>Sign In — RunBug</title>
-  <link rel="stylesheet" href="/static/styles.css?v=5.13.0-r4" />
+  <link rel="stylesheet" href="/static/styles.css?v=5.13.0-forest-fieldbook-r1" />
   <style>
     html, body {
       min-height: 100%;
@@ -23,51 +23,70 @@
       min-height: 100dvh;
       padding: 20px;
       margin: 0;
-      background: var(--s-bg);
+      background: radial-gradient(circle at 75% 18%, rgba(45, 76, 54, 0.45), transparent 52%), var(--s-bg);
       color: var(--s-ink);
     }
     .login-card {
       width: 100%;
-      max-width: 400px;
-      background: var(--s-panel);
-      border: 1px solid var(--s-line);
-      padding: 28px 24px 24px;
+      max-width: 416px;
+      background-color: var(--s-panel);
+      background-image: radial-gradient(rgba(164, 198, 174, 0.08) 1px, transparent 1px);
+      background-size: 20px 20px;
+      border: 1.5px solid var(--s-line-strong);
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow: 0 22px 48px rgba(0, 0, 0, 0.46);
       box-sizing: border-box;
+    }
+    .login-canopy {
+      position: relative;
+      height: 76px;
+      overflow: hidden;
+      border-bottom: 1px solid var(--s-line);
+    }
+    .login-canopy svg {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    .login-body {
+      padding: 22px 24px 24px;
     }
     .login-header {
       display: flex;
       align-items: center;
       gap: 14px;
-      margin-bottom: 22px;
+      margin-bottom: 20px;
       padding-bottom: 16px;
-      border-bottom: 1px solid var(--s-line);
+      border-bottom: 1px dashed var(--s-line);
     }
     .login-icon {
       width: 44px;
       height: 44px;
+      border-radius: 10px;
       flex: 0 0 44px;
       display: block;
     }
     .login-kicker {
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 11px;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      color: var(--s-muted);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      letter-spacing: 0.04em;
+      color: var(--s-done);
       margin-bottom: 2px;
     }
     .login-title {
-      font-family: 'Barlow Condensed', sans-serif;
+      font-family: var(--font-serif);
       font-size: 28px;
-      font-weight: 800;
-      line-height: 1.05;
-      letter-spacing: 0.03em;
+      font-weight: 700;
+      line-height: 1.08;
+      letter-spacing: -0.01em;
       margin: 0;
       color: var(--s-ink);
     }
     .login-error {
-      background: rgba(255, 90, 31, 0.12);
-      border: 1px solid var(--s-accent);
+      background: rgba(219, 94, 82, 0.14);
+      border: 1px solid var(--s-extreme);
+      border-radius: 8px;
       color: var(--s-ink);
       font-size: 13px;
       line-height: 1.4;
@@ -94,40 +113,41 @@
     .login-input-wrap input {
       width: 100%;
       min-height: 46px;
-      padding: 10px 64px 10px 12px;
+      padding: 10px 68px 10px 12px;
       font-size: 16px;
+      border-radius: 8px;
       box-sizing: border-box;
     }
     .login-toggle {
       position: absolute;
-      right: 8px;
-      background: transparent;
+      right: 6px;
+      min-height: 36px;
+      min-width: 52px;
+      background: var(--s-panel);
       border: 1px solid var(--s-line);
+      border-radius: 6px;
       color: var(--s-muted);
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
       padding: 5px 8px;
       cursor: pointer;
     }
     .login-toggle:hover,
     .login-toggle:focus-visible {
       color: var(--s-ink);
-      border-color: var(--s-ink-soft);
+      border-color: var(--s-accent);
     }
     .login-submit {
       width: 100%;
       min-height: 48px;
+      border-radius: 8px;
       font-size: 15px;
       font-weight: 700;
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
       cursor: pointer;
     }
     .login-foot {
-      margin-top: 18px;
-      font-family: 'JetBrains Mono', monospace;
+      margin-top: 16px;
+      font-family: var(--font-mono);
       font-size: 11px;
       color: var(--s-muted);
       line-height: 1.45;
@@ -136,11 +156,28 @@
 </head>
 <body>
   <main class="login-card">
+    <div class="login-canopy" aria-hidden="true">
+      <svg viewBox="0 0 420 76" preserveAspectRatio="xMidYMax slice">
+        <defs>
+          <linearGradient id="lgSky" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#08110c" />
+            <stop offset="60%" stop-color="#153022" />
+            <stop offset="100%" stop-color="#284835" />
+          </linearGradient>
+        </defs>
+        <rect width="420" height="76" fill="url(#lgSky)" />
+        <circle cx="332" cy="24" r="14" fill="#f5d37a" opacity="0.16" />
+        <circle cx="332" cy="24" r="5" fill="#f5d37a" opacity="0.9" />
+        <path d="M0 76 L0 52 L68 34 L128 48 L210 24 L290 46 L354 30 L420 46 L420 76 Z" fill="#12271c" opacity="0.88" />
+        <path d="M0 76 L0 64 L16 58 L24 44 L31 54 L40 36 L49 58 C78 66, 112 66, 146 60 L156 46 L165 55 L174 34 L184 58 C216 66, 250 66, 282 58 L294 40 L303 54 L312 32 L324 58 C354 66, 386 64, 420 56 L420 76 Z" fill="#16221b" />
+      </svg>
+    </div>
+    <div class="login-body">
     <div class="login-header">
       <img src="/static/icon.svg" alt="" class="login-icon" width="44" height="44" />
       <div>
-        <div class="login-kicker">RUNBUG // __INSTANCE_LABEL__</div>
-        <h1 class="login-title">SIGN IN</h1>
+        <div class="login-kicker">RunBug &middot; __INSTANCE_LABEL__</div>
+        <h1 class="login-title">Sign In</h1>
       </div>
     </div>
 
@@ -177,6 +214,7 @@
 
     <div class="login-foot">
       Session stays signed in for 30 days on this device via an HttpOnly cookie.
+    </div>
     </div>
   </main>
   <script>

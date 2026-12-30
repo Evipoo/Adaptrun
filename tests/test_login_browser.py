@@ -79,7 +79,8 @@ def test_mobile_login_flow_and_sign_out(auth_server):
         # Visiting / unauthenticated redirects to /login
         page.goto(auth_server + "/", wait_until="networkidle")
         assert page.url.endswith("/login")
-        assert "RUNBUG // EVAN" in page.text_content("body")
+        body_txt = page.text_content("body")
+        assert "RunBug" in body_txt and "EVAN" in body_txt
 
         # Show/Hide toggle works
         pw_input = page.locator("#loginPassword")

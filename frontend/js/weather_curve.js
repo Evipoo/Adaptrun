@@ -3,9 +3,37 @@ import { infoTip } from "./glossary.js";
 
 const MOBILE_BREAKPOINT = 560;
 const SVG_DIMS = {
-  desktop: { width: 760, curveH: 196, trackH: 104, padL: 48, padR: 14, ticks: [0, 3, 6, 9, 12, 15, 18, 21, 23] },
-  mobile: { width: 410, curveH: 194, trackH: 108, padL: 42, padR: 14, ticks: [0, 6, 12, 18, 23] },
+  desktop: { width: 760, curveH: 236, trackH: 104, padL: 48, padR: 14, ticks: [0, 3, 6, 9, 12, 15, 18, 21, 23] },
+  mobile: { width: 410, curveH: 218, trackH: 108, padL: 42, padR: 14, ticks: [0, 6, 12, 18, 23] },
 };
+
+function readWxTheme() {
+  const cs = (typeof window !== "undefined" && typeof getComputedStyle === "function" && document.documentElement)
+    ? getComputedStyle(document.documentElement)
+    : null;
+  const tok = (name, fallback) => {
+    const val = cs ? cs.getPropertyValue(name).trim() : "";
+    return val || fallback;
+  };
+  return {
+    bg: tok("--s-bg", "#0d1510"),
+    panel: tok("--s-panel", "#16221b"),
+    panel2: tok("--s-panel-2", "#111a14"),
+    ink: tok("--s-ink", "#efede4"),
+    inkSoft: tok("--s-ink-soft", "#cfd8ce"),
+    muted: tok("--s-muted", "#a6b7aa"),
+    line: tok("--s-line", "#304437"),
+    lineSoft: tok("--s-line-soft", "#223228"),
+    accent: tok("--s-accent", "#e2934b"),
+    great: tok("--s-done", "#5cc9a7"),
+    good: tok("--s-good", "#84cf90"),
+    tough: tok("--s-long", "#f2c652"),
+    extreme: tok("--s-extreme", "#db5e52"),
+    rain: tok("--s-rain", "#66b8f0"),
+    sun: tok("--s-sun", "#f5d46b"),
+    wind: tok("--s-wind", "#a8bcb0"),
+  };
+}
 
 const PENALTY_CAPS = { wbgt: 55, sun: 15, wind: 32, rain: 45 };
 const EXTREME_FLAG_ORDER = ["STORM", "EXTREME RAIN", "EXTREME WIND", "EXTREME HEAT", "EXTREME COLD"];
@@ -48,10 +76,11 @@ function fmtSpan(startHour, endHour) {
 function tierMeta(score, tierOverride) {
   const s = Math.max(0, Math.min(100, Math.round(num(score, 0))));
   const t = String(tierOverride || "").toUpperCase();
-  if (t === "EXTREME" || (!t && s < 42)) return { tier: "EXTREME", hex: "#ff5a1f", color: "var(--s-accent)", cls: "extreme" };
-  if (t === "TOUGH" || (!t && s < 62)) return { tier: "TOUGH", hex: "#d6a554", color: "var(--s-long)", cls: "tough" };
-  if (t === "GOOD" || (!t && s < 80)) return { tier: "GOOD", hex: "#9ab8a0", color: "var(--s-good, #9ab8a0)", cls: "good" };
-  return { tier: "GREAT", hex: "#7eb588", color: "var(--s-done)", cls: "great" };
+  const th = readWxTheme();
+  if (t === "EXTREME" || (!t && s < 42)) return { tier: "EXTREME", hex: th.extreme, color: "var(--s-extreme, var(--s-accent))", cls: "extreme" };
+  if (t === "TOUGH" || (!t && s < 62)) return { tier: "TOUGH", hex: th.tough, color: "var(--s-long)", cls: "tough" };
+  if (t === "GOOD" || (!t && s < 80)) return { tier: "GOOD", hex: th.good, color: "var(--s-good)", cls: "good" };
+  return { tier: "GREAT", hex: th.great, color: "var(--s-done)", cls: "great" };
 }
 
 function inferSunLabel(radWm2, uvIndex) {
@@ -400,38 +429,216 @@ function renderPeriodChips(curve, kind) {
   }).join("");
 }
 
+function smoothTerrainPath(pts) {
+  if (!pts.length) return "";
+  if (pts.length === 1) return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+  let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[Math.min(pts.length - 1, i + 2)];
+    const c1x = p1.x + (p2.x - p0.x) / 6;
+    const c1y = p1.y + (p2.y - p0.y) / 6;
+    const c2x = p2.x - (p3.x - p1.x) / 6;
+    const c2y = p2.y - (p3.y - p1.y) / 6;
+    d += ` C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
+  }
+  return d;
+}
+
+function skyColorForSlot(s, sr, ss) {
+  if (s.hour < sr - 0.5 || s.hour > ss + 0.5) return "#09130f";
+  if (Math.abs(s.hour - sr) <= 0.9 || Math.abs(s.hour - ss) <= 0.9) return "#2d3b2d";
+  if (s.is_extreme_rain || s.is_heavy_rain_or_storm) return "#1b2e3d";
+  if (s.is_rainy) return "#1d353e";
+  if (s.is_extreme_heat || s.wbgt_c >= 26) return "#4f3222";
+  if (s.wbgt_c >= 21) return "#3d3b24";
+  return "#1a3629";
+}
+
+function earthColorForSlot(s) {
+  if (s.is_extreme_rain || s.is_heavy_rain_or_storm) return "#21445c";
+  if (s.is_extreme_heat || s.wbgt_c >= 26) return "#6b2f24";
+  if (s.tier === "TOUGH") return "#574423";
+  if (s.is_rainy) return "#203d47";
+  if (s.tier === "GOOD") return "#254935";
+  return "#1b3d2d";
+}
+
 function buildMainCurveSvg(curve, selectedSlot, dims, isMob) {
+  const th = readWxTheme();
   const { width, curveH: height, padL, padR, ticks } = dims;
-  const padT = 30;
+  const padT = 34;
   const padB = 30;
   const plotW = width - padL - padR;
   const plotH = height - padT - padB;
   const baseY = padT + plotH;
   const slotStep = plotW / 23;
   const xOf = (h) => padL + (h / 23) * plotW;
-  const yOf = (sc) => padT + (1 - Math.max(0, Math.min(100, sc)) / 100) * plotH;
+  const yOf = (sc) => padT + 14 + (1 - Math.max(0, Math.min(100, sc)) / 100) * (plotH - 14);
 
+  const slots = curve.slots;
+  const sr = num(curve.sunrise_hour, 6);
+  const ss = num(curve.sunset_hour, 20);
+  const pts = slots.map(s => ({ x: xOf(s.hour), y: yOf(s.score), s }));
+
+  // Dynamic 24-hour sky & terrain biome gradients driven by live slot data
+  const skyStops = slots.map(s =>
+    `<stop offset="${((s.hour / 23) * 100).toFixed(1)}%" stop-color="${skyColorForSlot(s, sr, ss)}" />`
+  ).join("");
+  const earthStops = slots.map(s =>
+    `<stop offset="${((s.hour / 23) * 100).toFixed(1)}%" stop-color="${earthColorForSlot(s)}" />`
+  ).join("");
+
+  const clipId = isMob ? "sw-wx-clip-m" : "sw-wx-clip-d";
   const defs = `
     <defs>
-      <pattern id="sw-wx-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-        <line x1="0" y1="0" x2="0" y2="6" stroke="#ff5a1f" stroke-width="1.3" stroke-opacity="0.34" />
-      </pattern>
-      <linearGradient id="sw-wx-area-grad" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#7eb588" stop-opacity="0.32" />
-        <stop offset="48%" stop-color="#d6a554" stop-opacity="0.16" />
-        <stop offset="100%" stop-color="#ff5a1f" stop-opacity="0.03" />
+      <clipPath id="${clipId}">
+        <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" rx="8" />
+      </clipPath>
+      <linearGradient id="sw-wx-sky-grad" x1="0" y1="0" x2="1" y2="0">${skyStops}</linearGradient>
+      <linearGradient id="sw-wx-earth-grad" x1="0" y1="0" x2="1" y2="0">${earthStops}</linearGradient>
+      <linearGradient id="sw-wx-earth-shade" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#ffffff" stop-opacity="0.06" />
+        <stop offset="100%" stop-color="#08100c" stop-opacity="0.58" />
       </linearGradient>
+      <pattern id="sw-wx-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+        <line x1="0" y1="0" x2="0" y2="6" stroke="${th.extreme}" stroke-width="1.2" stroke-opacity="0.30" />
+      </pattern>
     </defs>
   `;
 
-  const nightSvg = `
-    <rect x="${padL}" y="${padT}" width="${Math.max(0, xOf(curve.sunrise_hour) - padL).toFixed(1)}" height="${plotH}" fill="#080b09" fill-opacity="0.45" />
-    <rect x="${xOf(curve.sunset_hour).toFixed(1)}" y="${padT}" width="${Math.max(0, (width - padR) - xOf(curve.sunset_hour)).toFixed(1)}" height="${plotH}" fill="#080b09" fill-opacity="0.45" />
+  // Night stars + delicate crescent moon in dark sky regions
+  const stars = [];
+  const starSeeds = [[0.04, 0.14], [0.09, 0.28], [0.15, 0.12], [0.21, 0.24], [0.89, 0.15], [0.94, 0.26], [0.97, 0.12]];
+  for (const [fx, fy] of starSeeds) {
+    const h = fx * 23;
+    if (h < sr - 0.3 || h > ss + 0.3) {
+      stars.push(`<circle cx="${(padL + fx * plotW).toFixed(1)}" cy="${(padT + fy * plotH * 0.55).toFixed(1)}" r="${fx > 0.5 ? 1.1 : 1.0}" fill="${th.ink}" opacity="0.55" />`);
+    }
+  }
+  const moonX = sr >= 2.5 ? xOf(Math.max(1, sr * 0.42)) : xOf(22);
+  const moonY = padT + 18;
+  const crescentMoon = `
+    <g opacity="0.72">
+      <circle cx="${moonX.toFixed(1)}" cy="${moonY.toFixed(1)}" r="5.5" fill="${th.inkSoft}" />
+      <circle cx="${(moonX + 2.4).toFixed(1)}" cy="${(moonY - 1.2).toFixed(1)}" r="5.0" fill="#09130f" />
+    </g>
   `;
 
+  // Solar arc + glowing sun positioned at peak solar radiation hour
+  const srX = xOf(sr);
+  const ssX = xOf(ss);
+  const peakSolarSlot = slots.reduce((best, s) =>
+    (s.shortwave_radiation_wm2 > best.shortwave_radiation_wm2 ? s : best), slots[Math.min(12, slots.length - 1)]
+  );
+  const sunX = peakSolarSlot.shortwave_radiation_wm2 > 60 ? xOf(peakSolarSlot.hour) : xOf((sr + ss) / 2);
+  const sunY = padT + 20;
+  const sunIntense = peakSolarSlot.shortwave_radiation_wm2 >= 500 || (peakSolarSlot.uv_index != null && peakSolarSlot.uv_index >= 6);
+  const sunRays = sunIntense
+    ? [0, 45, 90, 135, 180, 225, 270, 315].map(deg => {
+        const rad = deg * Math.PI / 180;
+        return `<line x1="${(sunX + Math.cos(rad) * 10).toFixed(1)}" y1="${(sunY + Math.sin(rad) * 10).toFixed(1)}" x2="${(sunX + Math.cos(rad) * 15).toFixed(1)}" y2="${(sunY + Math.sin(rad) * 15).toFixed(1)}" stroke="${th.sun}" stroke-width="1.2" stroke-linecap="round" opacity="0.7" />`;
+      }).join("")
+    : "";
+  const solarSkySvg = `
+    <path d="M ${srX.toFixed(1)} ${(baseY - 4).toFixed(1)} Q ${((srX + ssX) / 2).toFixed(1)} ${(padT - 8).toFixed(1)} ${ssX.toFixed(1)} ${(baseY - 4).toFixed(1)}" fill="none" stroke="${th.sun}" stroke-width="1.15" stroke-dasharray="3 5" opacity="0.34" />
+    ${peakSolarSlot.shortwave_radiation_wm2 > 40 ? `
+      <circle cx="${sunX.toFixed(1)}" cy="${sunY.toFixed(1)}" r="${sunIntense ? 24 : 16}" fill="${th.sun}" opacity="0.14" />
+      <circle cx="${sunX.toFixed(1)}" cy="${sunY.toFixed(1)}" r="${sunIntense ? 13 : 9}" fill="${th.sun}" opacity="0.24" />
+      <circle cx="${sunX.toFixed(1)}" cy="${sunY.toFixed(1)}" r="${sunIntense ? 7.2 : 5.5}" fill="${th.sun}" opacity="0.92" />
+      ${sunRays}
+    ` : ""}
+  `;
+
+  // Distant hazy alpine mountain range silhouette behind the runability ridge
+  const farPeaks = [];
+  const farSteps = 10;
+  for (let i = 0; i <= farSteps; i++) {
+    const fx = padL + (i / farSteps) * plotW;
+    const fy = padT + plotH * (0.48 + 0.14 * Math.sin(i * 1.45 + 0.6) + 0.08 * Math.cos(i * 2.7));
+    farPeaks.push(`${fx.toFixed(1)},${fy.toFixed(1)}`);
+  }
+  const distantMtnSvg = `<polygon points="${padL},${baseY} ${farPeaks.join(" ")} ${width - padR},${baseY}" fill="#142b1f" opacity="0.45" />`;
+
+  // Heat-haze mirage shimmer waves rising above hot canyon hours
+  const heatWavesSvg = slots.filter(s => s.is_extreme_heat || s.wbgt_c >= 23.5).map((s, idx) => {
+    const hx = xOf(s.hour);
+    const hy = yOf(s.score);
+    const topH = Math.max(padT + 22, hy - 26);
+    const amp = s.is_extreme_heat ? 3.2 : 2.0;
+    const d = `M ${hx.toFixed(1)} ${(hy - 4).toFixed(1)} Q ${(hx - amp).toFixed(1)} ${(hy - 11).toFixed(1)} ${hx.toFixed(1)} ${(hy - 17).toFixed(1)} T ${hx.toFixed(1)} ${topH.toFixed(1)}`;
+    return `<path d="${d}" fill="none" stroke="${s.is_extreme_heat ? th.extreme : th.tough}" stroke-width="1.2" opacity="${idx % 2 === 0 ? 0.55 : 0.38}" stroke-linecap="round" />`;
+  }).join("");
+
+  // Sweeping curved wind streamlines over breezy/windy hours
+  const windGroups = groupContiguous(slots, s => s.is_strong_wind || s.is_extreme_wind || s.wind_kph >= 18);
+  const windSvg = windGroups.map(run => {
+    const x1 = xOf(run[0].hour) - 8;
+    const x2 = xOf(run[run.length - 1].hour) + 8;
+    const midY = Math.min(...run.map(s => yOf(s.score))) - 18;
+    const wy = Math.max(padT + 24, midY);
+    const isExt = run.some(s => s.is_extreme_wind);
+    const col = isExt ? th.extreme : th.wind;
+    return `
+      <path d="M ${x1.toFixed(1)} ${wy.toFixed(1)} C ${(x1 + (x2 - x1) * 0.35).toFixed(1)} ${(wy - 7).toFixed(1)}, ${(x1 + (x2 - x1) * 0.65).toFixed(1)} ${(wy + 6).toFixed(1)}, ${x2.toFixed(1)} ${(wy - 2).toFixed(1)}" fill="none" stroke="${col}" stroke-width="${isExt ? 1.8 : 1.3}" stroke-linecap="round" opacity="0.65" />
+      <path d="M ${(x1 + 10).toFixed(1)} ${(wy + 8).toFixed(1)} C ${(x1 + (x2 - x1) * 0.4).toFixed(1)} ${(wy + 3).toFixed(1)}, ${(x1 + (x2 - x1) * 0.7).toFixed(1)} ${(wy + 12).toFixed(1)}, ${(x2 - 6).toFixed(1)} ${(wy + 6).toFixed(1)}" fill="none" stroke="${col}" stroke-width="1.05" stroke-dasharray="6 4" stroke-linecap="round" opacity="0.45" />
+    `;
+  }).join("");
+
+  // Layered volumetric storm clouds + wind-tilted rain curtains + ground splash ripples
+  const rainGroups = groupContiguous(slots, s => s.is_rainy || s.precip_mm >= 0.2 || s.precip_prob >= 55);
+  const rainCloudsSvg = rainGroups.map(run => {
+    const rx1 = Math.max(padL + 6, xOf(run[0].hour) - slotStep * 0.55);
+    const rx2 = Math.min(width - padR - 6, xOf(run[run.length - 1].hour) + slotStep * 0.55);
+    const cx = (rx1 + rx2) / 2;
+    const cw = Math.max(28, rx2 - rx1);
+    const cy = padT + 17;
+    const isStorm = run.some(s => s.is_extreme_rain || s.is_heavy_rain_or_storm || s.weather_code >= 95);
+    const hasLightning = run.some(s => s.weather_code >= 95);
+    const cDark = isStorm ? "#2c4150" : "#3a5159";
+    const cLight = isStorm ? "#456377" : "#56747e";
+
+    let streaks = "";
+    for (const s of run) {
+      const sx = xOf(s.hour);
+      const sy = yOf(s.score);
+      const tilt = Math.min(14, (s.wind_kph / 35) * 11);
+      const count = (s.is_extreme_rain || s.precip_mm >= 3.0) ? 4 : (s.precip_mm >= 1.0 ? 3 : 2);
+      for (let k = 0; k < count; k++) {
+        const dx = (k - (count - 1) / 2) * (isMob ? 4.2 : 6.2);
+        const startX = sx + dx;
+        const endX = startX - tilt;
+        const col = s.is_extreme_rain ? th.rain : th.rain;
+        streaks += `<line x1="${startX.toFixed(1)}" y1="${(cy + 8).toFixed(1)}" x2="${endX.toFixed(1)}" y2="${(sy - 2).toFixed(1)}" stroke="${col}" stroke-width="${s.is_extreme_rain ? 1.7 : 1.25}" stroke-dasharray="${s.is_extreme_rain ? "5 3" : "3 4"}" opacity="${s.is_extreme_rain ? 0.88 : 0.62}" />`;
+      }
+      if (s.is_extreme_rain || s.precip_mm >= 2.0) {
+        // Subtle water splash V-arcs right on the terrain contour
+        streaks += `<path d="M ${(sx - 5).toFixed(1)} ${(sy - 4).toFixed(1)} L ${(sx - 2).toFixed(1)} ${(sy - 1).toFixed(1)} M ${(sx + 5).toFixed(1)} ${(sy - 4).toFixed(1)} L ${(sx + 2).toFixed(1)} ${(sy - 1).toFixed(1)}" stroke="${th.rain}" stroke-width="1.2" stroke-linecap="round" opacity="0.82" />`;
+      }
+    }
+
+    const bolt = hasLightning
+      ? `<polygon points="${(cx + 2).toFixed(1)},${(cy + 7).toFixed(1)} ${(cx - 4).toFixed(1)},${(cy + 19).toFixed(1)} ${(cx + 1).toFixed(1)},${(cy + 19).toFixed(1)} ${(cx - 3).toFixed(1)},${(cy + 30).toFixed(1)} ${(cx + 6).toFixed(1)},${(cy + 16).toFixed(1)} ${(cx + 1).toFixed(1)},${(cy + 16).toFixed(1)}" fill="${th.sun}" opacity="0.92" />`
+      : "";
+
+    return `
+      <g>
+        ${streaks}
+        <ellipse cx="${cx.toFixed(1)}" cy="${(cy + 2).toFixed(1)}" rx="${(cw * 0.54).toFixed(1)}" ry="9" fill="${cDark}" opacity="0.92" />
+        <ellipse cx="${(cx - cw * 0.24).toFixed(1)}" cy="${(cy - 3).toFixed(1)}" rx="${Math.max(12, cw * 0.30).toFixed(1)}" ry="8.5" fill="${cLight}" opacity="0.88" />
+        <ellipse cx="${(cx + cw * 0.20).toFixed(1)}" cy="${(cy - 4).toFixed(1)}" rx="${Math.max(11, cw * 0.26).toFixed(1)}" ry="8" fill="${cLight}" opacity="0.84" />
+        <ellipse cx="${cx.toFixed(1)}" cy="${(cy - 6).toFixed(1)}" rx="${Math.max(10, cw * 0.24).toFixed(1)}" ry="7" fill="#6f909e" opacity="0.45" />
+        ${bolt}
+      </g>
+    `;
+  }).join("");
+
+  // Extreme rail tags above the plot
   const extremeRects = [];
-  const extremeGroups = groupContiguous(curve.slots, s => s.is_extreme);
-  for (const s of curve.slots) {
+  const extremeGroups = groupContiguous(slots, s => s.is_extreme);
+  for (const s of slots) {
     if (!s.is_extreme) continue;
     const cx = xOf(s.hour);
     const rx = Math.max(padL, cx - slotStep / 2);
@@ -440,8 +647,8 @@ function buildMainCurveSvg(curve, selectedSlot, dims, isMob) {
     if (!isMob) {
       const tag = extremeRailTag(s);
       extremeRects.push(
-        `<rect x="${rx.toFixed(1)}" y="${padT - 18}" width="${rw.toFixed(1)}" height="14" fill="rgba(255,90,31,0.22)" stroke="#ff5a1f" stroke-width="0.9" />`
-        + `<text x="${(rx + rw / 2).toFixed(1)}" y="${padT - 8}" text-anchor="middle" font-size="8.5" font-family="var(--font-mono)" font-weight="700" fill="#ff9d7a">${tag}</text>`
+        `<rect x="${rx.toFixed(1)}" y="${padT - 19}" width="${rw.toFixed(1)}" height="14" rx="3" fill="${th.extreme}" fill-opacity="0.22" stroke="${th.extreme}" stroke-width="0.9" />`
+        + `<text x="${(rx + rw / 2).toFixed(1)}" y="${padT - 9}" text-anchor="middle" font-size="8.2" font-family="var(--font-mono)" font-weight="700" fill="${th.ink}">${tag}</text>`
       );
     }
   }
@@ -452,90 +659,111 @@ function buildMainCurveSvg(curve, selectedSlot, dims, isMob) {
       const tags = Array.from(new Set(run.map(extremeRailTag)));
       const label = tags.length > 1 ? (tags.includes("W+R") ? "W+R" : `${tags[0]}+`) : tags[0];
       extremeRects.push(
-        `<rect x="${rx.toFixed(1)}" y="${padT - 18}" width="${rw.toFixed(1)}" height="14" fill="rgba(255,90,31,0.22)" stroke="#ff5a1f" stroke-width="0.9" />`
-        + (rw >= 14 ? `<text x="${(rx + rw / 2).toFixed(1)}" y="${padT - 8}" text-anchor="middle" font-size="7.5" font-family="var(--font-mono)" font-weight="700" fill="#ff9d7a">${label}</text>` : "")
+        `<rect x="${rx.toFixed(1)}" y="${padT - 19}" width="${rw.toFixed(1)}" height="14" rx="3" fill="${th.extreme}" fill-opacity="0.22" stroke="${th.extreme}" stroke-width="0.9" />`
+        + (rw >= 14 ? `<text x="${(rx + rw / 2).toFixed(1)}" y="${padT - 9}" text-anchor="middle" font-size="7.5" font-family="var(--font-mono)" font-weight="700" fill="${th.ink}">${label}</text>` : "")
       );
     }
   }
 
-  const bands = [
-    { y: yOf(80), label: "GREAT", col: "#7eb588" },
-    { y: yOf(62), label: "GOOD", col: "#9ab8a0" },
-    { y: yOf(42), label: "TOUGH", col: "#d6a554" },
-  ];
-  const guidesSvg = bands.map(b =>
-    `<line x1="${padL}" y1="${b.y.toFixed(1)}" x2="${width - padR}" y2="${b.y.toFixed(1)}" stroke="#243027" stroke-width="1" stroke-dasharray="3 3" />`
-    + `<text x="${padL - 7}" y="${(b.y + 3.5).toFixed(1)}" text-anchor="end" font-size="9.5" font-family="var(--font-mono)" font-weight="700" fill="${b.col}">${b.label}</text>`
-  ).join("")
-    + `<text x="${padL - 7}" y="${(baseY - 4).toFixed(1)}" text-anchor="end" font-size="9.5" font-family="var(--font-mono)" font-weight="700" fill="#ff5a1f">EXTRM</text>`;
+  // Smooth Catmull-Rom terrain silhouette + geological strata + varied organic conifers on GREAT/GOOD meadows
+  const ridgePath = smoothTerrainPath(pts);
+  const terrainFillPath = `${ridgePath} L ${pts[pts.length - 1].x.toFixed(1)} ${baseY} L ${pts[0].x.toFixed(1)} ${baseY} Z`;
+  const strata1 = smoothTerrainPath(pts.map(p => ({ x: p.x, y: p.y + (baseY - p.y) * 0.34 })));
+  const strata2 = smoothTerrainPath(pts.map(p => ({ x: p.x, y: p.y + (baseY - p.y) * 0.66 })));
 
-  const slots = curve.slots;
-  const areaPts = [
-    `${xOf(slots[0].hour).toFixed(1)},${baseY}`,
-    ...slots.map(s => `${xOf(s.hour).toFixed(1)},${yOf(s.score).toFixed(1)}`),
-    `${xOf(slots[slots.length - 1].hour).toFixed(1)},${baseY}`,
-  ].join(" ");
+  // Varied, non-uniform miniature pine clusters perched organically along high GREAT/GOOD ridge plateaus
+  const treeHeights = [14, 9, 17, 11, 13, 8, 16, 10];
+  const ridgeTreesSvg = pts.map((p, i) => {
+    if ((p.s.tier !== "GREAT" && p.s.tier !== "GOOD") || p.s.is_rainy || i === 0 || i === pts.length - 1) return "";
+    // Organic clusters with natural clearings (skip some indices asymmetrically)
+    if (i % 5 === 2 || i % 7 === 0) return "";
+    const h = treeHeights[i % treeHeights.length] * (isMob ? 0.78 : 1);
+    const w = h * 0.42;
+    const tx = p.x + ((i % 3) - 1) * 2.5;
+    const ty = p.y + 0.5;
+    const col = p.s.tier === "GREAT" ? th.great : th.good;
+    return `<g fill="${col}" opacity="${p.s.tier === "GREAT" ? 0.78 : 0.55}">
+      <polygon points="${tx.toFixed(1)},${(ty - h).toFixed(1)} ${(tx - w * 0.62).toFixed(1)},${(ty - h * 0.42).toFixed(1)} ${(tx + w * 0.62).toFixed(1)},${(ty - h * 0.42).toFixed(1)}" />
+      <polygon points="${tx.toFixed(1)},${(ty - h * 0.68).toFixed(1)} ${(tx - w).toFixed(1)},${ty.toFixed(1)} ${(tx + w).toFixed(1)},${ty.toFixed(1)}" />
+    </g>`;
+  }).join("");
 
+  // Segmented CVD-safe ridge rim stroke for crisp exact tier reading
   const segsSvg = [];
-  for (let i = 0; i < slots.length - 1; i++) {
-    const a = slots[i];
-    const b = slots[i + 1];
-    const avg = (a.score + b.score) / 2;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[Math.min(pts.length - 1, i + 2)];
+    const avg = (p1.s.score + p2.s.score) / 2;
+    const c1x = p1.x + (p2.x - p0.x) / 6;
+    const c1y = p1.y + (p2.y - p0.y) / 6;
+    const c2x = p2.x - (p3.x - p1.x) / 6;
+    const c2y = p2.y - (p3.y - p1.y) / 6;
     segsSvg.push(
-      `<line x1="${xOf(a.hour).toFixed(1)}" y1="${yOf(a.score).toFixed(1)}" x2="${xOf(b.hour).toFixed(1)}" y2="${yOf(b.score).toFixed(1)}" stroke="${tierMeta(avg).hex}" stroke-width="2.4" stroke-linecap="square" />`
+      `<path d="M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}" fill="none" stroke="${tierMeta(avg).hex}" stroke-width="2.6" stroke-linecap="round" />`
     );
   }
 
+  // Left-axis tier reference bands
+  const bands = [
+    { y: yOf(80), label: "GREAT", col: th.great },
+    { y: yOf(62), label: "GOOD", col: th.good },
+    { y: yOf(42), label: "TOUGH", col: th.tough },
+  ];
+  const guidesSvg = bands.map(b =>
+    `<line x1="${padL}" y1="${b.y.toFixed(1)}" x2="${width - padR}" y2="${b.y.toFixed(1)}" stroke="${th.line}" stroke-width="0.9" stroke-dasharray="3 4" opacity="0.55" />`
+    + `<text x="${padL - 7}" y="${(b.y + 3.5).toFixed(1)}" text-anchor="end" font-size="9" font-family="var(--font-mono)" font-weight="700" fill="${b.col}">${b.label}</text>`
+  ).join("")
+    + `<text x="${padL - 7}" y="${(baseY - 4).toFixed(1)}" text-anchor="end" font-size="9" font-family="var(--font-mono)" font-weight="700" fill="${th.extreme}">EXTRM</text>`;
+
+  // NOW plumb line & pill
   const nowX = xOf(curve.now_hour);
-  const nowPillX = Math.max(padL, Math.min(width - padR - 32, nowX - 16));
+  const nowPillX = Math.max(padL, Math.min(width - padR - 34, nowX - 17));
   const nowGuideSvg = `
-    <line x1="${nowX.toFixed(1)}" y1="${padT}" x2="${nowX.toFixed(1)}" y2="${baseY}" stroke="#eef0ea" stroke-width="1.2" stroke-dasharray="2 2" opacity="0.7" />
-    <rect x="${nowPillX.toFixed(1)}" y="${baseY + 2}" width="32" height="12" fill="#eef0ea" />
-    <text x="${(nowPillX + 16).toFixed(1)}" y="${baseY + 11}" text-anchor="middle" font-size="8.5" font-family="var(--font-mono)" font-weight="800" fill="#0f1411">NOW</text>
+    <line x1="${nowX.toFixed(1)}" y1="${padT}" x2="${nowX.toFixed(1)}" y2="${baseY}" stroke="${th.ink}" stroke-width="1.2" stroke-dasharray="2 3" opacity="0.65" />
+    <rect x="${nowPillX.toFixed(1)}" y="${baseY + 2}" width="34" height="13" rx="6.5" fill="${th.ink}" />
+    <text x="${(nowPillX + 17).toFixed(1)}" y="${baseY + 11.2}" text-anchor="middle" font-size="8.2" font-family="var(--font-mono)" font-weight="800" fill="${th.bg}">NOW</text>
   `;
 
+  // Glowing faceted trail-blaze marker at selected hour
   const selTm = tierMeta(selectedSlot.score, selectedSlot.tier);
   const selX = xOf(selectedSlot.hour);
   const selY = yOf(selectedSlot.score);
   const selCursorSvg = `
-    <line x1="${selX.toFixed(1)}" y1="${padT}" x2="${selX.toFixed(1)}" y2="${baseY}" stroke="${selTm.hex}" stroke-width="1.6" opacity="0.9" />
-    <circle cx="${selX.toFixed(1)}" cy="${selY.toFixed(1)}" r="8" fill="none" stroke="${selTm.hex}" stroke-width="1.2" opacity="0.55" />
+    <line x1="${selX.toFixed(1)}" y1="${padT}" x2="${selX.toFixed(1)}" y2="${baseY}" stroke="${th.accent}" stroke-width="1.6" stroke-dasharray="3 2" opacity="0.92" />
+    <circle cx="${selX.toFixed(1)}" cy="${selY.toFixed(1)}" r="10.5" fill="${selTm.hex}" fill-opacity="0.22" />
+    <polygon points="${selX.toFixed(1)},${(selY - 7.5).toFixed(1)} ${(selX + 6.5).toFixed(1)},${selY.toFixed(1)} ${selX.toFixed(1)},${(selY + 7.5).toFixed(1)} ${(selX - 6.5).toFixed(1)},${selY.toFixed(1)}" fill="${selTm.hex}" stroke="${th.bg}" stroke-width="2" />
   `;
 
-  const nodesSvg = slots.map(s => {
-    const isSel = s.hour === selectedSlot.hour;
-    const isBest = curve.best_slot && s.hour === curve.best_slot.hour;
-    const r = isSel ? 5.2 : (isBest ? 4.3 : (s.is_extreme ? 3.5 : 2.6));
-    const stroke = isSel ? "#eef0ea" : "#0f1411";
-    const fill = tierMeta(s.score, s.tier).hex;
-    return `<circle cx="${xOf(s.hour).toFixed(1)}" cy="${yOf(s.score).toFixed(1)}" r="${r}" fill="${fill}" stroke="${stroke}" stroke-width="${isSel ? 2 : 1.2}" />`;
-  }).join("");
-
+  // Best-slot starlight pill
   let bestCalloutSvg = "";
   if (curve.best_slot) {
     const bestX = xOf(curve.best_slot.hour);
     const rawBestY = yOf(curve.best_slot.score);
     const bestLabel = `★ ${curve.best_slot.score} BEST (${curve.best_slot.hour_fmt})`;
-    const pillW = 114;
-    const pillX = Math.max(padL + 2, Math.min(width - padR - pillW - 2, bestX - pillW / 2));
-    const pillY = rawBestY < padT + 26 ? rawBestY + 10 : rawBestY - 24;
+    const pillW = 118;
+    const pillX = Math.max(padL + 4, Math.min(width - padR - pillW - 4, bestX - pillW / 2));
+    const pillY = rawBestY < padT + 30 ? rawBestY + 12 : rawBestY - 26;
     bestCalloutSvg = `
-      <rect x="${pillX.toFixed(1)}" y="${pillY.toFixed(1)}" width="${pillW}" height="16" fill="#0f1411" fill-opacity="0.92" stroke="#7eb588" stroke-width="0.9" />
-      <text x="${(pillX + pillW / 2).toFixed(1)}" y="${(pillY + 11.2).toFixed(1)}" text-anchor="middle" font-size="9.2" font-family="var(--font-mono)" font-weight="800" fill="#7eb588">${escHtml(bestLabel)}</text>
+      <rect x="${pillX.toFixed(1)}" y="${pillY.toFixed(1)}" width="${pillW}" height="17" rx="8.5" fill="${th.bg}" fill-opacity="0.92" stroke="${th.great}" stroke-width="1" />
+      <text x="${(pillX + pillW / 2).toFixed(1)}" y="${(pillY + 11.8).toFixed(1)}" text-anchor="middle" font-size="9" font-family="var(--font-mono)" font-weight="700" fill="${th.great}">${escHtml(bestLabel)}</text>
     `;
   }
 
+  // X-axis ticks + sunrise/sunset cues
   const xAxisSvg = `
-    <line x1="${padL}" y1="${baseY}" x2="${width - padR}" y2="${baseY}" stroke="#eef0ea" stroke-width="1" />
+    <line x1="${padL}" y1="${baseY}" x2="${width - padR}" y2="${baseY}" stroke="${th.line}" stroke-width="1" />
     ${ticks.map(h => {
       const tx = xOf(h);
       const skipLbl = Math.abs(h - curve.now_hour) <= 0.6;
       const lbl = h === 0 ? "00:00" : (h === 23 ? "23:00" : `${String(h).padStart(2, "0")}h`);
-      return `<line x1="${tx.toFixed(1)}" y1="${baseY}" x2="${tx.toFixed(1)}" y2="${baseY + 4}" stroke="#8b978a" stroke-width="1" />`
-        + (skipLbl ? "" : `<text x="${tx.toFixed(1)}" y="${height - 6}" text-anchor="middle" font-size="9.5" font-family="var(--font-mono)" fill="#8b978a">${lbl}</text>`);
+      return `<line x1="${tx.toFixed(1)}" y1="${baseY}" x2="${tx.toFixed(1)}" y2="${baseY + 4}" stroke="${th.muted}" stroke-width="1" />`
+        + (skipLbl ? "" : `<text x="${tx.toFixed(1)}" y="${height - 6}" text-anchor="middle" font-size="9.5" font-family="var(--font-mono)" fill="${th.muted}">${lbl}</text>`);
     }).join("")}
   `;
 
+  // 24 interactive hit columns
   const hitRects = slots.map(s => {
     const cx = xOf(s.hour);
     const rx = Math.max(padL, cx - slotStep / 2);
@@ -546,14 +774,27 @@ function buildMainCurveSvg(curve, selectedSlot, dims, isMob) {
   return `
     <svg class="sw-wx-svg" data-wx-scrub-svg viewBox="0 0 ${width} ${height}" role="img" aria-label="24-hour running weather score curve">
       ${defs}
-      ${nightSvg}
+      <g clip-path="url(#${clipId})">
+        <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="url(#sw-wx-sky-grad)" />
+        ${stars.join("")}
+        ${crescentMoon}
+        ${solarSkySvg}
+        ${distantMtnSvg}
+        ${windSvg}
+        ${heatWavesSvg}
+        <path d="${terrainFillPath}" fill="url(#sw-wx-earth-grad)" />
+        <path d="${terrainFillPath}" fill="url(#sw-wx-earth-shade)" />
+        <path d="${strata1}" fill="none" stroke="${th.ink}" stroke-opacity="0.14" stroke-width="1" />
+        <path d="${strata2}" fill="none" stroke="${th.ink}" stroke-opacity="0.09" stroke-width="1" />
+        ${ridgeTreesSvg}
+        ${rainCloudsSvg}
+      </g>
+      <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" rx="8" fill="none" stroke="${th.line}" stroke-width="1" />
       ${extremeRects.join("")}
       ${guidesSvg}
-      <polygon points="${areaPts}" fill="url(#sw-wx-area-grad)" />
       ${segsSvg.join("")}
       ${nowGuideSvg}
       ${selCursorSvg}
-      ${nodesSvg}
       ${bestCalloutSvg}
       ${xAxisSvg}
       ${hitRects}
@@ -562,6 +803,7 @@ function buildMainCurveSvg(curve, selectedSlot, dims, isMob) {
 }
 
 function buildSyncTracksSvg(curve, selectedSlot, dims) {
+  const th = readWxTheme();
   const { width, trackH: height, padL, padR } = dims;
   const plotW = width - padL - padR;
   const slotStep = plotW / 23;
@@ -574,15 +816,15 @@ function buildSyncTracksSvg(curve, selectedSlot, dims) {
   const rainBars = curve.slots.map(s => {
     const cx = xOf(s.hour);
     const rx = Math.max(padL, cx - slotStep / 2);
-    const rw = Math.min(width - padR, cx + slotStep / 2) - rx - 1;
-    const barW = Math.max(2, rw);
+    const rw = Math.min(width - padR, cx + slotStep / 2) - rx - 1.5;
+    const barW = Math.max(2.5, rw);
     if (!s.is_rainy && s.precip_prob < 35) {
-      return `<rect x="${rx.toFixed(1)}" y="${t1Base - 2}" width="${barW.toFixed(1)}" height="2" fill="#1d2620" />`;
+      return `<rect x="${rx.toFixed(1)}" y="${t1Base - 2}" width="${barW.toFixed(1)}" height="2" rx="1" fill="${th.lineSoft}" />`;
     }
     const bh = Math.max(5, Math.min(t1H, (s.precip_mm / maxMm) * t1H * 0.85 + (s.precip_prob / 100) * 8));
-    const fill = s.is_extreme_rain ? "#ff5a1f" : "#58a6d8";
-    return `<rect x="${rx.toFixed(1)}" y="${(t1Base - bh).toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" fill="${fill}" fill-opacity="${s.is_extreme_rain ? "0.72" : "0.52"}" />`
-      + (s.is_extreme_rain ? `<text x="${(rx + barW / 2).toFixed(1)}" y="${t1Top + 8}" text-anchor="middle" font-size="8" font-family="var(--font-mono)" font-weight="800" fill="#eef0ea">!</text>` : "");
+    const fill = s.is_extreme_rain ? th.extreme : th.rain;
+    return `<rect x="${rx.toFixed(1)}" y="${(t1Base - bh).toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="${fill}" fill-opacity="${s.is_extreme_rain ? "0.82" : "0.68"}" />`
+      + (s.is_extreme_rain ? `<text x="${(rx + barW / 2).toFixed(1)}" y="${t1Top + 8}" text-anchor="middle" font-size="8" font-family="var(--font-mono)" font-weight="800" fill="${th.ink}">!</text>` : "");
   }).join("");
 
   const t2Top = 60;
@@ -591,13 +833,13 @@ function buildSyncTracksSvg(curve, selectedSlot, dims) {
   const windBars = curve.slots.map(s => {
     const cx = xOf(s.hour);
     const rx = Math.max(padL, cx - slotStep / 2);
-    const rw = Math.min(width - padR, cx + slotStep / 2) - rx - 1;
-    const barW = Math.max(2, rw);
+    const rw = Math.min(width - padR, cx + slotStep / 2) - rx - 1.5;
+    const barW = Math.max(2.5, rw);
     const bh = Math.max(3, Math.min(t2H, (s.wind_gust_kph / 70) * t2H));
-    const col = s.is_extreme_wind ? "#ff5a1f" : (s.is_strong_wind ? "#d6a554" : "#6b7d70");
+    const col = s.is_extreme_wind ? th.extreme : (s.is_strong_wind ? th.tough : th.wind);
     const sunOp = Math.min(0.95, s.shortwave_radiation_wm2 / 950);
-    return (sunOp > 0.08 ? `<rect x="${rx.toFixed(1)}" y="${t2Top - 5}" width="${barW.toFixed(1)}" height="3" fill="#e6b85c" fill-opacity="${sunOp.toFixed(2)}" />` : "")
-      + `<rect x="${rx.toFixed(1)}" y="${(t2Base - bh).toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" fill="${col}" fill-opacity="${s.is_extreme_wind ? "0.8" : "0.45"}" />`;
+    return (sunOp > 0.08 ? `<rect x="${rx.toFixed(1)}" y="${t2Top - 5}" width="${barW.toFixed(1)}" height="3" rx="1.5" fill="${th.sun}" fill-opacity="${sunOp.toFixed(2)}" />` : "")
+      + `<rect x="${rx.toFixed(1)}" y="${(t2Base - bh).toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="2.5" fill="${col}" fill-opacity="${s.is_extreme_wind ? "0.85" : "0.52"}" />`;
   }).join("");
 
   const nowX = xOf(curve.now_hour);
@@ -611,16 +853,16 @@ function buildSyncTracksSvg(curve, selectedSlot, dims) {
 
   return `
     <svg class="sw-wx-svg" data-wx-scrub-svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Synchronized rain periods and wind/sun tracks">
-      <text x="${padL - 7}" y="${t1Top + 18}" text-anchor="end" font-size="9.5" font-family="var(--font-mono)" font-weight="700" fill="#58a6d8">RAIN</text>
-      <line x1="${padL}" y1="${t1Base}" x2="${width - padR}" y2="${t1Base}" stroke="#27332a" stroke-width="1" />
+      <text x="${padL - 7}" y="${t1Top + 18}" text-anchor="end" font-size="9.5" font-family="var(--font-mono)" font-weight="700" fill="${th.rain}">RAIN</text>
+      <line x1="${padL}" y1="${t1Base}" x2="${width - padR}" y2="${t1Base}" stroke="${th.line}" stroke-width="1" />
       ${rainBars}
 
-      <text x="${padL - 7}" y="${t2Top + 14}" text-anchor="end" font-size="9.5" font-family="var(--font-mono)" font-weight="700" fill="#ccd2c7">WIND</text>
-      <text x="${padL - 7}" y="${t2Top + 24}" text-anchor="end" font-size="8.5" font-family="var(--font-mono)" fill="#e6b85c">+SUN</text>
-      <line x1="${padL}" y1="${t2Base}" x2="${width - padR}" y2="${t2Base}" stroke="#27332a" stroke-width="1" />
+      <text x="${padL - 7}" y="${t2Top + 14}" text-anchor="end" font-size="9.5" font-family="var(--font-mono)" font-weight="700" fill="${th.inkSoft}">WIND</text>
+      <text x="${padL - 7}" y="${t2Top + 24}" text-anchor="end" font-size="8.5" font-family="var(--font-mono)" fill="${th.sun}">+SUN</text>
+      <line x1="${padL}" y1="${t2Base}" x2="${width - padR}" y2="${t2Base}" stroke="${th.line}" stroke-width="1" />
       ${windBars}
 
-      <line x1="${nowX.toFixed(1)}" y1="4" x2="${nowX.toFixed(1)}" y2="${t2Base}" stroke="#eef0ea" stroke-width="1" stroke-dasharray="2 2" opacity="0.6" />
+      <line x1="${nowX.toFixed(1)}" y1="4" x2="${nowX.toFixed(1)}" y2="${t2Base}" stroke="${th.ink}" stroke-width="1" stroke-dasharray="2 3" opacity="0.55" />
       <line x1="${selX.toFixed(1)}" y1="4" x2="${selX.toFixed(1)}" y2="${t2Base}" stroke="${tierMeta(selectedSlot.score, selectedSlot.tier).hex}" stroke-width="1.6" />
       ${hitRects}
     </svg>
@@ -662,8 +904,8 @@ function renderBand(el, focusSelector = null) {
   if (!curve) {
     el.innerHTML = `
       <div class="sw-wx-off">
-        <span class="sw-kicker">WEATHER &amp; RUNABILITY &middot; OFF</span>
-        <span class="kpi-sub">Enable Open-Meteo weather in 06 System for 24-hour runability grading, rain windows, and live WBGT.</span>
+        <span class="sw-kicker">Weather &amp; Runability &middot; Off</span>
+        <span class="kpi-sub">Enable Open-Meteo weather in System for 24-hour runability grading, rain windows, and live WBGT.</span>
       </div>
     `;
     return;
