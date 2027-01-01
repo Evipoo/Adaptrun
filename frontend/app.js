@@ -19,6 +19,8 @@ import {
   setCalendarWeeks, renderCalendar, renderWeatherForecastStrip, inspectCalendarDay, closeCalendarDayDetail,
   refreshCalendar, swapScheduleDays, clearDateOverrides,
   initCalendarLayout, setCalendarMobileMode, toggleSwapForm, openCalendarWeek, closeCalendarWeek, isCalendarMobile,
+  calUi, toggleCalendarRangeMenu, closeCalendarRangeMenu, setCalendarFilter, setCalendarWeatherOverlay,
+  enterDirectSwapMode, exitDirectSwapMode, syncSwapInputsToUi,
 } from "./js/calendar.js";
 import {
   renderWeeklyConfig, onDowRoleChange, onDowMaxChange, saveWeeklySchedule,
@@ -531,6 +533,17 @@ function selectSegmentStep(segEl) {
 }
 
 document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") {
+    if (ev.defaultPrevented) return;
+    if (calUi.rangeMenuOpen) {
+      closeCalendarRangeMenu();
+      return;
+    }
+    if (!isCalendarMobile() && calUi.mode === "inspect") {
+      closeCalendarDayDetail();
+    }
+    return;
+  }
   if (ev.key !== "Enter" && ev.key !== " ") return;
   const segEl = ev.target.closest && ev.target.closest(".sw-seg-svg [data-step-idx]");
   if (segEl) { ev.preventDefault(); selectSegmentStep(segEl); return; }
@@ -546,6 +559,9 @@ document.addEventListener("keydown", (ev) => {
 });
 
 document.addEventListener("click", (ev) => {
+  if (calUi.rangeMenuOpen && !ev.target.closest(".bm-range-wrap")) {
+    closeCalendarRangeMenu();
+  }
   const segEl = ev.target.closest(".sw-seg-svg [data-step-idx]");
   if (segEl) { selectSegmentStep(segEl); return; }
 
@@ -581,20 +597,42 @@ document.addEventListener("click", (ev) => {
 
   if (ev.target.closest('[data-action="quick-sync"]')) { runSyncNow(); return; }
 
+  if (ev.target.closest("[data-cal-range-toggle]")) {
+    toggleCalendarRangeMenu();
+    return;
+  }
+
+  const calFilterBtn = ev.target.closest("[data-cal-filter]");
+  if (calFilterBtn) {
+    setCalendarFilter(calFilterBtn.getAttribute("data-cal-filter"));
+    return;
+  }
+
+  if (ev.target.closest("[data-cal-swap-cancel]")) {
+    exitDirectSwapMode();
+    return;
+  }
+
+  if (ev.target.closest("[data-cal-close-btn]") || (ev.target.matches("[data-cal-close-slideover]") && !ev.target.closest("#calDayDetail"))) {
+    closeCalendarDayDetail();
+    return;
+  }
+
   const calDrawerBtn = ev.target.closest("[data-toggle-cal-drawer]");
   if (calDrawerBtn) {
     const which = calDrawerBtn.getAttribute("data-toggle-cal-drawer");
-    const targetId = which === "swap" ? "calSwapBar" : "calHeatDrawer";
-    const target = document.getElementById(targetId);
-    if (target) {
-      const opening = target.classList.contains("is-closed");
-      document.getElementById("calSwapBar")?.classList.add("is-closed");
-      document.getElementById("calHeatDrawer")?.classList.add("is-closed");
-      document.querySelectorAll("[data-toggle-cal-drawer]").forEach(b => b.classList.remove("active"));
-      if (opening) {
-        target.classList.remove("is-closed");
-        calDrawerBtn.classList.add("active");
-      }
+    closeCalendarRangeMenu();
+    if (which === "swap") {
+      if (calUi.mode === "swap") exitDirectSwapMode();
+      else enterDirectSwapMode(null);
+      return;
+    }
+    const heatDrawer = document.getElementById("calHeatDrawer");
+    if (heatDrawer) {
+      const opening = heatDrawer.classList.contains("is-closed");
+      if (calUi.mode === "swap") exitDirectSwapMode();
+      heatDrawer.classList.toggle("is-closed", !opening);
+      calDrawerBtn.classList.toggle("active", opening);
     }
     return;
   }
@@ -683,14 +721,15 @@ document.addEventListener("click", (ev) => {
   const fillSwap = ev.target.closest("[data-fill-swap]");
   if (fillSwap) {
     const dStr = fillSwap.getAttribute("data-fill-swap");
-    if (isCalendarMobile()) toggleSwapForm(true);
-    else {
-      document.getElementById("calSwapBar")?.classList.remove("is-closed");
-      document.querySelector('[data-toggle-cal-drawer="swap"]')?.classList.add("active");
+    if (isCalendarMobile()) {
+      toggleSwapForm(true);
+      const aEl = document.getElementById("swapDateA");
+      if (aEl) { aEl.value = dStr; aEl.focus(); }
+      showToast(`Swap Day A set to ${dStr}. Choose B and click Swap Days.`);
+    } else {
+      enterDirectSwapMode(dStr);
+      showToast(`Swap Day A set to ${dStr}. Click a second day tile to set B.`);
     }
-    const aEl = document.getElementById("swapDateA");
-    if (aEl) { aEl.value = dStr; aEl.focus(); }
-    showToast(`Swap Day A set to ${dStr}. Choose B and click Swap Days.`);
     return;
   }
   const editBtn = ev.target.closest("[data-edit-race]");
@@ -717,6 +756,14 @@ document.addEventListener("click", (ev) => {
 });
 
 document.addEventListener("change", (ev) => {
+  if (ev.target.matches("[data-cal-wx-toggle]")) {
+    setCalendarWeatherOverlay(ev.target.checked);
+    return;
+  }
+  if (ev.target.id === "swapDateA" || ev.target.id === "swapDateB") {
+    syncSwapInputsToUi();
+    return;
+  }
   const shoeSel = ev.target.closest("[data-shoe-role-id]");
   if (shoeSel) updateShoeRole(shoeSel.getAttribute("data-shoe-role-id"), shoeSel.value);
 });

@@ -1,4 +1,4 @@
-const CACHE_NAME = "runbug-v5.13.0-forest-fieldbook-r1";
+const CACHE_NAME = "runbug-v5.13.0-forest-fieldbook-r2";
 const STATIC_ASSETS = [
   "/static/styles.css",
   "/static/vendor/chart.umd.min.js",

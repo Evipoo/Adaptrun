@@ -1,10 +1,10 @@
-import { state, DOW_LABELS, escHtml, showToast, withBusyButton, updateActivePreset, isTreadmillEnabled, heatBandMeta } from "./state.js";
+import { state, escHtml, showToast, withBusyButton, updateActivePreset, isTreadmillEnabled, heatBandMeta } from "./state.js";
 import { apiFetch } from "./api.js";
 import { renderWorkoutStepBar, renderRepDebriefBox } from "./today.js";
 
 // ---------------------------------------------------------------------------
 // Mobile layout (<= 640px): Rolling (yesterday + today + 7 days) or Block (one row per week).
-// Desktop keeps the Mon–Sun grid below. Layout is chosen in JS because the markup differs.
+// Desktop renders the Botanical 8-column matrix (radial week ring + 7 day tiles).
 // ---------------------------------------------------------------------------
 export const CAL_MOBILE_QUERY = "(max-width: 640px)";
 const CAL_MODE_KEY = "runbug.calMobileMode";
@@ -23,8 +23,86 @@ const calLayout = {
   mql: null,
   mode: readStoredMode(),
   blockWeeks: 4,
-  blockFocusWeek: null, // start_date of a week drilled into from Block, outside the rolling window
+  blockFocusWeek: null,
 };
+
+export const calUi = {
+  mode: "browse", // "browse" | "inspect" | "swap"
+  filter: "all", // "all" | "key" | "long" | "easy"
+  showWeather: true,
+  rangeMenuOpen: false,
+  swapA: null,
+  swapB: null,
+};
+
+// Single registry for workout classes, badges, labels, colors, and filter categories.
+const SHORT_TYPE_TAGS = {
+  COMPLETED_RUN: "DONE",
+  CROSS_TRAIN: "X-TRAIN",
+  EASY_AEROBIC: "EASY",
+  EASY_STRIDES: "STRIDES",
+  MEDIUM_LONG_RUN: "MLR",
+  TEMPO_Z3: "TEMPO",
+  HILL_REPS: "HILLS",
+  SUSTAINED_CLIMB: "CLIMBS",
+  DOWNHILL_CONDITIONING: "DESCENTS",
+  B2B_FATIGUE_RUN: "B2B",
+  THRESHOLD: "THR",
+  VO2MAX: "VO2",
+  ASSESSMENT_6M_MAS: "6m TEST",
+  ASSESSMENT_3K_CS: "3.2k TEST",
+  LONG_RUN: "LONG",
+  RACE_PACE_LONG: "RP LONG",
+  RACE_EXECUTION: "RACE",
+  REST: "REST",
+};
+
+const WORKOUT_VISUALS = {
+  COMPLETED_RUN: { cls: "done", badge: "green", tag: SHORT_TYPE_TAGS.COMPLETED_RUN, color: "var(--s-done)", cat: "easy" },
+  CROSS_TRAIN: { cls: "done", badge: "green", tag: SHORT_TYPE_TAGS.CROSS_TRAIN, color: "var(--s-done)", cat: "easy" },
+  REST: { cls: "rest", badge: "green", tag: SHORT_TYPE_TAGS.REST, color: "var(--s-muted)", cat: "rest" },
+  RACE_EXECUTION: { cls: "race", badge: "purple", tag: SHORT_TYPE_TAGS.RACE_EXECUTION, color: "var(--s-race)", cat: "key" },
+  LONG_RUN: { cls: "type-long", badge: "amber", tag: SHORT_TYPE_TAGS.LONG_RUN, color: "var(--s-long)", cat: "long" },
+  RACE_PACE_LONG: { cls: "type-long", badge: "amber", tag: SHORT_TYPE_TAGS.RACE_PACE_LONG, color: "var(--s-long)", cat: "long" },
+  B2B_FATIGUE_RUN: { cls: "type-long", badge: "amber", tag: SHORT_TYPE_TAGS.B2B_FATIGUE_RUN, color: "var(--s-long)", cat: "long" },
+  MEDIUM_LONG_RUN: { cls: "type-long", badge: "blue", tag: SHORT_TYPE_TAGS.MEDIUM_LONG_RUN, color: "var(--s-long)", cat: "long" },
+  HILL_REPS: { cls: "type-hills", badge: "amber", tag: SHORT_TYPE_TAGS.HILL_REPS, color: "var(--s-hills)", cat: "key" },
+  SUSTAINED_CLIMB: { cls: "type-hills", badge: "amber", tag: SHORT_TYPE_TAGS.SUSTAINED_CLIMB, color: "var(--s-hills)", cat: "key" },
+  DOWNHILL_CONDITIONING: { cls: "type-hills", badge: "amber", tag: SHORT_TYPE_TAGS.DOWNHILL_CONDITIONING, color: "var(--s-hills)", cat: "key" },
+  THRESHOLD: { cls: "type-quality", badge: "red", tag: SHORT_TYPE_TAGS.THRESHOLD, color: "var(--s-accent)", cat: "key" },
+  VO2MAX: { cls: "type-quality", badge: "red", tag: SHORT_TYPE_TAGS.VO2MAX, color: "var(--s-accent)", cat: "key" },
+  TEMPO_Z3: { cls: "type-quality", badge: "amber", tag: SHORT_TYPE_TAGS.TEMPO_Z3, color: "var(--s-accent)", cat: "key" },
+  ASSESSMENT_6M_MAS: { cls: "type-quality", badge: "red", tag: SHORT_TYPE_TAGS.ASSESSMENT_6M_MAS, color: "var(--s-accent)", cat: "key" },
+  ASSESSMENT_3K_CS: { cls: "type-quality", badge: "red", tag: SHORT_TYPE_TAGS.ASSESSMENT_3K_CS, color: "var(--s-accent)", cat: "key" },
+  EASY_AEROBIC: { cls: "type-easy", badge: "blue", tag: SHORT_TYPE_TAGS.EASY_AEROBIC, color: "var(--s-easy)", cat: "easy" },
+  EASY_STRIDES: { cls: "type-easy", badge: "blue", tag: SHORT_TYPE_TAGS.EASY_STRIDES, color: "var(--s-easy)", cat: "easy" },
+};
+
+const DEFAULT_VISUAL = { cls: "type-easy", badge: "amber", tag: "EASY", color: "var(--s-easy)", cat: "easy" };
+
+function resolveWorkoutVisual(d) {
+  const wtUp = String(d?.workout_type || "").toUpperCase();
+  if (wtUp === "RACE_EXECUTION" || (d?.races && d.races.length)) return WORKOUT_VISUALS.RACE_EXECUTION;
+  // tests/test_pyramidal_build_and_mlr.py asserts this literal check in calendar.js.
+  if (wtUp === "MEDIUM_LONG_RUN") return WORKOUT_VISUALS.MEDIUM_LONG_RUN;
+  return WORKOUT_VISUALS[wtUp] || DEFAULT_VISUAL;
+}
+
+function matchesFilter(d) {
+  if (calUi.filter === "all") return true;
+  const vis = resolveWorkoutVisual(d);
+  if (calUi.filter === "key") return vis.cat === "key" || vis.cat === "long";
+  return vis.cat === calUi.filter;
+}
+
+function weatherByDateMap(cal) {
+  const map = {};
+  const wxList = (cal && Array.isArray(cal.weather_forecast_7d) && cal.weather_forecast_7d.length)
+    ? cal.weather_forecast_7d
+    : ((cal && Array.isArray(cal.weather_forecast_5d)) ? cal.weather_forecast_5d : []);
+  wxList.forEach(w => { if (w && w.date) map[w.date] = w; });
+  return map;
+}
 
 export function isCalendarMobile() {
   return !!(calLayout.mql && calLayout.mql.matches);
@@ -34,12 +112,127 @@ function activeWeeksCount() {
   return isCalendarMobile() ? calLayout.blockWeeks : state.calendarWeeksCount;
 }
 
+function syncRangeMenuUi() {
+  const trigger = document.getElementById("calRangeTrigger");
+  const menu = document.getElementById("calRangeMenu");
+  const open = !isCalendarMobile() && calUi.rangeMenuOpen;
+  if (trigger) trigger.setAttribute("aria-expanded", open ? "true" : "false");
+  if (menu) menu.classList.toggle("open", open);
+}
+
+function syncFilterBarUi() {
+  document.querySelectorAll("[data-cal-filter]").forEach(btn => {
+    const on = btn.getAttribute("data-cal-filter") === calUi.filter;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+}
+
+function syncWeatherOverlayUi() {
+  const el = document.getElementById("calWeatherOverlay");
+  if (el) el.checked = !!calUi.showWeather;
+}
+
+function syncSwapPairSummary() {
+  const pairEl = document.getElementById("calSwapPairSummary");
+  if (!pairEl) return;
+  const aTxt = calUi.swapA ? `A: ${calUi.swapA.slice(5)}` : "Click Day A";
+  const bTxt = calUi.swapB ? `B: ${calUi.swapB.slice(5)}` : "Click Day B";
+  pairEl.textContent = `${aTxt} ⇄ ${bTxt}`;
+}
+
+function syncSwapControlsUi({ writeInputs = false } = {}) {
+  const panel = document.getElementById("calendar");
+  const swapBar = document.getElementById("calSwapBar");
+  const deskBtn = document.querySelector('[data-toggle-cal-drawer="swap"]');
+  const heatDrawer = document.getElementById("calHeatDrawer");
+  const heatBtn = document.querySelector('[data-toggle-cal-drawer="heat"]');
+  const isSwap = calUi.mode === "swap";
+  if (panel && !isCalendarMobile()) panel.classList.toggle("cal-swap-open", isSwap);
+  if (swapBar && !isCalendarMobile()) swapBar.classList.toggle("is-closed", !isSwap);
+  if (isSwap && heatDrawer) {
+    heatDrawer.classList.add("is-closed");
+    if (heatBtn) heatBtn.classList.remove("active");
+  }
+  if (deskBtn) {
+    deskBtn.classList.toggle("active", isSwap);
+    deskBtn.setAttribute("aria-pressed", isSwap ? "true" : "false");
+    deskBtn.textContent = isSwap ? "⇄ Exit Swap Mode" : "⇄ Direct Swap Mode";
+  }
+  if (writeInputs) {
+    const aEl = document.getElementById("swapDateA");
+    const bEl = document.getElementById("swapDateB");
+    if (aEl) aEl.value = calUi.swapA || "";
+    if (bEl) bEl.value = calUi.swapB || "";
+  }
+  syncSwapPairSummary();
+}
+
+export function toggleCalendarRangeMenu(forceOpen) {
+  if (isCalendarMobile()) return;
+  calUi.rangeMenuOpen = typeof forceOpen === "boolean" ? forceOpen : !calUi.rangeMenuOpen;
+  syncRangeMenuUi();
+}
+
+export function closeCalendarRangeMenu() {
+  if (!calUi.rangeMenuOpen) return;
+  calUi.rangeMenuOpen = false;
+  syncRangeMenuUi();
+}
+
+export function setCalendarFilter(filterKey) {
+  calUi.filter = ["all", "key", "long", "easy"].includes(filterKey) ? filterKey : "all";
+  calUi.rangeMenuOpen = false;
+  syncRangeMenuUi();
+  syncFilterBarUi();
+  if (state.lastCalendarData) renderCalendar(state.lastCalendarData);
+}
+
+export function setCalendarWeatherOverlay(on) {
+  calUi.showWeather = !!on;
+  syncWeatherOverlayUi();
+  if (state.lastCalendarData) renderCalendar(state.lastCalendarData);
+}
+
+export function enterDirectSwapMode(dateA = null) {
+  state.selectedCalDate = null;
+  calUi.mode = "swap";
+  calUi.rangeMenuOpen = false;
+  calUi.swapA = dateA || null;
+  calUi.swapB = null;
+  syncRangeMenuUi();
+  syncSwapControlsUi({ writeInputs: true });
+  if (state.lastCalendarData) renderCalendar(state.lastCalendarData);
+}
+
+export function exitDirectSwapMode({ rerender = true } = {}) {
+  const wasSwap = calUi.mode === "swap";
+  calUi.mode = state.selectedCalDate && !isCalendarMobile() ? "inspect" : "browse";
+  calUi.swapA = null;
+  calUi.swapB = null;
+  syncSwapControlsUi({ writeInputs: false });
+  if (rerender && wasSwap && state.lastCalendarData) renderCalendar(state.lastCalendarData);
+}
+
+export function syncSwapInputsToUi() {
+  const aEl = document.getElementById("swapDateA");
+  const bEl = document.getElementById("swapDateB");
+  calUi.swapA = (aEl && aEl.value) ? aEl.value : null;
+  calUi.swapB = (bEl && bEl.value) ? bEl.value : null;
+  syncSwapPairSummary();
+  if (!isCalendarMobile() && calUi.mode === "swap" && state.lastCalendarData) {
+    renderCalendar(state.lastCalendarData);
+  }
+}
+
 export function setCalendarWeeks(w) {
   if (isCalendarMobile()) {
     calLayout.blockWeeks = w;
     calLayout.blockFocusWeek = null;
   } else {
     state.calendarWeeksCount = w;
+    calUi.rangeMenuOpen = false;
+    syncRangeMenuUi();
   }
   updateActivePreset("data-calweeks", w);
   refreshCalendar();
@@ -60,6 +253,8 @@ export function toggleSwapForm(forceOpen) {
   if (!panel) return;
   const open = typeof forceOpen === "boolean" ? forceOpen : !panel.classList.contains("cal-swap-open");
   panel.classList.toggle("cal-swap-open", open);
+  const swapBar = document.getElementById("calSwapBar");
+  if (swapBar) swapBar.classList.toggle("is-closed", !open);
   if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
 }
 
@@ -76,9 +271,11 @@ function applyCalendarLayoutClasses() {
     el.setAttribute("aria-pressed", on ? "true" : "false");
   });
   updateActivePreset("data-calweeks", activeWeeksCount());
+  syncRangeMenuUi();
+  syncFilterBarUi();
+  syncWeatherOverlayUi();
 }
 
-// What the current layout needs from /api/calendar.
 function wantedFetchParams() {
   const showPastEl = document.getElementById("calShowPast");
   const showPast = (showPastEl && showPastEl.checked) ? 1 : 0;
@@ -88,8 +285,6 @@ function wantedFetchParams() {
   return { weeks: activeWeeksCount(), pastWeeks: showPast };
 }
 
-// Rolling only needs yesterday..today+7, so any response with >= 2 forward weeks and
-// last week included covers it. Block and desktop need the exact horizon.
 function cacheCovers(cal, want) {
   if (!cal || !Array.isArray(cal.weeks)) return false;
   const haveWeeks = Number(cal.weeks_requested);
@@ -105,7 +300,7 @@ function renderFromCacheOrRefetch() {
   if (cal && cacheCovers(cal, wantedFetchParams())) {
     renderCalendar(cal);
   } else if (cal) {
-    renderCalendar(cal); // show something immediately, then fetch the right horizon
+    renderCalendar(cal);
     refreshCalendar();
   }
 }
@@ -115,8 +310,19 @@ export function initCalendarLayout() {
   calLayout.mql = window.matchMedia(CAL_MOBILE_QUERY);
   const onChange = () => {
     state.selectedCalDate = null;
-    const detail = document.getElementById("calDayDetail");
-    if (detail) detail.style.display = "none";
+    calUi.rangeMenuOpen = false;
+    calUi.mode = "browse";
+    calUi.swapA = null;
+    calUi.swapB = null;
+    const panel = document.getElementById("calendar");
+    if (panel) panel.classList.remove("cal-swap-open");
+    const swapBar = document.getElementById("calSwapBar");
+    if (swapBar) swapBar.classList.add("is-closed");
+    const swapToggle = document.getElementById("calSwapToggle");
+    if (swapToggle) swapToggle.setAttribute("aria-expanded", "false");
+    const mount = document.getElementById("calSlideoverMount");
+    if (mount) mount.innerHTML = "";
+    syncSwapControlsUi({ writeInputs: false });
     applyCalendarLayoutClasses();
     renderFromCacheOrRefetch();
   };
@@ -126,16 +332,10 @@ export function initCalendarLayout() {
 }
 
 // ---------------------------------------------------------------------------
-// Calendar view model: response + mode -> rows. Pure; no DOM access.
+// Calendar view model & shared visual helpers
 // ---------------------------------------------------------------------------
 function dayTypeClass(d) {
-  const wtUp = String(d.workout_type || "").toUpperCase();
-  if (wtUp === "REST") return "rest";
-  if (wtUp === "RACE_EXECUTION" || (d.races && d.races.length)) return "race";
-  if (wtUp === "LONG_RUN" || wtUp === "RACE_PACE_LONG" || wtUp === "B2B_FATIGUE_RUN" || wtUp === "MEDIUM_LONG_RUN") return "type-long";
-  if (wtUp === "THRESHOLD" || wtUp === "VO2MAX" || wtUp === "TEMPO_Z3") return "type-quality";
-  if (wtUp === "HILL_REPS" || wtUp === "SUSTAINED_CLIMB" || wtUp === "DOWNHILL_CONDITIONING") return "type-hills";
-  return "type-easy";
+  return resolveWorkoutVisual(d).cls;
 }
 
 function weatherFlag(w) {
@@ -151,10 +351,73 @@ function weatherFlag(w) {
   return { label: parts.join(", "), severe };
 }
 
+function wxIconSvg(kind) {
+  if (kind === "storm") {
+    return `<svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 9.5a3 3 0 01.4-5.96A4.2 4.2 0 0112.5 5a2.6 2.6 0 01.2 5.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M8.5 8.5L6.7 12h2.2l-1.3 3" fill="none" stroke="#f5d46b" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  }
+  if (kind === "rain") {
+    return `<svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.8 9.2a2.8 2.8 0 01.3-5.6A4 4 0 0112 5a2.4 2.4 0 01.2 4.7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M5.5 11.5l-.8 2.2M8.5 11.5l-.8 2.2M11.5 11.5l-.8 2.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`;
+  }
+  if (kind === "heat") {
+    return `<svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 2v1.6M8 12.4V14M2 8h1.6M12.4 8H14M3.8 3.8l1.1 1.1M11.1 11.1l1.1 1.1M12.2 3.8l-1.1 1.1M4.9 11.1l-1.1 1.1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`;
+  }
+  return `<svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 2.2v1.3M8 12.5v1.3M2.2 8h1.3M12.5 8h1.3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`;
+}
+
+function wxBadgeHtml(w, compact = false) {
+  if (!w) return "";
+  const hb = heatBandMeta(w.level);
+  const tempVal = w.temp_c != null ? Math.round(Number(w.temp_c)) : null;
+  const tempStr = w.temp_c != null ? `${w.temp_c}°C` : "";
+  if (w.is_heavy_rain_or_storm) {
+    return `<span class="bm-wx-chip extreme">${wxIconSvg("storm")}<span>${compact ? (tempVal != null ? `${tempVal}°` : "Storm") : `Storm${tempStr ? ` · ${tempStr}` : ""}`}</span></span>`;
+  }
+  if (w.is_rainy) {
+    const pct = Math.round(w.precip_prob || 0);
+    return `<span class="bm-wx-chip rain">${wxIconSvg("rain")}<span>${compact ? `${pct}%` : `Rain ${pct}%${tempStr ? ` · ${tempStr}` : ""}`}</span></span>`;
+  }
+  if (hb.severe || hb.moderate) {
+    const cls = hb.severe ? "extreme" : "hot";
+    const lbl = hb.severe ? "Extreme" : "Hot";
+    return `<span class="bm-wx-chip ${cls}">${wxIconSvg("heat")}<span>${compact ? (tempVal != null ? `${tempVal}°` : lbl) : `${lbl}${tempStr ? ` ${tempStr}` : ""}`}</span></span>`;
+  }
+  if (w.is_strong_wind) {
+    const kph = Math.round(w.wind_kph || 0);
+    return `<span class="bm-wx-chip">${wxIconSvg("clear")}<span>${compact ? `${kph}k` : `Wind ${kph} km/h`}</span></span>`;
+  }
+  return `<span class="bm-wx-chip">${wxIconSvg("clear")}<span>${compact ? (tempVal != null ? `${tempVal}°` : "Clear") : `Cool${tempStr ? ` ${tempStr}` : ""}`}</span></span>`;
+}
+
+function renderMiniStepSilhouette(d, w = 106, h = 16) {
+  const steps = Array.isArray(d.steps) && d.steps.length ? d.steps : null;
+  const vis = resolveWorkoutVisual(d);
+  if (!steps) {
+    if (vis.cls === "rest") {
+      return `<svg class="bm-mini-sil" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true"><line x1="2" y1="${h - 4}" x2="${w - 2}" y2="${h - 4}" stroke="var(--s-line)" stroke-width="1.5" stroke-dasharray="3 3"/></svg>`;
+    }
+    const barH = vis.cls === "type-long" ? 11 : (vis.cls === "type-quality" || vis.cls === "type-hills" || vis.cls === "race") ? 13 : 8;
+    return `<svg class="bm-mini-sil" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true"><rect x="1" y="${h - barH - 1}" width="${w - 2}" height="${barH}" rx="2.5" fill="${vis.color}" fill-opacity="0.28" stroke="${vis.color}" stroke-width="1"/></svg>`;
+  }
+  const tot = steps.reduce((acc, s) => acc + Math.max(1, Number(s.duration_sec || 60)), 0);
+  const zH = { Z5: 15, Z4: 13, Z3: 10, Z2: 7, Z1: 5, Z0: 3 };
+  const zC = { Z5: "var(--s-accent)", Z4: "var(--s-accent)", Z3: "var(--s-long)", Z2: "var(--s-easy)", Z1: "var(--s-done)", Z0: "var(--s-muted)" };
+  let x = 1;
+  const rects = steps.map(s => {
+    const z = String(s.zone || "Z2").toUpperCase();
+    const bw = Math.max(3.5, ((Number(s.duration_sec || 60) / tot) * (w - 2)) - 1.5);
+    const bh = zH[z] || 8;
+    const col = zC[z] || vis.color;
+    const out = `<rect x="${x.toFixed(1)}" y="${(h - bh - 0.5).toFixed(1)}" width="${bw.toFixed(1)}" height="${bh}" rx="1.6" fill="${col}" fill-opacity="0.45" stroke="${col}" stroke-width="0.9"/>`;
+    x += bw + 1.5;
+    return out;
+  }).join("");
+  return `<svg class="bm-mini-sil" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true">${rects}</svg>`;
+}
+
 export function toDayRow(d, weatherByDate) {
-  const wtUp = String(d.workout_type || "").toUpperCase();
-  const isRest = wtUp === "REST";
-  const isDone = wtUp === "COMPLETED_RUN" || !!d.is_completed;
+  const vis = resolveWorkoutVisual(d);
+  const isRest = vis.cls === "rest";
+  const isDone = vis.cls === "done" || !!d.is_completed;
   const race = (d.races && d.races.length) ? d.races[0] : null;
   return {
     kind: "day",
@@ -178,17 +441,18 @@ export function toDayRow(d, weatherByDate) {
   };
 }
 
-// The watch title ends in the distance, which the calendar already shows beside it.
 const plainTitle = d => String(d.title || "").replace(/ [\d.]+ km$/, "");
 
-// Beyond the 14 planned days only the kind of day is known, not which hard session it is.
 function dayLabel(d) {
   return !d.is_exact && d.workout_type === "THRESHOLD" ? "HARD" : calShortType(d.workout_type);
 }
 
-// Weeks beyond the 14 planned days are a likely range, not a distance.
 function weekKm(wk) {
   return wk.low_km != null && wk.low_km !== wk.estimated_total_km ? `${wk.low_km}–${wk.estimated_total_km}` : wk.estimated_total_km;
+}
+
+function weekTag(wk) {
+  return wk.is_current_week ? "This Week" : (wk.is_past_week ? "Last Week" : `Week +${wk.week_index}`);
 }
 
 function toWeekRow(wk) {
@@ -210,11 +474,7 @@ function toWeekRow(wk) {
 
 export function buildCalendarViewModel(cal, { mode = "rolling", focusWeek = null } = {}) {
   const weeks = (cal && Array.isArray(cal.weeks)) ? cal.weeks : [];
-  const weatherByDate = {};
-  const wxList = (cal && Array.isArray(cal.weather_forecast_7d) && cal.weather_forecast_7d.length)
-    ? cal.weather_forecast_7d
-    : ((cal && Array.isArray(cal.weather_forecast_5d)) ? cal.weather_forecast_5d : []);
-  wxList.forEach(w => { if (w && w.date) weatherByDate[w.date] = w; });
+  const weatherByDate = weatherByDateMap(cal);
   const allDays = weeks.flatMap(wk => wk.days || []);
   const cur = weeks.find(wk => wk.is_current_week);
   const summary = cur ? {
@@ -260,7 +520,7 @@ function renderDayRowHtml(r, expanded, detailHtml) {
   if (expanded) cls.push("expanded");
   const detailId = `calRowDetail-${r.date}`;
   const markers = [
-    r.race ? `<span class="badge purple">${escHtml(r.race.priority)}-Race: ${escHtml(r.race.name)}</span>` : "",
+    r.race ? `<span class="badge purple cal-row-mark">${escHtml(r.race.priority)}-Race: ${escHtml(r.race.name)}</span>` : "",
     r.swapped ? `<span class="badge amber cal-row-mark">SWAPPED</span>` : "",
     r.weather ? `<span class="badge ${r.weather.severe ? "red" : "amber"} cal-row-mark cal-row-weather" title="${escHtml(r.weather.label)}">${escHtml(r.weather.label)}</span>` : "",
   ].join("");
@@ -272,7 +532,7 @@ function renderDayRowHtml(r, expanded, detailHtml) {
       <button type="button" class="${cls.join(" ")}" data-cal-date="${escHtml(r.date)}" aria-expanded="${expanded ? "true" : "false"}" aria-controls="${detailId}">
         <span class="cal-row-date"><span class="cal-row-dow">${escHtml(r.weekday)}</span><span class="cal-row-md">${escHtml(r.shortDate)}</span></span>
         <span class="cal-row-main">
-          <span class="cal-row-head"><span class="badge ${r.badgeClass}">${r.isToday ? "TODAY • " : ""}${escHtml(r.badgeLabel)}</span>${r.isRest ? "" : `<span class="cal-row-title">${escHtml(r.title)}</span>`}</span>
+          <span class="cal-row-head"><span class="badge ${r.badgeClass} cal-row-type">${r.isToday ? "TODAY • " : ""}${escHtml(r.badgeLabel)}</span>${r.isRest ? "" : `<span class="cal-row-title">${escHtml(r.title)}</span>`}</span>
           ${markers ? `<span class="cal-row-marks">${markers}</span>` : ""}
         </span>
         ${metrics}
@@ -287,7 +547,7 @@ function renderWeekRowHtml(r) {
   if (r.isCurrent) cls.push("current");
   if (r.isPast) cls.push("past");
   return `
-    <li class="cal-row-item">
+    <li class="cal-row-item cal-week-item">
       <button type="button" class="${cls.join(" ")}" data-cal-week="${escHtml(r.startDate)}">
         <span class="cal-row-date"><span class="cal-row-md">${escHtml(r.range)}</span><span class="badge ${r.tagClass}">${escHtml(r.tag)}</span></span>
         <span class="cal-row-main"><span class="cal-week-phase">${escHtml(r.phase)}</span><span class="cal-week-runs">${escHtml(r.runs)} run${r.runs === 1 ? "" : "s"}</span></span>
@@ -342,36 +602,13 @@ export function closeCalendarWeek() {
 }
 
 export function calBadgeClass(wt) {
-  if (wt === "RACE_EXECUTION") return "purple";
-  if (wt === "REST") return "green";
-  if (wt === "COMPLETED_RUN" || wt === "CROSS_TRAIN") return "green";
-  if (wt === "EASY_AEROBIC" || wt === "EASY_STRIDES" || wt === "MEDIUM_LONG_RUN") return "blue";
-  if (wt === "VO2MAX" || wt === "THRESHOLD" || wt === "ASSESSMENT_6M_MAS" || wt === "ASSESSMENT_3K_CS") return "red";
-  return "amber";
+  const vis = WORKOUT_VISUALS[String(wt || "").toUpperCase()];
+  return vis ? vis.badge : DEFAULT_VISUAL.badge;
 }
 
 export function calShortType(wt) {
-  const map = {
-    COMPLETED_RUN: "DONE",
-    CROSS_TRAIN: "X-TRAIN",
-    EASY_AEROBIC: "EASY",
-    EASY_STRIDES: "STRIDES",
-    MEDIUM_LONG_RUN: "MLR",
-    TEMPO_Z3: "TEMPO",
-    HILL_REPS: "HILLS",
-    SUSTAINED_CLIMB: "CLIMBS",
-    DOWNHILL_CONDITIONING: "DESCENTS",
-    B2B_FATIGUE_RUN: "B2B",
-    THRESHOLD: "THR",
-    VO2MAX: "VO2",
-    ASSESSMENT_6M_MAS: "6m TEST",
-    ASSESSMENT_3K_CS: "3.2k TEST",
-    LONG_RUN: "LONG",
-    RACE_PACE_LONG: "RP LONG",
-    RACE_EXECUTION: "RACE",
-    REST: "REST",
-  };
-  return map[wt] || wt;
+  const key = String(wt || "").toUpperCase();
+  return SHORT_TYPE_TAGS[key] || wt;
 }
 
 export function renderSwapStatus(dateOverrides) {
@@ -406,16 +643,18 @@ export function renderWeatherForecastStrip(days) {
       ${days.slice(0, 5).map(d => {
         const hb = heatBandMeta(d.level);
         const penTxt = d.force_hr_fallback ? "HR CAP" : (Number(d.pace_penalty_pct || 0) > 0 ? `+${d.pace_penalty_pct}%` : "COOL");
+        const iconKind = d.is_heavy_rain_or_storm ? "storm" : (d.is_rainy ? "rain" : (hb.severe || hb.moderate ? "heat" : "clear"));
+        const toneCls = d.is_heavy_rain_or_storm ? "is-storm" : (d.is_rainy ? "is-rain" : (hb.severe ? "is-storm" : (hb.moderate ? "is-hot" : "")));
         const flag = d.is_heavy_rain_or_storm ? "STORM/RAIN" : (d.is_rainy ? `RAIN ${Math.round(d.precip_prob || 0)}%` : (d.is_strong_wind ? `WIND ${Math.round(d.wind_kph || 0)}K` : ""));
         return `
-          <div class="sw-wx-cell">
-            <div class="mono" style="display:flex;justify-content:space-between;gap:4px;margin-bottom:4px;">
+          <div class="sw-wx-cell ${toneCls}">
+            <div class="mono bm-wx-cell-head">
               <strong>${escHtml(d.weekday)} ${escHtml(String(d.date || "").slice(5))}</strong>
-              <span style="color:${hb.severe || hb.moderate ? "var(--s-warn)" : "var(--s-muted)"};">${escHtml(hb.lvl)}</span>
+              <span class="bm-wx-icon">${wxIconSvg(iconKind)}</span>
             </div>
-            <div class="mono" style="font-size:14px;font-weight:700;">${d.temp_c}&deg;C <span style="font-size:11px;color:var(--s-muted);font-weight:400;">/ Dew ${d.dew_point_c}&deg;</span></div>
-            <div class="mono" style="color:var(--s-muted);font-size:11px;margin-top:2px;">${String(d.hour ?? 6).padStart(2, "0")}:00 &middot; ${penTxt}</div>
-            ${flag ? `<div class="mono" style="color:var(--s-warn);font-size:11px;margin-top:3px;">${escHtml(flag)}</div>` : ""}
+            <div class="mono bm-wx-temp">${escHtml(d.temp_c)}&deg;C <span class="bm-wx-dew">Dew ${escHtml(d.dew_point_c)}&deg;</span></div>
+            <div class="mono bm-wx-meta">${String(d.hour ?? 6).padStart(2, "0")}:00 &middot; ${penTxt}${d.wbgt_c != null ? ` &middot; WBGT ${escHtml(d.wbgt_c)}&deg;` : ""}</div>
+            ${flag ? `<div class="bm-wx-flag mono">${escHtml(flag)}</div>` : `<div class="bm-wx-flag is-muted mono">${escHtml(hb.lvl)}</div>`}
           </div>
         `;
       }).join("")}
@@ -423,120 +662,207 @@ export function renderWeatherForecastStrip(days) {
   `;
 }
 
-function renderBlockWaveSvg(weeks) {
-  const waveEl = document.getElementById("calBlockWave");
-  if (!waveEl) return;
-  if (!Array.isArray(weeks) || !weeks.length) { waveEl.innerHTML = ""; return; }
+function slideOverHtml(day, weatherByDate) {
+  const vis = resolveWorkoutVisual(day);
+  const wx = weatherByDate[day.date];
+  const hasSteps = !day.is_past && vis.cls !== "rest" && Array.isArray(day.steps) && day.steps.length;
+  const syntaxId = `calIcuSyntaxBox-${day.date}`;
+  const isDone = vis.cls === "done" || !!day.is_completed;
+  const tag = isDone ? "DONE" : dayLabel(day);
+  const wxDetails = [];
+  if (wx) {
+    if (wx.temp_c != null) wxDetails.push(`${wx.temp_c}°C`);
+    if (wx.wbgt_c != null) wxDetails.push(`WBGT ${wx.wbgt_c}°`);
+    else if (wx.dew_point_c != null) wxDetails.push(`Dew ${wx.dew_point_c}°`);
+    if (wx.force_hr_fallback) wxDetails.push("HR cap");
+    else if (Number(wx.pace_penalty_pct || 0) > 0) wxDetails.push(`+${wx.pace_penalty_pct}% pace`);
+  }
+  return `
+    <div class="bm-slideover-backdrop" data-cal-close-slideover>
+      <aside class="lc-inrow-drawer bm-slideover" id="calDayDetail" role="dialog" aria-modal="true" aria-labelledby="calSlideoverTitle">
+        <div class="bm-so-head">
+          <div class="bm-so-meta mono">
+            <span>${escHtml(day.weekday)} &middot; ${escHtml(day.date)}</span>
+            <span class="bm-badge ${vis.cls}">${escHtml(tag)}</span>
+          </div>
+          <button type="button" class="bm-ghost-btn bm-so-close" data-cal-close-btn aria-label="Close session inspector">Close &times;</button>
+        </div>
 
-  const w = 580, h = 108;
-  const padL = 36, padR = 32, topY = 24, baseY = 82;
-  const plotW = w - padL - padR;
-  const plotH = baseY - topY;
+        <h2 class="bm-so-title" id="calSlideoverTitle">${escHtml(day.title || "")}</h2>
 
-  const vals = weeks.map(wk => {
-    const hi = Number(wk.estimated_total_km ?? wk.estimated_km ?? wk.completed_km ?? 0);
-    const lo = wk.low_km != null ? Number(wk.low_km) : hi;
-    const isRange = wk.low_km != null && hi > lo;
-    const mid = isRange ? (lo + hi) / 2 : hi;
-    return { mid, lo, hi, isRange };
-  });
-  const allVals = vals.flatMap(v => v.isRange ? [v.lo, v.hi] : [v.hi]);
-  const minV = Math.max(0, Math.floor((Math.min(...allVals) - 6) / 5) * 5);
-  const maxV = Math.ceil((Math.max(10, ...allVals) + 6) / 5) * 5;
-  const span = maxV - minV || 1;
-  const midV = Math.round((minV + maxV) / 2);
-  const xFor = i => weeks.length === 1 ? padL + plotW / 2 : padL + (i * plotW) / (weeks.length - 1);
-  const yFor = v => baseY - ((v - minV) / span) * plotH;
+        <div class="bm-so-metrics mono">
+          ${day.is_exact
+            ? `${escHtml(day.estimated_km)} km &middot; ${escHtml(day.duration_fmt)}${day.estimated_tss != null ? ` &middot; ~${escHtml(day.estimated_tss)} TSS` : ""}`
+            : "Projected Range"}
+        </div>
 
-  const guides = [maxV, midV, minV].map(val => {
-    const y = yFor(val);
-    return `<line x1="${padL - 6}" y1="${y.toFixed(1)}" x2="${w - padR + 10}" y2="${y.toFixed(1)}" stroke="var(--s-line-soft)" stroke-width="1" />`
-      + `<text x="0" y="${(y + 4).toFixed(1)}" font-size="11" font-family="var(--font-mono)" fill="var(--s-muted)">${val}</text>`;
-  }).join("");
+        ${wx ? `
+          <div class="bm-so-wx-card">
+            <div>
+              <div class="bm-so-kicker mono">Run-Hour Weather Briefing</div>
+              <div class="mono bm-so-wx-vals">${escHtml(wxDetails.join(" · "))}</div>
+            </div>
+            ${wxBadgeHtml(wx, false)}
+          </div>
+        ` : ""}
 
-  const pts = weeks.map((wk, i) => ({
-    wk,
-    x: xFor(i),
-    y: yFor(vals[i].mid),
-    yLo: yFor(vals[i].lo),
-    yHi: yFor(vals[i].hi),
-    isRange: vals[i].isRange,
-    hasRace: (wk.days || []).some(d => d.races && d.races.length),
-  }));
-  const linePath = pts.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
-  const areaPath = `${pts[0].x.toFixed(1)},${baseY} ${linePath} ${pts[pts.length - 1].x.toFixed(1)},${baseY}`;
+        ${hasSteps
+          ? `<div class="bm-so-step-box">${renderWorkoutStepBar(day.steps)}</div>`
+          : `<div class="bm-so-note-card"><div class="bm-so-kicker mono">Session Overview</div><p>${escHtml(day.summary || day.note || "Recovery / logged activity.")}</p></div>`}
 
-  const segs = pts.slice(0, -1).map((p, i) => {
-    const n = pts[i + 1];
-    const dashed = (!p.wk.is_exact && !p.wk.is_past_week) || (!n.wk.is_exact && !n.wk.is_past_week);
-    return `<line x1="${p.x.toFixed(1)}" y1="${p.y.toFixed(1)}" x2="${n.x.toFixed(1)}" y2="${n.y.toFixed(1)}" stroke="var(--s-ink)" stroke-width="1.8" stroke-opacity="${dashed ? "0.65" : "0.92"}"${dashed ? ' stroke-dasharray="4 3"' : ""} />`;
-  }).join("");
+        ${(day.note || day.summary || day.logged_today_km) ? `
+          <div class="bm-so-notes">
+            <div class="bm-so-kicker mono">Coach Notes</div>
+            <p>${escHtml(day.note || day.summary || "")}${day.logged_today_km ? ` &bull; Logged: ${escHtml(day.logged_today_km)} km (${escHtml(day.logged_today_min)}m)` : ""}</p>
+          </div>
+        ` : ""}
 
-  const nodes = pts.map(p => {
-    const wk = p.wk;
-    const stroke = wk.is_current_week ? "var(--s-accent)" : wk.is_past_week ? "var(--s-done)" : "var(--s-ink)";
-    const fill = p.isRange ? "var(--s-bg)" : stroke;
-    const r = wk.is_current_week ? 5.2 : 4.0;
-    const lblY = Math.max(12, (p.isRange ? p.yHi : p.y) - 9);
-    const axisLbl = wk.is_past_week ? "LAST" : wk.is_current_week ? "NOW" : `W+${wk.week_index}`;
-    const whisker = p.isRange
-      ? `<line x1="${p.x.toFixed(1)}" y1="${p.yHi.toFixed(1)}" x2="${p.x.toFixed(1)}" y2="${p.yLo.toFixed(1)}" stroke="var(--s-seg-mid)" stroke-width="1.5" />`
-      + `<line x1="${(p.x - 4).toFixed(1)}" y1="${p.yHi.toFixed(1)}" x2="${(p.x + 4).toFixed(1)}" y2="${p.yHi.toFixed(1)}" stroke="var(--s-seg-mid)" stroke-width="1.5" />`
-      + `<line x1="${(p.x - 4).toFixed(1)}" y1="${p.yLo.toFixed(1)}" x2="${(p.x + 4).toFixed(1)}" y2="${p.yLo.toFixed(1)}" stroke="var(--s-seg-mid)" stroke-width="1.5" />`
-      : "";
-    return `<g class="seg-hit" data-scroll-week="${escHtml(wk.start_date)}" role="button" tabindex="0" aria-label="${escHtml(axisLbl)} ${escHtml(weekKm(wk))} km" style="cursor:pointer;">
-      <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="16" fill="transparent" />
-      ${whisker}
-      ${wk.is_current_week ? `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="9.5" fill="none" stroke="var(--s-accent)" stroke-opacity="0.45" stroke-width="1.5" />` : ""}
-      <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r}" fill="${fill}" stroke="${stroke}" stroke-width="1.8" />
-      <text x="${p.x.toFixed(1)}" y="${lblY.toFixed(1)}" text-anchor="middle" font-size="11" font-family="var(--font-mono)" fill="${wk.is_current_week ? "var(--s-accent)" : "var(--s-ink)"}" font-weight="${wk.is_current_week ? "700" : "400"}">${escHtml(weekKm(wk))}K${p.hasRace ? " ★" : ""}</text>
-      <text x="${p.x.toFixed(1)}" y="${h - 4}" text-anchor="middle" font-size="11" font-family="var(--font-mono)" fill="${wk.is_current_week ? "var(--s-accent)" : "var(--s-muted)"}" font-weight="${wk.is_current_week ? "700" : "400"}">${escHtml(axisLbl)}</text>
-    </g>`;
-  }).join("");
+        ${day.rep_debrief ? renderRepDebriefBox(day.rep_debrief, day.date || "", null, { compact: true }) : ""}
 
-  waveEl.innerHTML = `
-    <div class="mono" style="font-size:11px;color:var(--s-muted);margin-bottom:6px;display:flex;justify-content:space-between;">
-      <span>BLOCK VOLUME WAVE (CLICK WEEK TO JUMP)</span>
-      <span>&#9733; RACE</span>
+        ${day.intervals_icu_syntax ? `
+          <div class="bm-so-syntax">
+            <div class="bm-so-kicker mono">Intervals.icu Workout Syntax</div>
+            <pre id="${escHtml(syntaxId)}" class="sw-syntax-pre mono">${escHtml(day.intervals_icu_syntax)}</pre>
+          </div>
+        ` : ""}
+
+        <div class="bm-so-footer">
+          ${!day.is_past ? `<button type="button" class="bm-btn-amber" data-fill-swap="${escHtml(day.date)}">&#8644; Swap This Day</button>` : ""}
+          ${day.intervals_icu_syntax ? `<button type="button" class="bm-ghost-btn" onclick="copySyntax('${escHtml(syntaxId)}')">Copy Syntax</button>` : ""}
+          <button type="button" class="bm-ghost-btn" data-cal-close-btn>Close</button>
+        </div>
+      </aside>
     </div>
-    <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block;" aria-label="Block weekly mileage line and dot graph">
-      ${guides}
-      <polygon points="${areaPath}" fill="var(--s-ink)" fill-opacity="0.06" />
-      <line x1="${padL - 6}" y1="${baseY}" x2="${w - padR + 10}" y2="${baseY}" stroke="var(--s-line-strong)" stroke-width="1" />
-      ${segs}
-      ${nodes}
-    </svg>
   `;
 }
 
-function inRowDrawerHtml(day) {
-  const hasSteps = !day.is_past && day.workout_type !== "REST" && Array.isArray(day.steps) && day.steps.length;
-  const syntaxId = `calIcuSyntaxBox-${day.date}`;
-  const wtUp = String(day.workout_type || "").toUpperCase();
-  const typeCls = wtUp === "COMPLETED_RUN" ? "type-text-done" : (wtUp === "REST" ? "type-text-rest" : ((wtUp === "THRESHOLD" || wtUp === "VO2MAX" || wtUp === "TEMPO_Z3") ? "type-text-quality" : ((wtUp.includes("LONG") || wtUp.includes("HILL") || wtUp.includes("CLIMB")) ? "type-text-long" : (wtUp === "RACE_EXECUTION" ? "type-text-race" : "type-text-easy"))));
-  return `
-    <div class="lc-inrow-drawer" id="calDayDetail">
-      <div class="lc-inrow-left">
-        <div class="mono" style="font-size:12px;color:var(--s-muted);margin-bottom:8px;">
-          ${escHtml(day.weekday)} ${escHtml(day.date.slice(5))} &middot; <strong class="${typeCls}">${escHtml(dayLabel(day))}</strong> &middot; ${escHtml(String(day.title || "").toUpperCase())}
-        </div>
-        ${hasSteps ? renderWorkoutStepBar(day.steps) : `<p style="margin:0;font-size:13px;color:var(--s-ink-soft);">${escHtml(day.summary || day.note || "")}</p>`}
-      </div>
-      <div class="lc-inrow-right">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <span class="mono" style="font-size:11px;font-weight:700;color:var(--s-muted);">DETAIL &amp; ACTIONS</span>
-          <button type="button" class="sw-text-act" onclick="closeCalendarDayDetail()">Close &times;</button>
-        </div>
-        <p style="margin:0;font-size:13px;color:var(--s-ink-soft);">${escHtml(day.note || day.summary || "")}${day.logged_today_km ? ` &bull; Logged: ${day.logged_today_km} km (${day.logged_today_min}m)` : ""}</p>
-        ${day.rep_debrief ? renderRepDebriefBox(day.rep_debrief, day.date || "", null, { compact: true }) : ""}
-        ${day.intervals_icu_syntax ? `<pre id="${escHtml(syntaxId)}" class="sw-syntax-pre mono">${escHtml(day.intervals_icu_syntax)}</pre>` : ""}
-        <div style="display:flex;flex-wrap:wrap;gap:14px;">
-          ${day.intervals_icu_syntax ? `<button type="button" class="sw-text-act" onclick="copySyntax('${escHtml(syntaxId)}')">Copy Syntax &#8599;</button>` : ""}
-          ${!day.is_past ? `<button type="button" class="sw-text-act" data-fill-swap="${escHtml(day.date)}">Use in Swap &#8644;</button>` : ""}
-        </div>
-      </div>
+function renderDesktopMatrix(cal, boardEl) {
+  const weatherByDate = weatherByDateMap(cal);
+  const firstDate = String(cal.weeks[0]?.start_date || "").slice(5);
+  const lastDate = String(cal.weeks[cal.weeks.length - 1]?.end_date || "").slice(5);
+  const rangeLbl = document.getElementById("calRangeLabel");
+  const rangeWk = document.getElementById("calRangeWeeks");
+  if (rangeLbl) rangeLbl.textContent = firstDate && lastDate ? `${firstDate} – ${lastDate}` : "Calendar Window";
+  if (rangeWk) rangeWk.textContent = `${activeWeeksCount()}W`;
+
+  const s = cal.summary || {};
+  const sumEl = document.getElementById("calSummaryGrid");
+  if (sumEl) {
+    sumEl.innerHTML = `
+      <div class="bm-stat-pill"><div class="lb-kpi-lbl">Projected (${s.projected_weeks ?? 0}W)</div><div class="bm-stat-val mono">${escHtml(s.total_projected_km ?? 0)} km</div></div>
+      <div class="bm-stat-pill"><div class="lb-kpi-lbl">Total Time</div><div class="bm-stat-val mono">${escHtml(s.total_projected_time_fmt || "0m")}</div></div>
+      <div class="bm-stat-pill"><div class="lb-kpi-lbl">Weekly Avg</div><div class="bm-stat-val bm-stat-sm mono">${escHtml(s.avg_weekly_km ?? 0)} km/wk</div></div>
+      <div class="bm-stat-pill"><div class="lb-kpi-lbl">Avg Duration</div><div class="bm-stat-val bm-stat-sm mono">${escHtml(s.avg_weekly_time_fmt || "0m")}/wk</div></div>
+    `;
+  }
+
+  const maxWk = Math.max(40, ...cal.weeks.map(wk => Number(wk.estimated_total_km || 0)));
+  const r = 24;
+  const circ = 2 * Math.PI * r;
+  const innerR = r - 6;
+  const innerCirc = 2 * Math.PI * innerR;
+
+  const dowHead = `
+    <div class="bm-dow-head" aria-hidden="true">
+      <div class="bm-dow-lbl bm-dow-ring">WEEK RING</div>
+      ${["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"].map(lbl => `<div class="bm-dow-lbl">${lbl}</div>`).join("")}
     </div>
   `;
+
+  const weeksHtml = cal.weeks.map(wk => {
+    const wkEst = Number(wk.estimated_total_km || 0);
+    const pct = Math.min(1, wkEst / maxWk);
+    const donePct = wk.is_past_week ? 1 : (wk.completed_km && wkEst > 0 ? Math.min(1, Number(wk.completed_km) / wkEst) : 0);
+    const wkTitle = weekTag(wk);
+    const ringText = `${String(wkEst).replace(/\.0$/, "")}k`;
+    const isRange = wk.low_km != null && wk.low_km !== wk.estimated_total_km;
+    const rangeTitle = `${wkTitle} (${wk.start_date.slice(5)}–${wk.end_date.slice(5)}): ${weekKm(wk)} km${wk.phase ? ` · ${wk.phase}` : ""}`;
+
+    const dayCells = (wk.days || []).map(d => {
+      const wtUp = String(d.workout_type || "").toUpperCase();
+      const vis = resolveWorkoutVisual(d);
+      const wx = weatherByDate[d.date];
+      const isDone = wtUp === "COMPLETED_RUN" || (!!d.is_completed && wtUp !== "REST" && wtUp !== "CROSS_TRAIN");
+      const isA = calUi.mode === "swap" && calUi.swapA === d.date;
+      const isB = calUi.mode === "swap" && calUi.swapB === d.date;
+      const isSel = calUi.mode === "inspect" && state.selectedCalDate === d.date;
+      const cls = ["cal-day-card", "sw-day-cell", "bm-tile", vis.cls];
+      if (d.is_today) cls.push("today");
+      if (d.is_past) cls.push("past");
+      if (isDone && vis.cls !== "done") cls.push("done");
+      if (isSel) cls.push("selected");
+      if (isA) cls.push("bm-swap-a");
+      if (isB) cls.push("bm-swap-b");
+      if (!matchesFilter(d)) cls.push("bm-dimmed");
+
+      const tag = wtUp === "COMPLETED_RUN" ? "DONE" : dayLabel(d);
+      const topRight = isA
+        ? `<span class="bm-badge type-long">SWAP A</span>`
+        : isB
+          ? `<span class="bm-badge done">SWAP B</span>`
+          : (calUi.showWeather && wx
+            ? wxBadgeHtml(wx, true)
+            : `<span class="bm-badge ${vis.cls}">${d.is_today ? "TODAY" : escHtml(tag)}</span>`);
+
+      const subBadges = [
+        d.is_date_override ? `<span class="bm-micro-tag">SWP</span>` : "",
+        d.races && d.races.length ? `<span class="bm-micro-tag is-race">${escHtml(d.races[0].priority)}-RACE</span>` : "",
+      ].filter(Boolean).join("");
+
+      const metricLeft = !d.is_exact ? "Range" : (vis.cls === "rest" ? "Rest" : `${d.estimated_km} km`);
+      const metricRight = d.is_exact && vis.cls !== "rest" ? escHtml(d.duration_fmt || "") : "";
+
+      return `
+        <button type="button" class="${cls.join(" ")}" data-cal-date="${escHtml(d.date)}" aria-pressed="${isSel || isA || isB ? "true" : "false"}">
+          <div class="bm-tile-top-group">
+            <div class="bm-tile-head">
+              <span class="bm-day-num mono${d.is_today ? " is-today" : ""}">${escHtml(String(d.date || "").slice(8))}${d.is_today ? `<span class="bm-today-dot" aria-label="Today">T</span>` : ""}</span>
+              ${topRight}
+            </div>
+            <div class="bm-tile-title">${escHtml(plainTitle(d))}</div>
+            ${subBadges ? `<div class="bm-tile-tags">${subBadges}</div>` : ""}
+          </div>
+          <div class="bm-tile-foot">
+            ${d.is_exact && vis.cls !== "rest" ? renderMiniStepSilhouette(d, 106, 16) : ""}
+            <div class="bm-tile-metrics mono">
+              <span>${escHtml(metricLeft)}</span>
+              <span>${metricRight}</span>
+            </div>
+          </div>
+        </button>
+      `;
+    }).join("");
+
+    return `
+      <section class="lc-week-sheet bm-week-row" id="calWeek-${escHtml(wk.start_date)}">
+        <div class="bm-ring-cell${wk.is_current_week ? " cur" : ""}" title="${escHtml(rangeTitle)}">
+          <svg class="bm-ring-svg" width="60" height="60" viewBox="0 0 60 60" aria-label="${escHtml(rangeTitle)}">
+            <circle cx="30" cy="30" r="${r}" fill="none" stroke="var(--s-line)" stroke-width="4.5" />
+            <circle cx="30" cy="30" r="${r}" fill="none" stroke="${wk.is_current_week ? "var(--s-accent)" : "var(--s-easy)"}" stroke-width="4.5" stroke-dasharray="${(pct * circ).toFixed(1)} ${circ.toFixed(1)}" stroke-linecap="round" transform="rotate(-90 30 30)" />
+            ${donePct > 0 ? `<circle cx="30" cy="30" r="${innerR}" fill="none" stroke="var(--s-done)" stroke-width="2.5" stroke-dasharray="${(donePct * innerCirc).toFixed(1)} ${innerCirc.toFixed(1)}" stroke-linecap="round" transform="rotate(-90 30 30)" />` : ""}
+            <text x="30" y="34" text-anchor="middle" font-size="11.5" font-family="var(--font-mono)" font-weight="700" fill="var(--s-ink)">${escHtml(ringText)}</text>
+          </svg>
+          <div class="bm-ring-meta">
+            <div class="bm-ring-lbl mono${wk.is_current_week ? " is-cur" : ""}">${escHtml(wkTitle)}</div>
+            <div class="bm-ring-sub mono">${escHtml(String(wk.run_days_count ?? 0))}r &middot; ${escHtml(wk.estimated_time_fmt || "0m")}${isRange ? ` &middot; ${escHtml(weekKm(wk))}k` : ""}</div>
+          </div>
+        </div>
+        <div class="lc-7col bm-7col">${dayCells}</div>
+      </section>
+    `;
+  }).join("");
+
+  boardEl.innerHTML = `${dowHead}<div class="bm-weeks-list">${weeksHtml}</div>`;
+
+  const mount = document.getElementById("calSlideoverMount");
+  if (mount) {
+    const selDay = calUi.mode === "inspect" && state.selectedCalDate ? state.calDaysByDate[state.selectedCalDate] : null;
+    mount.innerHTML = selDay ? slideOverHtml(selDay, weatherByDate) : "";
+  }
+  syncRangeMenuUi();
+  syncFilterBarUi();
+  syncWeatherOverlayUi();
+  syncSwapControlsUi({ writeInputs: false });
 }
 
 export function renderCalendar(cal) {
@@ -547,12 +873,12 @@ export function renderCalendar(cal) {
 
   const sumEl = document.getElementById("calSummaryGrid");
   const boardEl = document.getElementById("calendarBoard");
-  const waveEl = document.getElementById("calBlockWave");
+  const mount = document.getElementById("calSlideoverMount");
   if (!sumEl || !boardEl) return;
 
   if (!cal || !Array.isArray(cal.weeks) || !cal.weeks.length) {
     sumEl.innerHTML = "";
-    if (waveEl) waveEl.innerHTML = "";
+    if (mount) mount.innerHTML = "";
     const mSum = document.getElementById("calMobileSummary");
     if (mSum) mSum.innerHTML = "";
     boardEl.innerHTML = `<div class="sw-pad empty-state"><strong>No calendar data available</strong>Sync activities or wellness data to build your training calendar.</div>`;
@@ -561,83 +887,11 @@ export function renderCalendar(cal) {
 
   cal.weeks.forEach(wk => (wk.days || []).forEach(d => { state.calDaysByDate[d.date] = d; }));
   if (isCalendarMobile()) {
-    if (waveEl) waveEl.innerHTML = "";
+    if (mount) mount.innerHTML = "";
     renderMobileCalendar(cal, boardEl);
     return;
   }
-
-  renderBlockWaveSvg(cal.weeks);
-
-  const s = cal.summary || {};
-  sumEl.innerHTML = `
-    <div><div class="lb-kpi-lbl">Projected (${s.projected_weeks ?? 0}W)</div><div class="mono" style="font-size:24px;font-weight:800;">${s.total_projected_km ?? 0} km</div></div>
-    <div><div class="lb-kpi-lbl">Total Time</div><div class="mono" style="font-size:24px;font-weight:800;">${escHtml(s.total_projected_time_fmt || "0m")}</div></div>
-    <div><div class="lb-kpi-lbl">Weekly Avg</div><div class="mono" style="font-size:18px;font-weight:700;">${s.avg_weekly_km ?? 0} km/wk</div></div>
-    <div><div class="lb-kpi-lbl">Avg Duration</div><div class="mono" style="font-size:18px;font-weight:700;">${escHtml(s.avg_weekly_time_fmt || "0m")}/wk</div></div>
-  `;
-
-  const maxDayKm = Math.max(12, ...cal.weeks.flatMap(wk => (wk.days || []).map(d => Number(d.estimated_km || 0))));
-
-  boardEl.innerHTML = cal.weeks.map(wk => {
-    const wkLabel = wk.is_current_week ? "THIS WEEK" : (wk.is_past_week ? "LAST WEEK" : `W+${wk.week_index}`);
-    const selDay = (wk.days || []).find(d => d.date === state.selectedCalDate);
-
-    const headHtml = `
-      <div class="lc-week-head${wk.is_current_week ? " is-current" : ""}">
-        <div style="display:flex;flex-wrap:wrap;align-items:baseline;gap:10px;">
-          <strong style="color:${wk.is_current_week ? "var(--s-accent)" : (wk.is_past_week ? "var(--s-done)" : "var(--s-ink)")};">${wkLabel}</strong>
-          <span>${escHtml(wk.start_date.slice(5))} &ndash; ${escHtml(wk.end_date.slice(5))}</span>
-          <span style="color:var(--s-ink-soft);">${escHtml(String(wk.phase || "").toUpperCase())}</span>
-        </div>
-        <div style="display:flex;flex-wrap:wrap;align-items:baseline;gap:12px;color:var(--s-muted);">
-          <strong style="color:var(--s-ink);">${escHtml(weekKm(wk))} KM${wk.is_current_week && wk.completed_km > 0 ? ` (${wk.completed_km}K DONE)` : ""}</strong>
-          <span>${escHtml(wk.estimated_time_fmt)}</span>
-          <span>${wk.run_days_count} RUN${wk.run_days_count === 1 ? "" : "S"}</span>
-          <span>~${wk.estimated_total_tss} TSS</span>
-          ${wk.target_vert_m ? `<span>+${wk.target_vert_m}M</span>` : ""}
-        </div>
-      </div>
-    `;
-
-    const dayCells = (wk.days || []).map(d => {
-      const wtUp = String(d.workout_type || "").toUpperCase();
-      const cls = ["cal-day-card", "sw-day-cell"];
-      if (d.is_today) cls.push("today");
-      if (d.is_past) cls.push("past");
-      if (wtUp === "COMPLETED_RUN") cls.push("done");
-      else if (wtUp === "REST") cls.push("rest");
-      else if (wtUp === "RACE_EXECUTION" || (d.races && d.races.length)) cls.push("race");
-      else if (wtUp === "LONG_RUN" || wtUp === "RACE_PACE_LONG" || wtUp === "B2B_FATIGUE_RUN" || wtUp === "MEDIUM_LONG_RUN") cls.push("type-long");
-      else if (wtUp === "THRESHOLD" || wtUp === "VO2MAX" || wtUp === "TEMPO_Z3" || wtUp === "ASSESSMENT_6M_MAS" || wtUp === "ASSESSMENT_3K_CS") cls.push("type-quality");
-      else if (wtUp === "HILL_REPS" || wtUp === "SUSTAINED_CLIMB" || wtUp === "DOWNHILL_CONDITIONING") cls.push("type-hills");
-      else cls.push("type-easy");
-      if (state.selectedCalDate === d.date) cls.push("selected");
-
-      const kmVal = Number(d.estimated_km || 0);
-      const barPct = kmVal > 0 ? Math.min(100, Math.max(8, Math.round((kmVal / maxDayKm) * 100))) : 0;
-      const tag = wtUp === "COMPLETED_RUN" ? "DONE" : dayLabel(d);
-      const tCls = wtUp === "COMPLETED_RUN" ? "type-text-done" : (wtUp === "REST" ? "type-text-rest" : ((cls.includes("type-quality")) ? "type-text-quality" : (cls.includes("type-long") || cls.includes("type-hills") ? "type-text-long" : (cls.includes("race") ? "type-text-race" : "type-text-easy"))));
-      const metricLine = !d.is_exact ? "RANGE" : (wtUp === "REST" ? "0K" : `${d.estimated_km}K &middot; ${escHtml(d.duration_fmt)}`);
-      return `
-        <div class="${cls.join(" ")}" data-cal-date="${escHtml(d.date)}">
-          <div>
-            <div class="cal-day-top">
-              <span style="color:var(--s-muted);">${escHtml(String(d.weekday || "").toUpperCase().slice(0, 3))} ${escHtml(d.date.slice(5))}</span>
-              <span class="${tCls}" style="font-weight:700;">${d.is_today ? "TODAY" : escHtml(tag)}</span>
-            </div>
-            <div class="cal-day-title" style="margin-top:5px;">${escHtml(plainTitle(d))}${d.is_date_override ? ` <span style="color:var(--s-accent);font-size:10px;">SWP</span>` : ""}</div>
-            ${d.races && d.races.length ? `<div class="mono" style="font-size:10px;color:var(--s-accent);margin-top:2px;">${escHtml(d.races[0].priority)}-RACE</div>` : ""}
-          </div>
-          <div>
-            <div class="cal-day-metrics">${metricLine}</div>
-            ${d.is_exact ? `<div class="cal-day-kmbar"><div style="width:${barPct}%;"></div></div>` : ""}
-          </div>
-        </div>
-      `;
-    }).join("");
-
-    return `<section class="lc-week-sheet" id="calWeek-${escHtml(wk.start_date)}">${headHtml}<div class="lc-7col">${dayCells}</div>${selDay ? inRowDrawerHtml(selDay) : ""}</section>`;
-  }).join("");
+  renderDesktopMatrix(cal, boardEl);
 }
 
 export function calendarDayDetailHtml(day, { inline = false } = {}) {
@@ -658,7 +912,7 @@ export function calendarDayDetailHtml(day, { inline = false } = {}) {
     : "";
   const closeBtn = inline ? "" : `<button type="button" class="secondary sm" onclick="closeCalendarDayDetail()">Close</button>`;
   const sizeBadge = day.is_exact
-    ? `<span class="badge blue">${day.estimated_km} km &bull; ${escHtml(day.duration_fmt)} &bull; ~${day.estimated_tss} TSS</span>`
+    ? `<span class="badge blue">${escHtml(day.estimated_km)} km &bull; ${escHtml(day.duration_fmt)} &bull; ~${escHtml(day.estimated_tss)} TSS</span>`
     : "";
   const heading = inline
     ? `<div class="cal-row-detail-head">
@@ -679,7 +933,7 @@ export function calendarDayDetailHtml(day, { inline = false } = {}) {
     ${heading}
     <p style="margin:0 0 6px;">${escHtml(day.summary)}</p>
     ${stepBarHtml}
-    <div class="kpi-sub">${escHtml(day.note || "")}${day.logged_today_km ? ` &bull; Logged today: ${day.logged_today_km} km (${day.logged_today_min}m)` : ""}</div>
+    <div class="kpi-sub">${escHtml(day.note || "")}${day.logged_today_km ? ` &bull; Logged today: ${escHtml(day.logged_today_km)} km (${escHtml(day.logged_today_min)}m)` : ""}</div>
     ${day.rep_debrief ? renderRepDebriefBox(day.rep_debrief, day.date || "", null, { compact: true }) : ""}
     ${syntaxHtml}
   `;
@@ -688,16 +942,35 @@ export function calendarDayDetailHtml(day, { inline = false } = {}) {
 export function inspectCalendarDay(dateIso) {
   const day = state.calDaysByDate[dateIso];
   if (!day) return;
-  state.selectedCalDate = state.selectedCalDate === dateIso ? null : dateIso;
-  if (state.lastCalendarData) renderCalendar(state.lastCalendarData);
   if (isCalendarMobile()) {
+    state.selectedCalDate = state.selectedCalDate === dateIso ? null : dateIso;
+    if (state.lastCalendarData) renderCalendar(state.lastCalendarData);
     const btn = document.querySelector(`#calendarBoard [data-cal-date="${CSS.escape(dateIso)}"]`);
     if (btn) btn.focus({ preventScroll: true });
+    return;
   }
+
+  calUi.rangeMenuOpen = false;
+  if (calUi.mode === "swap") {
+    if (!calUi.swapA || (calUi.swapA && calUi.swapB)) {
+      calUi.swapA = dateIso;
+      calUi.swapB = null;
+    } else if (calUi.swapA !== dateIso) {
+      calUi.swapB = dateIso;
+    }
+    syncSwapControlsUi({ writeInputs: true });
+    if (state.lastCalendarData) renderCalendar(state.lastCalendarData);
+    return;
+  }
+
+  calUi.mode = "inspect";
+  state.selectedCalDate = dateIso;
+  if (state.lastCalendarData) renderCalendar(state.lastCalendarData);
 }
 
 export function closeCalendarDayDetail() {
   state.selectedCalDate = null;
+  if (calUi.mode === "inspect") calUi.mode = "browse";
   if (state.lastCalendarData) renderCalendar(state.lastCalendarData);
 }
 
@@ -736,6 +1009,11 @@ export async function swapScheduleDays() {
       });
       state.currentDateOverrides = json.date_overrides || {};
       renderSwapStatus(state.currentDateOverrides);
+      calUi.mode = "browse";
+      calUi.swapA = null;
+      calUi.swapB = null;
+      if (isCalendarMobile()) toggleSwapForm(false);
+      else syncSwapControlsUi({ writeInputs: false });
       showToast(`Swapped ${dateA} ↔ ${dateB} (this week only).`);
       await state.onRefreshDashboard();
       await refreshCalendar();
@@ -751,6 +1029,9 @@ export async function clearDateOverrides() {
     try {
       await apiFetch("/api/schedule/date-overrides", { method: "DELETE" });
       state.currentDateOverrides = {};
+      calUi.swapA = null;
+      calUi.swapB = null;
+      syncSwapControlsUi({ writeInputs: true });
       renderSwapStatus({});
       showToast("Cleared ad-hoc schedule swaps.");
       await state.onRefreshDashboard();
