@@ -11,7 +11,7 @@
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
   <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
   <title>RunBug Engine v5.13.0</title>
-  <link rel="stylesheet" href="/static/styles.css?v=5.13.0-forest-fieldbook-r1" />
+  <link rel="stylesheet" href="/static/styles.css?v=5.13.0-forest-fieldbook-r2" />
   <script src="/static/vendor/chart.umd.min.js"></script>
 </head>
 <body>
@@ -306,24 +306,51 @@
           </div>
       </section>
 
-      <!-- VIEW 2: CALENDAR — LAYOUT C (LINE/DOT WAVE + 7-COL WEEK SHEETS) -->
+      <!-- VIEW 2: CALENDAR — BOTANICAL 8-COL MATRIX & DIRECT SWAP CANVAS -->
       <section id="calendar" class="tab-panel">
-        <div class="cal-cmd-bar">
-          <div class="cal-cmd-left">
-            <div id="calPresetBar" class="cal-hgroup" role="group" aria-label="Horizon weeks">
-              <button type="button" class="cal-hbtn" data-calweeks="2" onclick="setCalendarWeeks(2)">2W</button>
-              <button type="button" class="cal-hbtn active" data-calweeks="4" onclick="setCalendarWeeks(4)">4W</button>
-              <button type="button" class="cal-hbtn" data-calweeks="8" onclick="setCalendarWeeks(8)">8W</button>
-              <button type="button" class="cal-hbtn" data-calweeks="12" onclick="setCalendarWeeks(12)">12W</button>
+        <div class="cal-cmd-bar bm-cmd-bar">
+          <div class="cal-cmd-left bm-cmd-left">
+            <div class="dd-wrap bm-range-wrap">
+              <button type="button" id="calRangeTrigger" class="dd-trigger cal-desktop-only" aria-expanded="false" aria-controls="calRangeMenu" data-cal-range-toggle>
+                <span id="calRangeLabel" class="bm-range-dates">Calendar Window</span>
+                <span id="calRangeWeeks" class="bm-range-wk mono">4W</span>
+                <span class="dd-caret" aria-hidden="true">&#9662;</span>
+              </button>
+              <div id="calRangeMenu" class="dd-menu bm-range-menu">
+                <div class="dd-section-lbl cal-desktop-only">Calendar Window</div>
+                <div id="calPresetBar" class="cal-hgroup bm-preset-list" role="group" aria-label="Horizon weeks">
+                  <button type="button" class="cal-hbtn" data-calweeks="2" data-range-hint="14 days" onclick="setCalendarWeeks(2)">2W</button>
+                  <button type="button" class="cal-hbtn active" data-calweeks="4" data-range-hint="28 days" onclick="setCalendarWeeks(4)">4W</button>
+                  <button type="button" class="cal-hbtn" data-calweeks="8" data-range-hint="56 days" onclick="setCalendarWeeks(8)">8W</button>
+                  <button type="button" class="cal-hbtn" data-calweeks="12" data-range-hint="84 days" onclick="setCalendarWeeks(12)">12W</button>
+                </div>
+                <div class="dd-sep cal-desktop-only"></div>
+                <div class="bm-dd-switch-row cal-desktop-only">
+                  <label class="fb-switch" for="calShowPast">
+                    <input id="calShowPast" type="checkbox" checked onchange="refreshCalendar()" />
+                    <span class="fb-switch-track" aria-hidden="true"></span>
+                    <span>Include Last Week</span>
+                  </label>
+                </div>
+              </div>
             </div>
-            <label class="cal-check-lbl cal-desktop-only">
-              <input id="calShowPast" type="checkbox" checked onchange="refreshCalendar()" />
-              Show Last Wk
-            </label>
+
+            <div id="calFilterBar" class="bm-filter-pills cal-desktop-only" role="group" aria-label="Filter sessions">
+              <button type="button" class="bm-fpill active" data-cal-filter="all" aria-pressed="true">All</button>
+              <button type="button" class="bm-fpill" data-cal-filter="key" aria-pressed="false">Key</button>
+              <button type="button" class="bm-fpill" data-cal-filter="long" aria-pressed="false">Long</button>
+              <button type="button" class="bm-fpill" data-cal-filter="easy" aria-pressed="false">Easy</button>
+            </div>
           </div>
-          <div class="cal-cmd-right cal-desktop-only">
-            <button type="button" class="cal-inline-btn" data-toggle-cal-drawer="swap">Swap Days</button>
-            <button type="button" class="cal-inline-btn" data-toggle-cal-drawer="heat">5-Day Heat</button>
+
+          <div class="cal-cmd-right bm-cmd-right cal-desktop-only">
+            <label class="fb-switch bm-wx-switch" for="calWeatherOverlay">
+              <input id="calWeatherOverlay" type="checkbox" checked data-cal-wx-toggle />
+              <span class="fb-switch-track" aria-hidden="true"></span>
+              <span>Weather Overlay</span>
+            </label>
+            <button type="button" class="cal-inline-btn bm-ghost-btn" data-toggle-cal-drawer="heat">5-Day Weather</button>
+            <button type="button" class="cal-inline-btn bm-ghost-btn" data-toggle-cal-drawer="swap">&#8644; Direct Swap Mode</button>
           </div>
         </div>
 
@@ -332,37 +359,45 @@
             <button type="button" class="cal-hbtn" data-calmode="rolling" aria-pressed="true" onclick="setCalendarMobileMode('rolling')">Rolling</button>
             <button type="button" class="cal-hbtn" data-calmode="block" aria-pressed="false" onclick="setCalendarMobileMode('block')">Block</button>
           </div>
-          <button type="button" class="cal-inline-btn" id="calSwapToggle" aria-expanded="false" onclick="toggleSwapForm()">Swap <span id="calSwapCount"></span></button>
+          <button type="button" class="cal-inline-btn bm-mob-swap-btn" id="calSwapToggle" aria-expanded="false" onclick="toggleSwapForm()">Swap <span id="calSwapCount"></span></button>
         </div>
         <div id="calMobileSummary" class="mob-summary cal-mobile-only"></div>
 
-        <div id="calSwapBar" class="sw-drawer-band is-closed">
-          <div style="display:flex;flex-wrap:wrap;gap:10px 14px;align-items:flex-end;">
-            <label class="sw-field" style="width:165px;">Swap Day A
-              <input id="swapDateA" type="date" />
-            </label>
-            <label class="sw-field" style="width:165px;">Swap With (B)
-              <input id="swapDateB" type="date" />
-            </label>
-            <button type="button" class="sw-cta" onclick="swapScheduleDays()">Swap Days (This Week)</button>
-            <button type="button" class="sw-btn-line" id="clearSwapsBtn" style="display:none;" onclick="clearDateOverrides()">Reset Swaps</button>
-            <span id="calSwapResetMobile" style="display:none;"></span>
-            <span id="swapOverridesBadge" class="kpi-sub">Moves a day&apos;s pin/cap once without altering your weekly template.</span>
-          </div>
-        </div>
-
-        <div id="calHeatDrawer" class="sw-drawer-band is-closed cal-desktop-only" style="padding:0;">
+        <div id="calHeatDrawer" class="sw-drawer-band is-closed cal-desktop-only">
           <div id="weatherForecastStrip"></div>
         </div>
 
-        <div class="lc-top-band cal-desktop-only">
-          <div id="calBlockWave" class="lc-wave-pane"></div>
-          <div id="calSummaryGrid" class="lc-totals-pane"></div>
+        <div id="calSummaryGrid" class="bm-summary-strip cal-desktop-only"></div>
+
+        <div class="bm-matrix-wrap">
+          <div id="calendarBoard">
+            <div class="sw-pad empty-state"><strong>Loading training calendar&hellip;</strong></div>
+          </div>
         </div>
 
-        <div id="calendarBoard">
-          <div class="sw-pad empty-state"><strong>Loading training calendar&hellip;</strong></div>
+        <div id="calSwapBar" class="sw-drawer-band is-closed bm-swap-dock" role="region" aria-label="Direct swap controls">
+          <div class="bm-swap-dock-inner">
+            <div class="bm-swap-dock-status">
+              <strong class="bm-swap-title">&#8644; DIRECT SWAP MODE</strong>
+              <span id="calSwapPairSummary" class="mono bm-swap-pair">Click Day A &#8644; Click Day B</span>
+            </div>
+            <div class="bm-swap-dock-controls">
+              <label class="sw-field bm-swap-field">Day A
+                <input id="swapDateA" type="date" />
+              </label>
+              <label class="sw-field bm-swap-field">Day B
+                <input id="swapDateB" type="date" />
+              </label>
+              <button type="button" class="sw-cta bm-btn-amber" onclick="swapScheduleDays()">Swap Days</button>
+              <button type="button" class="sw-btn-line bm-ghost-btn" id="clearSwapsBtn" style="display:none;" onclick="clearDateOverrides()">Reset Swaps</button>
+              <button type="button" class="sw-btn-line bm-ghost-btn cal-desktop-only" data-cal-swap-cancel>Cancel</button>
+              <span id="calSwapResetMobile" style="display:none;"></span>
+            </div>
+            <span id="swapOverridesBadge" class="kpi-sub bm-swap-badge">Swaps move a day&apos;s pin/cap once without altering your weekly template.</span>
+          </div>
         </div>
+
+        <div id="calSlideoverMount" class="cal-desktop-only"></div>
       </section>
 
       <!-- VIEW 3: PLAN & RACES — LAYOUT A (8/4 SEASON HERO + 4-TAB WORKSPACE) -->
