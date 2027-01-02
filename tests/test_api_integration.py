@@ -566,3 +566,82 @@ def test_f6_csrf_scheme_mismatch_max_hr_source_and_dashboard_hold_scale(tmp_path
         with M.CFG_LOCK:
             M.cfg.apply_persisted(orig_cfg)
         ES.invalidate_state_cache()
+
+
+def test_swap_days_promotes_auto_planned_sessions_and_moves_calibration_test(tmp_path):
+    """Swapping two AUTO days promotes their planned kinds so workouts actually exchange."""
+    from fastapi.testclient import TestClient
+    import backend.database as DB
+    import backend.main as M
+    import backend.engine_service as ES
+
+    orig_db = DB.DB_PATH
+    with M.CFG_LOCK:
+        orig_cfg = M.cfg.export_persisted()
+    try:
+        db_file = str(tmp_path / "swap_auto.db")
+        DB.DB_PATH = db_file
+        DB.init_db(db_file)
+        with M.CFG_LOCK:
+            M.cfg.apply_persisted({})
+            M.cfg.day_constraints = {
+                str(i): {"role": "AUTO", "max_duration_min": 100} for i in range(7)
+            }
+            M.cfg.day_constraints["5"] = {"role": "PIN_LONG_RUN", "max_duration_min": 180}
+            M.cfg.date_overrides = {}
+            M.cfg.scheduled_calibration_test = None
+            DB.save_settings(M.cfg.export_persisted(), db_path=db_file)
+        ES.invalidate_state_cache()
+
+        headers = {"Origin": "http://localhost:8000", "Host": "localhost:8000"}
+        client = TestClient(M.app, base_url="http://localhost:8000")
+
+        # Inspect next 14 days to pick two AUTO days with distinct planned kinds (e.g. EASY vs REST or HARD vs EASY)
+        b = M._build_today_adaptation_bundle(planned_type="AUTO", modality="HYBRID", horizon_weeks=3, indoor_treadmill=False)
+        plan_days = [
+            d for d in (b.get("daily_plan") or {}).get("days") or []
+            if d["date"] > date.today().isoformat() and d["day_rule"].startswith("AUTO ")
+            and d["kind"] in ("HARD", "EASY", "REST")
+        ]
+        pair = None
+        for i in range(len(plan_days)):
+            for j in range(i + 1, len(plan_days)):
+                if plan_days[i]["kind"] != plan_days[j]["kind"]:
+                    pair = (plan_days[i], plan_days[j])
+                    break
+            if pair:
+                break
+        assert pair is not None, f"Expected two AUTO days with different kinds, got {plan_days}"
+        day_a, day_b = pair
+
+        # Also book a calibration test on day_a to verify it travels with the swap
+        with M.CFG_LOCK:
+            M.cfg.scheduled_calibration_test = {
+                "test_type": "LTHR_30M",
+                "scheduled_date": day_a["date"],
+                "created_at": date.today().isoformat(),
+            }
+            DB.save_settings(M.cfg.export_persisted(), db_path=db_file)
+
+        r_sw = client.post(
+            "/api/schedule/swap-days",
+            json={"date_a": day_a["date"], "date_b": day_b["date"]},
+            headers=headers,
+        )
+        assert r_sw.status_code == 200, r_sw.text
+        ov = r_sw.json()["date_overrides"]
+        assert ov[day_a["date"]]["role"] != "AUTO"
+        assert ov[day_b["date"]]["role"] != "AUTO"
+        assert ov[day_a["date"]]["role"] != ov[day_b["date"]]["role"]
+        assert M.cfg.scheduled_calibration_test["scheduled_date"] == day_b["date"]
+
+        # Verify the resulting daily plan actually exchanged the two kinds
+        b_after = M._build_today_adaptation_bundle(planned_type="AUTO", modality="HYBRID", horizon_weeks=3, indoor_treadmill=False)
+        after_map = {d["date"]: d["kind"] for d in (b_after.get("daily_plan") or {}).get("days") or []}
+        assert after_map[day_a["date"]] == day_b["kind"]
+        assert after_map[day_b["date"]] == day_a["kind"]
+    finally:
+        DB.DB_PATH = orig_db
+        with M.CFG_LOCK:
+            M.cfg.apply_persisted(orig_cfg)
+        ES.invalidate_state_cache()

@@ -935,6 +935,35 @@ def update_weekly_schedule(req: WeeklyScheduleRequest):
         "day_constraints": dc_out,
     }
 
+_PLAN_KIND_TO_PIN_ROLE = {
+    "LONG": "PIN_LONG_RUN",
+    "HARD": "PIN_SPEEDWORK",
+    "EASY": "PIN_EASY",
+    "REST": "UNAVAILABLE",
+}
+
+
+def _resolve_swap_slot(cfg_obj: EngineConfig, target_day: date, planned_kinds: Dict[str, str]) -> dict:
+    """Resolves a day's effective {role, max_duration_min} for ad-hoc swapping.
+
+    When a day is `AUTO` in the weekly template, promotes its currently planned
+    session kind (`LONG`/`HARD`/`EASY`/`REST`) into the matching explicit pin
+    role so swapping two `AUTO` days actually exchanges their workouts.
+    """
+    eff = resolve_day_constraint(cfg_obj, target_day)
+    role = eff["role"]
+    max_min = int(eff["max_duration_min"])
+    if role == "AUTO":
+        mapped = _PLAN_KIND_TO_PIN_ROLE.get(str(planned_kinds.get(target_day.isoformat()) or "").upper())
+        if mapped:
+            role = mapped
+            if role == "UNAVAILABLE":
+                max_min = 0
+            elif max_min <= 0:
+                max_min = 60
+    return {"role": role, "max_duration_min": max_min}
+
+
 @app.post("/api/schedule/swap-days")
 def swap_schedule_days(req: DaySwapRequest):
     if req.date_a == req.date_b:
@@ -942,23 +971,42 @@ def swap_schedule_days(req: DaySwapRequest):
     if abs((req.date_b - req.date_a).days) > 28:
         raise HTTPException(status_code=400, detail="Ad-hoc swaps must be within 28 days of each other.")
     cutoff_iso = (date.today() - timedelta(days=7)).isoformat()
+    planned_kinds: Dict[str, str] = {}
+    try:
+        bundle = _build_today_adaptation_bundle(
+            planned_type="AUTO",
+            modality=getattr(cfg, "training_modality", "HYBRID") or "HYBRID",
+            horizon_weeks=5,
+            indoor_treadmill=False,
+        )
+        for d_row in (bundle.get("daily_plan") or {}).get("days") or []:
+            if isinstance(d_row, dict) and d_row.get("date") and d_row.get("kind"):
+                planned_kinds[str(d_row["date"])[:10]] = str(d_row["kind"]).upper()
+    except Exception:
+        planned_kinds = {}
+    a_iso, b_iso = req.date_a.isoformat(), req.date_b.isoformat()
     with CFG_LOCK:
-        eff_a = resolve_day_constraint(cfg, req.date_a)
-        eff_b = resolve_day_constraint(cfg, req.date_b)
+        eff_a = _resolve_swap_slot(cfg, req.date_a, planned_kinds)
+        eff_b = _resolve_swap_slot(cfg, req.date_b, planned_kinds)
         pruned = {
             k: v for k, v in normalize_date_overrides(cfg.date_overrides or {}).items()
             if k >= cutoff_iso
         }
-        pruned[req.date_a.isoformat()] = {"role": eff_b["role"], "max_duration_min": int(eff_b["max_duration_min"])}
-        pruned[req.date_b.isoformat()] = {"role": eff_a["role"], "max_duration_min": int(eff_a["max_duration_min"])}
+        pruned[a_iso] = {"role": eff_b["role"], "max_duration_min": int(eff_b["max_duration_min"])}
+        pruned[b_iso] = {"role": eff_a["role"], "max_duration_min": int(eff_a["max_duration_min"])}
         cfg.date_overrides = normalize_date_overrides(pruned)
+        sched_cal = getattr(cfg, "scheduled_calibration_test", None)
+        if isinstance(sched_cal, dict) and sched_cal.get("scheduled_date") in (a_iso, b_iso):
+            moved = dict(sched_cal)
+            moved["scheduled_date"] = b_iso if sched_cal["scheduled_date"] == a_iso else a_iso
+            cfg.scheduled_calibration_test = normalize_scheduled_calibration_test(moved)
         save_settings(cfg.export_persisted())
         out_ov = dict(cfg.date_overrides)
     add_system_log(
         "INFO", "schedule",
-        f"Swapped single-week schedule roles: {req.date_a.isoformat()} ({eff_b['role']}) <-> {req.date_b.isoformat()} ({eff_a['role']})."
+        f"Swapped single-week schedule roles: {a_iso} ({eff_b['role']}) <-> {b_iso} ({eff_a['role']})."
     )
-    return {"status": "SWAPPED", "date_a": req.date_a.isoformat(), "date_b": req.date_b.isoformat(), "date_overrides": out_ov}
+    return {"status": "SWAPPED", "date_a": a_iso, "date_b": b_iso, "date_overrides": out_ov}
 
 @app.delete("/api/schedule/date-overrides")
 def clear_schedule_date_overrides(day: Optional[date] = None):

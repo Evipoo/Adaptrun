@@ -314,3 +314,35 @@ def test_resize_across_breakpoint_switches_without_reload(page_at):
     pg.wait_for_selector("#calendarBoard .cal-day-card")
     assert pg.locator("#calSummaryGrid > div").count() == 4
     assert pg.evaluate("window.__noReload === true")
+
+
+def test_desktop_direct_swap_mode_executes_swap_and_reset(page_at, server):
+    pg = page_at(DESKTOP)
+    pg.click('.tab-btn[data-tab="calendar"]')
+    pg.wait_for_selector("#calendarBoard .cal-day-card")
+
+    today_dt = server_today(server)
+    d_a = (today_dt + timedelta(days=1)).isoformat()
+    d_b = (today_dt + timedelta(days=2)).isoformat()
+
+    pg.click('[data-toggle-cal-drawer="swap"]')
+    assert pg.locator("#calSwapBar").is_visible()
+    pg.click(f'#calendarBoard [data-cal-date="{d_a}"]')
+    pg.click(f'#calendarBoard [data-cal-date="{d_b}"]')
+    assert pg.locator("#swapDateA").input_value() == d_a
+    assert pg.locator("#swapDateB").input_value() == d_b
+    assert "Click Swap Days" in pg.locator("#calSwapPairSummary").inner_text()
+
+    with pg.expect_response(lambda r: "/api/schedule/swap-days" in r.url and r.status == 200):
+        pg.click('#calSwapBar button:has-text("Swap Days")')
+
+    pg.wait_for_selector(f'#calendarBoard [data-cal-date="{d_a}"] .bm-micro-tag:has-text("SWP")')
+    pg.wait_for_selector(f'#calendarBoard [data-cal-date="{d_b}"] .bm-micro-tag:has-text("SWP")')
+
+    # Reset swaps so the shared test server DB stays clean
+    pg.click('[data-toggle-cal-drawer="swap"]')
+    with pg.expect_response(lambda r: "/api/schedule/date-overrides" in r.url and r.status == 200):
+        pg.click("#clearSwapsBtn")
+    pg.wait_for_function(
+        f"!document.querySelector('#calendarBoard [data-cal-date=\"{d_a}\"] .bm-micro-tag')"
+    )
