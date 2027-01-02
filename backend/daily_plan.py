@@ -491,7 +491,7 @@ def week_template(inp: _Inputs, monday: date, week_km: float, long_km: float) ->
         remaining = sorted(others, key=preference)
         active = {d.weekday() for d, k in kinds.items() if k != "REST"}
         while len(chosen) < n_easy:
-            pick = min(remaining, key=lambda d: (_max_rest_gap(active | {d.weekday()}), preference(d)))
+            pick = min(remaining, key=lambda d: (rules[d]["role"] != "PIN_EASY", _max_rest_gap(active | {d.weekday()}), preference(d)))
             chosen.append(pick)
             active.add(pick.weekday())
             remaining.remove(pick)

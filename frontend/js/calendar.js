@@ -138,7 +138,8 @@ function syncSwapPairSummary() {
   if (!pairEl) return;
   const aTxt = calUi.swapA ? `A: ${calUi.swapA.slice(5)}` : "Click Day A";
   const bTxt = calUi.swapB ? `B: ${calUi.swapB.slice(5)}` : "Click Day B";
-  pairEl.textContent = `${aTxt} ⇄ ${bTxt}`;
+  const suffix = calUi.swapA && calUi.swapB ? " · Click Swap Days" : "";
+  pairEl.textContent = `${aTxt} ⇄ ${bTxt}${suffix}`;
 }
 
 function syncSwapControlsUi({ writeInputs = false } = {}) {
@@ -627,7 +628,7 @@ export function renderSwapStatus(dateOverrides) {
   if (badge) {
     badge.innerHTML = keys.length
       ? `<strong>${keys.length} active ad-hoc swap override(s):</strong> ${keys.sort().map(k => `${escHtml(k)} (${escHtml(ov[k].role.replace("PIN_", ""))})`).join(", ")}`
-      : "Swaps move a day's pin/cap once without altering your permanent weekly template.";
+      : "Swaps move the two days' planned workouts once without altering your permanent weekly template.";
   }
 }
 
